@@ -1,0 +1,50 @@
+use bit_buffer::BitBuffer;
+use registry::Registry;
+use storage::Entity;
+
+use super::{NO_BASELINE, registered};
+use crate::{ArchetypeId, NetworkOwner, NoReferences, OwnerCodec, Replicated, SyncCodec};
+
+#[test]
+#[partial]
+fn what_is_replicated_is_told_by_a_component() {
+    let mut registry = Registry::new();
+    let replicated = registered::<Replicated>(&mut registry, "Replicated");
+    let entity = registry.create();
+    assert!(registry.add(&replicated, Entity::default(), Replicated { archetype: ArchetypeId(0) }).is_err());
+    assert!(registry.add(&replicated, entity, Replicated { archetype: ArchetypeId(0) }).is_ok());
+    assert!(registry.get(&replicated, entity) == Some(&Replicated { archetype: ArchetypeId(0) }));
+    assert!(registry.add(&replicated, entity, Replicated { archetype: ArchetypeId(22) }).is_ok());
+    assert!(registry.get(&replicated, entity) == Some(&Replicated { archetype: ArchetypeId(22) }));
+    assert!(registry.remove(&replicated, entity).is_some());
+    assert!(registry.get(&replicated, entity).is_none());
+    assert!(registry.remove(&replicated, entity).is_none());
+}
+
+#[test]
+#[partial]
+fn owners_can_be_assigned_and_replaced_without_replicating() {
+    let mut registry = Registry::new();
+    let replicated = registered::<Replicated>(&mut registry, "Replicated");
+    let owner = registered::<NetworkOwner>(&mut registry, "NetworkOwner");
+    assert!(registry.owns(&replicated));
+    let entity = registry.create();
+    assert!(registry.add(&owner, Entity::default(), NetworkOwner { client: 7 }).is_err());
+    assert!(registry.add(&owner, entity, NetworkOwner { client: 7 }).is_ok());
+    assert!(registry.get(&owner, entity) == Some(&NetworkOwner { client: 7 }));
+    assert!(registry.owns(&replicated));
+    assert!(registry.get(&replicated, entity).is_none());
+    assert!(registry.add(&owner, entity, NetworkOwner { client: 11 }).is_ok());
+    assert!(registry.get(&owner, entity) == Some(&NetworkOwner { client: 11 }));
+}
+
+#[test]
+#[partial]
+fn owners_are_sent_whole() {
+    let mut bits = BitBuffer::new();
+    let client = OwnerCodec.quantize(&NetworkOwner { client: 200 });
+    OwnerCodec.serialize(NO_BASELINE, Some(3), client, &mut NoReferences, &mut bits);
+    assert!(bits.bit_size() == 8);
+    assert!(OwnerCodec.deserialize(NO_BASELINE, Some(3), &NoReferences, &mut bits) == Ok(200));
+    assert!(OwnerCodec.should_roll_back(3, 200) && !OwnerCodec.should_roll_back(3, 3));
+}

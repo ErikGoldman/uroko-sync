@@ -1,0 +1,80 @@
+-- The window of packets that came.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Packets ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    bit_and, bit_or, inl, inr, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+use Rattle.clock.crate.needs as needs
+from Rattle.core.specs.Numbers.Bits use count_ones
+from native.Bits use bit_and-two-pow-sub-one, bit_or-lt-two-pow
+from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul, mod-eq_of_lt, one-mul, pow-add, pow-le-pow_right
+from native.Bits use two-pow-lt-two-pow, two-pow-pos
+from std.Path use ap, subst, sym, ◌∙◌
+
+ones-le_width : (width n : ℕ) → count_ones width n ≤ width
+ones-le_width zero _ = omega
+ones-le_width (suc width) n = omega (ones-le_width width n)
+
+ones-le : (width k n : ℕ) → n < 2 ^ k → count_ones width n ≤ k
+ones-le zero _ _ _ = omega
+ones-le (suc width) k n small =
+    let cases : (k ≤ width) ⊎ (width < k) = omega in
+    elim cases [
+      | inl short ↦
+        let below : n < 2 ^ width = omega only (small, pow-le-pow_right {n = 2} omega short) in
+        omega only (ones-le width k n small, div-eq_of_lt below)
+      | inr long ↦ omega (ones-le_width width n)
+    ]
+
+shifted_out : (n kept span : ℕ) → kept ≤ span → n < 2 ^ span → n / 2 ^ kept < 2 ^ (span - kept)
+shifted_out n kept span fits small =
+    let split : span ≡ (span - kept) + kept = omega in
+    (div-lt_iff_lt-mul (two-pow-pos kept)).1 (subst (λ it. n < it) (ap (λ it. 2 ^ it) split ∙ pow-add 2 (span - kept) kept) small)
+
+one_shifted : (k : ℕ) → k < 64 → 1 * 2 ^ k % 2 ^ 64 ≡ 2 ^ k
+one_shifted k small =
+    ap (λ it. it % 2 ^ 64) (one-mul (2 ^ k)) ∙ mod-eq_of_lt (two-pow-lt-two-pow k 64 small)
+
+pub packet_loss-impl-PacketLoss-move_window-overflow_sub-missing {𝓁} : needs.packet_loss-impl-PacketLoss-move_window-overflow_sub-missing-goal {𝓁}
+packet_loss-impl-PacketLoss-move_window-overflow_sub-missing known =
+    let old = known.args.self.old in
+    let kept = known.saturating_sub-still_seen.result in
+    let window = known.ranges.self-invariant.spans_window in
+    let fits : kept ≤ old.span = omega in
+    let gone = ones-le 64 (old.span - kept) (old.came / 2 ^ kept) (shifted_out old.came kept old.span fits window.1) in
+    omega (gone, known.count_ones-came_and_left.ensures.value.0)
+
+pub packet_loss-impl-PacketLoss-record_late-invariant_of-self {𝓁} : needs.packet_loss-impl-PacketLoss-record_late-invariant_of-self-goal {𝓁}
+packet_loss-impl-PacketLoss-record_late-invariant_of-self known =
+    let old = known.args.self.old in
+    let behind = known.args.behind in
+    let window = known.ranges.self-invariant.spans_window in
+    record {
+      newest_is_id = known.ranges.self-invariant.newest_is_id;
+      spans_window = (window.0, elim known.if-behind-span.branch [
+        | inl way ↦
+          let bit = subst (λ it. it < 2 ^ old.span) (sym (one_shifted behind omega))
+                (two-pow-lt-two-pow behind old.span way.if-behind-span.is) in
+          subst (λ it. it < 2 ^ old.span) (sym way.self-came-is)
+            (bit_or-lt-two-pow old.span old.came (1 * 2 ^ behind % 2 ^ 64) window.1 bit)
+        | inr way ↦ subst (λ it. it < 2 ^ old.span) (sym way.self-came-is) window.1
+      ]);
+    }
+
+pub packet_loss-low_bits-overflow_sub-result {𝓁} : needs.packet_loss-low_bits-overflow_sub-result-goal {𝓁}
+packet_loss-low_bits-overflow_sub-result known =
+    omega (one_shifted known.args.count omega, two-pow-pos known.args.count)
+
+pub packet_loss-low_bits-returns {𝓁} : needs.packet_loss-low_bits-returns-goal {𝓁}
+packet_loss-low_bits-returns known =
+    let value = known.args.value in
+    let count = known.args.count in
+    elim known.if-count-eq64.branch [
+      | inl way ↦
+        way.value-is ∙ sym (ap (λ it. value % 2 ^ it) way.if-count-eq64.is ∙ mod-eq_of_lt known.ranges.value)
+      | inr way ↦
+        let small : count < 64 = omega in
+        way.value-is ∙ ap (λ it. bit_and value (it - 1)) (one_shifted count small) ∙ bit_and-two-pow-sub-one count value
+    ]

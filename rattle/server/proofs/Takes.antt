@@ -1,0 +1,321 @@
+-- What `take_arrivals` does to the replicated entities: each one that stops being replicated is announced.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Takes ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, None, Option, Some, false, inl, inr, length, true, ℕ, ◌+◌, ◌<◌, ◌%◌, ◌≡◌
+from RattleLanguage.Target use address_space
+from std.Path use ap, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.server.crate.needs use server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced-goal,
+    server-impl-Server-C-Q-T-stop_replicating-returns-clause-grows-goal,
+    server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-goal, server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2-goal,
+    server-impl-Server-C-Q-T-note_changes-returns-clause-departures-goal,
+    server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals-goal,
+    server-impl-Server-C-Q-T-note_changes-returns-clause-dirty-goal, server-impl-Server-C-Q-T-note_changes-known-6
+from Rattle.server.crate.proofs.Counting use found_at_place, some_of
+from Rattle.server.crate.proofs.Lists use found_inside, below_or_at, eqb_same, kept_by_append, pushed_at_end, same_or_not
+from Rattle.server.specs use Announced, ArrivedUpTo, Heard, Holds, Notes, Distinct, Entity, IsListed, entities_of, marked_indices, replica, slot_of_index
+from Rattle.server.types use slots-Slots as Slots, host-Destroyed as Destroyed, subscribers-Subscribers as Subscribers,
+    subscribers-Changes as Changes
+from Rattle.component.types use builtin-Replicated as Replicated, archetype-Archetype as Archetype
+from Rattle.server.crate.proofs.Changes use get_elem?_map, listed_after_add
+from Rattle.storage.specs.Lists use is_some
+from native.List use get_elem?
+from Prim.Native.Nat use suc
+from Rattle.server.types use slots-Slot as Slot
+from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    collections-hash_map-map-HashMap-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+
+-- A replica is only its index's slot and that slot's entity.
+pub replica_same : (old new : List Slot) (old_by new_by : List ℕ) (index : ℕ) → entities_of new ≡ entities_of old
+    → slot_of_index new_by index ≡ slot_of_index old_by index → replica new new_by index ≡ replica old old_by index
+replica_same old new old_by new_by index entities same = grind (entities, same)
+
+pub server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced-goal {𝓁}
+server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced generics known = λ index slot entity was.
+    let old = known.args.self.old.world.slots in
+    let removing = known.remove_index-slot.ensures in
+    elim (same_or_not index known.args.entity_index) [
+      | inl same ↦
+          let removed = removing.removed known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is)) in
+          let same_slot : (slot, entity) ≡ known.in-Some.field-0 = grind (was, same, removed.2) in
+          inr (length known.args.self.old.destroyed,
+            grind (known.end-self, known.push.ensures.value, same_slot,
+              pushed_at_end known.args.self.old.destroyed (record { slot = slot; entity = entity })))
+      | inr apart ↦ inl (grind (known.end-self, was,
+          replica_same old.slots known.borrow-remove_index.new.slots old.by_entity_index
+            known.borrow-remove_index.new.by_entity_index index removing.entities (removing.others index apart)))
+    ]
+
+pub server-impl-Server-C-Q-T-stop_replicating-returns-clause-grows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-stop_replicating-returns-clause-grows-goal {𝓁}
+server-impl-Server-C-Q-T-stop_replicating-returns-clause-grows generics known = λ destroy held.
+    let (place, at) = held in
+    (place, grind (known.end-self, known.push.ensures.value, kept_by_append known.args.self.old.destroyed _ place destroy at))
+
+-- Announcing in two steps announces in one, as long as the announcements of the first step are kept.
+pub announced_then : (first middle last : Slots) (early late : List Destroyed) → Announced first middle early
+    → Announced middle last late → ((destroy : Destroyed) → Holds early destroy → Holds late destroy)
+    → Announced first last late
+announced_then first middle last early late before after grows index slot entity was =
+    elim (before index slot entity was) [
+      | inl kept ↦ after index slot entity kept
+      | inr held ↦ inr (grows _ held)
+    ]
+
+-- Adding at an index with no slot changes no replica that there was.
+pub announced_by_add : (before after : Slots) (destroyed : List Destroyed) (index : ℕ)
+    → slot_of_index before.by_entity_index index ≡ None
+    → ((other : ℕ) → (other ≡ index → ⊥)
+        → replica after.slots after.by_entity_index other ≡ replica before.slots before.by_entity_index other)
+    → Announced before after destroyed
+announced_by_add before after destroyed index unindexed others other slot entity was =
+    elim (same_or_not other index) [
+      | inl same ↦
+          let impossible : ◌≡◌ {A = Option (ℕ × Entity)} None (Some (slot, entity)) = grind (was, same, unindexed) in
+          absurd (cc impossible)
+      | inr apart ↦ inl (grind (others other apart, was))
+    ]
+
+-- One more marked arrival: the others keep their replicas, since only its index changed and the indices are apart.
+pub arrived_step : (marked : List (Entity × Replicated)) (archetypes : List Archetype) (before after : Slots)
+    (listed listed_after : List ℕ) (i : ℕ) (it : Entity × Replicated)
+    → Distinct (marked_indices marked) → get_elem? marked i ≡ Some it
+    → ArrivedUpTo marked archetypes before listed i
+    → ((other : ℕ) → (other ≡ it.0.index → ⊥)
+        → replica after.slots after.by_entity_index other ≡ replica before.slots before.by_entity_index other)
+    → ((slot : ℕ) → IsListed listed slot → IsListed listed_after slot)
+    → (is_some (get_elem? archetypes it.1.archetype.field-0) ≡ true
+        → (slot : ℕ) × (replica after.slots after.by_entity_index it.0.index ≡ Some (slot, it.0))
+          × IsListed listed_after slot)
+    → ArrivedUpTo marked archetypes after listed_after (suc i)
+arrived_step marked archetypes before after listed listed_after i it apart at arrived others grows here =
+    λ k other below found known_archetype.
+      elim (below_or_at k i below) [
+        | inr same ↦
+            let is_it : other ≡ it = grind (found, at, same) in
+            let (slot, replicated, is_listed) = here (grind (known_archetype, is_it)) in
+            (slot, grind (replicated, is_it), is_listed)
+        | inl earlier ↦
+            let (slot, replicated, is_listed) = arrived k other earlier found known_archetype in
+            let index_apart : other.0.index ≡ it.0.index → ⊥ = λ same.
+              let same_place = apart k i other.0.index
+                (grind (found, get_elem?_map (λ marked. marked.0.index) marked k))
+                (grind (at, same, get_elem?_map (λ marked. marked.0.index) marked i)) in
+              absurd (omega (earlier, same_place)) in
+            (slot, grind (others other.0.index index_apart, replicated), grows slot is_listed)
+      ]
+
+pub server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-goal {𝓁}
+server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved generics known =
+    let inv = known.loop-i-2.invariant in
+    let now = known.loop-i-2.self in
+    let i = known.loop-i-2.i in
+    let marked = known.args.self.old.arrivals.marked in
+    let archetypes = known.args.self.old.schema.archetypes in
+    let after = known.borrow-stop_replicating-then-is_none.new in
+    let stop = known.stop_replicating-then-is_none.ensures in
+    let it = known.in-Some-get.field-0.now in
+    let at : get_elem? marked i ≡ Some it =
+      grind (with_elements, known.get-entity.ensures.value, known.in-Some-get.is, known.deref-2.ensures.value, inv.1) in
+    let unknown : get_elem? archetypes it.1.archetype.field-0 ≡ None =
+      grind (known.archetype.ensures.value, known.is_none.ensures.value, known.if-is_none.is, inv.2) in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+      ap (λ space. (i + 1) % space) known.wide_words.address_space
+        ∙ omega (known.loop-i-2.is-between, known.len-2.ensures.value, known.ranges-loop-i-2) in
+    let arrived = arrived_step marked archetypes now.world.slots after.world.slots now.changed.listed after.changed.listed i it
+      known.requires.distinct at inv.3 (λ other apart. grind (stop.others other (λ same. apart (grind (same, known.index.ensures.value)))))
+      (λ slot listed. grind (listed, stop.keeps.2))
+      (λ known_archetype.
+        let impossible : true ≡ false = grind (known_archetype, unknown) in
+        absurd (cc impossible)) in
+    (announced_then known.args.self.old.world.slots now.world.slots after.world.slots now.destroyed after.destroyed inv.0
+       stop.announced stop.grows,
+     grind (stop.keeps.0, inv.1), grind (stop.keeps.1, inv.2), λ k other below. arrived k other (grind (below, next)),
+     λ k index below found unmarked.
+       let apart : index ≡ it.0.index → ⊥ = λ same. unmarked i it at (sym same) in
+       grind (stop.others index (λ same. apart (grind (same, known.index.ensures.value))),
+         inv.4 k index below found unmarked),
+     grind (stop.keeps.3, inv.5))
+
+pub server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2-goal {𝓁}
+server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 generics known =
+    let inv = known.loop-i-2.invariant in
+    let now = known.loop-i-2.self in
+    let i = known.loop-i-2.i in
+    let marked = known.args.self.old.arrivals.marked in
+    let archetypes = known.args.self.old.schema.archetypes in
+    let mid = known.match-of_entity.self in
+    let slot = known.match-of_entity.slot in
+    let it = known.in-Some-get.field-0.now in
+    let at : get_elem? marked i ≡ Some it =
+      grind (with_elements, known.get-entity.ensures.value, known.in-Some-get.is, known.deref-2.ensures.value, inv.1) in
+    let facts : Announced known.args.self.old.world.slots mid.world.slots mid.destroyed
+        × (mid.arrivals ≡ known.args.self.old.arrivals) × (mid.schema ≡ known.args.self.old.schema)
+        × ((other : ℕ) → (other ≡ it.0.index → ⊥)
+            → replica mid.world.slots.slots mid.world.slots.by_entity_index other
+              ≡ replica now.world.slots.slots now.world.slots.by_entity_index other)
+        × (mid.changed ≡ now.changed)
+        × (replica mid.world.slots.slots mid.world.slots.by_entity_index it.0.index ≡ Some (slot, it.0))
+        × (mid.subscribers ≡ now.subscribers) =
+      elim known.match-of_entity.branch [
+        | inl way ↦
+            let found = known.of_entity.ensures.found way.in-Some-of_entity.field-0 way.in-Some-of_entity.is in
+            (grind (way.self-is, inv.0), grind (way.self-is, inv.1), grind (way.self-is, inv.2),
+             λ other apart. grind (way.self-is), grind (way.self-is),
+             grind (way.self-is, way.slot-is, found), grind (way.self-is))
+        | inr way ↦
+            let stopped = way.borrow-stop_replicating-in-None.new in
+            let stop = way.stop_replicating-in-None.ensures in
+            let adding = way.add-slot.ensures in
+            let index_is : way.index-in-None.result ≡ it.0.index = grind (way.index-in-None.ensures.value) in
+            let unindexed : slot_of_index stopped.world.slots.by_entity_index it.0.index ≡ None = grind (stop.gone, index_is) in
+            let added_others : (other : ℕ) → (other ≡ it.0.index → ⊥)
+                → replica mid.world.slots.slots mid.world.slots.by_entity_index other
+                  ≡ replica stopped.world.slots.slots stopped.world.slots.by_entity_index other =
+              λ other apart. grind (way.self-is, adding.replicas other apart) in
+            let to_stopped = announced_then known.args.self.old.world.slots now.world.slots stopped.world.slots now.destroyed
+              stopped.destroyed inv.0 stop.announced stop.grows in
+            let to_mid = announced_by_add stopped.world.slots mid.world.slots mid.destroyed it.0.index unindexed added_others in
+            (announced_then known.args.self.old.world.slots stopped.world.slots mid.world.slots stopped.destroyed
+               mid.destroyed to_stopped to_mid (λ destroy held. grind (held, way.self-is)),
+             grind (way.self-is, stop.keeps.0, inv.1), grind (way.self-is, stop.keeps.1, inv.2),
+             λ other apart. grind (added_others other apart, stop.others other (λ same. apart (grind (same, index_is)))),
+             grind (way.self-is, stop.keeps.2),
+             grind (way.self-is, way.slot-is, adding.replica), grind (way.self-is, stop.keeps.3))
+      ] in
+    let old_listed = mid.changed.listed in
+    let listed_is = known.add.ensures.value in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+      ap (λ space. (i + 1) % space) known.wide_words.address_space
+        ∙ omega (known.loop-i-2.is-between, known.len-2.ensures.value, known.ranges-loop-i-2) in
+    let grows : (s : ℕ) → IsListed now.changed.listed s → IsListed known.borrow-add-2.new.listed s = λ s listed.
+      grind (listed_is, listed_after_add old_listed slot s (grind (listed, facts.4))) in
+    let here : IsListed known.borrow-add-2.new.listed slot =
+      grind (listed_is, listed_after_add old_listed slot slot (grind (eqb_same slot))) in
+    let arrived = arrived_step marked archetypes now.world.slots mid.world.slots now.changed.listed
+      known.borrow-add-2.new.listed i it known.requires.distinct at inv.3 facts.3 grows (λ _. (slot, facts.5, here)) in
+    (facts.0, facts.1, facts.2, λ k other below. arrived k other (grind (below, next)),
+     λ k index below found unmarked.
+       let apart : index ≡ it.0.index → ⊥ = λ same. unmarked i it at (sym same) in
+       grind (facts.3 index apart, inv.4 k index below found unmarked),
+     grind (facts.6, inv.5))
+
+-- A slot that is in the changed list that every subscriber noted is heard of as changed by every subscriber.
+pub heard_if_listed : (old new : Subscribers) (destroyed : List Destroyed) (changed : List ℕ) (slot : ℕ)
+    → ((id : ℕ) (before : Changes) → get_elem? old.all id ≡ Some (Some before)
+        → (after : Changes) × (get_elem? new.all id ≡ Some (Some after)) × Notes before after destroyed changed)
+    → IsListed changed slot
+    → Heard old new (λ changes. IsListed changes.changed.listed slot)
+heard_if_listed old new destroyed changed slot noted listed id before at =
+    let (place, placed) = some_of _ listed in
+    let (after, at_new, notes) = noted id before at in
+    (after, at_new, notes.3 place slot (found_at_place changed slot place placed))
+
+-- In `note_changes`: a slot in the counted changes is heard of by every subscriber that there was.
+heard_noted {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → {generics : _} (known : server-impl-Server-C-Q-T-note_changes-known-6 {𝓁} generics) (slot : ℕ)
+    → IsListed known.borrow-count_changes-2.new.listed slot
+    → Heard known.args.self.old.subscribers known.args.self.new.subscribers (λ changes. IsListed changes.changed.listed slot)
+heard_noted known slot listed =
+    heard_if_listed known.args.self.old.subscribers known.args.self.new.subscribers known.deref-2.result.now
+      known.deref-3.result.now slot
+      (λ id before at. let (after, at_new, notes) = known.note.ensures.noted id before
+         (grind (at, known.take_arrivals.ensures.subscribers)) in (after, grind (at_new, known.end-self), notes))
+      (grind (listed, known.deref-3.ensures.value))
+
+pub server-impl-Server-C-Q-T-note_changes-returns-clause-departures {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-note_changes-returns-clause-departures-goal {𝓁}
+server-impl-Server-C-Q-T-note_changes-returns-clause-departures generics known = λ index slot entity was.
+    let taken = known.borrow-take_arrivals.new in
+    let taking = known.take_arrivals.ensures in
+    let counting = known.count_changes.ensures in
+    elim (taking.announced index slot entity (grind (was))) [
+      | inl kept ↦ inl (grind (kept, known.end-self, counting.shape,
+          replica_same taken.world.slots.slots known.borrow-count_changes.new.slots taken.world.slots.by_entity_index
+            known.borrow-count_changes.new.by_entity_index index counting.shape.2 (grind (counting.shape.0))))
+      | inr held ↦ inr (λ id before at.
+          let (k, found) = held in
+          let (after, at_new, notes) = known.note.ensures.noted id before (grind (at, taking.subscribers)) in
+          (after, grind (at_new, known.end-self), notes.2 k (record { slot = slot; entity = entity }) (grind (found, known.deref-2.ensures.value))))
+    ]
+
+pub server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals-goal {𝓁}
+server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals generics known = λ k it at known_archetype.
+    let taken = known.borrow-take_arrivals.new in
+    let taking = known.take_arrivals.ensures in
+    let counting = known.count_changes.ensures in
+    let at_taken : get_elem? known.borrow-collect.new.marked k ≡ Some it = grind (at, known.end-self, taking.arrivals_kept) in
+    let inside = found_inside _ k it at_taken in
+    let (slot, replicated, listed) = taking.arrived k it (grind (inside)) (grind (at_taken)) (grind (known_archetype)) in
+    let replicated_after : replica known.borrow-count_changes.new.slots known.borrow-count_changes.new.by_entity_index it.0.index
+        ≡ Some (slot, it.0) =
+      grind (replicated, replica_same taken.world.slots.slots known.borrow-count_changes.new.slots
+        taken.world.slots.by_entity_index known.borrow-count_changes.new.by_entity_index it.0.index counting.shape.2
+        (grind (counting.shape.0))) in
+    (slot, grind (replicated_after, known.end-self), heard_noted known slot (counting.kept slot listed))
+
+pub server-impl-Server-C-Q-T-note_changes-returns-clause-dirty {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → server-impl-Server-C-Q-T-note_changes-returns-clause-dirty-goal {𝓁}
+server-impl-Server-C-Q-T-note_changes-returns-clause-dirty generics known = λ k watched at set members index dirty slot has counts.
+    let taken = known.borrow-take_arrivals.new in
+    let taking = known.take_arrivals.ensures in
+    let counting = known.count_changes.ensures in
+    let counted = counting.watched k watched (grind (at, known.end-self)) set (grind (members)) index dirty slot
+      (grind (has, known.end-self, counting.shape.0)) (grind (counts, known.end-self, counting.shape.1)) in
+    heard_noted known slot counted

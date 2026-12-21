@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+from Rattle.link.crate.given use simulated-impl-SimulatedLink-P-place_for-given
+from Rattle.link.specs use IsAhead, IsBehind
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
+
+-- The place is between `low` and `high`, which would both do for the packets next to them.
+abbrev pub simulated-impl-SimulatedLink-P-place_for {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → (generics : _) → simulated-impl-SimulatedLink-P-place_for-given {𝓁, _} generics
+simulated-impl-SimulatedLink-P-place_for generics = record {
+  loop-low = λ now.
+      (now.low ≤ now.high)
+      × (now.high ≤ length now.self.now.queued)
+      × IsBehind now.deliver_at_seconds now.self.now.queued now.low
+      × IsAhead now.deliver_at_seconds now.self.now.queued now.high;
+  loop-low-measure = λ now. now.high - now.low;
+}

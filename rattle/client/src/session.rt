@@ -1,0 +1,381 @@
+use std::collections::{HashMap, VecDeque};
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use bit_buffer::BitBuffer;
+use clock::TimeSyncSample;
+use component::{ClientId, Components, NO_CLIENT};
+use cue::Cues;
+use registry::Registry;
+use trace::{EventKind, Tracer};
+use wire::{CLIENT_ID_BITS, 
+    ACK_COUNT_BITS, MAX_ACK_COUNT, Message, Moment, Pong, SUBFRAMES, read_flag, read_message, read_number, read_pong,
+    read_text, write_message, write_number, write_text,
+};
+
+use crate::client::Client;
+use crate::float::{plain, plain_single, sum};
+use crate::host::{Connection, Event, Host, PacketProblem};
+
+const FIRST_PING: u32 = 1;
+const SEQUENCE_BITS: usize = 32;
+/// A pong for a ping before the last so many is ignored.
+const MAX_PENDING_PINGS: usize = 64;
+
+/// The connection to the server, apart from what is sent of the game.
+#[derive(Drop)]
+pub(crate) struct Session {
+    pub connection: Connection,
+    received: Vec<BitBuffer>,
+    /// The updates that the server hasn't been told of yet.
+    pub acks: Vec<u32>,
+    since_connect: f64,
+    has_asked: bool,
+    pings: Pings,
+    /// How many bad packets were reported, by message.
+    bad_packets: HashMap<Option<Message>, u32>,
+    /// The packet that is being written.
+    pub out: BitBuffer,
+}
+
+#[derive(Drop)]
+struct Pings {
+    next: u32,
+    pending: VecDeque<Ping>,
+    since_last: f64,
+    /// Whether the latency isn't known well, so that there are more pings.
+    is_fast: bool,
+    settled_samples: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Ping {
+    sequence: u32,
+    sent_seconds: f64,
+}
+
+/// Where the client was when a packet came.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiveTimes {
+    pub local_seconds: MaybeNan<f64>,
+    pub server_frame: MaybeNan<f64>,
+    pub buffered_frame: MaybeNan<f64>,
+    pub predicted_frame: MaybeNan<f64>,
+}
+
+impl Session {
+    pub fn new(connection: Connection) -> Session {
+        Session {
+            connection,
+            received: Vec::new(),
+            acks: Vec::new(),
+            since_connect: 0.0,
+            has_asked: false,
+            pings: Pings {
+                next: FIRST_PING,
+                pending: VecDeque::new(),
+                since_last: 0.0,
+                is_fast: true,
+                settled_samples: 0,
+            },
+            bad_packets: HashMap::new(),
+            out: BitBuffer::new(),
+        }
+    }
+
+    pub fn pass_time(&mut self, seconds: f64) {
+        self.since_connect = sum(self.since_connect, seconds);
+        self.pings.since_last = sum(self.pings.since_last, seconds);
+    }
+}
+
+impl Pings {
+    /// Takes out a ping that hasn't been answered.
+    fn take(&mut self, sequence: u32) -> Option<Ping> {
+        for i in 0..self.pending.len() {
+            if self.pending[i].sequence == sequence {
+                return self.pending.remove(i);
+            }
+        }
+        None
+    }
+
+    fn add(&mut self, sent_seconds: f64) -> u32 {
+        if self.pending.len() == MAX_PENDING_PINGS {
+            self.pending.pop_front();
+        }
+        let sequence = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.pending.push_back(Ping { sequence, sent_seconds });
+        self.since_last = 0.0;
+        sequence
+    }
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+    /// Keeps a packet for the next tick.
+    pub fn receive(&mut self, packet: BitBuffer) {
+        self.session.received.push(packet);
+    }
+
+    #[partial]
+    pub(crate) fn process_queued<H: Host>(&mut self, registry: &mut Registry, host: &mut H) {
+        let mut received = std::mem::take(&mut self.session.received);
+        for i in 0..received.len() {
+            let Some(packet) = received.get_mut(i) else {
+                break;
+            };
+            self.process(registry, packet, host);
+        }
+        received.clear();
+        self.session.received = received;
+    }
+
+    /// Handles a packet right away. False if it was refused, though the first part of an update may have been taken in.
+    #[partial]
+    pub fn process<H: Host>(&mut self, registry: &mut Registry, packet: &mut BitBuffer, host: &mut H) -> bool {
+        let times = ReceiveTimes {
+            local_seconds: self.clock.local_time_seconds(),
+            server_frame: self.clock.estimated_server_frame(),
+            buffered_frame: self.clock.continuous_buffered_frame(),
+            predicted_frame: self.clock.continuous_predicted_frame(),
+        };
+        let Ok(message) = read_message(packet) else {
+            self.report_bad_packet(None, PacketProblem::NoMessage, host);
+            return false;
+        };
+        let result = match message {
+            Message::ServerUpdate => self.process_update(registry, packet, times, host),
+            Message::ConnectResponse => self.process_connect_response(packet, host),
+            Message::Pong => self.process_pong(registry, packet, times),
+            _ => Err(PacketProblem::WrongMessage),
+        };
+        match result {
+            Ok(()) => true,
+            Err(problem) => {
+                self.report_bad_packet(Some(message), problem, host);
+                false
+            }
+        }
+    }
+
+    fn report_bad_packet<H: Host>(&mut self, message: Option<Message>, problem: PacketProblem, host: &mut H) {
+        self.stats.bad_packets = self.stats.bad_packets.wrapping_add(1);
+        let limit = self.options.max_warnings_per_message;
+        let count = self.session.bad_packets.entry(message).or_insert(0);
+        if limit == 0 || *count < limit {
+            *count = count.saturating_add(1);
+            host.event(Event::BadPacket { message, problem });
+            return;
+        }
+        self.stats.silenced_bad_packets = self.stats.silenced_bad_packets.wrapping_add(1);
+        if *count == limit {
+            *count = count.saturating_add(1);
+            host.event(Event::BadPacketsSilenced { message });
+        }
+    }
+
+    pub(crate) fn set_connection<H: Host>(&mut self, to: Connection, reason: Vec<u8>, host: &mut H) {
+        let from = self.session.connection;
+        if from != to {
+            self.session.connection = to;
+            host.event(Event::Connection { from, to, client: self.id, reason });
+        }
+    }
+
+    fn process_connect_response<H: Host>(
+        &mut self,
+        packet: &mut BitBuffer,
+        host: &mut H,
+    ) -> Result<(), PacketProblem> {
+        if !read_flag(packet)? {
+            let reason = read_text(packet)?;
+            self.id = NO_CLIENT;
+            self.trace_connection(EventKind::ClientDisconnected, &reason);
+            self.set_connection(Connection::Rejected, reason, host);
+            return Ok(());
+        }
+        let id = read_number(packet, CLIENT_ID_BITS)?;
+        if id == NO_CLIENT as u32 {
+            return Err(PacketProblem::Malformed);
+        }
+        self.id = id as ClientId;
+        self.session.since_connect = self.options.connect_resend_seconds;
+        self.set_connection(Connection::Accepted, Vec::new(), host);
+        self.trace_connection(EventKind::ClientConnected, &[]);
+        Ok(())
+    }
+
+    #[partial]
+    fn process_pong(
+        &mut self,
+        registry: &Registry,
+        packet: &mut BitBuffer,
+        times: ReceiveTimes,
+    ) -> Result<(), PacketProblem> {
+        let pong = read_pong(packet)?;
+        self.log_pong(pong, times);
+        let ping = self.session.pings.take(pong.sequence).ok_or(PacketProblem::UnknownPing)?;
+        let per_frame = self.schema.seconds_per_frame();
+        let received = seconds_of(pong.received, per_frame);
+        let sent = seconds_of(pong.sent, per_frame);
+        let round_trip = (times.local_seconds - MaybeNan::new(ping.sent_seconds)) - (sent - received);
+        self.adjust_ping_rate(plain_single((round_trip * MaybeNan::new(0.5) / MaybeNan::new(per_frame)).cast()));
+
+        let before = self.clock.stats().prediction_lead;
+        self.clock.record_time_sync(&TimeSyncSample {
+            client_send_seconds: ping.sent_seconds.into(),
+            server_receive_seconds: received,
+            server_send_seconds: sent,
+            client_receive_seconds: times.local_seconds,
+        });
+        let after = self.clock.stats().prediction_lead;
+        let options = &self.options.clock;
+        if !options.fast_recovery || !options.prediction_lead.auto {
+            return Ok(());
+        }
+        let missing = after.target.saturating_sub(before.current);
+        if let Some(server_frame) = self.last_server_frame {
+            if missing > 0 && missing >= options.fast_recovery_min_gap {
+                let through = server_frame.saturating_add(after.target);
+                let estimated = plain(times.server_frame);
+                self.trace_clock("pong_requested_prefill", server_frame, estimated, through);
+                if self.prefill_inputs(registry, server_frame, through) {
+                    self.prediction.held_lead = after.target;
+                    self.trace_clock("pong_prefill_applied", server_frame, estimated, through);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn adjust_ping_rate(&mut self, latency_frames: f32) {
+        let stats = self.clock.stats();
+        let pings = &mut self.session.pings;
+        if stats.sample_count == 0 {
+            pings.settled_samples = 1;
+            return;
+        }
+        let change = plain_single((MaybeNan::<f32>::new(latency_frames) - stats.latency_frames).abs());
+        if change >= self.options.ping_jump_frames {
+            pings.is_fast = true;
+            pings.settled_samples = 0;
+        } else if change <= self.options.settled_ping_frames {
+            pings.settled_samples = pings.settled_samples.saturating_add(1);
+            if pings.settled_samples >= self.options.settled_ping_samples {
+                pings.is_fast = false;
+            }
+        } else {
+            pings.settled_samples = 0;
+        }
+    }
+
+    /// Sends what is due: a connection request or its confirmation, a ping, inputs, and acknowledgements.
+    #[partial]
+    pub fn send<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+        self.send_connect_packet(host);
+        self.send_ping(registry, host);
+        self.send_inputs(registry, host);
+        self.send_acks(registry, host);
+    }
+
+    fn send_connect_packet<H: Host>(&mut self, host: &mut H) {
+        let is_due = self.session.since_connect >= self.options.connect_resend_seconds;
+        let out = &mut self.session.out;
+        out.clear();
+        match self.session.connection {
+            Connection::Connecting if is_due || !self.session.has_asked => {
+                let Some(token) = &self.options.connect_token else {
+                    return;
+                };
+                write_message(out, Message::ConnectRequest);
+                write_text(out, token);
+            }
+            Connection::Accepted if is_due => {
+                write_message(out, Message::ConnectAck);
+                write_number(out, self.id as u32, CLIENT_ID_BITS);
+            }
+            _ => return,
+        }
+        host.send(out);
+        self.session.has_asked = true;
+        self.session.since_connect = 0.0;
+    }
+
+    #[partial]
+    fn send_ping<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+        let is_connected = matches!(self.session.connection, Connection::Accepted | Connection::Ready);
+        let pings = &mut self.session.pings;
+        let interval = if pings.is_fast { self.options.fast_ping_seconds } else { self.options.ping_seconds };
+        if !is_connected || (pings.next != FIRST_PING && pings.since_last < interval) {
+            return;
+        }
+        let sequence = pings.add(plain(self.clock.local_time_seconds()));
+        let out = &mut self.session.out;
+        out.clear();
+        write_message(out, Message::Ping);
+        write_number(out, sequence, SEQUENCE_BITS);
+        self.trace_sent(registry);
+        host.send(&self.session.out);
+    }
+
+    #[partial]
+    fn send_inputs<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+        if self.session.connection != Connection::Ready || !self.clock.is_bootstrapped() {
+            return;
+        }
+        let Some(inputs) = &mut self.inputs else {
+            return;
+        };
+        let written = inputs.write_packet(
+            &mut self.session.out,
+            &self.schema.components,
+            self.options.protocol,
+            self.options.mtu_bytes,
+            &self.session.acks,
+        );
+        let Some(written) = written else {
+            return;
+        };
+        if written.acks != 0 || written.inputs != 0 {
+            self.trace_sent(registry);
+            host.send(&self.session.out);
+            self.session.acks.drain(..written.acks);
+        }
+        if written.cut_inputs != 0 {
+            self.stats.cut_input_packets = self.stats.cut_input_packets.wrapping_add(1);
+            self.stats.cut_inputs = self.stats.cut_inputs.wrapping_add(written.cut_inputs as u64);
+            host.event(Event::InputCut { frames: written.cut_inputs });
+        }
+    }
+
+    /// Sends only the acknowledgements of the updates that came, in as few packets as they fit in.
+    #[partial]
+    pub fn send_acks<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+        let id_bits = self.options.protocol.packet_id_bits();
+        let most = self.limits.acks_per_packet;
+        let mut acks = std::mem::take(&mut self.session.acks);
+        for ids in acks.chunks(most) {
+            let out = &mut self.session.out;
+            out.clear();
+            write_message(out, Message::ClientAck);
+            write_number(out, ids.len().min(MAX_ACK_COUNT) as u32, ACK_COUNT_BITS);
+            for i in 0..ids.len() {
+                write_number(out, ids[i], id_bits);
+            }
+            self.trace_sent(registry);
+            host.send(&self.session.out);
+        }
+        acks.clear();
+        self.session.acks = acks;
+    }
+}
+
+/// What a packet with acknowledgements starts with.
+pub(crate) const ACK_HEADER_BITS: usize = 3 + ACK_COUNT_BITS;
+
+fn seconds_of(moment: Moment, per_frame: f64) -> MaybeNan<f64> {
+    let (frame, subframe, subframes): (MaybeNan<f64>, MaybeNan<f64>, MaybeNan<f64>) =
+        (moment.frame.cast(), moment.subframe.cast(), SUBFRAMES.cast());
+    (frame + subframe / subframes) * MaybeNan::new(per_frame)
+}

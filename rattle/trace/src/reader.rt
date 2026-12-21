@@ -1,0 +1,155 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::decode::{HEAD_BYTES, read_event, read_head};
+use crate::{DecodeError, HEADER_VIEW_BYTES, Header, HeaderError, Record, Unread, read_header, read_record};
+
+#[derive(Debug, Drop)]
+pub enum ReadError {
+    Io(io::Error),
+    Header(HeaderError),
+    Record(DecodeError),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(error: io::Error) -> ReadError {
+        ReadError::Io(error)
+    }
+}
+
+impl From<HeaderError> for ReadError {
+    fn from(error: HeaderError) -> ReadError {
+        ReadError::Header(error)
+    }
+}
+
+impl From<DecodeError> for ReadError {
+    fn from(error: DecodeError) -> ReadError {
+        ReadError::Record(error)
+    }
+}
+
+/// A trace with all its bytes, which its records borrow.
+#[derive(Drop)]
+pub struct TraceFile {
+    pub path: PathBuf,
+    pub header: Header,
+    bytes: Vec<u8>,
+    data_offset: usize,
+}
+
+impl TraceFile {
+    #[unconfined]
+    #[partial]
+    pub fn read(path: PathBuf) -> Result<TraceFile, ReadError> {
+        let bytes = fs::read(&path)?;
+        let (header, data_offset) = read_header(&bytes)?;
+        Ok(TraceFile { path, header, bytes, data_offset })
+    }
+
+    pub fn records(&self) -> Result<Vec<Record<'_>>, DecodeError> {
+        match self.bytes.get(self.data_offset..) {
+            Some(bytes) => read_records(bytes),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The records from the bytes after a file's header. If the last is cut off, as after a crash, it is left out.
+pub fn read_records(bytes: &[u8]) -> Result<Vec<Record<'_>>, DecodeError> {
+    let mut input = Unread::new(bytes);
+    let mut records = Vec::new();
+    while let Some(record) = read_record(&mut input)? {
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Reads every `.ktrace` file in a directory, in no particular order.
+#[unconfined]
+#[partial]
+pub fn read_directory(directory: &Path) -> Result<Vec<TraceFile>, ReadError> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file() && path.extension().is_some_and(|it| it == "ktrace") {
+            files.push(TraceFile::read(path)?);
+        }
+    }
+    Ok(files)
+}
+
+/// Reads a trace a record at a time, without holding all of it.
+#[derive(Drop)]
+#[partial]
+pub struct StreamReader {
+    file: BufReader<File>,
+    header: Header,
+    data_offset: u64,
+    file_size: u64,
+    position: u64,
+    buffer: Vec<u8>,
+}
+
+impl StreamReader {
+    #[unconfined]
+    #[partial]
+    pub fn open(path: &Path) -> Result<StreamReader, ReadError> {
+        let mut start = Vec::new();
+        let mut file = File::open(path)?;
+        let file_size = file.metadata()?.len();
+        file.by_ref().take(HEADER_VIEW_BYTES as u64).read_to_end(&mut start)?;
+        let (header, data_offset) = read_header(&start)?;
+        let data_offset = data_offset as u64;
+        file.seek(SeekFrom::Start(data_offset))?;
+        let file = BufReader::new(file);
+        Ok(StreamReader { file, header, data_offset, file_size, position: data_offset, buffer: Vec::new() })
+    }
+
+    pub fn header(&self) -> Header {
+        self.header
+    }
+
+    /// Where the first record starts.
+    pub fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// How many bytes were read. At the end it is the file's size, even if the last record is cut off.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// The next record, or `None` at the end or if the last one is cut off.
+    #[unconfined]
+    #[partial]
+    pub fn read_next(&mut self) -> Result<Option<Record<'_>>, ReadError> {
+        if !self.fill(HEAD_BYTES as u64)? {
+            return Ok(None);
+        }
+        let head = read_head(&mut Unread::new(&self.buffer))?;
+        if !self.fill(head.size as u64)? {
+            return Ok(None);
+        }
+        Ok(Some(read_event(head, &self.buffer)?))
+    }
+
+    /// Reads this many bytes into the buffer, or says that the file ends before.
+    ///
+    /// The buffer grows as bytes come, so a wrong size takes no more memory than the file.
+    #[unconfined]
+    #[partial]
+    fn fill(&mut self, size: u64) -> io::Result<bool> {
+        self.buffer.clear();
+        let read = self.file.by_ref().take(size).read_to_end(&mut self.buffer)? as u64;
+        let is_whole = read == size;
+        self.position = if is_whole { self.position.saturating_add(size) } else { self.file_size };
+        Ok(is_whole)
+    }
+}

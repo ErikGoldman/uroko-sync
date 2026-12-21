@@ -1,0 +1,125 @@
+use std::marker::Model;
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
+/// Why the bytes aren't what this crate or the C++ library writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum DecodeError {
+    Truncated,
+    TrailingBytes,
+    /// A byte stands for no kind, role, mode or source.
+    UnknownValue,
+}
+
+/// The bytes that are still to be read. Each `read_` method takes what it reads from the front.
+#[derive(Clone, Copy, Drop)]
+pub struct Unread<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Model for Unread<'a> {
+    ghost Value = { List ℕ };
+    ghost Unread = { λ bytes. bytes.now };
+}
+
+impl<'a> Unread<'a> {
+    pub fn new(bytes: &'a [u8]) -> Unread<'a>
+        ensures { result ≡ bytes.now }
+    {
+        Unread { bytes }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.bytes.len() == 0
+    }
+
+    pub fn read_slice(&mut self, count: usize) -> Result<&'a [u8], DecodeError>
+        ensures reads_back {
+            (taken rest : List ℕ) → length taken ≡ count → self.old ≡ taken ++ rest
+            → (result ≡ Ok (record { now = taken })) × (self.new ≡ rest)
+        }
+        ensures shrinks { (taken : _) → result ≡ Ok taken → length self.new + count ≡ length self.old }
+    {
+        match self.bytes.split_at_checked(count) {
+            Some((taken, rest)) => {
+                self.bytes = rest;
+                Ok(taken)
+            }
+            None => Err(DecodeError::Truncated),
+        }
+    }
+
+    pub fn read_array8(&mut self) -> Result<[u8; 8], DecodeError>
+        ensures reads_back {
+            (taken rest : List ℕ) → length taken ≡ 8 → self.old ≡ taken ++ rest → (result ≡ Ok taken) × (self.new ≡ rest)
+        }
+    {
+        match self.bytes.split_first_chunk::<8>() {
+            Some((taken, rest)) => {
+                self.bytes = rest;
+                Ok(*taken)
+            }
+            None => Err(DecodeError::Truncated),
+        }
+    }
+
+    pub fn read_u8(&mut self) -> Result<u8, DecodeError>
+        ensures reads_back { specs.ReadsBack (λ value. [ value ]) specs.Any self.old self.new result }
+        ensures shrinks { (value : _) → result ≡ Ok value → length self.new + 1 ≡ length self.old }
+    {
+        match self.bytes.split_first() {
+            Some((&byte, rest)) => {
+                self.bytes = rest;
+                Ok(byte)
+            }
+            None => Err(DecodeError::Truncated),
+        }
+    }
+
+    pub fn read_u16(&mut self) -> Result<u16, DecodeError>
+        ensures reads_back { specs.ReadsBack (little_endian 2) (λ value. value < 2 ^ 16) self.old self.new result }
+        ensures shrinks { (value : _) → result ≡ Ok value → length self.new + 2 ≡ length self.old }
+    {
+        match self.bytes.split_first_chunk::<2>() {
+            Some((taken, rest)) => {
+                self.bytes = rest;
+                Ok(u16::from_le_bytes(*taken))
+            }
+            None => Err(DecodeError::Truncated),
+        }
+    }
+
+    pub fn read_u32(&mut self) -> Result<u32, DecodeError>
+        ensures reads_back { specs.ReadsBack (little_endian 4) (λ value. value < 2 ^ 32) self.old self.new result }
+        ensures shrinks { (value : _) → result ≡ Ok value → length self.new + 4 ≡ length self.old }
+    {
+        match self.bytes.split_first_chunk::<4>() {
+            Some((taken, rest)) => {
+                self.bytes = rest;
+                Ok(u32::from_le_bytes(*taken))
+            }
+            None => Err(DecodeError::Truncated),
+        }
+    }
+
+    pub fn read_u64(&mut self) -> Result<u64, DecodeError>
+        ensures reads_back { specs.ReadsBack (little_endian 8) (λ value. value < 2 ^ 64) self.old self.new result }
+        ensures shrinks { (value : _) → result ≡ Ok value → length self.new + 8 ≡ length self.old }
+    {
+        match self.bytes.split_first_chunk::<8>() {
+            Some((taken, rest)) => {
+                self.bytes = rest;
+                Ok(u64::from_le_bytes(*taken))
+            }
+            None => Err(DecodeError::Truncated),
+        }
+    }
+}

@@ -1,0 +1,101 @@
+-- What the client's contracts say of archetypes, options and entities.
+
+from RattleGenerated.Prelude use List, Some, max, min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.client.types use options-ClientOptions as ClientOptions
+pub from Rattle.component.specs use AreSized, IfSome, IsSize, now_of
+pub from Rattle.schema.specs use IsInput
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
+from native.List use get_elem?
+from Rattle.client.types use
+    entities-Entities as Entities, entities-ReceivedReferences as ReceivedReferences, entities-Wire as Wire,
+    replica-Replica as Replica
+from Rattle.component.specs use Entity, EntityReference, network_id, wire_id_of
+from Rattle.std.specs.Collections.Hashed use lookup
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- A component of the archetype has its words, and those of its error, among the archetype's.
+abbrev pub IsWithin : Archetype → ArchetypeComponent → Type 0
+IsWithin archetype place =
+    (place.offset + place.words ≤ archetype.words) × (place.error_offset + place.traits.error_words ≤ archetype.error_words)
+
+-- The same, with as many words as the schema's codec for it has.
+abbrev pub IsPlace : (sizes error_sizes : List ℕ) → Archetype → ArchetypeComponent → Type 0
+IsPlace sizes error_sizes archetype place =
+    IsWithin archetype place × (get_elem? sizes place.index ≡ Some place.words)
+    × (get_elem? error_sizes place.index ≡ Some place.traits.error_words)
+
+-- An MTU of 2^61 bytes or more counts as unlimited.
+abbrev pub mtu_bits : ℕ → ℕ
+mtu_bits bytes = min (bytes * 8) (2 ^ 64 - 1)
+
+-- How many frames a ring may keep.
+abbrev pub IsCapacity : ℕ → Type 0
+IsCapacity frames = (0 < frames) × (frames ≤ 65536)
+
+-- A packet has room for its message, the count of acknowledgements (8 bits together), and one acknowledgement.
+abbrev pub HasRoomForAcks : ClientOptions → Type 0
+HasRoomForAcks options = 8 + options.protocol.packet_id_bits ≤ mtu_bits options.mtu_bytes
+
+abbrev pub AreValid : ClientOptions → Type 0
+AreValid options =
+    HasRoomForAcks options × IsCapacity options.predicted_capacity × IsCapacity options.clock.buffered_lag.capacity
+    × IsCapacity options.clock.prediction_lead.capacity
+
+-- ---- What the client calls the entities that an update refers to
+
+-- A replica's index while there is none.
+abbrev pub no_index : ℕ
+no_index = 2 ^ 32 - 1
+
+abbrev pub unused_wire : Wire
+unused_wire = record { version = 0; index = no_index; destroyed = 0 }
+
+-- The entry of a wire id, which is unused past those that are kept.
+abbrev pub wire_at : {V : Type 0} → Entities V → ℕ → Wire
+wire_at entities wire_id = elim (get_elem? entities.wires wire_id) [ | some wire ↦ wire | none ↦ unused_wire ]
+
+-- What the client calls the entity that has a wire id now: 0 for an id out of range.
+abbrev pub id_of_wire : {V : Type 0} → Entities V → (client wire_id : ℕ) → ℕ
+id_of_wire entities client wire_id =
+    cond (eqb wire_id 0 || leb (2 ^ 20) wire_id) 0
+      (network_id (cond (eqb client 255) 0 client) wire_id (max 1 (wire_at entities wire_id).version))
+
+abbrev pub replica_at : {V : Type 0} → Entities V → ℕ → Option (Replica V)
+replica_at entities index =
+    elim (get_elem? entities.replicas index) [
+    | some slot ↦ slot
+    | none ↦ none
+    ]
+
+abbrev pub has_id : {V : Type 0} → Entities V → (index id : ℕ) → Bool
+has_id entities index id =
+    elim (replica_at entities index) [
+    | some replica ↦ eqb replica.id id
+    | none ↦ false
+    ]
+
+-- The replica of an entity: the one that its wire id stands for, or one that the server destroyed and that is still
+-- shown.
+abbrev pub found : {V : Type 0} → Entities V → ℕ → Option ℕ
+found entities id =
+    let index : ℕ = (wire_at entities (wire_id_of id)).index in
+    cond (not (eqb index no_index) && has_id entities index id) (some index) (lookup entities.outlived (eqb id))
+
+abbrev pub local_of : {V : Type 0} → Entities V → ℕ → Option Entity
+local_of entities index =
+    elim (replica_at entities index) [
+    | some replica ↦ replica.local.entity
+    | none ↦ none
+    ]
+
+abbrev pub resolved : {V : Type 0} → ReceivedReferences V → ℕ → EntityReference
+resolved it wire_id =
+    let id : ℕ = id_of_wire it.entities.now it.client wire_id in
+    let entity : Option Entity =
+      elim (found it.entities.now id) [ | some index ↦ local_of it.entities.now index | none ↦ none ] in
+    record {
+      entity = elim entity [ | some local ↦ local | none ↦ record { version = 0; index = 0 } ];
+      network_id = id;
+    }

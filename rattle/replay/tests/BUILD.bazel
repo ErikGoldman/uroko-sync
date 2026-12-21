@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The tests of `replay`, which need a client too.
+rattle_library(
+    name = "replay_tests",
+    proved = False,
+    deps = [
+        "//client",
+        "//component",
+        "//cue",
+        "//replay",
+        "//schema",
+        "//server",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "replay_test",
+    size = "small",
+    crate = ":replay_tests",
+    proved = False,
+)

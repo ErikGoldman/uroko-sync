@@ -1,0 +1,206 @@
+use std::fs;
+use std::io;
+use std::mem;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::background::Background;
+use crate::names::{Names, component_name_event, cue_name_event, payload_tag_name_event, without_cue_name};
+use crate::{
+    Event, EventKind, Header, INCOMING, NO_CLIENT, OUTGOING, Role, Selection, TooLong, Tracer, write_header, write_record,
+};
+
+#[derive(Drop)]
+pub struct WriterOptions {
+    /// It is created if there is none.
+    pub directory: PathBuf,
+    pub selection: Selection,
+    /// How much may wait for the disk before `trace` waits too.
+    pub queue_capacity_bytes: usize,
+    /// How much a source gathers before the thread gets it.
+    pub flush_threshold_bytes: usize,
+    /// Whether to replace files, and not append to them.
+    pub truncate_existing: bool,
+}
+
+impl WriterOptions {
+    pub fn new(directory: PathBuf) -> WriterOptions {
+        WriterOptions {
+            directory,
+            selection: Selection::default(),
+            queue_capacity_bytes: 4 * 1024 * 1024,
+            flush_threshold_bytes: 64 * 1024,
+            truncate_existing: true,
+        }
+    }
+}
+
+/// The time, for a writer.
+#[derive(Drop)]
+pub struct Clock {
+    /// When the clock started, in nanoseconds since 1970.
+    pub started_unix_ns: u64,
+    pub elapsed_us: Box<dyn Fn() -> u64 + Send + Drop>,
+}
+
+impl Clock {
+    #[unconfined]
+    #[partial]
+    pub fn system() -> Clock {
+        let started = Instant::now();
+        let started_unix_ns = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(since) => saturating(since.as_nanos()),
+            Err(_) => 0,
+        };
+        Clock { started_unix_ns, elapsed_us: Box::new(move || saturating(started.elapsed().as_micros())) }
+    }
+}
+
+fn saturating(value: u128) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// Writes a `.ktrace` file for the server and for each client that reports events.
+///
+/// It gathers events in memory, and a thread writes them to the files. `flush`, `close` or a drop wait for that.
+pub struct DirectoryWriter {
+    options: WriterOptions,
+    clock: Clock,
+    background: Background,
+    /// In the order of the background's files.
+    sources: Vec<Source>,
+}
+
+#[derive(Drop)]
+struct Source {
+    role: Role,
+    client: u8,
+    started_us: u64,
+    names: Names,
+    pending: Vec<u8>,
+}
+
+impl DirectoryWriter {
+    #[unconfined]
+    #[partial]
+    pub fn start(options: WriterOptions) -> io::Result<DirectoryWriter> {
+        DirectoryWriter::start_with_clock(options, Clock::system())
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn start_with_clock(options: WriterOptions, clock: Clock) -> io::Result<DirectoryWriter> {
+        if options.directory.as_os_str().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the trace directory's path is empty"));
+        }
+        if options.queue_capacity_bytes == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the trace queue's capacity is 0"));
+        }
+        fs::create_dir_all(&options.directory)?;
+        let background = Background::start(options.queue_capacity_bytes)?;
+        Ok(DirectoryWriter { options, clock, background, sources: Vec::new() })
+    }
+
+    /// Waits until the files have every event so far. If one couldn't be written since the last time, this says why.
+    #[partial]
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.hand_over_all();
+        self.background.finish()
+    }
+
+    #[partial]
+    pub fn close(mut self) -> io::Result<()> {
+        self.flush()
+    }
+
+    #[partial]
+    fn hand_over_all(&mut self) {
+        for (file, source) in self.sources.iter_mut().enumerate() {
+            source.hand_over(file, &self.background);
+        }
+    }
+
+    /// The number of the event's source, which is new if this is its first event.
+    #[partial]
+    fn source_of(&mut self, event: &Event<'_>, now_us: u64) -> usize {
+        let role = event.role;
+        let client = match role {
+            Role::Server => NO_CLIENT,
+            Role::Client => if event.client == NO_CLIENT { 0 } else { event.client },
+        };
+        if let Some(place) = self.sources.iter().position(|it| it.role == role && it.client == client) {
+            return place;
+        }
+        let name = match role {
+            Role::Server => String::from("server.ktrace"),
+            Role::Client => format!("{client}.ktrace"),
+        };
+        self.background.open(self.options.directory.join(name), self.options.truncate_existing);
+        let recorded_unix_ns = self.clock.started_unix_ns.saturating_add(now_us.saturating_mul(1000));
+        let mut pending = Vec::new();
+        write_header(&mut pending, Header { role, client, recorded_unix_ns, flags: self.options.selection.flags() });
+        self.sources.push(Source { role, client, started_us: now_us, names: Names::new(), pending });
+        self.sources.len() - 1
+    }
+}
+
+impl Tracer for DirectoryWriter {
+    const ENABLED: bool = true;
+
+    fn wants(&self, kind: EventKind, client: u8) -> bool {
+        self.options.selection.wants(kind, client)
+    }
+
+    fn wants_frame_data(&self) -> bool {
+        self.options.selection.frame_data
+    }
+
+    #[partial]
+    fn trace(&mut self, event: &Event<'_>) {
+        if !self.wants(event.kind, event.client) {
+            return;
+        }
+        let now_us = (self.clock.elapsed_us)();
+        let place = self.source_of(event, now_us);
+        let Some(source) = self.sources.get_mut(place) else { return };
+        if source.write(event, now_us.saturating_sub(source.started_us)).is_err() {
+            let message = "an event of 4 GiB or more can't be written to a trace";
+            self.background.report(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+        if source.pending.len() >= self.options.flush_threshold_bytes {
+            source.hand_over(place, &self.background);
+        }
+    }
+}
+
+impl Drop for DirectoryWriter {
+    #[partial]
+    fn drop(&mut self) {
+        self.hand_over_all();
+    }
+}
+
+impl Source {
+    /// Writes the event, after the names that it is the first to need.
+    fn write(&mut self, event: &Event<'_>, timestamp_us: u64) -> Result<(), TooLong> {
+        if self.names.is_new_component(event) {
+            write_record(&mut self.pending, timestamp_us, &component_name_event(event))?;
+        }
+        if self.names.is_new_cue(event) {
+            write_record(&mut self.pending, timestamp_us, &cue_name_event(event))?;
+        }
+        for tag in [OUTGOING, INCOMING] {
+            if self.names.is_new_payload_tag(event, tag) {
+                write_record(&mut self.pending, timestamp_us, &payload_tag_name_event(event, tag))?;
+            }
+        }
+        write_record(&mut self.pending, timestamp_us, &without_cue_name(event))
+    }
+
+    #[partial]
+    fn hand_over(&mut self, file: usize, background: &Background) {
+        if !self.pending.is_empty() {
+            self.pending = background.write(file, mem::take(&mut self.pending));
+        }
+    }
+}

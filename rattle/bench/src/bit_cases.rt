@@ -1,0 +1,63 @@
+//! The C++ bit buffer cases. There are no `QuantizedBytes` cases: Rattle keeps quantized values in plain `Vec<u32>`s.
+
+use bit_buffer::BitBuffer;
+use std::hint::black_box;
+
+use crate::timer::Filter;
+
+#[unconfined]
+pub fn run(filter: &Filter) {
+    for count in [64, 1024, 16384] {
+        let bytes = vec![b'x'; count];
+        filter.measure(
+            &format!("BM_BitBufferUnalignedBytes/{count}"),
+            count,
+            || (),
+            |_, _| {
+                let mut buffer = BitBuffer::new();
+                buffer.reserve_bytes(count + 1);
+                buffer.write_bool(true);
+                buffer.write_bytes(&bytes);
+                black_box(buffer.byte_size());
+            },
+        );
+    }
+    for count in [1024, 16384] {
+        let mut source = BitBuffer::new();
+        source.reserve_bytes(count * 8 + 1);
+        source.write_bool(true);
+        for i in 0..count as u64 {
+            source.write_unsigned_bits(0xfedc_ba98_7654_3210 + i, 64);
+        }
+        filter.measure(
+            &format!("BM_BitBufferUnalignedReadUnsigned/{count}"),
+            count,
+            || 0u64,
+            |sum, _| {
+                let mut input = source.clone();
+                black_box(input.read_bool().unwrap());
+                for _ in 0..count {
+                    *sum = sum.wrapping_add(input.read_unsigned_bits(64).unwrap());
+                }
+                black_box(*sum);
+            },
+        );
+    }
+    for count in [512, 8192, 131072] {
+        let mut source = BitBuffer::new();
+        for bit in 0..count {
+            source.write_bool(bit & 1 != 0);
+        }
+        filter.measure(
+            &format!("BM_BitBufferAppendBits/{count}"),
+            count,
+            || (),
+            |_, _| {
+                let mut destination = BitBuffer::new();
+                destination.reserve_bytes(source.byte_size());
+                destination.write_buffer_bits(&source);
+                black_box(destination.byte_size());
+            },
+        );
+    }
+}

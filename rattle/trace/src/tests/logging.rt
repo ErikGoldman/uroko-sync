@@ -1,0 +1,38 @@
+use crate::{LogFormat, LogLevel, LoggingOptions, log_token, write_json_line};
+
+#[test]
+#[partial]
+fn json_lines_have_the_fields_of_the_message() {
+    let mut line = String::new();
+    write_json_line(&mut line, LogLevel::Warning, "server", "rejected  peer=4 skew=-1.5 ok=true reason=server_full =x y=");
+    assert_eq!(
+        line.as_str(),
+        "{\"level\":\"warning\",\"logger\":\"server\",\"peer\":4,\"skew\":-1.5,\"ok\":true,\"reason\":\"server_full\"}\n",
+    );
+}
+
+#[test]
+#[partial]
+fn json_lines_escape_text() {
+    let mut line = String::new();
+    write_json_line(&mut line, LogLevel::Info, "a\"b\\c", "text=\n\r\t\u{8}\u{c}\u{1}\u{1f}- signs=--1");
+    assert_eq!(
+        line.as_str(),
+        "{\"level\":\"info\",\"logger\":\"a\\\"b\\\\c\",\"text\":\"\\n\\r\\t\\b\\f\\u0001\\u001f-\",\"signs\":\"--1\"}\n",
+    );
+}
+
+#[test]
+#[partial]
+fn a_log_token_has_no_spaces() {
+    assert_eq!(log_token("server is full").as_str(), "server_is_full");
+}
+
+#[test]
+#[partial]
+fn logging_is_off_by_default() {
+    let options = LoggingOptions::default();
+    assert!(options.level == LogLevel::Off && options.format == LogFormat::Text);
+    assert_eq!(options.max_warning_logs_per_source, 64);
+    assert!(LogLevel::Trace < LogLevel::Off);
+}

@@ -1,0 +1,134 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+/// How many packets back a late one may still come before it counts as missing.
+const WINDOW: u32 = 64;
+
+#[derive(Clone, Copy)]
+pub struct PacketLossStats {
+    pub received: u64,
+    pub missing: u64,
+    pub reordered_or_duplicate: u64,
+    /// The missing packets' share of all.
+    pub loss: MaybeNan<f32>,
+}
+
+/// Counts the packets that never came, by their ids. Those go up to `max_packet_id`, and then start again at 1.
+#[derive(Clone, Drop)]
+pub struct PacketLoss {
+    max_packet_id: u32,
+    newest: u32,
+    /// Which of the last `span` packets came, with the newest in the lowest bit.
+    came: u64,
+    /// 0 until the first packet.
+    span: u32,
+    stats: PacketLossStats,
+
+    ghost newest_is_id: { newest ≤ max_packet_id },
+    ghost spans_window: { span ≤ 64 × came < 2 ^ span },
+}
+
+impl PacketLoss {
+    pub fn new(max_packet_id: u32) -> PacketLoss
+        ensures { (result.max_packet_id ≡ max_packet_id) × (result.stats.received ≡ 0) × (result.stats.missing ≡ 0) }
+    {
+        PacketLoss {
+            max_packet_id,
+            newest: 0,
+            came: 0,
+            span: 0,
+            stats: PacketLossStats { received: 0, missing: 0, reordered_or_duplicate: 0, loss: 0.0 },
+        }
+    }
+
+    pub fn stats(&self) -> &PacketLossStats
+        ensures { result.now ≡ self.now.stats }
+    {
+        &self.stats
+    }
+
+    /// Takes note that a packet came. Ignores an id that no packet can have.
+    pub fn record(&mut self, packet_id: u32)
+        ensures ignored { specs.IsNoPacket self.old.max_packet_id packet_id → self.new ≡ self.old }
+        ensures received {
+            ¬ specs.IsNoPacket self.old.max_packet_id packet_id
+            → self.new.stats.received ≡ (self.old.stats.received + 1) % 2 ^ 64
+        }
+        ensures kept { self.new.max_packet_id ≡ self.old.max_packet_id }
+    {
+        if packet_id == 0 || packet_id > self.max_packet_id {
+            return;
+        }
+        self.stats.received = self.stats.received.wrapping_add(1);
+        if self.span == 0 {
+            self.newest = packet_id;
+            self.came = 1;
+            self.span = 1;
+        } else {
+            let ahead = self.steps_between(self.newest, packet_id);
+            let behind = self.steps_between(packet_id, self.newest);
+            if ahead != 0 && ahead <= behind {
+                self.move_window(ahead);
+                self.newest = packet_id;
+            } else {
+                self.record_late(behind);
+            }
+        }
+        self.stats.loss = loss_rate(self.stats.received, self.stats.missing);
+    }
+
+    fn steps_between(&self, from: u32, to: u32) -> u32
+        requires { from ≤ self.now.max_packet_id × to ≤ self.now.max_packet_id }
+        ensures { result ≡ specs.steps_between self.now.max_packet_id from to }
+    {
+        if to >= from { to - from } else { self.max_packet_id - from + to }
+    }
+
+    fn move_window(&mut self, ahead: u32)
+        requires { 0 < ahead × ahead ≤ 2 ^ 31 }
+        ensures kept { specs.KeepsIds self.old self.new }
+        ensures received { self.new.stats.received ≡ self.old.stats.received }
+    {
+        let reached = self.span + ahead;
+        let span = reached.min(self.window());
+        let left = reached - span;
+        let still_seen = span.saturating_sub(ahead);
+        let came_and_left = (self.came >> still_seen).count_ones();
+        self.stats.missing = self.stats.missing.wrapping_add((left - came_and_left) as u64);
+        self.came = low_bits(self.came.checked_shl(ahead).unwrap_or(0) | 1, span);
+        self.span = span;
+    }
+
+    fn record_late(&mut self, behind: u32)
+        ensures kept { specs.KeepsIds self.old self.new }
+        ensures received { self.new.stats.received ≡ self.old.stats.received }
+    {
+        self.stats.reordered_or_duplicate = self.stats.reordered_or_duplicate.wrapping_add(1);
+        if behind < self.span {
+            self.came |= 1 << behind;
+        }
+    }
+
+    /// At most half of the ids, so that it is clear which of two packets is newer.
+    fn window(&self) -> u32
+        ensures { 1 ≤ result × result ≤ 64 }
+    {
+        WINDOW.min(self.max_packet_id / 2).max(1)
+    }
+}
+
+fn low_bits(value: u64, count: u32) -> u64
+    requires { count ≤ 64 }
+    ensures { result ≡ value % 2 ^ count }
+{
+    if count == 64 { value } else { value & ((1 << count) - 1) }
+}
+
+fn loss_rate(received: u64, missing: u64) -> MaybeNan<f32> {
+    let total = received.wrapping_add(missing);
+    if total == 0 {
+        return 0.0;
+    }
+    let (missing, total): (MaybeNan<f32>, MaybeNan<f32>) = (missing.cast(), total.cast());
+    missing / total
+}

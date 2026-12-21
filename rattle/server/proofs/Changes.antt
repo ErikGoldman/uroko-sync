@@ -1,0 +1,376 @@
+-- The slots that changed, each listed once.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Changes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌≤◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.server.crate.needs use
+    changes-impl-ChangedSlots-add-invariant_of-self-goal, changes-impl-ChangedSlots-add-loop-self-preserved-goal,
+    changes-impl-ChangedSlots-add-returns-goal, changes-impl-ChangedSlots-clear-in_bounds-value-goal,
+    changes-impl-ChangedSlots-clear-loop-slot-preserved-goal, changes-impl-ChangedSlots-contains-returns-goal,
+    changes-sync_slot_sent-returns-goal, changes-sync_slot_sent-returns-in_err-entry-goal,
+    changes-impl-CountChange-for-SentChange-count-returns-goal,
+    changes-impl-CountChange-for-OwnerChange-count-returns-else-find-goal,
+    changes-impl-CountChange-for-OwnerChange-count-returns-goal, changes-each_changed-loop-i-init-goal,
+    changes-impl-Watched-send_in-loop-self-preserved-goal, changes-impl-Watched-send_in-returns-clause-sends-goal,
+    changes-impl-Watched-send_in-returns-clause-kept-goal,
+    changes-impl-Watch-add-in_bounds-value-goal, changes-impl-Watch-add-returns-clause-added-goal,
+    changes-impl-Watch-add-known-6, changes-impl-Watch-add-returns-clause-kept-goal,
+    changes-impl-Arrivals-collect-loop-i-preserved-goal
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.storage.contracts use sparse_set-SparseSet-read-Hidden
+from Rattle.storage.specs.Lists use NoneTwice, is_some, one_further, place_of
+from Rattle.server.crate.proofs.Lists use below_or_at, found_inside, get_or_set, get_set_elsewhere, get_set_here, kept_by_append,
+    pushed_at_end, same_or_not
+from Rattle.server.specs use IsWatched, sends_place
+from Rattle.server.types use changes-Watched as Watched
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.specs use mapped_some
+from std.List use map
+from Rattle.storage.specs.Lemmas.Lists use eqb_itself, no_place, pushed_distinct
+from native.List use elements, get_or, get_or-eq_default, lengths
+from std.Path use subst, sym, ◌∙◌
+
+pub get_or-pushed_default : {A : Type 0} (xs : List A) (d : A) (k : ℕ) → get_or (xs ++ [ d ]) k d ≡ get_or xs k d
+get_or-pushed_default [] _ zero = refl
+get_or-pushed_default [] _ (suc _) = refl
+get_or-pushed_default (_ ∷ _) _ zero = refl
+get_or-pushed_default (_ ∷ xs) d (suc k) = get_or-pushed_default xs d k
+
+pub is_some-one_further : (place : Option ℕ) → is_some (one_further place) ≡ is_some place
+is_some-one_further None = refl
+is_some-one_further (Some _) = refl
+
+pub none_if_not_some : (place : Option ℕ) → is_some place ≡ false → place ≡ None
+none_if_not_some None _ = refl
+none_if_not_some (Some _) never = absurd (grind only never)
+
+pub unplaced_rest : (first n : ℕ) (rest : List ℕ) → place_of (first ∷ rest) n ≡ None
+    → (eqb n first ≡ false) × (place_of rest n ≡ None)
+unplaced_rest first n rest new = go (eqb n first) refl (place_of rest n) refl
+  where
+    go : (same : Bool) → eqb n first ≡ same → (place : Option ℕ) → place_of rest n ≡ place
+        → (eqb n first ≡ false) × (place_of rest n ≡ None)
+    go true is _ _ = absurd (grind only (new, is))
+    go false is None at = (is, at)
+    go false is (Some _) at = absurd (grind only (new, is, at))
+
+-- After a new number is pushed, it is the only one more that has a place.
+pub placed_after_push : (list : List ℕ) (n : ℕ) → place_of list n ≡ None
+    → (k : ℕ) → is_some (place_of (list ++ [ n ]) k) ≡ (is_some (place_of list k) || eqb k n)
+placed_after_push [] n _ k = grind (is_some-one_further)
+placed_after_push (first ∷ rest) n new k =
+    let (apart, rest_new) = unplaced_rest first n rest new in
+    grind (is_some-one_further, placed_after_push rest n rest_new k, apart)
+
+pub changes-impl-ChangedSlots-contains-returns {𝓁} : changes-impl-ChangedSlots-contains-returns-goal {𝓁}
+changes-impl-ChangedSlots-contains-returns known =
+    grind (with_elements, known.ranges.self-invariant.marks known.args.slot)
+
+pub changes-impl-ChangedSlots-add-loop-self-preserved {𝓁} : changes-impl-ChangedSlots-add-loop-self-preserved-goal {𝓁}
+changes-impl-ChangedSlots-add-loop-self-preserved known k =
+    grind (get_or-pushed_default known.loop-self.self-is_listed false k, known.loop-self.invariant k,
+      known.push.ensures.value)
+
+-- Whether a number is listed, as the flag that is read for it says, from flags that the invariant describes.
+pub flag_says_listed : (listed : List ℕ) (old flags : List Bool) (n : ℕ) (flag : Bool)
+    → ((k : ℕ) → get_or flags k false ≡ get_or old k false)
+    → ((k : ℕ) → get_or old k false ≡ is_some (place_of listed k))
+    → get_elem? flags n ≡ Some flag
+    → is_some (place_of listed n) ≡ flag
+flag_says_listed listed old flags n flag kept marks found =
+    let inside = at_bound flags n found in
+    grind (get_elem?-eq-get_or flags false inside, found, kept n, marks n)
+
+pub changes-impl-ChangedSlots-add-returns {𝓁} : changes-impl-ChangedSlots-add-returns-goal {𝓁}
+changes-impl-ChangedSlots-add-returns known =
+    let listed = flag_says_listed known.args.self.old.listed known.args.self.old.is_listed known.loop-self.self-is_listed
+          known.args.slot known.element-value.value known.loop-self.invariant known.ranges.self-invariant.marks
+          (subst (λ list. get_elem? list known.args.slot ≡ Some known.element-value.value) known.deref.ensures.value
+            (grind (known.element-value.is, known.place.is))) in
+    elim known.if-not-deref.branch [
+      | inl way ↦ grind (listed, way.if-not-deref.is, way.push-then-not-deref.ensures.value, way.self-listed-is)
+      | inr way ↦ grind (listed, way.if-not-deref.is, way.self-listed-is)
+    ]
+
+pub changes-impl-ChangedSlots-add-invariant_of-self {𝓁} : changes-impl-ChangedSlots-add-invariant_of-self-goal {𝓁}
+changes-impl-ChangedSlots-add-invariant_of-self known =
+    let listed = flag_says_listed known.args.self.old.listed known.args.self.old.is_listed known.loop-self.self-is_listed
+          known.args.slot known.element-value.value known.loop-self.invariant known.ranges.self-invariant.marks
+          (subst (λ list. get_elem? list known.args.slot ≡ Some known.element-value.value) known.deref.ensures.value
+            (grind (known.element-value.is, known.place.is))) in
+    let once = known.ranges.self-invariant.once in
+    elim known.if-not-deref.branch [
+      | inl way ↦
+          let new = none_if_not_some _ (listed ∙ way.if-not-deref.is) in
+          record {
+            once = subst NoneTwice (sym (way.self-listed-is ∙ way.push-then-not-deref.ensures.value))
+              (pushed_distinct known.args.self.old.listed known.args.slot new once);
+            marks = λ k. grind (elements, lengths, placed_after_push known.args.self.old.listed known.args.slot new k,
+              known.loop-self.invariant k, known.ranges.self-invariant.marks k, way.end-value, way.deref_mut.ensures,
+              way.self-listed-is, way.self-is_listed-is, way.push-then-not-deref.ensures.value, known.place.is,
+              known.loop-self-test.is, known.len.ensures.value);
+          }
+      | inr way ↦
+          record {
+            once = subst NoneTwice (sym way.self-listed-is) once;
+            marks = λ k. grind (known.loop-self.invariant k, known.ranges.self-invariant.marks k, way.self-listed-is,
+              way.self-is_listed-is);
+          }
+    ]
+
+pub true_inside : (xs : List Bool) (n : ℕ) → get_or xs n false ≡ true → n < length xs
+true_inside xs n marked =
+    let cases : (n < length xs) ⊎ (length xs ≤ n) = omega in
+    elim cases [ inl inside ↦ inside | inr past ↦ absurd (grind only (marked, get_or-eq_default xs false past)) ]
+
+pub changes-impl-ChangedSlots-clear-in_bounds-value {𝓁} : changes-impl-ChangedSlots-clear-in_bounds-value-goal {𝓁}
+changes-impl-ChangedSlots-clear-in_bounds-value known =
+    let slot = known.in-Some.field-0.now in
+    let flags = known.loop-slot.self-is_listed in
+    let first : known.loop-slot.slot-iterator ≡ slot ∷ known.borrow-next.new =
+          grind (known.next.ensures.value, known.in-Some.is) in
+    let marked : get_or flags slot false ≡ true =
+          grind (first, known.loop-slot.invariant.1 slot, eqb_itself slot) in
+    grind (true_inside flags slot marked, known.deref_mut.ensures.before)
+
+pub changes-impl-ChangedSlots-clear-loop-slot-preserved {𝓁} : changes-impl-ChangedSlots-clear-loop-slot-preserved-goal {𝓁}
+changes-impl-ChangedSlots-clear-loop-slot-preserved known =
+    let slot = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let first : known.loop-slot.slot-iterator ≡ slot ∷ rest =
+          grind (known.next.ensures.value, known.in-Some.is) in
+    let once : NoneTwice (slot ∷ rest) = subst NoneTwice first known.loop-slot.invariant.0 in
+    let gone = no_place rest slot once.0 in
+    ( once.1
+    , λ k. grind (elements, lengths, is_some-one_further, first, known.loop-slot.invariant.1 k, gone,
+        known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, eqb_itself slot)
+    )
+
+-- What `ChangedSlots::add` leaves: the slot, and all that was there.
+added_to : (old : List ℕ) (slot k : ℕ) (was : Bool) → is_some (place_of old slot) ≡ was
+    → (is_some (place_of old k) || eqb k slot) ≡ true → is_some (place_of (cond was old (old ++ [ slot ])) k) ≡ true
+added_to old slot k true was either = grind (was, either)
+added_to old slot k false was either = grind (placed_after_push old slot (none_if_not_some _ was) k, either)
+
+pub listed_after_add : (old : List ℕ) (slot k : ℕ) → (is_some (place_of old k) || eqb k slot) ≡ true
+    → is_some (place_of (cond (is_some (place_of old slot)) old (old ++ [ slot ])) k) ≡ true
+listed_after_add old slot k either = added_to old slot k _ refl either
+
+pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
+    → get_elem? (map f xs) i ≡ mapped_some f (get_elem? xs i)
+get_elem?_map f [] i = refl
+get_elem?_map f (x ∷ xs) zero = refl
+get_elem?_map f (x ∷ xs) (suc i) = get_elem?_map f xs i
+
+pub changes-sync_slot_sent-returns-in_err-entry {𝓁} : changes-sync_slot_sent-returns-in_err-entry-goal {𝓁}
+changes-sync_slot_sent-returns-in_err-entry known =
+    grind (with_elements, known.find-entry.ensures.value, known.in_err-entry.is,
+      get_elem?_map (λ slot. slot.archetype) known.args.slots.now.slots known.args.slot)
+
+pub changes-sync_slot_sent-returns {𝓁} : changes-sync_slot_sent-returns-goal {𝓁}
+changes-sync_slot_sent-returns known =
+    let found = known.find-entry.ensures.value in
+    let at = get_elem?_map (λ slot. slot.archetype) known.args.slots.now.slots known.args.slot in
+    elim known.after-match-get.branch [
+      | inl way ↦ grind (with_elements, found, at, known.in_ok-entry.is, known.get.ensures.value,
+          way.in-Some.is, way.if-get-ne255.is, way.value-is)
+      | inr way ↦
+          elim way.not-in-Some.branch [
+            | inl none ↦ grind (with_elements, get_elem?-eq-none, found, at, known.in_ok-entry.is, known.get.ensures.value,
+                none.in-None.is, way.value-is)
+            | inr off ↦ grind (with_elements, found, at, known.in_ok-entry.is, known.get.ensures.value,
+                off.in-Some.is, off.if-get-ne255.is, way.value-is)
+          ]
+    ]
+
+pub changes-impl-CountChange-for-SentChange-count-returns {𝓁} : changes-impl-CountChange-for-SentChange-count-returns-goal {𝓁}
+changes-impl-CountChange-for-SentChange-count-returns known = record {
+  listed = λ slot is _.
+    let same : known.in-Some.field-0 ≡ slot = grind (known.of_entity_index-slot.ensures.value, known.in-Some.is, is) in
+    grind (listed_after_add known.args.changed.old.listed known.in-Some.field-0 slot (grind (same)),
+      known.add.ensures.value);
+  kept = λ other was.
+    grind (listed_after_add known.args.changed.old.listed known.in-Some.field-0 other (grind (was)),
+      known.add.ensures.value);
+  shape = known.bump.ensures.value;
+}
+
+pub changes-impl-CountChange-for-OwnerChange-count-returns-else-find {𝓁} :
+    changes-impl-CountChange-for-OwnerChange-count-returns-else-find-goal {𝓁}
+changes-impl-CountChange-for-OwnerChange-count-returns-else-find known = record {
+  listed = λ slot is has. absurd (grind (with_elements, known.find-entry.ensures.value, known.in-None-find.is,
+    get_elem?_map (λ slot. slot.archetype) known.args.slots.old.slots slot, known.of_entity_index-slot.ensures.value,
+    known.in-Some.is, is, has));
+  kept = λ _ was. grind (was, known.end-changed);
+  shape = grind (known.end-slots);
+}
+
+pub changes-impl-CountChange-for-OwnerChange-count-returns {𝓁} : changes-impl-CountChange-for-OwnerChange-count-returns-goal {𝓁}
+changes-impl-CountChange-for-OwnerChange-count-returns known = record {
+  listed = λ slot is _.
+    let same : known.in-Some.field-0 ≡ slot = grind (known.of_entity_index-slot.ensures.value, known.in-Some.is, is) in
+    grind (listed_after_add known.args.changed.old.listed known.in-Some.field-0 slot (grind (same)),
+      known.add.ensures.value);
+  kept = λ other was.
+    grind (listed_after_add known.args.changed.old.listed known.in-Some.field-0 other (grind (was)),
+      known.add.ensures.value);
+  shape = elim known.after-match-get.branch [
+    | inl way ↦ grind (way.loop-sync_slot.invariant, way.slots-is, known.end-slots)
+    | inr way ↦ grind (way.slots-is, known.end-slots)
+  ];
+}
+
+pub changes-each_changed-loop-i-init {𝓁} : ⦃the-sparse_set-SparseSet-read : sparse_set-SparseSet-read-Hidden {𝓁}⦄
+    → changes-each_changed-loop-i-init-goal {𝓁}
+changes-each_changed-loop-i-init generics known =
+    let inv = known.loop-position.invariant in
+    (inv.0, inv.1,
+      λ place index dirty at. inv.2 place index
+        (let inside = found_inside _ place index at in
+          let same : length known.members-members.result.now ≡ length known.args.entities.now.members =
+            grind (known.members-members.ensures.value) in
+          omega (inside, same, known.loop-position-test.is, known.len.ensures.value))
+        dirty at,
+      λ _ _ below _. absurd (grind (below)))
+
+pub changes-impl-Watched-send_in-loop-self-preserved {𝓁} : changes-impl-Watched-send_in-loop-self-preserved-goal {𝓁}
+changes-impl-Watched-send_in-loop-self-preserved known =
+    (λ k. grind (get_or-pushed_default known.loop-self.self-sync_slots 255 k, known.loop-self.invariant.0 k,
+       known.push.ensures.value),
+     known.loop-self.invariant.1)
+
+pub changes-impl-Watched-send_in-returns-clause-sends {𝓁} : changes-impl-Watched-send_in-returns-clause-sends-goal {𝓁}
+changes-impl-Watched-send_in-returns-clause-sends known =
+    let start = known.loop-self.self-sync_slots in
+    let inside : known.args.archetype < length start = omega (known.loop-self-test.is, known.len.ensures.value) in
+    let new_is : known.args.self.new.sync_slots ≡ set start known.args.archetype known.args.sync_slot =
+      grind (with_elements, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.end-self) in
+    grind (get_or_set start known.args.archetype known.args.archetype 255 known.args.sync_slot inside, new_is,
+      known.requires.sent)
+
+pub changes-impl-Watched-send_in-returns-clause-kept {𝓁} : changes-impl-Watched-send_in-returns-clause-kept-goal {𝓁}
+changes-impl-Watched-send_in-returns-clause-kept known = λ other was.
+    let start = known.loop-self.self-sync_slots in
+    let inside : known.args.archetype < length start = omega (known.loop-self-test.is, known.len.ensures.value) in
+    let new_is : known.args.self.new.sync_slots ≡ set start known.args.archetype known.args.sync_slot =
+      grind (with_elements, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.end-self) in
+    grind (get_or_set start known.args.archetype other 255 known.args.sync_slot inside, new_is,
+      known.loop-self.invariant.0 other, was, known.requires.sent)
+
+pub changes-impl-Watch-add-in_bounds-value {𝓁} : changes-impl-Watch-add-in_bounds-value-goal {𝓁}
+changes-impl-Watch-add-in_bounds-value known =
+    let slice_is : known.deref_mut.result.old ≡ known.match-place_of.self-watched =
+      grind (with_elements, known.deref_mut.ensures.before) in
+    elim known.match-place_of.branch [
+      | inl way ↦
+          let (entry, found, _) = known.place_of.ensures.value way.in-Some.field-0 way.in-Some.is in
+          let inside = found_inside known.args.self.old.watched way.in-Some.field-0 entry found in
+          grind (inside, slice_is, way.self-watched-is, way.place-is)
+      | inr way ↦
+          grind (with_elements, slice_is, way.self-watched-is, way.place-is, way.place.is, way.len.ensures.value,
+            way.push.ensures.value)
+    ]
+
+-- Putting a changed entry in place of one that has the id leaves the id watched, and all that was watched before.
+pub watched_after_add : (old start after : List Watched) (place : ℕ) (entry changed : Watched) (id : Entity)
+    (archetype : ℕ) → after ≡ set start place changed → get_elem? start place ≡ Some entry → entry.id ≡ id
+    → changed.id ≡ entry.id → sends_place changed.sync_slots archetype ≡ true
+    → ((other : ℕ) → sends_place entry.sync_slots other ≡ true → sends_place changed.sync_slots other ≡ true)
+    → ((k : ℕ) (e : Watched) → get_elem? old k ≡ Some e → get_elem? start k ≡ Some e)
+    → IsWatched after id archetype
+      × ((other : Entity) (other_archetype : ℕ) → IsWatched old other other_archetype
+          → IsWatched after other other_archetype)
+watched_after_add old start after place entry changed id archetype is_after at has_id same_id sends kept in_start =
+    let inside = found_inside start place entry at in
+    let at_place : get_elem? after place ≡ Some changed = grind (is_after, get_set_here start place changed inside) in
+    ((place, changed, at_place, same_id ∙ has_id, sends),
+      λ other other_archetype watched.
+        let (k, e, found, is_other, sent) = watched in
+        let in_start = in_start k e found in
+        elim (same_or_not k place) [
+          | inl here ↦
+              let same : e ≡ entry = grind (here, in_start, at) in
+              (place, changed, at_place, grind (same_id, same, is_other), kept other_archetype (grind (same, sent)))
+          | inr apart ↦
+              (k, e, grind (is_after, get_set_elsewhere start place k changed apart, in_start), is_other, sent)
+        ])
+
+-- The facts of `Watch::add` that `watched_after_add` needs, in either branch of whether the id was watched.
+add_facts {𝓁} : (known : changes-impl-Watch-add-known-6 {𝓁})
+    → IsWatched known.args.self.new.watched known.args.id known.args.archetype
+      × ((other : Entity) (other_archetype : ℕ) → IsWatched known.args.self.old.watched other other_archetype
+          → IsWatched known.args.self.new.watched other other_archetype)
+add_facts known =
+    let start = known.match-place_of.self-watched in
+    let place = known.match-place_of.place in
+    let slice_is : known.deref_mut.result.old ≡ start = grind (with_elements, known.deref_mut.ensures.before) in
+    let at : get_elem? start place ≡ Some known.element-value.value = grind (known.element-value.is, slice_is) in
+    let is_after : known.args.self.new.watched ≡ set start place known.borrow-send_in.new =
+      grind (with_elements, known.deref_mut.ensures.after, known.end-value, known.end-self, slice_is) in
+    let branch : (known.element-value.value.id ≡ known.args.id)
+        × ((k : ℕ) (e : Watched) → get_elem? known.args.self.old.watched k ≡ Some e → get_elem? start k ≡ Some e) =
+      elim known.match-place_of.branch [
+        | inl way ↦
+            let (entry, found, has_id) = known.place_of.ensures.value way.in-Some.field-0 way.in-Some.is in
+            (grind (found, has_id, at, way.self-watched-is, way.place-is),
+              λ k e found. grind (found, way.self-watched-is))
+        | inr way ↦
+            let pushed = pushed_at_end known.args.self.old.watched (record { id = known.args.id; sync_slots = way.new.result }) in
+            (grind (with_elements, pushed, at, way.self-watched-is, way.place-is, way.place.is, way.len.ensures.value,
+               way.push.ensures.value),
+              λ k e found. grind (with_elements, kept_by_append known.args.self.old.watched _ k e found, way.self-watched-is,
+                way.push.ensures.value))
+      ] in
+    watched_after_add known.args.self.old.watched start known.args.self.new.watched place known.element-value.value
+      known.borrow-send_in.new known.args.id known.args.archetype is_after at branch.0 known.send_in.ensures.same_id
+      known.send_in.ensures.sends known.send_in.ensures.kept branch.1
+
+pub changes-impl-Watch-add-returns-clause-added {𝓁} : changes-impl-Watch-add-returns-clause-added-goal {𝓁}
+changes-impl-Watch-add-returns-clause-added known = (add_facts known).0
+
+pub changes-impl-Watch-add-returns-clause-kept {𝓁} : changes-impl-Watch-add-returns-clause-kept-goal {𝓁}
+changes-impl-Watch-add-returns-clause-kept known = (add_facts known).1
+
+push_step : (z : ℕ) (zs : List ℕ) (y k : ℕ) (here : Bool) → eqb k z ≡ here
+    → (is_some (place_of (z ∷ zs) k) || eqb k y) ≡ true
+    → ((is_some (place_of zs k) || eqb k y) ≡ true → is_some (place_of (zs ++ [ y ]) k) ≡ true)
+    → is_some (place_of ((z ∷ zs) ++ [ y ]) k) ≡ true
+push_step z zs y k true here _ _ = grind (here)
+push_step z zs y k false here either rest =
+    grind (here, rest (grind (here, either, is_some-one_further (place_of zs k))),
+      is_some-one_further (place_of (zs ++ [ y ]) k))
+
+-- Pushing keeps what was listed, and lists what is pushed.
+pub listed_after_push : (xs : List ℕ) (y k : ℕ) → (is_some (place_of xs k) || eqb k y) ≡ true
+    → is_some (place_of (xs ++ [ y ]) k) ≡ true
+listed_after_push [] y k either = grind (either)
+listed_after_push (z ∷ zs) y k either = push_step z zs y k (eqb k z) refl either (listed_after_push zs y k)
+
+pub changes-impl-Arrivals-collect-loop-i-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Arrivals-collect-loop-i-preserved-goal {𝓁}
+changes-impl-Arrivals-collect-loop-i-preserved generics known = λ k removal below at.
+    let old = known.loop-i.self-gone in
+    let i = known.loop-i.i in
+    let pushed = known.index.result in
+    let step : k < suc i = omega (below, known.loop-i-test.is, known.loop-i.is-between, known.wide_words.address_space,
+      known.ranges-loop-i) in
+    elim (below_or_at k i step) [
+      | inl before ↦ grind (listed_after_push old pushed removal.entity.index (grind (known.loop-i.invariant k removal before at)),
+          known.push.ensures.value)
+      | inr here ↦
+          let same : removal ≡ known.element-removals.value = grind (here, at, known.element-removals.is) in
+          grind (listed_after_push old pushed removal.entity.index (grind (same, known.index.ensures.value)),
+            known.push.ensures.value)
+    ]

@@ -1,0 +1,9 @@
+//! Ported from what tests/serialization_context.test.cpp checks of an entity's state and cues in a record. They are
+//! here rather than in `record`, whose crate is proved: these read cues of a `CueValue`, which the prover can't yet
+//! show is `Any`, and the state functions need each archetype's layout, which would have to be carried through every
+//! helper.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests;

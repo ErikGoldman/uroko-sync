@@ -1,0 +1,91 @@
+-- How long an event is, and what the writes append.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Encode ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.trace.specs use change, each_scope, entity, event, payload, record_bytes, scope, subject, text
+from Rattle.trace.types use
+    event-Event as Event, event-Payload as Payload, event-Scope as Scope, event-Subject as Subject,
+    codes-Mode as Mode
+from Rattle.storage.types use entity-Entity as Entity
+use Rattle.trace.crate.needs as needs
+from native.List use length-append
+from std.List use [], append-nil, append_assoc
+
+pub length-subject : (it : Subject) → length (subject it) ≡ 36
+length-subject it = refl
+
+pub length-scope : (it : Scope) → length (scope it) ≡ 36 + length it.name.now
+length-scope it = grind (length-append)
+
+pub length-change : (component tag : Entity) (cue_type : ℕ) (previous_mode mode : Mode) (remove : Bool)
+    → length (change component tag cue_type previous_mode mode remove) ≡ 21
+length-change component tag cue_type previous_mode mode remove = refl
+
+pub length-payload : {Scopes : Type 0} (it : Payload Scopes) (scopes : List Scope)
+    → length (payload it scopes) ≡ 22 + length (each_scope scopes)
+length-payload it scopes = grind (length-append)
+
+pub length-event : {Scopes : Type 0} (it : Event Scopes) (scopes : List Scope)
+    → length (event it scopes) ≡ 100 + length it.text.now + length it.name.now + length (each_scope scopes)
+length-event it scopes = grind (length-append, length-subject, length-change, length-payload)
+
+pub encode-event_size-loop-scope-init {𝓁} : needs.encode-event_size-loop-scope-init-goal {𝓁}
+encode-event_size-loop-scope-init known = grind (length-event)
+
+pub encode-event_size-loop-scope-preserved {𝓁} : needs.encode-event_size-loop-scope-preserved-goal {𝓁}
+encode-event_size-loop-scope-preserved known = grind (length-append, length-scope)
+
+fits_event : {Scopes : Type 0} (it : Event Scopes) (scopes : List Scope) → length (event it scopes) < 2 ^ 32
+    → (length it.text.now < 2 ^ 32) × (length it.name.now < 2 ^ 32) × (length (payload it.payload scopes) < 2 ^ 32)
+fits_event it scopes small = omega (small, length-event it scopes, length-payload it.payload scopes)
+
+pub encode-write_event-write_text-requires {𝓁} : needs.encode-write_event-write_text-requires-goal {𝓁}
+encode-write_event-write_text-requires known =
+    (fits_event known.args.event.now known.args.event.now.payload.scopes.now known.requires).0
+
+pub encode-write_event-write_text-2-requires {𝓁} : needs.encode-write_event-write_text-2-requires-goal {𝓁}
+encode-write_event-write_text-2-requires known =
+    (fits_event known.args.event.now known.args.event.now.payload.scopes.now known.requires).1
+
+pub encode-write_event-write_payload-requires {𝓁} : needs.encode-write_event-write_payload-requires-goal {𝓁}
+encode-write_event-write_payload-requires known =
+    (fits_event known.args.event.now known.args.event.now.payload.scopes.now known.requires).2
+
+pub encode-write_event-returns {𝓁} : needs.encode-write_event-returns-goal {𝓁}
+encode-write_event-returns known = grind (append_assoc)
+
+pub encode-write_subject-returns {𝓁} : needs.encode-write_subject-returns-goal {𝓁}
+encode-write_subject-returns known = grind (append_assoc)
+
+pub encode-write_change-returns {𝓁} : needs.encode-write_change-returns-goal {𝓁}
+encode-write_change-returns known = grind (append_assoc)
+
+pub encode-write_scope-returns {𝓁} : needs.encode-write_scope-returns-goal {𝓁}
+encode-write_scope-returns known = grind (append_assoc)
+
+pub encode-write_record-returns-clause-writes {𝓁} : needs.encode-write_record-returns-clause-writes-goal {𝓁}
+encode-write_record-returns-clause-writes known = grind (append_assoc)
+
+few_scopes : (scopes : List Scope) → length scopes ≤ length (each_scope scopes)
+few_scopes [] = omega
+few_scopes (it ∷ rest) =
+    omega (few_scopes rest, length-scope it, length-append (scope it) (each_scope rest))
+
+pub encode-write_payload-cast-len {𝓁} : needs.encode-write_payload-cast-len-goal {𝓁}
+encode-write_payload-cast-len known =
+    let scopes = known.args.payload.now.scopes.now in
+    grind only (few_scopes scopes, length-payload known.args.payload.now scopes, known.requires, known.len.ensures.value)
+
+pub encode-write_payload-loop-scope-init {𝓁} : needs.encode-write_payload-loop-scope-init-goal {𝓁}
+encode-write_payload-loop-scope-init known =
+    grind (length-payload known.args.payload.now known.args.payload.now.scopes.now)
+
+pub encode-write_payload-write_scope-requires {𝓁} : needs.encode-write_payload-write_scope-requires-goal {𝓁}
+encode-write_payload-write_scope-requires known =
+    grind (length-append, length-scope known.in-Some.field-0.now)
+
+pub encode-write_payload-returns {𝓁} : needs.encode-write_payload-returns-goal {𝓁}
+encode-write_payload-returns known = grind (append_assoc, append-nil)

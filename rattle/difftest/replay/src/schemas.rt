@@ -1,0 +1,220 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    ArchetypeId, Audience, EntityReference, Entry, NetworkOwner, References, Replicate, ReplicateTag,
+    read_reference, write_reference,
+};
+use cue::{CueCodec, CueValue, Played};
+use registry::{Key, Registry};
+use sample::{
+    All, DELTA, DeltaCodec, HEALTH, HealthCodec, Keys, LARGE, LargeCodec, POSITION, PositionCodec,
+    SECONDS_PER_FRAME, TARGET, TINY, TargetCodec, TinyCodec,
+};
+use schema::Schema;
+use storage::Entity;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ping {
+    pub id: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PingCodec;
+
+impl CueCodec for PingCodec {
+    type Value = Ping;
+    type Stored = u32;
+
+    ghost stored = { λ ping. ping.id };
+    ghost restored = { λ id. record { id = id } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Ping";
+
+    fn serialize<R: References>(&self, value: &Ping, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(value.id as u64, 16);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Ping, DecodeError> {
+        Ok(Ping { id: input.read_unsigned_bits(16)? as u32 })
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, _: &Ping, _: Played) -> bool {
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Ping) {}
+
+    fn same(&self, one: &Ping, other: &Ping) -> bool {
+        one.id == other.id
+    }
+
+    fn describe(&self, value: &Ping, out: &mut String) {
+        out.push_str(&value.id.to_string());
+    }
+
+    fn store(value: &Ping) -> u32 {
+        value.id
+    }
+
+    fn restore(id: u32) -> Ping {
+        Ping { id }
+    }
+}
+
+/// A cue that refers to another entity.
+#[derive(Clone, Copy, Drop)]
+pub struct Point {
+    pub at: EntityReference,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PointCodec;
+
+impl CueCodec for PointCodec {
+    type Value = Point;
+    type Stored = EntityReference;
+
+    ghost stored = { λ point. point.at };
+    ghost restored = { λ at. record { at = at } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Point";
+
+    const HAS_REFERENCES: bool = true;
+
+    fn serialize<R: References>(&self, value: &Point, references: &mut R, out: &mut BitBuffer) {
+        write_reference(out, value.at.entity, references);
+    }
+
+    fn deserialize<R: References>(&self, references: &R, input: &mut BitBuffer) -> Result<Point, DecodeError> {
+        Ok(Point { at: read_reference(input, references)? })
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, _: &Point, _: Played) -> bool {
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Point) {}
+
+    fn same(&self, _: &Point, _: &Point) -> bool {
+        true
+    }
+
+    fn describe(&self, value: &Point, out: &mut String) {
+        out.push_str(&reference_text(value.at));
+    }
+
+    fn store(value: &Point) -> EntityReference {
+        value.at
+    }
+
+    fn restore(at: EntityReference) -> Point {
+        Point { at }
+    }
+}
+
+pub type ReplayCues = (PingCodec, (PointCodec, ()));
+pub type ReplayCue = <ReplayCues as cue::Cues>::Value;
+pub type ReplaySchema = Schema<All, ReplayCues>;
+
+pub fn ping(id: u32) -> ReplayCue {
+    CueValue::First(Ping { id })
+}
+
+pub fn point(at: Entity) -> ReplayCue {
+    CueValue::Rest(CueValue::First(Point { at: EntityReference { entity: at, ..EntityReference::default() } }))
+}
+
+/// What both the recorded game and its playback have.
+#[derive(Drop)]
+pub struct Setup {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub tags: Vec<Entity>,
+    /// By the kind of an entity.
+    pub archetypes: Vec<ArchetypeId>,
+}
+
+#[unconfined]
+fn key<T: std::any::Any + Drop>(registry: &mut Registry, name: &str) -> Key<T> {
+    match registry.register::<T>(name) {
+        Ok(key) => key,
+        Err(_) => panic!("taken"),
+    }
+}
+
+#[unconfined]
+pub fn set_up() -> (Setup, ReplaySchema) {
+    let mut registry = Registry::new();
+    let keys = Keys {
+        position: key(&mut registry, "Position"),
+        health: key(&mut registry, "Health"),
+        delta: key(&mut registry, "DeltaPosition"),
+        large: key(&mut registry, "LargePayload"),
+        tiny: key(&mut registry, "TinyFlags"),
+        target: key(&mut registry, "Target"),
+        owner: key::<NetworkOwner>(&mut registry, "NetworkOwner"),
+    };
+    let tiny_and_target =
+        (Entry { key: keys.tiny.clone(), codec: TinyCodec }, (Entry { key: keys.target.clone(), codec: TargetCodec }, ()));
+    let components = (
+        Entry { key: keys.position.clone(), codec: PositionCodec },
+        (
+            Entry { key: keys.health.clone(), codec: HealthCodec },
+            (
+                Entry { key: keys.delta.clone(), codec: DeltaCodec },
+                (Entry { key: keys.large.clone(), codec: LargeCodec }, tiny_and_target),
+            ),
+        ),
+    );
+    let cues = (PingCodec, (PointCodec, ()));
+    let mut schema = match Schema::new(&mut registry, keys.owner.clone(), components, cues, SECONDS_PER_FRAME) {
+        Ok(schema) => schema,
+        Err(_) => panic!("taken"),
+    };
+    let tags = sample::register_tags(&mut registry, 5);
+    define_looking_order(&registry, &mut schema, &tags);
+    let archetypes = define_archetypes(&registry, &mut schema, &tags);
+    (Setup { registry, keys, tags, archetypes }, schema)
+}
+
+/// Entities that changed in the same frame are recorded in the order in which the server finds them. C++ finds them in
+/// the order of a hash map, which happens to be the reverse of how the components are registered. This archetype, which
+/// no entity has, makes the Rattle server look at them in that order too.
+#[unconfined]
+fn define_looking_order(registry: &Registry, schema: &mut ReplaySchema, tags: &[Entity]) {
+    let mut all_tags = Vec::new();
+    for tag in tags {
+        all_tags.push(ReplicateTag { tag: *tag, audience: Audience::All });
+    }
+    let mut components = Vec::new();
+    for component in [TARGET, TINY, LARGE, DELTA, HEALTH, POSITION] {
+        components.push(Replicate::to_all(component));
+    }
+    schema.define(registry, "LookingOrder", &all_tags, &components).unwrap();
+}
+
+/// The same as those of the C++ benchmarks.
+#[unconfined]
+fn define_archetypes(registry: &Registry, schema: &mut ReplaySchema, tags: &[Entity]) -> Vec<ArchetypeId> {
+    let owned_health = Replicate::to_all(HEALTH).to(Audience::Owner);
+    let mut replicated_tags = Vec::new();
+    for i in 0..tags.len() {
+        let audience = if i % 4 == 0 { Audience::Owner } else { Audience::All };
+        replicated_tags.push(ReplicateTag { tag: tags[i], audience });
+    }
+    vec![
+        schema.define(registry, "Actor", &[], &[Replicate::to_all(POSITION), owned_health]).unwrap(),
+        schema.define(registry, "TaggedActor", &replicated_tags, &[Replicate::to_all(POSITION)]).unwrap(),
+        schema.define(registry, "DeltaTiny", &[], &[Replicate::to_all(DELTA), Replicate::to_all(TINY)]).unwrap(),
+        schema.define(registry, "LargeOwner", &[], &[Replicate::to_all(LARGE), owned_health]).unwrap(),
+        schema.define(registry, "TargetActor", &[], &[Replicate::to_all(TARGET)]).unwrap(),
+    ]
+}
+
+/// The id that the recording has for it, and whether it was found.
+pub fn reference_text(reference: EntityReference) -> String {
+    let state = if reference.entity == Entity::default() { "unknown" } else { "known" };
+    format!("{} {state}", reference.network_id.wire_id())
+}

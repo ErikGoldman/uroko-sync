@@ -1,0 +1,96 @@
+use crate::numbers::fixed;
+use crate::prediction::config::{Config, scope_name};
+
+/// Seconds spent in each part of a tick, summed over the run.
+#[derive(Clone, Copy, Default)]
+pub struct Timing {
+    pub server_simulation: f64,
+    pub server_replication: f64,
+    pub client_receive: f64,
+    pub client_tick: f64,
+    pub ack_processing: f64,
+    pub wall: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Counters {
+    pub server_packets: u64,
+    pub server_bytes: u64,
+    pub client_packets: u64,
+    pub client_bytes: u64,
+    pub misprediction_events: u64,
+    pub delivered_server_packets: u64,
+    pub predicted_entities: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Report {
+    pub config: Config,
+    pub timing: Timing,
+    pub counters: Counters,
+}
+
+impl Report {
+    /// The C++ program's text report, line for line.
+    pub fn text(&self) -> String {
+        let (config, timing, counters) = (&self.config, &self.timing, &self.counters);
+        format!(
+            "prediction stress
+  entities={} ticks={} latency_frames={} misprediction_percent={} rollback_policy={} seed={}
+  wall={} server_simulation={} server_replication={} client_receive={} client_tick={} ack_processing={}
+  server_packets={} server_bytes={} delivered_server_packets={} client_packets={} client_bytes={}
+  misprediction_events={} predicted_entities={}
+",
+            config.entities,
+            config.ticks,
+            config.latency_frames,
+            fixed(config.misprediction_percent, 6),
+            scope_name(config.rollback_scope),
+            config.seed,
+            fixed(timing.wall, 6),
+            fixed(timing.server_simulation, 6),
+            fixed(timing.server_replication, 6),
+            fixed(timing.client_receive, 6),
+            fixed(timing.client_tick, 6),
+            fixed(timing.ack_processing, 6),
+            counters.server_packets,
+            counters.server_bytes,
+            counters.delivered_server_packets,
+            counters.client_packets,
+            counters.client_bytes,
+            counters.misprediction_events,
+            counters.predicted_entities,
+        )
+    }
+
+    /// The C++ program's JSON report, with its fields in its order.
+    pub fn json(&self) -> String {
+        let (config, timing, counters) = (&self.config, &self.timing, &self.counters);
+        format!(
+            "{{\"entities\":{},\"ticks\":{},\"latency_frames\":{},\"misprediction_percent\":{},\
+             \"rollback_policy\":\"{}\",\"seed\":{},\"wall_seconds\":{},\"server_simulation_seconds\":{},\
+             \"server_replication_seconds\":{},\"client_receive_seconds\":{},\"client_tick_seconds\":{},\
+             \"ack_processing_seconds\":{},\"server_packets\":{},\"server_bytes\":{},\"delivered_server_packets\":{},\
+             \"client_packets\":{},\"client_bytes\":{},\"misprediction_events\":{},\"predicted_entities\":{}}}\n",
+            config.entities,
+            config.ticks,
+            config.latency_frames,
+            fixed(config.misprediction_percent, 6),
+            scope_name(config.rollback_scope),
+            config.seed,
+            fixed(timing.wall, 6),
+            fixed(timing.server_simulation, 6),
+            fixed(timing.server_replication, 6),
+            fixed(timing.client_receive, 6),
+            fixed(timing.client_tick, 6),
+            fixed(timing.ack_processing, 6),
+            counters.server_packets,
+            counters.server_bytes,
+            counters.delivered_server_packets,
+            counters.client_packets,
+            counters.client_bytes,
+            counters.misprediction_events,
+            counters.predicted_entities,
+        )
+    }
+}

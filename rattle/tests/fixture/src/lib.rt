@@ -1,0 +1,491 @@
+//! The components, cue and hosts that the tests of the server and the client share: the C++ tests' `Position`,
+//! `NetworkedPosition`, `Health` and `TestCue`, with readable traces.
+
+#![targets("x86_64-linux")]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{ArchetypeId, ClientId, Entry, FrameData, Frames, NetworkOwner, NoReferences, References, Replicate, ReplicateTag, SyncCodec};
+use record::StateKind;
+use wire::Protocol;
+use cue::{CueCodec, CueValue, NoCue, Played};
+use registry::{Key, Registry};
+use schema::Schema;
+use server::{PeerId, Server};
+use client::Client;
+use storage::Entity;
+use trace::NoTrace;
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+
+pub const POSITION: usize = 0;
+pub const NETWORKED: usize = 1;
+pub const HEALTH: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Position {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Sent in tenths, and as the change since the baseline when there is one.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct NetworkedPosition {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Health {
+    pub value: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct TestCue {
+    pub id: i32,
+}
+
+pub type All = (Entry<PositionCodec>, (Entry<NetworkedCodec>, (Entry<HealthCodec>, ())));
+pub type AllCues = (TestCueCodec, ());
+pub type TestSchema = Schema<All, AllCues>;
+pub type TestServer<T> = Server<All, AllCues, T>;
+pub type TestClient<T> = Client<All, AllCues, T>;
+pub type PlainServer = TestServer<NoTrace>;
+pub type PlainClient = TestClient<NoTrace>;
+
+#[derive(Clone, Drop)]
+pub struct Keys {
+    pub position: Key<Position>,
+    pub networked: Key<NetworkedPosition>,
+    pub health: Key<Health>,
+    pub owner: Key<NetworkOwner>,
+    pub visible: Entity,
+}
+
+/// The cues that were played, by entity and frame.
+pub type PlayedCues = Rc<RefCell<Vec<(Entity, TestCue, u32)>>>;
+
+/// One side's registry, with what tests look up in it.
+#[derive(Drop)]
+pub struct World {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub played: PlayedCues,
+}
+
+impl World {
+    /// A registry, and a schema without archetypes.
+    pub fn new() -> (World, TestSchema) {
+        let mut registry = Registry::new();
+        let visible = registry.register_tag("Visible").unwrap();
+        let keys = Keys {
+            position: registry.register("Position").ok().unwrap(),
+            networked: registry.register("NetworkedPosition").ok().unwrap(),
+            health: registry.register("Health").ok().unwrap(),
+            owner: registry.register("NetworkOwner").ok().unwrap(),
+            visible,
+        };
+        let components = (
+            Entry { key: keys.position.clone(), codec: PositionCodec },
+            (Entry { key: keys.networked.clone(), codec: NetworkedCodec }, (Entry { key: keys.health.clone(), codec: HealthCodec }, ())),
+        );
+        let played: PlayedCues = Rc::new(RefCell::new(Vec::new()));
+        let cues = (TestCueCodec { played: played.clone() }, ());
+        let schema = Schema::new(&mut registry, keys.owner.clone(), components, cues, SECONDS_PER_FRAME).ok().unwrap();
+        (World { registry, keys, played }, schema)
+    }
+
+    /// Makes a replicated entity of the archetype, which gets its components from the caller.
+    pub fn spawn(&mut self, schema: &TestSchema, archetype: ArchetypeId) -> Entity {
+        let entity = self.registry.create();
+        assert!(schema.replicate(&mut self.registry, entity, archetype));
+        entity
+    }
+
+    pub fn set_position(&mut self, entity: Entity, value: Position) {
+        assert!(self.registry.add(&self.keys.position, entity, value).is_ok());
+    }
+
+    pub fn set_networked(&mut self, entity: Entity, value: NetworkedPosition) {
+        assert!(self.registry.add(&self.keys.networked, entity, value).is_ok());
+    }
+
+    pub fn set_health(&mut self, entity: Entity, value: Health) {
+        assert!(self.registry.add(&self.keys.health, entity, value).is_ok());
+    }
+
+    pub fn emit(&mut self, schema: &TestSchema, frame: u32, entity: Entity, id: i32) {
+        let cue = CueValue::First(TestCue { id });
+        self.registry.write_singleton(&schema.emitted).emit::<AllCues>(frame, entity, cue, 1.0, false).unwrap();
+    }
+
+    pub fn networked(&self, entity: Entity) -> Option<NetworkedPosition> {
+        self.registry.get(&self.keys.networked, entity).copied()
+    }
+
+    pub fn health(&self, entity: Entity) -> Option<Health> {
+        self.registry.get(&self.keys.health, entity).copied()
+    }
+}
+
+pub fn define_position_actor(world: &World, schema: &mut TestSchema) -> ArchetypeId {
+    schema.define(&world.registry, "PositionActor", &[], &[Replicate::to_all(POSITION)]).unwrap()
+}
+
+pub fn define_networked_actor(world: &World, schema: &mut TestSchema) -> ArchetypeId {
+    schema.define(&world.registry, "NetworkedActor", &[], &[Replicate::to_all(NETWORKED)]).unwrap()
+}
+
+pub fn define_visible_networked_actor(world: &World, schema: &mut TestSchema) -> ArchetypeId {
+    let visible = ReplicateTag { tag: world.keys.visible, audience: component::Audience::All };
+    schema.define(&world.registry, "TracedActor", &[visible], &[Replicate::to_all(NETWORKED)]).unwrap()
+}
+
+pub fn define_networked_with_health(world: &World, schema: &mut TestSchema) -> ArchetypeId {
+    let components = [Replicate::to_all(NETWORKED), Replicate::to_all(HEALTH)];
+    schema.define(&world.registry, "NetworkedActorWithHealth", &[], &components).unwrap()
+}
+
+/// A server's host that keeps what is sent and reported, and accepts everyone who asks to connect unless it is given a
+/// refusal.
+#[derive(Default, Drop)]
+pub struct ServerHost {
+    pub sent: Vec<(PeerId, BitBuffer)>,
+    pub events: Vec<server::Event>,
+    /// Runs as the game's job in each frame.
+    pub job: Option<Box<dyn FnMut(&mut Registry, u32) + Drop>>,
+    /// Why every peer that asks to connect is turned away, if they are.
+    pub refusal: Option<Vec<u8>>,
+}
+
+impl ServerHost {
+    pub fn take_sent(&mut self) -> Vec<BitBuffer> {
+        std::mem::take(&mut self.sent).into_iter().map(|(_, packet)| packet).collect()
+    }
+}
+
+impl server::Host for ServerHost {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        self.sent.push((peer, packet.clone()));
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        if let Some(job) = &mut self.job {
+            job(registry, frame);
+        }
+    }
+
+    fn connect(&mut self, _: PeerId, _: &[u8], proposed: ClientId) -> Result<ClientId, Vec<u8>> {
+        match &self.refusal {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(proposed),
+        }
+    }
+
+    fn event(&mut self, event: server::Event) {
+        self.events.push(event);
+    }
+}
+
+/// A client's host that keeps what is sent and reported. Its game moves every `Position` one step right in each frame.
+#[derive(Default, Drop)]
+pub struct ClientHost {
+    pub sent: Vec<BitBuffer>,
+    pub events: Vec<client::Event>,
+    pub moves: Option<Key<Position>>,
+}
+
+impl ClientHost {
+    pub fn moving(keys: &Keys) -> ClientHost {
+        ClientHost { moves: Some(keys.position.clone()), ..ClientHost::default() }
+    }
+
+    fn step(&self, registry: &mut Registry, only: Option<&[Entity]>) {
+        let Some(key) = &self.moves else {
+            return;
+        };
+        let members = registry.entities_with(key.id()).members().to_vec();
+        for index in members {
+            let entity = registry.entity_slots()[index as usize];
+            if only.is_none_or(|only| only.contains(&entity)) {
+                registry.write(key, entity).unwrap().x += 1.0;
+            }
+        }
+    }
+}
+
+impl client::Host for ClientHost {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, _: u32) {
+        self.step(registry, None);
+    }
+
+    fn resimulate(&mut self, registry: &mut Registry, _: u32, entities: Option<&[Entity]>) {
+        self.step(registry, entities);
+    }
+
+    fn event(&mut self, event: client::Event) {
+        self.events.push(event);
+    }
+}
+
+/// One record of an update, as far as a test can read it without the client's baselines.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub enum UpdateRecord {
+    /// A whole state, with bit i + 1 of `slots` set if the archetype's component i is in it.
+    Full { wire_id: u32, slots: u64 },
+    Delta { wire_id: u32, baseline_frame: u32 },
+    Destroy { wire_id: u32 },
+}
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Update {
+    pub frame: u32,
+    pub record_count: u16,
+    /// The records up to and with the first delta, after which the rest can't be told apart without its baseline.
+    pub records: Vec<UpdateRecord>,
+}
+
+/// Reads a server's update. Panics if it isn't one.
+pub fn read_update(packet: &BitBuffer, schema: &TestSchema) -> Update {
+    let protocol = Protocol::default();
+    let mut input = packet.clone();
+    assert_eq!(wire::read_message(&mut input).unwrap(), wire::Message::ServerUpdate);
+    let header = wire::read_update_header(&mut input, protocol).unwrap();
+    let mut records = Vec::new();
+    let mut state = FrameData::new();
+    for _ in 0..header.records {
+        let kind = record::read_record_kind(&mut input, protocol.network_ids()).unwrap();
+        let wire_id = kind.network_id;
+        if kind.destroys {
+            records.push(UpdateRecord::Destroy { wire_id });
+            continue;
+        }
+        match record::read_state_kind(&mut input, header.frame).unwrap() {
+            StateKind::Full(id) => {
+                let archetype = schema.archetype(id).unwrap();
+                let slots =
+                    record::read_full(&mut input, &schema.components, archetype, header.frame, &NoReferences, &mut state);
+                records.push(UpdateRecord::Full { wire_id, slots: slots.unwrap() });
+                while record::read_cue(&mut input, &schema.cues, header.frame, &NoReferences).unwrap().is_some() {}
+            }
+            StateKind::DeltaFrom(baseline_frame) => {
+                records.push(UpdateRecord::Delta { wire_id, baseline_frame });
+                break;
+            }
+        }
+    }
+    Update { frame: header.frame, record_count: header.records, records }
+}
+
+/// The message that a packet starts with, if it has one.
+pub fn message_of(packet: &BitBuffer) -> Option<wire::Message> {
+    wire::read_message(&mut packet.clone()).ok()
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PositionCodec;
+
+impl SyncCodec for PositionCodec {
+    type Value = Position;
+    type Quantized = (f32, f32);
+    type Error = ();
+
+    fn quantize(&self, value: &Position) -> (f32, f32) {
+        (value.x, value.y)
+    }
+
+    fn dequantize(&self, quantized: (f32, f32)) -> Position {
+        Position { x: quantized.0, y: quantized.1 }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<(f32, f32)>, current: (f32, f32), _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(current.0.to_bits() as u64, 32);
+        out.write_unsigned_bits(current.1.to_bits() as u64, 32);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, f32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(f32, f32), DecodeError> {
+        let x = f32::from_bits(input.read_unsigned_bits(32)? as u32);
+        Ok((x, f32::from_bits(input.read_unsigned_bits(32)? as u32)))
+    }
+
+    fn should_roll_back(&self, predicted: (f32, f32), authoritative: (f32, f32)) -> bool {
+        predicted != authoritative
+    }
+
+    fn describe(&self, value: (f32, f32), out: &mut String) {
+        out.push_str(&format!("x={},y={}", value.0, value.1));
+    }
+
+    fn error_between(&self, _: (f32, f32), _: (f32, f32)) {}
+
+    const ROLLS_BACK: bool = true;
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct NetworkedCodec;
+
+const DELTA_BITS: usize = 16;
+
+impl SyncCodec for NetworkedCodec {
+    type Value = NetworkedPosition;
+    type Quantized = (i32, i32);
+    type Error = ();
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &NetworkedPosition) -> (i32, i32) {
+        ((value.x * 10.0) as i32, (value.y * 10.0) as i32)
+    }
+
+    fn dequantize(&self, quantized: (i32, i32)) -> NetworkedPosition {
+        NetworkedPosition { x: quantized.0 as f32 / 10.0, y: quantized.1 as f32 / 10.0 }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(i32, i32)>,
+        current: (i32, i32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        match baseline {
+            Some(baseline) => {
+                out.write_bits(current.0.wrapping_sub(baseline.0) as i64, DELTA_BITS);
+                out.write_bits(current.1.wrapping_sub(baseline.1) as i64, DELTA_BITS);
+            }
+            None => {
+                out.write_bits(current.0 as i64, 32);
+                out.write_bits(current.1 as i64, 32);
+            }
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(i32, i32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(i32, i32), DecodeError> {
+        match baseline {
+            Some(baseline) => {
+                let x = input.read_unsigned_bits(DELTA_BITS)? as u16 as i16;
+                let y = input.read_unsigned_bits(DELTA_BITS)? as u16 as i16;
+                Ok((baseline.0.wrapping_add(x as i32), baseline.1.wrapping_add(y as i32)))
+            }
+            None => Ok((read_i32(input)?, read_i32(input)?)),
+        }
+    }
+
+    fn should_roll_back(&self, predicted: (i32, i32), authoritative: (i32, i32)) -> bool {
+        predicted != authoritative
+    }
+
+    fn describe(&self, value: (i32, i32), out: &mut String) {
+        out.push_str(&format!("x={},y={}", value.0, value.1));
+    }
+
+    fn explain_roll_back(&self, predicted: (i32, i32), authoritative: (i32, i32), out: &mut String) {
+        out.push_str(&format!("x {} is {}", predicted.0, authoritative.0));
+    }
+
+    fn error_between(&self, _: (i32, i32), _: (i32, i32)) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct HealthCodec;
+
+impl SyncCodec for HealthCodec {
+    type Value = Health;
+    type Quantized = i32;
+    type Error = ();
+
+    fn quantize(&self, value: &Health) -> i32 {
+        value.value
+    }
+
+    fn dequantize(&self, quantized: i32) -> Health {
+        Health { value: quantized }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<i32>, current: i32, _: &mut R, out: &mut BitBuffer) {
+        out.write_bits(current as i64, 32);
+    }
+
+    fn deserialize<R: References>(&self, _: Frames, _: Option<i32>, _: &R, input: &mut BitBuffer) -> Result<i32, DecodeError> {
+        read_i32(input)
+    }
+
+    fn describe(&self, value: i32, out: &mut String) {
+        out.push_str(&format!("value={value}"));
+    }
+
+    fn error_between(&self, _: i32, _: i32) {}
+}
+
+#[derive(Drop)]
+pub struct TestCueCodec {
+    played: PlayedCues,
+}
+
+impl CueCodec for TestCueCodec {
+    type Value = TestCue;
+    type Stored = i32;
+
+    ghost stored = { λ cue. cue.id };
+    ghost restored = { λ id. record { id = id } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "TestCue";
+
+    fn serialize<R: References>(&self, value: &TestCue, _: &mut R, out: &mut BitBuffer) {
+        out.write_bits(value.id as i64, 32);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<TestCue, DecodeError> {
+        Ok(TestCue { id: read_i32(input)? })
+    }
+
+    fn play(&self, _: &mut Registry, entity: Entity, value: &TestCue, played: Played) -> bool {
+        self.played.borrow_mut().push((entity, *value, played.frame));
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &TestCue) {}
+
+    fn same(&self, one: &TestCue, other: &TestCue) -> bool {
+        one.id == other.id
+    }
+
+    fn describe(&self, value: &TestCue, out: &mut String) {
+        out.push_str(&format!("id={}", value.id));
+    }
+
+    fn store(value: &TestCue) -> i32 {
+        value.id
+    }
+
+    fn restore(id: i32) -> TestCue {
+        TestCue { id }
+    }
+}
+
+pub type Cue = CueValue<TestCue, NoCue>;
+
+fn read_i32(input: &mut BitBuffer) -> Result<i32, DecodeError> {
+    Ok(input.read_unsigned_bits(32)? as u32 as i32)
+}

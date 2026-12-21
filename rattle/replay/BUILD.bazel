@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "replay",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//component",
+        "//cue",
+        "//schema",
+        "//server",
+        "//trace",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

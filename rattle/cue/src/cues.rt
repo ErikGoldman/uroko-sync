@@ -1,0 +1,283 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{References, Words};
+use registry::Registry;
+use storage::Entity;
+
+use crate::{CueCodec, Played};
+
+ghost { from Prim.Native.Nat use suc };
+
+/// A cue of the first of some types, or of one of the rest.
+#[derive(Clone, Debug, Drop)]
+pub enum CueValue<First, Rest> {
+    First(First),
+    Rest(Rest),
+}
+
+/// A cue of none of the types, so there is none.
+#[derive(Clone, Copy, Debug)]
+pub enum NoCue {}
+
+/// The types of cues that there are, as nested pairs of codecs that end in `()`: `(a, (b, ()))`. A type's number is its
+/// position.
+pub trait Cues: Drop {
+    type Value: Clone + Drop;
+
+    /// How many kinds there are.
+    ghost kinds: { ℕ };
+    ghost kind_of: { Self-Value → ℕ };
+    /// The same as of a `CueCodec`. The bits don't say what kind it is.
+    ghost encoded: { Self → Self-Value → List Bool };
+    ghost portable: { Self → Self-Value → Bool };
+    /// How many words a value of each kind is stored in, which words those are, and what they are restored as.
+    ghost sizes: { List ℕ };
+    ghost stored: { Self-Value → List ℕ };
+    ghost restored: { ℕ → List ℕ → Option Self-Value };
+
+    fn count() -> usize
+        ensures { result ≡ specs.counted kinds };
+
+    fn kind(value: &Self::Value) -> usize
+        ensures { result ≡ specs.counted (kind_of value.now) }
+        ensures within { result < kinds };
+
+    fn has_references(kind: usize) -> bool;
+
+    /// What traces call this kind of cue.
+    fn name(kind: usize) -> &'static str
+        requires { kind < kinds };
+
+    fn serialize<R: References>(&self, value: &Self::Value, references: &mut R, out: &mut BitBuffer)
+        ensures { specs.Appends out.old out.new }
+        ensures encodes {
+            portable self.now value.now ≡ true → out.new ≡ specs.append out.old (encoded self.now value.now)
+        };
+
+    /// Fails if there is no such kind, since the kind comes from the peer as well.
+    fn deserialize<R: References>(
+        &self,
+        kind: usize,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<Self::Value, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures refuses { kinds ≤ kind → (error : _) × (result ≡ Err error) }
+        ensures is_of_kind { (value : _) → result ≡ Ok value → kind_of value ≡ kind }
+        ensures reads_back {
+            specs.ReadsBack (encoded self.now) (λ value. (kind_of value ≡ kind) × (portable self.now value ≡ true))
+                input.old input.new result
+        };
+
+    fn words(kind: usize) -> usize
+        requires { kind < kinds }
+        ensures { specs.IsCount sizes kind result };
+
+    /// How many words a value is stored in.
+    fn words_of(value: &Self::Value) -> usize
+        ensures { specs.IsCount sizes (kind_of value.now) result };
+
+    fn store(value: &Self::Value, out: &mut [u32])
+        requires { specs.IsSize sizes (kind_of value.now) out.old }
+        ensures { out.new ≡ stored value.now }
+        ensures restores { restored (kind_of value.now) out.new ≡ Some value.now };
+
+    /// The value of a cue of this kind that these words were stored from.
+    fn restore(kind: usize, words: &[u32]) -> Self::Value
+        requires { kind < kinds }
+        requires size { specs.IsSize sizes kind words.now }
+        ensures { restored kind words.now ≡ Some result };
+
+    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool;
+    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value);
+    fn same(&self, one: &Self::Value, other: &Self::Value) -> bool;
+    fn describe(&self, value: &Self::Value, out: &mut String);
+}
+
+impl Cues for () {
+    type Value = NoCue;
+
+    ghost kinds = { 0 };
+    ghost kind_of = { λ _. 0 };
+    ghost encoded = { λ _ _. [] };
+    ghost portable = { λ _ _. false };
+    ghost sizes = { [] };
+    ghost stored = { λ _. [] };
+    ghost restored = { λ _ _. None };
+
+    fn count() -> usize {
+        0
+    }
+
+    fn kind(value: &NoCue) -> usize {
+        match *value {}
+    }
+
+    fn has_references(_: usize) -> bool {
+        false
+    }
+
+    fn name(kind: usize) -> &'static str {
+        no_such_kind(kind)
+    }
+
+    fn serialize<R: References>(&self, value: &NoCue, _: &mut R, _: &mut BitBuffer) {
+        match *value {}
+    }
+
+    fn deserialize<R: References>(&self, _: usize, _: &R, _: &mut BitBuffer) -> Result<NoCue, DecodeError> {
+        Err(DecodeError::Invalid)
+    }
+
+    fn words(kind: usize) -> usize {
+        no_such_kind(kind)
+    }
+
+    fn words_of(value: &NoCue) -> usize {
+        match *value {}
+    }
+
+    fn store(value: &NoCue, _: &mut [u32]) {
+        match *value {}
+    }
+
+    fn restore(kind: usize, _: &[u32]) -> NoCue {
+        no_such_kind(kind)
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, value: &NoCue, _: Played) -> bool {
+        match *value {}
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, value: &NoCue) {
+        match *value {}
+    }
+
+    fn same(&self, one: &NoCue, _: &NoCue) -> bool {
+        match *one {}
+    }
+
+    fn describe(&self, value: &NoCue, _: &mut String) {
+        match *value {}
+    }
+}
+
+#[cold]
+fn no_such_kind(_: usize) -> !
+    requires { ⊥ }
+{
+    panic!("no such kind of cue")
+}
+
+impl<C: CueCodec, Others: Cues> Cues for (C, Others) {
+    type Value = CueValue<C::Value, Others::Value>;
+
+    ghost kinds = { suc Others-Cues.kinds };
+    ghost kind_of = { specs.either_cue (λ _. 0) λ value. suc (Others-Cues.kind_of value) };
+    ghost encoded = { λ codecs. specs.either_cue (C-CueCodec.encoded codecs.0) (Others-Cues.encoded codecs.1) };
+    ghost portable = { λ codecs. specs.either_cue (C-CueCodec.portable codecs.0) (Others-Cues.portable codecs.1) };
+    ghost sizes = { C-Stored-Words.size ∷ Others-Cues.sizes };
+    ghost stored = { specs.either_cue (λ value. C-Stored-Words.stored (C-CueCodec.stored value)) Others-Cues.stored };
+    ghost restored = {
+        specs.first_or (λ words. Some (types.First (C-CueCodec.restored (C-Stored-Words.loaded words))))
+          (λ kind words. specs.as_rest (Others-Cues.restored kind words))
+    };
+
+    fn count() -> usize {
+        Others::count().saturating_add(1)
+    }
+
+    fn kind(value: &Self::Value) -> usize {
+        match value {
+            CueValue::First(_) => 0,
+            CueValue::Rest(rest) => Others::kind(rest).saturating_add(1),
+        }
+    }
+
+    fn has_references(kind: usize) -> bool {
+        if kind == 0 { C::HAS_REFERENCES } else { Others::has_references(kind - 1) }
+    }
+
+    fn name(kind: usize) -> &'static str {
+        if kind == 0 { C::NAME } else { Others::name(kind - 1) }
+    }
+
+    fn serialize<R: References>(&self, value: &Self::Value, references: &mut R, out: &mut BitBuffer) {
+        match value {
+            CueValue::First(value) => self.0.serialize(value, references, out),
+            CueValue::Rest(value) => self.1.serialize(value, references, out),
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        kind: usize,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<Self::Value, DecodeError> {
+        if kind == 0 {
+            Ok(CueValue::First(self.0.deserialize(references, input)?))
+        } else {
+            Ok(CueValue::Rest(self.1.deserialize(kind - 1, references, input)?))
+        }
+    }
+
+    #[inline(always)]
+    fn words(kind: usize) -> usize {
+        if kind == 0 { <C::Stored as Words>::count() } else { Others::words(kind - 1) }
+    }
+
+    #[inline(always)]
+    fn words_of(value: &Self::Value) -> usize {
+        match value {
+            CueValue::First(_) => <C::Stored as Words>::count(),
+            CueValue::Rest(value) => Others::words_of(value),
+        }
+    }
+
+    #[inline(always)]
+    fn store(value: &Self::Value, out: &mut [u32]) {
+        match value {
+            CueValue::First(value) => C::store(value).store(out),
+            CueValue::Rest(value) => Others::store(value, out),
+        }
+    }
+
+    #[inline(always)]
+    fn restore(kind: usize, words: &[u32]) -> Self::Value {
+        if kind == 0 {
+            CueValue::First(C::restore(<C::Stored as Words>::load(words)))
+        } else {
+            CueValue::Rest(Others::restore(kind - 1, words))
+        }
+    }
+
+    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool {
+        match value {
+            CueValue::First(value) => self.0.play(registry, entity, value, played),
+            CueValue::Rest(value) => self.1.play(registry, entity, value, played),
+        }
+    }
+
+    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value) {
+        match value {
+            CueValue::First(value) => self.0.roll_back(registry, entity, value),
+            CueValue::Rest(value) => self.1.roll_back(registry, entity, value),
+        }
+    }
+
+    fn same(&self, one: &Self::Value, other: &Self::Value) -> bool {
+        match (one, other) {
+            (CueValue::First(one), CueValue::First(other)) => self.0.same(one, other),
+            (CueValue::Rest(one), CueValue::Rest(other)) => self.1.same(one, other),
+            _ => false,
+        }
+    }
+
+    fn describe(&self, value: &Self::Value, out: &mut String) {
+        match value {
+            CueValue::First(value) => self.0.describe(value, out),
+            CueValue::Rest(value) => self.1.describe(value, out),
+        }
+    }
+}

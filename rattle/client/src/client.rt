@@ -1,0 +1,488 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use clock::{ClientClock, ClockConfigError, ClockStats, PacketLoss, PacketLossStats};
+use component::{ArchetypeId, ClientId, Components, EntityReference, FrameData, NO_CLIENT, NetworkId, SyncCodec};
+use cue::Cues;
+use record::ReceivedCue;
+use registry::Registry;
+use trace::{Event, EventKind, NoTrace, Role, Tracer};
+use schema::{FrameInfo, Schema};
+use storage::Entity;
+
+use crate::display::Shown;
+use crate::entities::Entities;
+use crate::float::{plain, plain_single};
+use crate::host::{Connection, Host};
+use crate::inputs::Inputs;
+use crate::layout::sized_archetype;
+use crate::options::{ClientOptions, Limits, Mode};
+use crate::prediction::Prediction;
+use crate::replica::{Buffered, CueOutcome, Following, Predicted, StateOf};
+use crate::session::Session;
+use crate::stats::ClientStats;
+use crate::tracing::{Traced, report_cue, subject_of};
+use crate::world;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModeError {
+    NoEntity,
+    /// It has a component whose codec can't tell a misprediction.
+    CannotPredict,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClientError {
+    BadOptions,
+    Clock(ClockConfigError),
+}
+
+/// Follows a server. Local entities stand for the server's, in the registry that is given with each call. This must
+/// always be the one that the schema was made with.
+#[derive(Drop)]
+#[keyed_by(Components, Cues)]
+pub struct Client<C: Components, Q: Cues, T: Tracer = NoTrace> {
+    pub(crate) schema: Schema<C, Q>,
+    pub(crate) options: ClientOptions,
+    pub(crate) limits: Limits,
+    pub(crate) id: ClientId,
+    pub(crate) clock: ClientClock,
+    pub(crate) packet_loss: PacketLoss,
+    pub(crate) session: Session,
+    pub(crate) entities: Entities<Q::Value>,
+    pub(crate) inputs: Option<Inputs<C>>,
+    pub(crate) prediction: Prediction<Q::Value>,
+    /// The last frame that buffered entities were shown in.
+    pub(crate) buffered_frame: Option<u32>,
+    pub(crate) last_server_frame: Option<u32>,
+    pub(crate) shown: Shown,
+    pub(crate) stats: ClientStats,
+    /// The state and the cues that are being read.
+    pub(crate) decoded: FrameData,
+    pub(crate) decoded_cues: Vec<ReceivedCue<Q::Value>>,
+    pub(crate) tracer: T,
+    /// The cues of the packet that is being read, for its log. Empty if packets aren't logged.
+    pub(crate) noted_cues: String,
+}
+
+impl<C: Components, Q: Cues> Client<C, Q> {
+    #[partial]
+    pub fn new(
+        registry: &mut Registry,
+        schema: Schema<C, Q>,
+        options: ClientOptions,
+    ) -> Result<Client<C, Q>, ClientError> {
+        Client::with_tracer(registry, schema, options, NoTrace)
+    }
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+    /// Like `new`, for a client that reports what it does.
+    #[partial]
+    pub fn with_tracer(
+        registry: &mut Registry,
+        schema: Schema<C, Q>,
+        options: ClientOptions,
+        tracer: T,
+    ) -> Result<Client<C, Q, T>, ClientError> {
+        let Some(limits) = Limits::of(&options) else {
+            return Err(ClientError::BadOptions);
+        };
+        let mut options = options;
+        options.clock.fixed_dt_seconds = schema.seconds_per_frame().into();
+        let mut clock = ClientClock::new(options.clock).map_err(ClientError::Clock)?;
+        let is_connected = options.connect_token.is_none();
+        if is_connected {
+            clock.bootstrap(0, false, true);
+        }
+        schema.set_frame(registry, FrameInfo { frame: 0, authoritative: false });
+        let inputs = match schema.input() {
+            Some(input) => Some(Inputs::new(input, limits.input_capacity).ok_or(ClientError::BadOptions)?),
+            None => None,
+        };
+        Ok(Client {
+            id: if is_connected { options.client } else { NO_CLIENT },
+            packet_loss: PacketLoss::new(options.protocol.max_packet_id()),
+            session: Session::new(if is_connected { Connection::Ready } else { Connection::Connecting }),
+            schema,
+            options,
+            limits,
+            clock,
+            entities: Entities::new(),
+            inputs,
+            prediction: Prediction::new(),
+            buffered_frame: None,
+            last_server_frame: None,
+            shown: Shown::new(),
+            stats: ClientStats::default(),
+            decoded: FrameData::new(),
+            decoded_cues: Vec::new(),
+            tracer,
+            noted_cues: String::new(),
+        })
+    }
+
+    /// `advance`, then `send`. False, with nothing done, if the time is negative or not finite.
+    #[partial]
+    pub fn tick<H: Host>(&mut self, registry: &mut Registry, seconds: f64, host: &mut H) -> bool {
+        if !self.advance(registry, seconds, host) {
+            return false;
+        }
+        self.send(registry, host);
+        true
+    }
+
+    /// Handles the packets that came, moves the clock on by the time that has passed, and shows and predicts the frames
+    /// that have come due. What there is to send waits for `send`, so that inputs of several frames can go in one packet.
+    /// False, with nothing done, if the time is negative or not finite.
+    #[partial]
+    pub fn advance<H: Host>(&mut self, registry: &mut Registry, seconds: f64, host: &mut H) -> bool {
+        if !(seconds >= 0.0 && seconds < f64::INFINITY) {
+            return false;
+        }
+        let local_before = self.local_frame();
+        self.clock.advance_local_time(seconds.into());
+        let local_now = self.local_frame();
+        self.session.pass_time(seconds);
+        self.process_queued(registry, host);
+
+        let frames = self.clock.advance_frames(seconds.into());
+        if let Some(due) = frames.buffered {
+            for i in 0..=due.last - due.first {
+                self.show_buffered_frame(registry, due.first.wrapping_add(i));
+            }
+        }
+        let mut predicted = 0;
+        if let Some(due) = frames.predicted {
+            predicted = due.last.wrapping_sub(due.first).wrapping_add(1);
+            for i in 0..predicted {
+                self.enter_frame(registry, due.first.wrapping_add(i), host);
+            }
+        }
+        self.catch_up(registry, predicted, host);
+        self.clock.update_display_target();
+        if T::ENABLED {
+            for i in 0..local_now.saturating_sub(local_before) {
+                self.trace_frame(registry, local_before + 1 + i, Traced::Followed);
+            }
+        }
+        true
+    }
+
+    /// Sets what the player does from now on, and gives it to the player's entities at once. Panics if the schema has no
+    /// input component.
+    #[partial]
+    pub fn set_input<S: SyncCodec>(&mut self, registry: &mut Registry, codec: &S, input: &S::Value) {
+        let Some(inputs) = &mut self.inputs else {
+            panic!("the schema has no input component");
+        };
+        inputs.set_latest(codec, input);
+        apply_input(registry, &self.schema, self.id, inputs.component(), inputs.latest());
+    }
+
+    #[partial]
+    pub(crate) fn apply_input_of(&self, registry: &mut Registry, frame: u32) {
+        if let Some(inputs) = &self.inputs {
+            if let Some(input) = inputs.stored(frame) {
+                apply_input(registry, &self.schema, self.id, inputs.component(), input);
+            }
+        }
+    }
+
+    /// How many frames of time have passed since the client was made.
+    fn local_frame(&self) -> u32 {
+        (self.clock.local_time_seconds() / MaybeNan::new(self.schema.seconds_per_frame())).cast()
+    }
+
+    #[partial]
+    pub(crate) fn record_input(&mut self, registry: &Registry, frame: u32) {
+        if let Some(inputs) = &mut self.inputs {
+            inputs.record(frame);
+        }
+        self.trace_input(registry, frame);
+    }
+
+    #[partial]
+    pub(crate) fn record_inputs_through(&mut self, registry: &Registry, frame: u32) {
+        let before = self.last_recorded_input();
+        if let Some(inputs) = &mut self.inputs {
+            inputs.record_through(frame);
+        }
+        if T::ENABLED {
+            for i in 0..self.last_recorded_input().saturating_sub(before) {
+                self.trace_input(registry, before + 1 + i);
+            }
+        }
+    }
+
+    pub(crate) fn last_recorded_input(&self) -> u32 {
+        match &self.inputs {
+            Some(inputs) => inputs.last_recorded(),
+            None => 0,
+        }
+    }
+
+    /// How long ago a frame was, as seen from another.
+    pub(crate) fn seconds_since(&self, frame: u32, now: f64) -> f32 {
+        let frame: MaybeNan<f64> = frame.cast();
+        let elapsed = plain(MaybeNan::new(now) - frame).max(0.0);
+        plain_single((MaybeNan::new(elapsed) * MaybeNan::new(self.schema.seconds_per_frame())).cast())
+    }
+
+    pub fn schema(&self) -> &Schema<C, Q> {
+        &self.schema
+    }
+
+    /// `NO_CLIENT` until the server has given it one.
+    pub fn id(&self) -> ClientId {
+        self.id
+    }
+
+    pub fn connection(&self) -> Connection {
+        self.session.connection
+    }
+
+    pub fn tracer(&mut self) -> &mut T {
+        &mut self.tracer
+    }
+
+    pub fn stats(&self) -> ClientStats {
+        self.stats
+    }
+
+    pub fn clock(&self) -> &ClientClock {
+        &self.clock
+    }
+
+    pub fn clock_stats(&self) -> ClockStats {
+        *self.clock.stats()
+    }
+
+    pub fn packet_loss(&self) -> PacketLossStats {
+        *self.packet_loss.stats()
+    }
+
+    /// Sets how many frames the buffered entities are behind. False if so many aren't kept.
+    pub fn set_buffered_frame_lag(&mut self, frames: u32) -> bool {
+        self.clock.set_buffered_frame_lag(frames)
+    }
+
+    /// The last frame that came from the server.
+    pub fn last_server_frame(&self) -> Option<u32> {
+        self.last_server_frame
+    }
+
+    /// The last frame that buffered entities were shown in.
+    pub fn buffered_frame(&self) -> Option<u32> {
+        self.buffered_frame
+    }
+
+    pub fn predicted_frame(&self) -> Option<u32> {
+        self.prediction.last
+    }
+
+    /// How many frames ahead of the server's estimated one the predicted frame is.
+    pub fn frames_ahead(&self) -> f64 {
+        if self.last_server_frame.is_none() {
+            return 0.0;
+        }
+        plain(self.clock.continuous_predicted_frame() - self.clock.estimated_server_frame())
+    }
+
+    pub fn frames_behind(&self) -> f64 {
+        if self.last_server_frame.is_none() {
+            return 0.0;
+        }
+        plain(self.clock.estimated_server_frame() - self.clock.continuous_buffered_frame())
+    }
+
+    /// How many entities the client knows of, including those that aren't shown yet, or that are only still shown.
+    pub fn entity_count(&self) -> usize {
+        self.entities.all.len()
+    }
+
+    /// What the client calls the entity that this one stands for. `NONE` if it stands for none.
+    pub fn network_id_of(&self, entity: Entity) -> NetworkId {
+        self.entities.id_of_local(entity).unwrap_or(NetworkId::NONE)
+    }
+
+    /// What the wire id stands for at the moment.
+    pub fn network_id_of_wire(&self, wire_id: u32) -> NetworkId {
+        self.entities.id_of_wire(self.id, wire_id)
+    }
+
+    pub fn has_entity(&self, id: NetworkId) -> bool {
+        self.entities.find(id).is_some()
+    }
+
+    /// The entity that stands for the server's, unless it isn't shown.
+    pub fn local_entity(&self, id: NetworkId) -> Option<Entity> {
+        self.entities.local_of(self.entities.find(id)?)
+    }
+
+    pub fn archetype_of(&self, id: NetworkId) -> Option<ArchetypeId> {
+        Some(self.entities.get(self.entities.find(id)?)?.archetype)
+    }
+
+    pub fn mode_of(&self, id: NetworkId) -> Option<Mode> {
+        Some(self.entities.get(self.entities.find(id)?)?.mode())
+    }
+
+    /// What a reference stands for by now. The reference's entity is `Entity::default()` as long as the entity isn't
+    /// shown. None if it was destroyed.
+    pub fn refresh(&self, reference: EntityReference) -> Option<EntityReference> {
+        self.entities.refresh(reference.network_id)
+    }
+
+    /// Sets the mode of the entities that are yet to come, unless the host chooses one.
+    pub fn set_default_mode(&mut self, mode: Mode) {
+        self.options.default_mode = mode;
+    }
+
+    /// Follows the entity in another way from now on. If the server has destroyed it and it is still shown because it is
+    /// buffered, it is destroyed here too in any other mode.
+    #[partial]
+    pub fn set_mode(&mut self, registry: &mut Registry, id: NetworkId, mode: Mode) -> Result<(), ModeError> {
+        let index = self.entities.find(id).ok_or(ModeError::NoEntity)?;
+        let replica = self.entities.get_mut(index).ok_or(ModeError::NoEntity)?;
+        if replica.mode() == mode {
+            return Ok(());
+        }
+        let archetype = sized_archetype(&self.schema, replica.archetype).ok_or(ModeError::NoEntity)?;
+        if mode == Mode::Predicted && !archetype.is_predictable() {
+            return Err(ModeError::CannotPredict);
+        }
+        if !replica.received.exists {
+            self.entities.remove(registry, index);
+            return Ok(());
+        }
+
+        let following = match mode {
+            Mode::Snap => Following::Snap,
+            Mode::Buffered => Following::Buffered(Buffered::new(self.limits.buffered_capacity, archetype)),
+            Mode::Predicted => Following::Predicted(Predicted::new(self.limits.predicted_capacity, archetype)),
+        };
+        let previous_mode = replica.mode();
+        let previous = std::mem::replace(&mut replica.following, following);
+        replica.errors.clear();
+        let frame = replica.received.frame;
+        if mode == Mode::Buffered {
+            replica.buffer_latest();
+        } else {
+            self.show(registry, index, StateOf::Received(frame), u64::MAX);
+        }
+        if mode == Mode::Predicted {
+            self.start_predicting(registry, index, frame);
+        }
+        self.trace_mode_change(index, previous_mode, frame);
+        if let Following::Buffered(buffered) = previous {
+            self.play_waiting_cues(registry, index, buffered.cues);
+        }
+        self.entities.list(index);
+        if self.entities.predicted.is_empty() {
+            self.prediction.last = None;
+        }
+        Ok(())
+    }
+
+    /// Gives the local entity a state, but of the components only those in `components`, unless the entity has to be
+    /// made first. False if the replica has no such state.
+    #[partial]
+    pub(crate) fn show(&mut self, registry: &mut Registry, index: u32, state: StateOf, components: u64) -> bool {
+        let before = self.traced_presence(registry, index);
+        let Some(replica) = self.entities.get(index) else {
+            return false;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return false;
+        };
+        let is_shown = self.entities.show(registry, &self.schema.components, archetype, index, state, components);
+        if let Some(before) = before {
+            self.trace_changed_presence(registry, index, before, state.frame());
+        }
+        is_shown
+    }
+
+    /// Shows a cue, unless it was shown already.
+    pub(crate) fn play_cue(
+        &mut self,
+        registry: &mut Registry,
+        index: u32,
+        cue: ReceivedCue<Q::Value>,
+        late_seconds: f32,
+        is_confirmed: bool,
+    ) {
+        let resimulation = self.prediction.resimulation;
+        let Some(replica) = self.entities.get_mut(index) else {
+            return;
+        };
+        let outcome = replica.play_cue(registry, &self.schema.cues, cue, late_seconds, is_confirmed, resimulation);
+        let (kind, place) = match outcome {
+            CueOutcome::Played(place) => (EventKind::CuePlayed, place),
+            CueOutcome::Confirmed(place) => (EventKind::CueConfirmed, place),
+            CueOutcome::Nothing => return,
+        };
+        self.trace_played_cue(kind, index, place, is_confirmed);
+    }
+
+    /// Takes back the predicted cues of these frames that didn't come up again in this resimulation, or that the server
+    /// hasn't confirmed if none is given.
+    pub(crate) fn roll_back_cues(
+        &mut self,
+        registry: &mut Registry,
+        index: u32,
+        first: u32,
+        last: u32,
+        resimulation: Option<u64>,
+    ) {
+        let wants = T::ENABLED && self.tracer.wants(EventKind::CueRolledBack, self.id);
+        let Some(replica) = self.entities.get_mut(index) else {
+            return;
+        };
+        let subject = subject_of(replica);
+        let reason = if resimulation.is_some() { "resim_not_replayed" } else { "server_mismatch" };
+        let (tracer, schema, client) = (&mut self.tracer, &self.schema, self.id);
+        replica.roll_back_cues(registry, &schema.cues, first, last, resimulation, |cue| {
+            if wants {
+                let event = Event { subject, ..Event::new(EventKind::CueRolledBack, Role::Client, client, cue.frame) };
+                report_cue(tracer, schema, event, &cue.value, "local_prediction", reason);
+            }
+        });
+    }
+
+    /// Shows the cues that waited for their frame, now that it won't come.
+    fn play_waiting_cues(&mut self, registry: &mut Registry, index: u32, cues: Vec<ReceivedCue<Q::Value>>) {
+        let mut cues = cues;
+        cues.sort_by_key(|cue| cue.frame);
+        let now = plain(self.clock.estimated_server_frame());
+        for cue in cues {
+            let late = self.seconds_since(cue.frame, now);
+            self.play_cue(registry, index, cue, late, true);
+        }
+    }
+}
+
+/// Gives the input to all entities that belong to the client.
+#[partial]
+fn apply_input<C: Components, Q: Cues>(
+    registry: &mut Registry,
+    schema: &Schema<C, Q>,
+    client: ClientId,
+    component: usize,
+    input: &[u32],
+)
+    requires { specs.IsSize C-Components.sizes component input.now }
+{
+    if client == NO_CLIENT {
+        return;
+    }
+    let owner = schema.owner.id();
+    for position in 0..world::count_with(registry, owner) {
+        let Some(entity) = world::member_at(registry, owner, position) else {
+            break;
+        };
+        if schema.owner_of(registry, entity) == client {
+            schema.components.apply(component, registry, entity, input);
+        }
+    }
+}

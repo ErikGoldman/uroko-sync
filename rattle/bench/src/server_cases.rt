@@ -1,0 +1,155 @@
+use sample::DeltaPosition;
+use server::ServerOptions;
+
+use crate::fixtures::{Fixture, Kind, fixture, options};
+use crate::timer::Filter;
+
+pub const TICK_SIZES: [(usize, usize); 4] = [(1024, 1), (16384, 1), (16384, 8), (65536, 8)];
+/// The size of the C++ benchmarks' positions, by which they choose their budgets.
+const POSITION_BYTES: usize = 8;
+
+/// A tick in which nothing changes, for each size.
+#[unconfined]
+fn idle_ticks<O: Fn(usize) -> ServerOptions + Drop>(filter: &Filter, name: &str, kind: Kind, options_for: O) {
+    for (entities, clients) in TICK_SIZES {
+        filter.measure(
+            &format!("{name}/{entities}/{clients}"),
+            entities * clients,
+            || fixture(kind, entities, clients, options_for(entities), false),
+            |fixture, _| fixture.tick(),
+        );
+    }
+}
+
+/// The same with a budget for only 64 entities.
+#[unconfined]
+fn starved_ticks(filter: &Filter, name: &str, kind: Kind, entity_bytes: usize, refusals: usize) {
+    for (entities, clients) in TICK_SIZES {
+        let mut options = options(64 * entity_bytes);
+        options.max_budget_refusals = refusals;
+        filter.measure(
+            &format!("{name}/{entities}/{clients}/64"),
+            64 * clients,
+            || fixture(kind, entities, clients, options, false),
+            |fixture, _| fixture.tick(),
+        );
+    }
+}
+
+#[unconfined]
+fn acknowledged(mut fixture: Fixture) -> Fixture {
+    fixture.tick();
+    fixture.acknowledge_all();
+    fixture
+}
+
+#[unconfined]
+fn move_all(fixture: &mut Fixture, step: i32) {
+    for i in 0..fixture.entities.len() {
+        if let Some(position) = fixture.registry.write(&fixture.keys.delta, fixture.entities[i]) {
+            *position = DeltaPosition { x: i as i32 + step, y: i as i32 + step + 1 };
+        }
+    }
+}
+
+#[unconfined]
+fn destroy_all(fixture: &mut Fixture) {
+    for i in 0..fixture.entities.len() {
+        fixture.registry.destroy(fixture.entities[i]);
+    }
+}
+
+#[unconfined]
+pub fn run(filter: &Filter) {
+    idle_ticks(filter, "BM_ServerTickFullBudget", Kind::Bare, |entities| options(entities * 128));
+    starved_ticks(filter, "BM_ServerTickBudgetLimited", Kind::Bare, 128, 2);
+    idle_ticks(filter, "BM_ServerTickSerializedFullBudget", Kind::Position, |entities| {
+        options(entities * POSITION_BYTES)
+    });
+    idle_ticks(filter, "BM_ServerTickSerializedDelta", Kind::Delta, |entities| options(entities * POSITION_BYTES));
+    starved_ticks(filter, "BM_ServerTickSerializedBudgetLimited", Kind::Position, POSITION_BYTES, usize::MAX);
+    starved_ticks(filter, "BM_ServerTickSerializedBudgetLimitedBounded", Kind::Position, POSITION_BYTES, 4);
+    idle_ticks(filter, "BM_ServerTickPackedFullBudget", Kind::Position, |entities| {
+        options(entities * POSITION_BYTES * 4)
+    });
+    for (entities, clients) in TICK_SIZES {
+        filter.measure(
+            &format!("BM_ServerTickPackedAckedDeltaShared/{entities}/{clients}"),
+            entities * clients,
+            || acknowledged(fixture(Kind::Delta, entities, clients, options(entities * POSITION_BYTES * 4), true)),
+            |fixture, _| {
+                fixture.tick();
+                fixture.host.packets.clear();
+            },
+        );
+    }
+    idle_ticks(filter, "BM_ServerTickPackedMtuLimited", Kind::Delta, |entities| {
+        let mut options = options(entities * POSITION_BYTES * 4);
+        options.mtu_bytes = 256;
+        options
+    });
+    for entities in [128, 1024, 4096] {
+        filter.measure(
+            &format!("BM_ServerTickDestroyBurst/{entities}"),
+            entities,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut fixture = acknowledged(fixture(Kind::Delta, entities, 1, options(entities * 32), true));
+                destroy_all(&mut fixture);
+                timer.resume();
+                fixture.tick();
+            },
+        );
+    }
+    for entities in [1024, 16384, 65536] {
+        filter.measure(
+            &format!("BM_ServerTickPendingDestroysBudgetLimited/{entities}/64"),
+            64,
+            || {
+                let mut fixture = fixture(Kind::Delta, entities, 1, options(64 * 16), false);
+                fixture.tick();
+                destroy_all(&mut fixture);
+                fixture.tick();
+                fixture
+            },
+            |fixture, _| fixture.tick(),
+        );
+    }
+    idle_ticks(filter, "BM_ServerTickOwnerAudienceMixed", Kind::Owned, |entities| options(entities * 64));
+    for (entities, clients, tags) in [(1024, 4, 8), (16384, 4, 16)] {
+        filter.measure(
+            &format!("BM_ServerTickTaggedOwnerMixed/{entities}/{clients}/{tags}"),
+            entities * clients,
+            || {
+                let tagged = fixture(Kind::Tagged(tags), entities, clients, options(entities * 96), true);
+                let mut ready = acknowledged(tagged);
+                ready.ticks = 0;
+                ready
+            },
+            |fixture, _| {
+                let tag = fixture.tags[fixture.ticks as usize % fixture.tags.len()];
+                for i in 0..fixture.entities.len() {
+                    if fixture.ticks % 2 == 0 {
+                        fixture.registry.add_tag(tag, fixture.entities[i]);
+                    } else {
+                        fixture.registry.remove_by_id(tag, fixture.entities[i]);
+                    }
+                }
+                fixture.tick();
+                fixture.host.packets.clear();
+            },
+        );
+    }
+    idle_ticks(filter, "BM_ServerTickArchetypeDiversity", Kind::Diverse, |entities| options(entities * 96));
+    filter.measure(
+        "BM_ServerTickStressScheduler/4096/4",
+        4096 * 4,
+        || fixture(Kind::Delta, 4096, 4, options(1024 * 1024), false),
+        |fixture, _| {
+            let step = fixture.ticks;
+            move_all(fixture, step);
+            fixture.tick();
+        },
+    );
+}

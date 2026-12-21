@@ -1,0 +1,132 @@
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use codec::DecodeError;
+use component::Components;
+use cue::Cues;
+use registry::Registry;
+use server::{Host, Server};
+use trace::Tracer;
+
+use crate::recording::{RecordedFrame, Recording};
+use crate::replayed::ReplayedEntities;
+
+/// Which part of a recording to play, around the frame that matters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlaybackOptions {
+    /// How many frames before that one to start, or some more, since playback starts at a full frame.
+    pub preroll_frames: u32,
+    /// How many frames after that one to go on for.
+    pub tail_frames: u32,
+}
+
+impl Default for PlaybackOptions {
+    fn default() -> PlaybackOptions {
+        PlaybackOptions { preroll_frames: 180, tail_frames: 120 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BeginError {
+    /// The recording has no full frame that is early enough.
+    NotRecorded,
+    Malformed,
+}
+
+impl From<DecodeError> for BeginError {
+    fn from(_: DecodeError) -> BeginError {
+        BeginError::Malformed
+    }
+}
+
+/// Plays a part of a recording in a registry of its own, whose server sends it on at the pace of the game. The recording
+/// may still be growing.
+///
+/// The server has to have the archetypes, the cues and the protocol of the one that was recorded. The entities stay in
+/// the registry when the playback is over.
+#[derive(Drop)]
+pub struct Playback {
+    entities: ReplayedEntities,
+    /// The recorded frames that are still to be shown.
+    waiting: VecDeque<Rc<RecordedFrame>>,
+    /// The last frame that was taken from the recording.
+    taken_until: u32,
+    end_frame: u32,
+    /// None if it is over.
+    next_frame: Option<u32>,
+}
+
+impl Playback {
+    /// Shows the first frame, but sends nothing yet, so that clients can connect to the server first.
+    #[partial]
+    pub fn begin<C: Components, Q: Cues, T: Tracer>(
+        recording: &Recording,
+        focus_frame: u32,
+        options: PlaybackOptions,
+        registry: &mut Registry,
+        server: &mut Server<C, Q, T>,
+    ) -> Result<Playback, BeginError> {
+        let end_frame = focus_frame.saturating_add(options.tail_frames);
+        let start_frame = focus_frame.saturating_sub(options.preroll_frames).max(1);
+        let Some(first) = recording.last_full(start_frame.min(end_frame)) else {
+            return Err(BeginError::NotRecorded);
+        };
+        let mut entities = ReplayedEntities::new();
+        entities.show(registry, server.schema(), server.options().protocol.network_ids(), first)?;
+        server.restart_at(registry, first.frame);
+        // The first tick shows it again, now with its cues.
+        let mut waiting = VecDeque::new();
+        waiting.push_back(first.clone());
+        Ok(Playback { entities, waiting, taken_until: first.frame, end_frame, next_frame: Some(first.frame) })
+    }
+
+    /// Shows the next frame and lets the server send it. False, with nothing done, if the playback is over, as it is
+    /// after an error.
+    #[partial]
+    pub fn tick<C: Components, Q: Cues, T: Tracer, H: Host>(
+        &mut self,
+        recording: &Recording,
+        registry: &mut Registry,
+        server: &mut Server<C, Q, T>,
+        host: &mut H,
+    ) -> Result<bool, DecodeError> {
+        let Some(frame) = self.next_frame.take() else {
+            return Ok(false);
+        };
+        self.take_new_frames(recording);
+        while self.is_due(frame) {
+            if let Some(due) = self.waiting.pop_front() {
+                self.entities.play(registry, server.schema(), server.options().protocol.network_ids(), &due)?;
+            }
+        }
+        server.publish_frame(registry, frame, host);
+        if frame < self.end_frame {
+            self.next_frame = Some(frame + 1);
+        }
+        Ok(true)
+    }
+
+    /// The frame that the next tick shows. None if the playback is over.
+    pub fn next_frame(&self) -> Option<u32> {
+        self.next_frame
+    }
+
+    /// The entities that stand for those of the recording.
+    pub fn entities(&self) -> &ReplayedEntities {
+        &self.entities
+    }
+
+    fn take_new_frames(&mut self, recording: &Recording) {
+        recording.share_between(self.taken_until, self.end_frame, &mut self.waiting);
+        if let Some(last) = self.waiting.back() {
+            self.taken_until = last.frame;
+        }
+    }
+
+    fn is_due(&self, frame: u32) -> bool {
+        match self.waiting.front() {
+            Some(next) => next.frame <= frame,
+            None => false,
+        }
+    }
+}

@@ -1,0 +1,387 @@
+//! Each direction of the network: a simulated link, and counts of what went over it, by kind of packet and by part of
+//! a packet. Packets are read as the C++ program's `classify_packet` reads them, with the sizes of the ball's
+//! components. The parts are always counted, and reported with `--wire-diagnostics`.
+
+use bit_buffer::BitBuffer;
+use component::ClientId;
+use link::{LinkSettings, SimulatedLink};
+use std::num::MaybeNan;
+use wire::{Message, NetworkIdWidth, Protocol};
+
+use crate::ball::codecs::{BOUNCE_BITS, SLOT_BITS};
+use crate::ball::config::Path;
+
+pub const SLOTS: usize = 5;
+const FRAME_BITS: usize = 32;
+const COUNT_BITS: usize = 16;
+const CUE_EXPIRY_BITS: usize = 32;
+const CUE_KIND_BITS: usize = 16;
+const BASELINE_DELTA_BITS: usize = 5;
+const MESSAGE_BITS: usize = 3;
+
+/// The kinds of packets, in the order of the report.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PacketType {
+    ServerUpdate,
+    ClientAck,
+    ClientConnectRequest,
+    ServerConnectResponse,
+    ClientConnectAck,
+    ClientPing,
+    ServerPong,
+    Unknown,
+}
+
+pub const PACKET_TYPES: [PacketType; 8] = [
+    PacketType::ServerUpdate,
+    PacketType::ClientAck,
+    PacketType::ClientConnectRequest,
+    PacketType::ServerConnectResponse,
+    PacketType::ClientConnectAck,
+    PacketType::ClientPing,
+    PacketType::ServerPong,
+    PacketType::Unknown,
+];
+
+impl PacketType {
+    pub fn name(self) -> &'static str {
+        match self {
+            PacketType::ServerUpdate => "server_update",
+            PacketType::ClientAck => "client_ack",
+            PacketType::ClientConnectRequest => "client_connect_request",
+            PacketType::ServerConnectResponse => "server_connect_response",
+            PacketType::ClientConnectAck => "client_connect_ack",
+            PacketType::ClientPing => "client_ping",
+            PacketType::ServerPong => "server_pong",
+            PacketType::Unknown => "unknown",
+        }
+    }
+
+    fn of(message: Message) -> PacketType {
+        match message {
+            Message::ServerUpdate => PacketType::ServerUpdate,
+            Message::ClientAck => PacketType::ClientAck,
+            Message::ConnectRequest => PacketType::ClientConnectRequest,
+            Message::ConnectResponse => PacketType::ServerConnectResponse,
+            Message::ConnectAck => PacketType::ClientConnectAck,
+            Message::Ping => PacketType::ClientPing,
+            Message::Pong => PacketType::ServerPong,
+            Message::Input => PacketType::Unknown,
+        }
+    }
+
+    fn place(self) -> usize {
+        PACKET_TYPES.iter().position(|kind| *kind == self).unwrap()
+    }
+}
+
+/// What a packet is, and for an update, how many records of each kind it has.
+#[derive(Clone, Copy)]
+pub struct Breakdown {
+    pub kind: PacketType,
+    pub full_upserts: u32,
+    pub delta_upserts: u32,
+    pub destroys: u32,
+}
+
+impl Default for Breakdown {
+    fn default() -> Breakdown {
+        Breakdown { kind: PacketType::Unknown, full_upserts: 0, delta_upserts: 0, destroys: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Sizes {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+impl Sizes {
+    fn add(&mut self, bytes: u64) {
+        self.packets += 1;
+        self.bytes += bytes;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SlotStats {
+    pub records: u64,
+    pub index_bits: u64,
+    pub payload_bits: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WireStats {
+    pub packet_bits: u64,
+    pub padding_bits: u64,
+    pub server_update_header_bits: u64,
+    pub server_update_entities: u64,
+    pub max_server_update_entities_per_packet: u64,
+    pub max_packet_bytes: u64,
+    pub destroy_record_bits: u64,
+    pub full_upsert_bits: u64,
+    pub full_upsert_payload_bits: u64,
+    pub full_upsert_slot_list_records: u64,
+    pub full_upsert_presence_mask_records: u64,
+    pub full_upsert_presence_mask_bits: u64,
+    pub delta_upsert_bits: u64,
+    pub delta_upsert_payload_bits: u64,
+    pub delta_baseline_bits: u64,
+    pub delta_baseline_relative: u64,
+    pub delta_baseline_absolute: u64,
+    pub delta_change_mask_bits: u64,
+    pub cue_records: u64,
+    pub cue_record_bits: u64,
+    pub cue_payload_bits: u64,
+    pub ack_header_bits: u64,
+    pub ack_records: u64,
+    pub ack_record_bits: u64,
+    pub slots: [SlotStats; SLOTS],
+}
+
+impl WireStats {
+    fn record_slot(&mut self, slot: usize, has_index: bool) {
+        let stats = &mut self.slots[slot];
+        stats.records += 1;
+        if has_index {
+            stats.index_bits += slot_index_bits() as u64;
+        }
+        stats.payload_bits += SLOT_BITS[slot] as u64;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct DirectionStats {
+    pub sent: Sizes,
+    pub delivered: Sizes,
+    pub dropped: Sizes,
+    /// By the place of the type in `PACKET_TYPES`.
+    pub by_type: [Sizes; 8],
+    pub full_upserts: u64,
+    pub delta_upserts: u64,
+    pub destroys: u64,
+    pub wire: WireStats,
+}
+
+impl DirectionStats {
+    pub fn of_type(&self, kind: PacketType) -> Sizes {
+        self.by_type[kind.place()]
+    }
+
+    fn add(&mut self, bytes: u64, breakdown: Breakdown) {
+        self.sent.add(bytes);
+        self.by_type[breakdown.kind.place()].add(bytes);
+        self.full_upserts += breakdown.full_upserts as u64;
+        self.delta_upserts += breakdown.delta_upserts as u64;
+        self.destroys += breakdown.destroys as u64;
+    }
+}
+
+/// One direction: its link and its counts.
+#[derive(Drop)]
+pub struct Direction {
+    link: SimulatedLink<(ClientId, BitBuffer)>,
+    pub stats: DirectionStats,
+}
+
+impl Direction {
+    pub fn new(path: Path, seed: u32) -> Direction {
+        let settings = LinkSettings {
+            latency_ms: MaybeNan::new(path.latency_ms),
+            jitter_ms: MaybeNan::new(path.jitter_ms),
+            loss_percent: MaybeNan::new(path.loss_percent),
+        };
+        Direction { link: SimulatedLink::new(settings, seed), stats: DirectionStats::default() }
+    }
+
+    /// Counts a packet, and sends it unless the link loses it.
+    pub fn send(&mut self, client: ClientId, packet: &BitBuffer, now_seconds: f64) {
+        let breakdown = classify(packet, &mut self.stats.wire);
+        let bytes = packet.byte_size() as u64;
+        self.stats.add(bytes, breakdown);
+        if !self.link.send((client, packet.clone()), MaybeNan::new(now_seconds)) {
+            self.stats.dropped.add(bytes);
+        }
+    }
+
+    /// The next packet that has arrived by now.
+    pub fn receive(&mut self, now_seconds: f64) -> Option<(ClientId, BitBuffer)> {
+        let (client, packet) = self.link.receive(MaybeNan::new(now_seconds))?;
+        self.stats.delivered.add(packet.byte_size() as u64);
+        Some((client, packet))
+    }
+}
+
+/// The bits of an index of a slot, as C++'s `bits_for_range(5)`.
+fn slot_index_bits() -> usize {
+    wire::bits_for(SLOTS as u32 - 1)
+}
+
+/// The packet could not be read as the C++ program expects. C++ throws here, and counts the packet as unknown.
+#[derive(Drop)]
+struct Unreadable;
+
+fn skip(packet: &mut BitBuffer, bits: usize) -> Result<(), Unreadable> {
+    packet.skip_bits(bits).map_err(|_| Unreadable)
+}
+
+fn flag(packet: &mut BitBuffer) -> Result<bool, Unreadable> {
+    packet.read_bool().map_err(|_| Unreadable)
+}
+
+fn number(packet: &mut BitBuffer, bits: usize) -> Result<u64, Unreadable> {
+    packet.read_unsigned_bits(bits).map_err(|_| Unreadable)
+}
+
+/// What a packet is. Adds what it is made of to `parts`.
+pub fn classify(packet: &BitBuffer, parts: &mut WireStats) -> Breakdown {
+    let mut packet = packet.clone();
+    let Ok(message) = wire::read_message(&mut packet) else {
+        return Breakdown::default();
+    };
+    let (bits, bytes) = (packet.bit_size() as u64, packet.byte_size() as u64);
+    parts.packet_bits += bits;
+    parts.padding_bits += bytes * 8 - bits;
+    parts.max_packet_bytes = parts.max_packet_bytes.max(bytes);
+    let kind = PacketType::of(message);
+    let read = match kind {
+        PacketType::ServerUpdate => read_update(&mut packet, parts),
+        PacketType::ClientAck => read_ack(&mut packet, parts),
+        _ => Ok(Breakdown { kind, ..Breakdown::default() }),
+    };
+    read.unwrap_or_default()
+}
+
+fn read_ack(packet: &mut BitBuffer, parts: &mut WireStats) -> Result<Breakdown, Unreadable> {
+    let count = number(packet, wire::ACK_COUNT_BITS)?;
+    let record_bits = Protocol::default().packet_id_bits() as u64;
+    skip(packet, (count * record_bits) as usize)?;
+    parts.ack_header_bits += (MESSAGE_BITS + wire::ACK_COUNT_BITS) as u64;
+    parts.ack_records += count;
+    parts.ack_record_bits += count * record_bits;
+    Ok(Breakdown { kind: PacketType::ClientAck, ..Breakdown::default() })
+}
+
+fn read_update(packet: &mut BitBuffer, parts: &mut WireStats) -> Result<Breakdown, Unreadable> {
+    let protocol = Protocol::default();
+    let mut result = Breakdown { kind: PacketType::ServerUpdate, ..Breakdown::default() };
+    let frame = number(packet, FRAME_BITS)? as u32;
+    skip(packet, protocol.packet_id_bits())?;
+    skip(packet, FRAME_BITS)?;
+    let records = number(packet, COUNT_BITS)?;
+    parts.server_update_header_bits += protocol.update_header_bits() as u64;
+    parts.server_update_entities += records;
+    parts.max_server_update_entities_per_packet = parts.max_server_update_entities_per_packet.max(records);
+    for _ in 0..records {
+        let start = packet.read_offset_bits() as u64;
+        let destroys = flag(packet)?;
+        let id_start = packet.read_offset_bits() as u64;
+        let id = wire::read_network_id(packet, NetworkIdWidth::standard()).map_err(|_| Unreadable)?;
+        if id == 0 {
+            return Err(Unreadable);
+        }
+        let header = RecordHeader { start, id_bits: packet.read_offset_bits() as u64 - id_start, frame };
+        if destroys {
+            result.destroys += 1;
+            parts.destroy_record_bits += packet.read_offset_bits() as u64 - start;
+        } else if flag(packet)? {
+            result.full_upserts += 1;
+            read_full(packet, &header, parts)?;
+        } else {
+            result.delta_upserts += 1;
+            read_delta(packet, &header, parts)?;
+        }
+    }
+    Ok(result)
+}
+
+/// Where a record starts, the bits of its entity's id, and the frame of its packet.
+#[derive(Clone, Copy)]
+struct RecordHeader {
+    start: u64,
+    id_bits: u64,
+    frame: u32,
+}
+
+fn read_full(packet: &mut BitBuffer, header: &RecordHeader, parts: &mut WireStats) -> Result<(), Unreadable> {
+    skip(packet, FRAME_BITS)?;
+    let index_bits = if flag(packet)? {
+        let mask = number(packet, SLOTS)?;
+        parts.full_upsert_presence_mask_records += 1;
+        parts.full_upsert_presence_mask_bits += SLOTS as u64;
+        for slot in 0..SLOTS {
+            if mask & 1 << slot != 0 {
+                read_slot(packet, slot, false, parts)?;
+            }
+        }
+        SLOTS as u64
+    } else {
+        let count = number(packet, COUNT_BITS)?;
+        parts.full_upsert_slot_list_records += 1;
+        for _ in 0..count {
+            let slot = number(packet, slot_index_bits())? as usize;
+            if slot >= SLOTS {
+                return Err(Unreadable);
+            }
+            read_slot(packet, slot, true, parts)?;
+        }
+        COUNT_BITS as u64 + count * slot_index_bits() as u64
+    };
+    let cue_bits = read_cues(packet, header.frame, parts)?;
+    let record_bits = packet.read_offset_bits() as u64 - header.start;
+    let framing = 1 + header.id_bits + 1 + FRAME_BITS as u64 + 1 + index_bits;
+    parts.full_upsert_bits += record_bits;
+    parts.full_upsert_payload_bits += record_bits - framing - cue_bits;
+    Ok(())
+}
+
+fn read_delta(packet: &mut BitBuffer, header: &RecordHeader, parts: &mut WireStats) -> Result<(), Unreadable> {
+    let is_absolute = flag(packet)?;
+    let frame_bits = if is_absolute { FRAME_BITS } else { BASELINE_DELTA_BITS };
+    skip(packet, frame_bits)?;
+    let baseline_bits = 1 + frame_bits as u64;
+    parts.delta_baseline_bits += baseline_bits;
+    if is_absolute {
+        parts.delta_baseline_absolute += 1;
+    } else {
+        parts.delta_baseline_relative += 1;
+    }
+    parts.delta_change_mask_bits += SLOTS as u64;
+    let mut changed = [false; SLOTS];
+    for slot in 0..SLOTS {
+        changed[slot] = flag(packet)?;
+    }
+    for slot in 0..SLOTS {
+        if changed[slot] {
+            read_slot(packet, slot, false, parts)?;
+        }
+    }
+    let cue_bits = read_cues(packet, header.frame, parts)?;
+    let record_bits = packet.read_offset_bits() as u64 - header.start;
+    let framing = 1 + header.id_bits + 1 + baseline_bits + SLOTS as u64;
+    parts.delta_upsert_bits += record_bits;
+    parts.delta_upsert_payload_bits += record_bits - framing - cue_bits;
+    Ok(())
+}
+
+fn read_slot(packet: &mut BitBuffer, slot: usize, has_index: bool, parts: &mut WireStats) -> Result<(), Unreadable> {
+    skip(packet, SLOT_BITS[slot])?;
+    parts.record_slot(slot, has_index);
+    Ok(())
+}
+
+/// Reads the bounces after a record, and gives the bits that they took.
+fn read_cues(packet: &mut BitBuffer, frame: u32, parts: &mut WireStats) -> Result<u64, Unreadable> {
+    let start = packet.read_offset_bits() as u64;
+    while flag(packet)? {
+        skip(packet, CUE_EXPIRY_BITS)?;
+        wire::read_cue_frame(packet, frame).map_err(|_| Unreadable)?;
+        skip(packet, CUE_KIND_BITS)?;
+        skip(packet, BOUNCE_BITS)?;
+        parts.cue_records += 1;
+        parts.cue_payload_bits += BOUNCE_BITS as u64;
+    }
+    let bits = packet.read_offset_bits() as u64 - start;
+    parts.cue_record_bits += bits;
+    Ok(bits)
+}

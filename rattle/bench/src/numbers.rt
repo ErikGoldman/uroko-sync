@@ -1,0 +1,45 @@
+//! Numbers as the C++ programs print them with `std::ostream`, so that their reports can be compared line by line.
+
+use std::num::MaybeNan;
+
+pub fn plain(number: MaybeNan<f64>) -> f64 {
+    f64::from_bits(number.to_bits())
+}
+
+pub fn plain_single(number: MaybeNan<f32>) -> f32 {
+    f32::from_bits(number.to_bits())
+}
+
+/// A stream's default form, which is `%g`: six significant digits, without trailing zeros, and with an exponent for
+/// very small or large numbers.
+pub fn general(number: f64) -> String {
+    if number.is_nan() {
+        return String::from(if number.is_sign_negative() { "-nan" } else { "nan" });
+    }
+    if number.is_infinite() {
+        return String::from(if number < 0.0 { "-inf" } else { "inf" });
+    }
+    if number == 0.0 {
+        return String::from(if number.is_sign_negative() { "-0" } else { "0" });
+    }
+    let scientific = format!("{number:.5e}");
+    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let exponent: i32 = exponent.parse().unwrap();
+    if exponent < -4 || exponent >= 6 {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{}e{sign}{:02}", without_trailing_zeros(mantissa), exponent.abs());
+    }
+    let places = (5 - exponent) as usize;
+    without_trailing_zeros(&format!("{number:.places$}")).to_string()
+}
+
+/// `std::fixed` with this many places.
+pub fn fixed(number: f64, places: usize) -> String {
+    format!("{number:.places$}")
+}
+
+fn without_trailing_zeros(digits: &str) -> &str {
+    if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits }
+}

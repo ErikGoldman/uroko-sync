@@ -1,0 +1,90 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::bits::{bits_for, read_wide_number, write_wide_number};
+
+ghost { from Rattle.bit_buffer.specs use low_bits };
+
+/// Integers from `min` to `max`, sent as how far they are above `min`.
+#[derive(Clone, Copy)]
+pub struct QuantizedInt {
+    min: i64,
+    max: i64,
+    greatest_offset: u64,
+    bits: usize,
+    ghost ordered: { min ≤ℤ max },
+    ghost span: { pos greatest_offset ≡ max -ℤ min },
+    ghost width: { specs.IsWidthOf greatest_offset bits },
+}
+
+impl QuantizedInt {
+    /// `None` if `max` is below `min`.
+    pub fn new(min: i64, max: i64) -> Option<QuantizedInt>
+        ensures { (range : _) → result ≡ Some range → (range.min ≡ min) × (range.max ≡ max) }
+        ensures refuses { result ≡ None → max <ℤ min }
+    {
+        if max < min {
+            return None;
+        }
+        let greatest_offset = offset_between(min, max);
+        Some(QuantizedInt { min, max, greatest_offset, bits: bits_for(greatest_offset) })
+    }
+
+    pub fn bits(&self) -> usize
+        ensures { result ≡ self.now.bits }
+    {
+        self.bits
+    }
+
+    pub fn contains(&self, value: i64) -> bool
+        ensures { result ≡ specs.contains self.now value }
+    {
+        value >= self.min && value <= self.max
+    }
+
+    /// How far `value` is above `min`, or the end of the range that it is past.
+    pub fn quantize(&self, value: i64) -> u64
+        ensures { result ≡ specs.offset self.now value }
+        ensures within { result ≤ self.now.greatest_offset }
+    {
+        offset_between(self.min, value.max(self.min).min(self.max))
+    }
+
+    /// An offset that is past `max` gives `max`.
+    pub fn dequantize(&self, offset: u64) -> i64
+        ensures { result ≡ self.now.min +ℤ pos (min offset self.now.greatest_offset) }
+        ensures within { (self.now.min ≤ℤ result) × (result ≤ℤ self.now.max) }
+    {
+        self.min.wrapping_add_unsigned(offset.min(self.greatest_offset))
+    }
+
+    pub fn write(&self, out: &mut BitBuffer, value: i64)
+        ensures { out.new ≡ specs.append out.old (specs.quantized_int self.now value) }
+    {
+        write_wide_number(out, self.quantize(value), self.bits);
+    }
+
+    pub fn read(&self, input: &mut BitBuffer) -> Result<i64, DecodeError>
+        ensures within { (value : ℤ) → result ≡ Ok value → (self.now.min ≤ℤ value) × (value ≤ℤ self.now.max) }
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.quantized_int self.now) (specs.clamped self.now) input.old input.new result
+        }
+    {
+        Ok(self.dequantize(read_wide_number(input, self.bits)?))
+    }
+
+    pub(crate) fn is_within(&self, outer: &QuantizedInt) -> bool
+        ensures { result ≡ true → specs.IsWithin self.now outer.now }
+    {
+        self.min >= outer.min && self.max <= outer.max
+    }
+}
+
+/// The distance may need all 64 bits, so it wraps around as an `i64`.
+fn offset_between(low: i64, high: i64) -> u64
+    requires { low ≤ℤ high }
+    ensures { pos result ≡ high -ℤ low }
+{
+    high.wrapping_sub(low).cast_unsigned()
+}

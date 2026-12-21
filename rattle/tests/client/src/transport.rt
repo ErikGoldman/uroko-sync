@@ -1,0 +1,239 @@
+use bit_buffer::BitBuffer;
+use client::{ClientOptions, Connection, Event, PacketProblem};
+use component::NO_CLIENT;
+use wire::{CLIENT_ID_BITS, 
+    ACK_COUNT_BITS, Message, Protocol, read_message, read_number, read_text, write_message, write_number, write_text,
+};
+
+use crate::fixtures::{
+    Match, Player, ROCK, SECONDS_PER_FRAME, acks_in, connected_options, problems, restamped, with_fixed_timing,
+};
+
+/// As the protocol has it, which neither the client nor the server makes public.
+
+const TOKEN: &[u8] = b"let me in";
+
+fn connecting_player() -> Player {
+    Player::new(with_fixed_timing(ClientOptions::connecting(Protocol::default(), TOKEN)))
+}
+
+fn accepted_as(id: u32) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::ConnectResponse);
+    packet.write_bool(true);
+    write_number(&mut packet, id, CLIENT_ID_BITS);
+    packet
+}
+
+fn rejected_because(reason: &[u8]) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::ConnectResponse);
+    packet.write_bool(false);
+    write_text(&mut packet, reason);
+    packet
+}
+
+fn connection_events(events: &[Event]) -> Vec<(Connection, Connection, u8, Vec<u8>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Connection { from, to, client, reason } => Some((*from, *to, *client, reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The messages of these packets, with the client id of each connection acknowledgement.
+#[unconfined]
+fn messages(packets: &[BitBuffer]) -> Vec<(Message, Option<u32>)> {
+    packets
+        .iter()
+        .map(|packet| {
+            let mut packet = packet.clone();
+            let message = read_message(&mut packet).unwrap();
+            let id = match message {
+                Message::ConnectAck => Some(read_number(&mut packet, CLIENT_ID_BITS).unwrap()),
+                _ => None,
+            };
+            (message, id)
+        })
+        .collect()
+}
+
+#[test]
+fn the_handshake_asks_with_the_token_and_acknowledges_the_id_until_the_first_update() {
+    let mut player = connecting_player();
+    assert!(player.tick(0.0));
+    let mut request = player.side.sent.remove(0);
+    assert_eq!(read_message(&mut request), Ok(Message::ConnectRequest));
+    assert_eq!(read_text(&mut request), Ok(TOKEN.to_vec()));
+
+    assert!(player.process(&accepted_as(7)));
+    assert_eq!((player.client.connection(), player.client.id()), (Connection::Accepted, 7));
+    player.side.sent.clear();
+    assert!(player.tick(SECONDS_PER_FRAME));
+    assert!(messages(&player.side.sent).contains(&(Message::ConnectAck, Some(7))));
+
+    let mut game = Match::new(1);
+    game.spawn(ROCK, 1);
+    game.server_frame();
+    assert!(player.process(&game.player(1).inbox[0]));
+    assert_eq!(player.client.connection(), Connection::Ready);
+    player.side.sent.clear();
+    assert!(player.tick(ClientOptions::connecting(Protocol::default(), TOKEN).connect_resend_seconds));
+    assert!(messages(&player.side.sent).iter().all(|(message, _)| *message != Message::ConnectAck));
+
+    assert_eq!(connection_events(&player.take_events()), vec![
+        (Connection::Connecting, Connection::Accepted, 7, Vec::new()),
+        (Connection::Accepted, Connection::Ready, 7, Vec::new()),
+    ]);
+}
+
+#[test]
+fn a_rejection_keeps_its_reason() {
+    let mut player = connecting_player();
+    assert!(player.process(&rejected_because(b"bad token")));
+    assert_eq!(player.client.connection(), Connection::Rejected);
+    assert_eq!(connection_events(&player.take_events()), vec![(
+        Connection::Connecting,
+        Connection::Rejected,
+        NO_CLIENT,
+        b"bad token".to_vec(),
+    )]);
+}
+
+#[test]
+fn malformed_connect_responses_are_refused_and_the_client_keeps_connecting() {
+    let mut cut_id = BitBuffer::new();
+    write_message(&mut cut_id, Message::ConnectResponse);
+    cut_id.write_bool(true);
+    write_number(&mut cut_id, 1, CLIENT_ID_BITS - 1);
+    let mut cut_reason = BitBuffer::new();
+    write_message(&mut cut_reason, Message::ConnectResponse);
+    cut_reason.write_bool(false);
+    write_number(&mut cut_reason, 5, 16);
+    let mut fuzzed = BitBuffer::new();
+    write_message(&mut fuzzed, Message::ConnectResponse);
+    fuzzed.write_bytes(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x05, 0x2d]);
+
+    for packet in [cut_id, cut_reason, accepted_as(NO_CLIENT as u32), fuzzed] {
+        let mut player = connecting_player();
+        assert!(!player.process(&packet));
+        assert_eq!(player.client.connection(), Connection::Connecting);
+        assert_eq!(connection_events(&player.take_events()), vec![]);
+    }
+}
+
+#[test]
+fn received_packets_wait_for_the_next_tick() {
+    let mut player = connecting_player();
+    player.client.receive(accepted_as(1));
+    assert_eq!(player.client.connection(), Connection::Connecting);
+    assert!(player.tick(SECONDS_PER_FRAME * 0.5));
+    assert_eq!(player.client.connection(), Connection::Accepted);
+}
+
+#[test]
+fn a_stale_packet_in_the_queue_is_reported_and_not_acknowledged_and_the_tick_goes_on() {
+    let mut game = Match::new(1);
+    game.spawn(ROCK, 1);
+    game.server_frame();
+    let update = game.player(1).inbox.remove(0);
+    let player = game.player(1);
+    assert!(player.process(&update));
+    player.tick(SECONDS_PER_FRAME);
+    assert_eq!(acks_in(&player.side.sent).len(), 1);
+
+    player.side.sent.clear();
+    player.client.receive(update);
+    assert!(player.tick(SECONDS_PER_FRAME));
+    assert_eq!(acks_in(&player.side.sent), vec![]);
+    assert_eq!(problems(&player.take_events()), vec![PacketProblem::Stale]);
+}
+
+#[test]
+fn bad_packets_are_reported_until_there_are_too_many_of_a_kind() {
+    let mut player = Player::new(ClientOptions { max_warnings_per_message: 2, ..connected_options(1) });
+    let mut wrong = BitBuffer::new();
+    write_message(&mut wrong, Message::Ping);
+    for _ in 0..4 {
+        assert!(!player.process(&BitBuffer::new()));
+    }
+    assert!(!player.process(&wrong));
+
+    let no_message = Event::BadPacket { message: None, problem: PacketProblem::NoMessage };
+    assert_eq!(player.take_events(), vec![
+        no_message.clone(),
+        no_message,
+        Event::BadPacketsSilenced { message: None },
+        Event::BadPacket { message: Some(Message::Ping), problem: PacketProblem::WrongMessage },
+    ]);
+    let stats = player.client.stats();
+    assert_eq!((stats.bad_packets, stats.silenced_bad_packets), (5, 2));
+}
+
+#[test]
+fn packet_loss_counts_the_ids_of_updates() {
+    let last = Protocol::default().max_packet_id();
+    let cases: [(&[u32], (u64, u64, u64), f32); 6] = [
+        (&[1, 3], (2, 0, 0), 0.0),
+        (&[1, 3, 2], (3, 0, 1), 0.0),
+        (&[1, 3, 66], (3, 1, 0), 1.0 / 4.0),
+        (&[1, 1], (2, 0, 1), 0.0),
+        (&[last - 1, 1, last], (3, 0, 1), 0.0),
+        (&[1, 3, 66, 2], (4, 1, 1), 1.0 / 5.0),
+    ];
+    let mut game = Match::new(1);
+    game.spawn(ROCK, 1);
+    game.server_frame();
+    let update = game.player(1).inbox.remove(0);
+    for (ids, counts, loss) in cases {
+        let mut player = Player::new(connected_options(1));
+        for (i, id) in ids.iter().enumerate() {
+            assert!(player.process(&restamped(&update, i as u32 + 1, *id)), "{ids:?}");
+        }
+        let stats = player.client.packet_loss();
+        assert_eq!((stats.received, stats.missing, stats.reordered_or_duplicate), counts, "{ids:?}");
+        assert!((f32::from_bits(stats.loss.to_bits()) - loss).abs() < 1e-6, "{ids:?}");
+    }
+}
+
+#[test]
+fn acknowledgements_are_split_into_packets_that_fit_the_mtu() {
+    let id_bits = Protocol::default().packet_id_bits();
+    let mtu_bytes = (8 + 2 * id_bits).div_ceil(8);
+    let per_packet = (mtu_bytes * 8 - 8) / id_bits;
+    assert!(per_packet >= 2 && per_packet < 5);
+    let mut game = Match::new(1);
+    game.spawn(ROCK, 1);
+    game.server_frame();
+    let update = game.player(1).inbox.remove(0);
+    let mut player = Player::new(ClientOptions { mtu_bytes, ..connected_options(1) });
+    for id in 1..=5 {
+        assert!(player.process(&restamped(&update, id, id)));
+    }
+    assert!(player.tick(SECONDS_PER_FRAME));
+
+    let sent = &player.side.sent;
+    assert_eq!(acks_in(sent), vec![1, 2, 3, 4, 5]);
+    let packets = ack_packets(sent);
+    assert!(packets.len() > 1);
+    for (count, bytes) in packets {
+        assert!(count as usize <= per_packet && bytes <= mtu_bytes, "{count} acknowledgements in {bytes} bytes");
+    }
+}
+
+/// How many acknowledgements each acknowledgement packet has, and its size in bytes.
+#[unconfined]
+fn ack_packets(packets: &[BitBuffer]) -> Vec<(u32, usize)> {
+    packets
+        .iter()
+        .filter_map(|packet| {
+            let mut rest = packet.clone();
+            if read_message(&mut rest) != Ok(Message::ClientAck) {
+                return None;
+            }
+            Some((read_number(&mut rest, ACK_COUNT_BITS).unwrap(), packet.byte_size()))
+        })
+        .collect()
+}

@@ -1,0 +1,78 @@
+//! Command lines of `--flag value` pairs, read as the C++ stress programs read them.
+
+use std::str::FromStr;
+
+#[derive(Drop)]
+pub struct Args {
+    words: Vec<String>,
+    next: usize,
+}
+
+/// Why a command line was refused. `Help` asks for the usage on standard output.
+#[derive(Drop)]
+pub enum ArgsError {
+    Help,
+    Invalid(String),
+}
+
+impl Args {
+    #[unconfined]
+    pub fn from_env() -> Args {
+        Args { words: std::env::args().skip(1).collect(), next: 0 }
+    }
+
+    pub fn next_flag(&mut self) -> Option<String> {
+        let flag = self.words.get(self.next)?.clone();
+        self.next += 1;
+        Some(flag)
+    }
+
+    pub fn value(&mut self, flag: &str) -> Result<String, ArgsError> {
+        match self.next_flag() {
+            Some(value) => Ok(value),
+            None => Err(ArgsError::Invalid(format!("missing value for {flag}"))),
+        }
+    }
+
+    /// The flag's value, which has to be a whole `T`.
+    pub fn parsed<T: FromStr + Drop>(&mut self, flag: &str) -> Result<T, ArgsError>
+    where
+        T::Err: Drop,
+    {
+        let value = self.value(flag)?;
+        match value.parse::<T>() {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => Err(ArgsError::Invalid(format!("invalid value for {flag}: {value}"))),
+        }
+    }
+
+    /// The flag's value, which has to be one of `names`. Gives its place there.
+    pub fn choice(&mut self, flag: &str, names: &[&str], refusal: &str) -> Result<usize, ArgsError> {
+        let value = self.value(flag)?;
+        match names.iter().position(|name| *name == value) {
+            Some(place) => Ok(place),
+            None => Err(ArgsError::Invalid(String::from(refusal))),
+        }
+    }
+}
+
+pub fn invalid<T>(message: &str) -> Result<T, ArgsError> {
+    Err(ArgsError::Invalid(String::from(message)))
+}
+
+/// Ends the program as the C++ programs do: the usage on standard output for `--help`, and otherwise the error and the
+/// usage on standard error.
+#[unconfined]
+pub fn exit_with(error: ArgsError, usage: &str) -> ! {
+    match error {
+        ArgsError::Help => {
+            print!("{usage}");
+            std::process::exit(0)
+        }
+        ArgsError::Invalid(message) => {
+            eprintln!("error: {message}");
+            eprint!("{usage}");
+            std::process::exit(1)
+        }
+    }
+}

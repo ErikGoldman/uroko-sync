@@ -1,0 +1,154 @@
+use bit_buffer::BitBuffer;
+use component::Components;
+use client::ClientOptions;
+use fixture::{NETWORKED, NetworkedCodec, NetworkedPosition, define_networked_actor, message_of};
+use server::ServerOptions;
+use storage::Entity;
+use trace::{EventKind, Record, Role};
+use wire::{Message, Protocol};
+
+use crate::pair::{CLIENT, ClientSide, FRAME_DATA, NOTHING_MORE, PACKET_LOGS, ServerSide, Traced, has_log, name, of_kind, text, tracer};
+
+const INPUT: NetworkedPosition = NetworkedPosition { x: 5.0, y: 6.0 };
+
+/// A client that has given its input to an entity that it owns.
+fn client_with_input(options: ClientOptions, traced: Traced) -> (ClientSide, Entity) {
+    let mut client = ClientSide::new(define_networked_actor, Some(NETWORKED), options, traced);
+    let owned = client.world.registry.create();
+    assert!(client.client.schema().set_owner(&mut client.world.registry, owned, CLIENT));
+    client.client.set_input(&mut client.world.registry, &NetworkedCodec, &INPUT);
+    (client, owned)
+}
+
+fn connected_client_with_input(traced: Traced) -> (ClientSide, Entity) {
+    client_with_input(ClientOptions::connected(Protocol::default(), CLIENT), traced)
+}
+
+/// A server with an entity of client 1, which isn't replicated.
+fn server_with_input(traced: Traced) -> (ServerSide, Entity) {
+    let mut server = ServerSide::new(define_networked_actor, Some(NETWORKED), ServerOptions::new(Protocol::default()), traced);
+    let owned = server.world.registry.create();
+    assert!(server.server.schema().set_owner(&mut server.world.registry, owned, CLIENT));
+    (server, owned)
+}
+
+fn input_packet(sent: &[BitBuffer]) -> BitBuffer {
+    sent.iter().find(|packet| message_of(packet) == Some(Message::Input)).unwrap().clone()
+}
+
+/// The server's events of this kind about the input of the entity, by frame, with their texts.
+fn input_events(server: &mut ServerSide, kind: EventKind, entity: Entity) -> Vec<(u32, String)> {
+    let input = server.server.schema().components.id(NETWORKED);
+    let records = of_kind(server.trace(), kind);
+    let about_input = |record: &&Record<'_>| {
+        record.event.role == Role::Server && record.event.subject.server_entity == entity && record.event.component == input
+    };
+    records.iter().filter(about_input).map(|record| (record.event.frame, text(record).to_string())).collect()
+}
+
+#[test]
+fn the_clock_traces_why_it_fills_in_inputs() {
+    let mut server = ServerSide::with_client(define_networked_actor, tracer(NOTHING_MORE));
+    let entity = server.spawn();
+    server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
+    let update = server.tick().remove(0);
+
+    let mut options = ClientOptions::connected(Protocol::default(), CLIENT);
+    options.clock.prediction_lead.capacity = 32;
+    let (mut client, _) = client_with_input(options, tracer(NOTHING_MORE));
+    for _ in 0..8 {
+        client.tick(1.0);
+    }
+    assert!(client.process(&update));
+    let skews = of_kind(client.trace(), EventKind::ClockSkew);
+    let fields = ["stage=clock_requested_prefill", "observed_downstream=", "prediction_target=", "prefill_input="];
+    let requested = skews.iter().find(|record| fields.iter().all(|field| text(record).contains(field))).unwrap();
+    assert_eq!(name(requested), "Clock");
+}
+
+#[test]
+fn a_client_traces_its_input_in_every_frame() {
+    let (mut client, owned) = connected_client_with_input(tracer(FRAME_DATA));
+    client.tick(1.0);
+    let input = client.client.schema().components.id(NETWORKED);
+    let traced = of_kind(client.trace(), EventKind::FrameComponent);
+    let first = traced
+        .iter()
+        .find(|record| record.event.subject.local_entity == owned && record.event.component == input && record.event.frame == 1)
+        .unwrap();
+    assert_eq!(first.event.role, Role::Client);
+    assert_eq!(name(first), "NetworkedPosition");
+    assert_eq!(text(first), "x=50,y=60");
+}
+
+#[test]
+fn a_client_and_a_server_log_the_frames_and_the_baseline_of_inputs() {
+    let (mut client, _) = connected_client_with_input(tracer(PACKET_LOGS));
+    let packet = input_packet(&client.tick(1.0));
+    let fields = ["message=client_input", "input_frames=1-1", "baseline=0"];
+    assert!(has_log(client.trace(), Role::Client, &fields));
+
+    let (mut server, _) = server_with_input(tracer(PACKET_LOGS));
+    assert!(server.server.add_client(CLIENT, &mut server.host));
+    assert!(server.process(&packet));
+    assert!(has_log(server.trace(), Role::Server, &fields));
+}
+
+#[test]
+fn a_server_traces_the_inputs_that_it_uses_and_when_it_uses_an_old_one() {
+    let (mut client, _) = connected_client_with_input(tracer(NOTHING_MORE));
+    let packet = input_packet(&client.tick(1.0));
+    let (mut server, owned) = server_with_input(tracer(FRAME_DATA));
+    assert!(server.server.add_client(CLIENT, &mut server.host));
+    assert!(server.process(&packet));
+    server.tick();
+    server.tick();
+    server.trace().selection.frame_data = false;
+    server.tick();
+
+    let used = input_events(&mut server, EventKind::FrameComponent, owned);
+    let described = "x=50,y=60".to_string();
+    assert_eq!(used, vec![(1, described.clone()), (2, described), (3, String::new())]);
+    let starved = input_events(&mut server, EventKind::InputStarved, owned);
+    assert_eq!(starved, vec![(2, "input_frame=1".to_string()), (3, "input_frame=1".to_string())]);
+}
+
+#[test]
+fn a_server_traces_starvation_before_any_input_comes() {
+    let (mut server, owned) = server_with_input(tracer(FRAME_DATA));
+    assert!(server.server.add_client(CLIENT, &mut server.host));
+    server.tick();
+    assert_eq!(input_events(&mut server, EventKind::InputStarved, owned), vec![(1, "input_frame=0".to_string())]);
+    assert!(input_events(&mut server, EventKind::FrameComponent, owned).is_empty());
+    let starved = of_kind(server.trace(), EventKind::InputStarved);
+    assert_eq!(name(&starved[0]), "NetworkedPosition");
+}
+
+#[test]
+fn a_client_that_connects_with_a_token_sends_inputs_that_the_server_traces_after_the_first_update() {
+    let (mut server, owned) = server_with_input(tracer(FRAME_DATA));
+    server.world.set_networked(owned, NetworkedPosition { x: 1.0, y: 2.0 });
+    assert!(server.server.schema().replicate(&mut server.world.registry, owned, server.archetype));
+    let (mut client, _) = client_with_input(ClientOptions::connecting(Protocol::default(), b"token"), tracer(NOTHING_MORE));
+
+    let request = client.tick(0.0);
+    assert_eq!(request.len(), 1);
+    assert!(server.process(&request[0]));
+    for response in server.host.take_sent() {
+        assert!(client.process(&response));
+    }
+    assert_eq!(client.client.id(), CLIENT);
+    let acknowledgement = client.tick(0.0);
+    assert!(acknowledgement.iter().any(|packet| message_of(packet) == Some(Message::ConnectAck)));
+    for packet in acknowledgement.iter() {
+        assert!(server.process(packet));
+    }
+    for update in server.tick() {
+        client.process(&update);
+    }
+    assert!(server.process(&input_packet(&client.tick(1.0))));
+    server.tick();
+
+    let used = input_events(&mut server, EventKind::FrameComponent, owned);
+    assert!(used.iter().any(|(_, text)| text == "x=50,y=60"), "{used:?}");
+}

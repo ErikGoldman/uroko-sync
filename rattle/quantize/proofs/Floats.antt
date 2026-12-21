@@ -1,0 +1,119 @@
+-- Why a step is within its range, and why the float at a step is a number.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Floats ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, cond, false, inl, inr, min, pos, refl, true, ℕ, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+use Rattle.quantize.crate.needs as needs
+from Rattle.quantize.specs use
+    IsBetween, clamped_float, is_finite, le, lt, step, step_count, unclamped_float_at, widened, zero
+from Rattle.quantize.types use float-QuantizedFloat as QuantizedFloat
+from RattleIeee.Arithmetic use add, div, mul, sub, ties_away, to_whole, toward_positive
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, binary64, canonicalize, is_nan
+from RattleSep.Proofs.Ieee.Class use is_infinite, is_zero
+from RattleSep.Proofs.Ieee.Nan use is_nan-add, is_nan-mul, is_nan-of_int
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub float-step_count-returns {𝓁} : needs.float-step_count-returns-goal {𝓁}
+unfolding step_count
+float-step_count-returns known steps is =
+    let whole = known.ceil-steps.ensures.value
+          ∙ λ i. to_whole toward_positive binary64
+            (div binary64 (sub binary64 (known.widened.ensures.value i) (known.widened-2.ensures.value i))
+              (known.widened-3.ensures.value i)) in
+    elim known.if-steps-new.branch [
+      | inl way ↦ grind only (is, way.value-is, way.cast.ensures.value ∙ ap (float_as_unsigned 64) whole)
+      | inr way ↦ absurd (grind only (is, way.value-is))
+    ]
+
+pub step_within : (range : QuantizedFloat) (value : Float) → step range value ≤ range.steps
+unfolding step
+step_within range value = grind
+
+pub float-impl-QuantizedFloat-quantize-returns {𝓁} : needs.float-impl-QuantizedFloat-quantize-returns-goal {𝓁}
+unfolding step
+float-impl-QuantizedFloat-quantize-returns known =
+    let clamped : known.widened.result ≡ widened known.clamp.result = known.widened.ensures.value in
+    let value = clamped ∙ ap widened known.clamp.ensures.value in
+    let above_min = known.above_min.is ∙ λ i. sub binary64 (value i) (known.widened-2.ensures.value i) in
+    let nearest = known.round.ensures.value
+          ∙ λ i. to_whole ties_away binary64 (div binary64 (above_min i) (known.widened-3.ensures.value i)) in
+    known.min.ensures.value
+    ∙ λ i. min ((known.cast-nearest.ensures.value ∙ ap (float_as_unsigned 64) nearest) i) known.args.self.now.steps
+
+mod _ (x : Float) where
+  finite_is_canonical : is_finite x ≡ true → canonicalize x ≡ x
+  finite_is_canonical finite = grind_qf
+
+  number_is_itself : (y : Float) → canonicalize x ≡ y → is_nan y ≡ false → x ≡ y
+  number_is_itself y same number = grind_qf
+
+number_at : (least resolution number : Float) → is_finite least ≡ true → is_finite resolution ≡ true
+    → lt zero resolution ≡ true → is_nan number ≡ false
+    → is_nan (add binary32 least (mul binary32 number resolution)) ≡ false
+unfolding is_infinite is_zero
+number_at least resolution number finite finite' some is_number =
+    let not_zero : is_zero resolution ≡ false = grind_qf in
+    let product : is_nan (mul binary32 number resolution) ≡ false =
+      is_nan-mul binary32 number resolution ∙ grind_qf in
+    is_nan-add binary32 least (mul binary32 number resolution) ∙ grind_qf only (finite, product)
+
+pub float-impl-QuantizedFloat-unclamped_float_at-returns {𝓁} :
+    needs.float-impl-QuantizedFloat-unclamped_float_at-returns-goal {𝓁}
+unfolding unclamped_float_at
+float-impl-QuantizedFloat-unclamped_float_at-returns known =
+    let range = known.args.self.now in
+    let valid = known.ranges.self-invariant in
+    let least = known.new.ensures.value ∙ finite_is_canonical range.min valid.min_is_finite in
+    let resolution = known.new-2.ensures.value ∙ finite_is_canonical range.resolution valid.resolution_is_finite in
+    let float = known.float.is
+          ∙ λ i. add binary32 (least i) (mul binary32 (known.cast-step.ensures.value i) (resolution i)) in
+    known.from_bits.ensures.value ∙ number_is_itself _ _ (known.to_bits.ensures.value ∙ float)
+      (number_at range.min range.resolution (of_int binary32 (pos known.args.step)) valid.min_is_finite
+        valid.resolution_is_finite valid.some_resolution (is_nan-of_int binary32 (pos known.args.step)))
+
+at_most : (x y : Float) → is_nan x ≡ false → is_nan y ≡ false → lt y x ≡ false → le x y ≡ true
+at_most x y number number' not_above = grind_qf
+
+at_most_itself : (x : Float) → is_nan x ≡ false → le x x ≡ true
+at_most_itself x number = grind_qf
+
+capped : (low high raised : Float) → le low high ≡ true → le low raised ≡ true → is_nan high ≡ false
+    → is_nan raised ≡ false → IsBetween low high (cond (lt high raised) high raised)
+capped low high raised ordered above number number' = by_test (lt high raised) refl
+  where
+    by_test : (test : Bool) → lt high raised ≡ test → IsBetween low high (cond test high raised)
+    by_test true _ = (ordered, at_most_itself high number)
+    by_test false not_past = (above, at_most raised high number' number not_past)
+
+clamped_is_between : (low high value : Float) → lt low high ≡ true → is_nan value ≡ false
+    → IsBetween low high (clamped_float low high value)
+clamped_is_between low high value ordered number = by_test (lt value low) refl
+  where
+    in_order : le low high ≡ true
+    in_order = grind_qf only ordered
+    low_is_number : is_nan low ≡ false
+    low_is_number = grind_qf only ordered
+    high_is_number : is_nan high ≡ false
+    high_is_number = grind_qf only ordered
+    by_test : (test : Bool) → lt value low ≡ test
+        → IsBetween low high (cond (lt high (cond test low value)) high (cond test low value))
+    by_test true _ = capped low high low in_order (at_most_itself low low_is_number) high_is_number low_is_number
+    by_test false not_below =
+        capped low high value in_order (at_most low value low_is_number number not_below) high_is_number number
+
+pub float-impl-QuantizedFloat-dequantize-returns-clause-within {𝓁} :
+    needs.float-impl-QuantizedFloat-dequantize-returns-clause-within-goal {𝓁}
+unfolding unclamped_float_at
+float-impl-QuantizedFloat-dequantize-returns-clause-within known =
+    let range = known.args.self.now in
+    let valid = known.ranges.self-invariant in
+    let step = pos known.min.result in
+    let is = known.clamp.ensures.value
+          ∙ ap (clamped_float range.min range.max) known.unclamped_float_at.ensures.value in
+    subst (IsBetween range.min range.max) (sym is)
+      (clamped_is_between range.min range.max (unclamped_float_at range known.min.result) valid.ordered
+        (number_at range.min range.resolution (of_int binary32 step) valid.min_is_finite valid.resolution_is_finite
+          valid.some_resolution (is_nan-of_int binary32 step)))

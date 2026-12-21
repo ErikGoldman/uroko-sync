@@ -1,0 +1,108 @@
+use registry::Registry;
+
+use super::{HEALTH, HealthCodec, POINT, POINT_X_ONLY, all_components, tag};
+use crate::{Archetype, ArchetypeError, Audience, Components, Entry, Interpolation, Replicate, ReplicateTag, SyncCodec};
+
+#[test]
+#[partial]
+fn archetypes_store_the_replication_settings_of_components() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let asked = [Replicate::to_all(POINT).interpolated().displayed(), Replicate::to_all(HEALTH).to(Audience::Owner)];
+    let actor = Archetype::new(&registry, &all, "Actor", &[], &asked).unwrap();
+    assert!(actor.name() == "Actor");
+    let components = actor.components();
+    assert!(components.len() == 2);
+    assert!(components[0].index == POINT && components[0].id == all.id(POINT));
+    assert!(components[0].audience == Audience::All);
+    assert!(components[0].interpolation == Interpolation::Interpolate);
+    assert!(components[1].index == HEALTH && components[1].id == all.id(HEALTH));
+    assert!(components[1].audience == Audience::Owner);
+    assert!(components[1].interpolation == Interpolation::Step);
+    assert!(actor.displayed() == 1);
+    assert!(actor.slots() == 3);
+}
+
+#[test]
+#[partial]
+fn components_words_follow_each_other() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let asked = [Replicate::to_all(HEALTH), Replicate::to_all(POINT)];
+    let actor = Archetype::new(&registry, &all, "Actor", &[], &asked).unwrap();
+    let components = actor.components();
+    assert!(components.len() == 2);
+    assert!(components[0].offset == 0 && components[0].words == 1);
+    assert!(components[1].offset == 1 && components[1].words == 2);
+    assert!(actor.words() == 3 && actor.error_words() == 0);
+}
+
+#[test]
+#[partial]
+fn archetypes_store_the_replication_settings_of_tags_in_slot_zero() {
+    let mut registry = Registry::new();
+    let visible = tag(&mut registry, "Visible");
+    let secret = tag(&mut registry, "Secret");
+    let all = all_components(&mut registry);
+    let tags =
+        [ReplicateTag { tag: visible, audience: Audience::All }, ReplicateTag { tag: secret, audience: Audience::Owner }];
+    let actor = Archetype::new(&registry, &all, "TaggedActor", &tags, &[Replicate::to_all(POINT)]).unwrap();
+    assert!(actor.tags() == &tags);
+    assert!(actor.components().len() == 1);
+    assert!(actor.slots() == 2);
+}
+
+#[test]
+#[partial]
+fn archetypes_refuse_what_is_not_a_tag_and_tags_that_are_there_twice() {
+    let mut registry = Registry::new();
+    let visible = tag(&mut registry, "Visible");
+    let all = all_components(&mut registry);
+    let not_a_tag = [ReplicateTag { tag: all.id(POINT), audience: Audience::All }];
+    assert!(Archetype::new(&registry, &all, "Invalid", &not_a_tag, &[]).unwrap_err() == ArchetypeError::NotATag);
+    let twice =
+        [ReplicateTag { tag: visible, audience: Audience::All }, ReplicateTag { tag: visible, audience: Audience::Owner }];
+    assert!(Archetype::new(&registry, &all, "Duplicate", &twice, &[]).unwrap_err() == ArchetypeError::DuplicateTag);
+}
+
+#[test]
+#[partial]
+fn archetypes_refuse_unknown_components() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let made = Archetype::new(&registry, &all, "Invalid", &[], &[Replicate::to_all(123)]);
+    assert!(made.unwrap_err() == ArchetypeError::UnknownComponent);
+}
+
+#[test]
+#[partial]
+fn archetypes_refuse_a_component_that_is_there_twice_even_with_another_codec() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    for other in [POINT, POINT_X_ONLY] {
+        let asked = [Replicate::to_all(POINT), Replicate::to_all(other).to(Audience::Owner)];
+        let made = Archetype::new(&registry, &all, "Duplicate", &[], &asked);
+        assert!(made.unwrap_err() == ArchetypeError::DuplicateComponent);
+    }
+}
+
+#[test]
+#[partial]
+fn archetypes_refuse_to_interpolate_what_cannot_be() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let made = Archetype::new(&registry, &all, "Invalid", &[], &[Replicate::to_all(HEALTH).interpolated()]);
+    assert!(made.unwrap_err() == ArchetypeError::CannotInterpolate);
+}
+
+#[test]
+#[partial]
+fn an_archetype_is_predictable_if_all_of_its_components_roll_back() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let point = Archetype::new(&registry, &all, "Point", &[], &[Replicate::to_all(POINT)]).unwrap();
+    assert!(point.is_predictable());
+    let asked = [Replicate::to_all(POINT), Replicate::to_all(HEALTH)];
+    let both = Archetype::new(&registry, &all, "Both", &[], &asked).unwrap();
+    assert!(!both.is_predictable());
+}

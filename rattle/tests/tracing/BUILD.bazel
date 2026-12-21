@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The tests of tracing that need a server or a client to make the events.
+rattle_library(
+    name = "tracing_tests",
+    proved = False,
+    deps = [
+        "//client",
+        "//component",
+        "//cue",
+        "//record",
+        "//schema",
+        "//server",
+        "//tests/fixture",
+        "//trace",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "tracing_test",
+    size = "small",
+    crate = ":tracing_tests",
+    proved = False,
+)

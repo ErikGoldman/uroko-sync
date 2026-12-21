@@ -1,0 +1,19 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+pub(crate) fn as_double(bytes: usize) -> MaybeNan<f64>
+    ensures { result ≡ specs.as_float bytes }
+{
+    bytes.cast()
+}
+
+/// The value, or the limit that it is beyond. A NaN gives the lower limit.
+pub(crate) fn clamped(value: MaybeNan<f64>, low: MaybeNan<f64>, high: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { specs.IsAtMost low high → specs.IsWithin low high result }
+{
+    if low < value {
+        if value < high { value } else { high }
+    } else {
+        low
+    }
+}

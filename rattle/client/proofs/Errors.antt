@@ -1,0 +1,16 @@
+-- The errors of an entity's components.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Errors ⦃this_target : ThisTarget⦄ where
+
+from Rattle.client.crate.needs use errors-impl-Errors-get-overflow_add-result-goal
+from Rattle.component.specs.Lemmas.Laid use laid_grows
+
+-- An archetype's errors have 300 words at most for each of its 63 components at most.
+pub errors-impl-Errors-get-overflow_add-result {𝓁} : errors-impl-Errors-get-overflow_add-result-goal {𝓁}
+errors-impl-Errors-get-overflow_add-result known =
+    let archetype = known.args.archetype.now in
+    let grows = laid_grows 0 0 archetype.components archetype.words archetype.error_words
+      known.ranges.archetype-invariant.laid in
+    omega only (known.requires.within.1, grows.3, known.ranges.archetype-invariant.few_components,
+      known.wide_words.address_space)

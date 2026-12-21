@@ -1,0 +1,248 @@
+use component::{Archetype, ArchetypeId, Audience};
+use storage::Entity;
+
+use crate::frames::FrameId;
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.component.specs use now_of };
+
+/// A replicated entity. Clients' records of it are at the same position as this.
+#[derive(Drop)]
+pub(crate) struct Slot {
+    pub entity: Entity,
+    pub archetype: ArchetypeId,
+    /// How often each sync slot has changed.
+    pub generations: Vec<u64>,
+    /// Whether every client sees the same.
+    pub seen_alike: bool,
+    pub active: bool,
+    /// The frames that were made of it in `latest_frame`, some of which may be gone from the pool again.
+    pub latest: Vec<FrameId>,
+    pub latest_frame: u32,
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+/// Where the server keeps its replicated entities. A slot is used again once its entity is gone.
+#[derive(Drop)]
+pub struct Slots {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    /// The slot of each entity index, or `NO_SLOT`.
+    by_entity_index: Vec<u32>,
+    active: usize,
+    ghost few: { length slots ≤ 4294967295 },
+    ghost indexed: { specs.Indexed (specs.entity_indices slots) (specs.actives slots) by_entity_index free },
+}
+
+impl Slots {
+    pub(crate) fn new() -> Slots {
+        Slots { slots: Vec::new(), free: Vec::new(), by_entity_index: Vec::new(), active: 0 }
+    }
+
+    /// How many slots there are, including the empty ones.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.slots }
+        ensures few { result < 2 ^ 32 }
+    {
+        self.slots.len()
+    }
+
+    pub(crate) fn is_active(&self, slot: u32) -> bool {
+        match self.find(slot) {
+            Some(entry) => entry.active,
+            None => false,
+        }
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.active
+    }
+
+    /// The entity in this slot, and what is sent of it. None if there is no such slot, or if it is empty.
+    pub fn entity_in(&self, slot: u32) -> Option<(Entity, ArchetypeId)>
+        ensures { result ≡ specs.occupant self.now.slots slot }
+    {
+        match self.slots.get(slot as usize) {
+            Some(slot) if slot.active => Some((slot.entity, slot.archetype)),
+            _ => None,
+        }
+    }
+
+    /// None if there is no such slot.
+    pub(crate) fn find(&self, slot: u32) -> Option<&Slot>
+        ensures { now_of result ≡ get_elem? self.now.slots slot }
+    {
+        let place = slot as usize;
+        if place < self.slots.len() { Some(&self.slots[place]) } else { None }
+    }
+
+    /// Counts a change of one of the slot's sync slots. Does nothing if there is no such slot or sync slot.
+    pub(crate) fn bump(&mut self, slot: u32, sync_slot: u8)
+        ensures { specs.SameShape self.old self.new }
+    {
+        let place = slot as usize;
+        if place < self.slots.len() {
+            bump_generation(&mut self.slots[place].generations, sync_slot);
+        }
+    }
+
+    /// Panics if there is no such slot.
+    #[partial]
+    pub(crate) fn get(&self, slot: u32) -> &Slot {
+        self.find(slot).expect("no such slot")
+    }
+
+    /// Remembers a frame that was made of the slot in its `latest_frame`. Panics if there is no such slot.
+    #[partial]
+    pub(crate) fn remember_frame(&mut self, slot: u32, made: FrameId) {
+        let place = slot as usize;
+        assert!(place < self.slots.len(), "no such slot");
+        self.slots[place].latest.push(made);
+    }
+
+    /// Starts the slot's `latest` again if they are of another frame. Panics if there is no such slot.
+    #[partial]
+    pub(crate) fn forget_frames_before(&mut self, slot: u32, frame: u32) {
+        let place = slot as usize;
+        assert!(place < self.slots.len(), "no such slot");
+        if self.slots[place].latest_frame != frame {
+            self.slots[place].latest_frame = frame;
+            self.slots[place].latest.clear();
+        }
+    }
+
+    pub(crate) fn of_entity_index(&self, index: u32) -> Option<u32>
+        ensures { result ≡ specs.slot_of_index self.now.by_entity_index index }
+    {
+        match self.by_entity_index.get(index as usize) {
+            Some(&slot) if slot != NO_SLOT => Some(slot),
+            _ => None,
+        }
+    }
+
+    pub fn of_entity(&self, entity: Entity) -> Option<u32>
+        ensures found {
+            (slot : ℕ) → result ≡ Some slot
+            → specs.replica self.now.slots self.now.by_entity_index entity.index ≡ Some (slot, entity)
+        }
+    {
+        let slot = self.of_entity_index(entity.index())?;
+        if self.find(slot)?.entity == entity { Some(slot) } else { None }
+    }
+
+    /// Panics if all `u32::MAX` slots are taken.
+    #[partial]
+    pub(crate) fn add(&mut self, entity: Entity, id: ArchetypeId, archetype: &Archetype) -> u32
+        requires unindexed { specs.slot_of_index self.old.by_entity_index entity.index ≡ None }
+        ensures indexed { specs.slot_of_index self.new.by_entity_index entity.index ≡ Some result }
+        ensures others {
+            (other : ℕ) → (other ≡ entity.index → ⊥)
+            → specs.slot_of_index self.new.by_entity_index other ≡ specs.slot_of_index self.old.by_entity_index other
+        }
+        ensures replica {
+            specs.replica self.new.slots self.new.by_entity_index entity.index ≡ Some (result, entity)
+        }
+        ensures replicas {
+            (other : ℕ) → (other ≡ entity.index → ⊥)
+            → specs.replica self.new.slots self.new.by_entity_index other
+              ≡ specs.replica self.old.slots self.old.by_entity_index other
+        }
+    {
+        let slot = self.take_slot(entity, id);
+        self.slots[slot as usize].reset(entity, id, archetype);
+        let index = entity.index() as usize;
+        while self.by_entity_index.len() <= index {
+            self.by_entity_index.push(NO_SLOT);
+        }
+        self.by_entity_index[index] = slot;
+        self.active = self.active.saturating_add(1);
+        slot
+    }
+
+    /// A slot that is neither used nor free: a free one, or a new one.
+    #[partial]
+    fn take_slot(&mut self, entity: Entity, id: ArchetypeId) -> u32
+        ensures unused { get_elem? (specs.actives self.new.slots) result ≡ Some false }
+        ensures not_free { (place : ℕ) → get_elem? self.new.free place ≡ Some result → ⊥ }
+        ensures by_index { self.new.by_entity_index ≡ self.old.by_entity_index }
+        ensures kept { (slot : ℕ) → (it : _) → get_elem? self.old.slots slot ≡ Some it → get_elem? self.new.slots slot ≡ Some it }
+    {
+        if let Some(slot) = self.free.pop() {
+            return slot;
+        }
+        let slot = self.slots.len();
+        assert!(slot < NO_SLOT as usize, "slots have 32 bits");
+        self.slots.push(Slot {
+            entity,
+            archetype: id,
+            generations: Vec::new(),
+            seen_alike: false,
+            active: false,
+            latest: Vec::new(),
+            latest_frame: 0,
+        });
+        slot as u32
+    }
+
+    /// Empties the slot of the entity index, if it has one, and gives the slot and the entity that was in it.
+    pub(crate) fn remove_index(&mut self, index: u32) -> Option<(u32, Entity)>
+        ensures gone { specs.slot_of_index self.new.by_entity_index index ≡ None }
+        ensures others {
+            (other : ℕ) → (other ≡ index → ⊥)
+            → specs.slot_of_index self.new.by_entity_index other ≡ specs.slot_of_index self.old.by_entity_index other
+        }
+        ensures removed {
+            (slot : ℕ) → (entity : _) → result ≡ Some (slot, entity)
+            → (specs.slot_of_index self.old.by_entity_index index ≡ Some slot) × (entity.index ≡ index)
+              × (specs.replica self.old.slots self.old.by_entity_index index ≡ Some (slot, entity))
+        }
+        ensures absent { result ≡ None → specs.slot_of_index self.old.by_entity_index index ≡ None }
+        ensures entities { specs.entities_of self.new.slots ≡ specs.entities_of self.old.slots }
+    {
+        let slot = self.of_entity_index(index)?;
+        let place = slot as usize;
+        let entity = self.slots[place].entity;
+        self.slots[place].active = false;
+        self.by_entity_index[index as usize] = NO_SLOT;
+        self.free.push(slot);
+        self.active = self.active.saturating_sub(1);
+        Some((slot, entity))
+    }
+}
+
+impl Slot {
+    /// Makes the slot hold the entity, as a new one.
+    fn reset(&mut self, entity: Entity, id: ArchetypeId, archetype: &Archetype)
+        ensures entity { self.new.entity ≡ entity }
+        ensures active { self.new.active ≡ true }
+    {
+        self.entity = entity;
+        self.archetype = id;
+        self.generations.clear();
+        self.generations.resize(archetype.slots(), 1);
+        self.seen_alike = is_seen_alike(archetype);
+        self.active = true;
+        self.latest.clear();
+    }
+}
+
+fn bump_generation(generations: &mut Vec<u64>, sync_slot: u8) {
+    if let Some(generation) = generations.get_mut(sync_slot as usize) {
+        *generation = generation.wrapping_add(1);
+    }
+}
+
+fn is_seen_alike(archetype: &Archetype) -> bool {
+    for i in 0..archetype.tags().len() {
+        if archetype.tags()[i].audience != Audience::All {
+            return false;
+        }
+    }
+    for i in 0..archetype.components().len() {
+        if archetype.components()[i].audience != Audience::All {
+            return false;
+        }
+    }
+    true
+}

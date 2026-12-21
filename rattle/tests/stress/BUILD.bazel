@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Long runs of a server and clients behind faulty links. UROKO_SYNC_STRESS_SEED_COUNT runs more seeds, as in
+# `bazel test //tests/stress:all --test_env=UROKO_SYNC_STRESS_SEED_COUNT=256`.
+rattle_library(
+    name = "stress_tests",
+    proved = False,
+    deps = [
+        "//client",
+        "//component",
+        "//link",
+        "//server",
+        "//tests/fixture",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "stress_test",
+    size = "small",
+    crate = ":stress_tests",
+    proved = False,
+)

@@ -1,0 +1,25 @@
+//! The C++ `ashiato_sync_prediction_stress`, with its options and its report.
+//!
+//!     prediction_stress [--entities N] [--ticks N] [--latency-frames N] [--misprediction-percent P]
+//!                       [--rollback-policy all|only-affected] [--seed N] [--report text|json]
+
+#![targets("x86_64-linux")]
+
+mod args;
+mod numbers;
+mod prediction;
+mod random;
+mod stopwatch;
+
+use crate::args::{Args, exit_with};
+use crate::prediction::config::{USAGE, parse};
+
+#[unconfined]
+fn main() {
+    let config = match parse(&mut Args::from_env()) {
+        Ok(config) => config,
+        Err(error) => exit_with(error, USAGE),
+    };
+    let report = prediction::run::run(&config);
+    print!("{}", if config.json { report.json() } else { report.text() });
+}

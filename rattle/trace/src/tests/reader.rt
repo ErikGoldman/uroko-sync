@@ -1,0 +1,281 @@
+use std::fs;
+use std::path::PathBuf;
+
+use storage::Entity;
+
+use super::{Replicated, check_histories, check_selected, directory, stopped_clock, write_files};
+use crate::{
+    DirectoryWriter, Event, EventKind, HAS_PACKET_LOGS, HAS_PAYLOADS, INCOMING, NO_CLIENT, NO_PARENT, OUTGOING, Payload,
+    PayloadSource, Role, Scope, Selection, SourceHistory, StreamReader, Subject, Tracer, WriterOptions, read_directory,
+    state,
+};
+
+/// Cuts 8 bytes off the file's end.
+#[unconfined]
+#[partial]
+fn cut_tail(path: &PathBuf) {
+    let mut bytes = fs::read(path).unwrap();
+    let kept = bytes.len().saturating_sub(8);
+    bytes.truncate(kept);
+    fs::write(path, &bytes).unwrap();
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn trace_writer_writes_role_specific_files() {
+    let directory = write_files("role_specific_files", Selection::default(), &[
+        Event::new(EventKind::ClientConnected, Role::Server, 1, 0),
+        Event::new(EventKind::ClientConnected, Role::Client, 1, 0),
+    ]);
+    assert!(fs::read(directory.join("server.ktrace")).unwrap().len() > 31);
+    assert!(fs::read(directory.join("1.ktrace")).unwrap().len() > 31);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn directory_writer_preserves_every_event_and_reader_builds_history() {
+    let entity = Replicated::new(7, 3, 2, 123);
+    let server_entity = Entity::from_bits(99);
+    let component = 42;
+    let named = |kind, frame, text| Event { name: b"FriendlyPosition", text, ..entity.event(kind, frame, component) };
+
+    let mut events = vec![Event {
+        subject: Subject { server_entity, local_entity: Entity::default(), ..entity.subject },
+        ..Event::new(EventKind::EntityStartedSyncing, Role::Server, 7, 1)
+    }];
+    for frame in 1..41 {
+        let kind = if frame == 6 { EventKind::PredictionRollbackConflict } else { EventKind::FrameComponent };
+        events.push(named(kind, frame, b"payload"));
+    }
+    events.push(named(EventKind::ResimulatedFrameComponent, 7, b"resim"));
+    events.push(entity.event(EventKind::EntityDestroyed, 41, 0));
+
+    check_histories("preserves_every_event", &events, |histories| {
+        assert_eq!(histories.len(), 2);
+        let client = histories.iter().find(|it| it.source.header.role == Role::Client).unwrap();
+        assert_eq!(client.source.header.client, 7);
+        assert_eq!(client.source.records.len(), 43);
+        assert!(client.component_names.get(&component).is_some_and(|name| *name == b"FriendlyPosition"));
+        assert_eq!(client.source.records.iter().filter(|it| it.event.kind == EventKind::ComponentName).count(), 1);
+        assert_eq!(client.entities.len(), 1);
+        assert!(client.entities[0].subject.server_entity == server_entity);
+
+        let row = client.entities[0].find(Entity::from_bits(component)).unwrap();
+        assert!(row.runs.len() >= 2 && row.runs[0].cells.len() >= 39);
+        assert!(row.runs[0].cell(6).unwrap().has(state::MISPREDICTED));
+        assert!(row.runs[1].cell(7).unwrap().has(state::RESIMULATED));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn directory_writer_marks_files_when_packet_logs_are_enabled() {
+    let selection = Selection { packet_logs: true, ..Selection::default() };
+    let log = Event {
+        text: b"direction=out,message=server_update",
+        ..Event::new(EventKind::PacketLog, Role::Server, NO_CLIENT, 3)
+    };
+    check_selected("packet_logs_flag", selection, &[log], |histories| {
+        assert_eq!(histories.len(), 1);
+        let source = histories[0].source;
+        assert!(source.header.flags & HAS_PACKET_LOGS != 0);
+        assert_eq!(source.records.len(), 1);
+        assert!(source.records[0].event.kind == EventKind::PacketLog);
+        assert!(source.records[0].event.text == b"direction=out,message=server_update");
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn directory_writer_preserves_serialization_payload_scopes() {
+    let selection = Selection { payloads: true, ..Selection::default() };
+    let scopes: &[Scope<'_>] = &[
+        Scope { id: 0, parent: NO_PARENT, name: b"packet", begin_bits: 0, end_bits: 24, payload_bits: 24 },
+        Scope { id: 1, parent: 0, name: b"header", begin_bits: 0, end_bits: 8, payload_bits: 8 },
+        Scope { id: 2, parent: 0, name: b"body", begin_bits: 8, end_bits: 24, payload_bits: 16 },
+    ];
+    let payload = Payload { source: PayloadSource::Network, wire_bits: 24, payload_bits: 24, tags: 0, scopes };
+    let event = Event { payload, ..Event::new(EventKind::SerializationPayload, Role::Server, 4, 9) };
+    check_selected("payload_scopes", selection, &[event], |histories| {
+        assert_eq!(histories.len(), 1);
+        let source = histories[0].source;
+        assert!(source.header.flags & HAS_PAYLOADS != 0);
+        assert_eq!(source.records.len(), 1);
+        let event = &source.records[0].event;
+        assert!(event.kind == EventKind::SerializationPayload && event.client == 4);
+        assert_eq!(event.payload.wire_bits, 24);
+        assert!(event.payload.scopes.as_slice() == scopes);
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn directory_writer_maps_serialization_payload_tag_names_once() {
+    let selection = Selection { payloads: true, ..Selection::default() };
+    let packet = |frame, tags, text| Event {
+        text,
+        payload: Payload { wire_bits: 8, payload_bits: 8, tags, ..Payload::none() },
+        ..Event::new(EventKind::SerializationPayload, Role::Server, 4, frame)
+    };
+    let events = [
+        packet(9, OUTGOING, b"message=server_update"),
+        packet(10, OUTGOING, b"message=server_update"),
+        packet(11, INCOMING, b"message=client_ack"),
+    ];
+    check_selected("payload_tag_names", selection, &events, |histories| {
+        assert_eq!(histories.len(), 1);
+        assert!(histories[0].payload_tag_names[0] == b"outgoing");
+        assert!(histories[0].payload_tag_names[1] == b"incoming");
+        let count = |kind| {
+            let records = histories[0].source.records.iter();
+            records.filter(|it| it.event.kind == kind && it.event.payload.tags == OUTGOING).count()
+        };
+        assert_eq!(count(EventKind::SerializationPayloadTagName), 1);
+        assert_eq!(count(EventKind::SerializationPayload), 2);
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_keeps_complete_records_when_final_record_is_truncated() {
+    let entity = Replicated::new(3, 11, 1, 7);
+    let received = |frame| Event {
+        name: b"TailSafeComponent",
+        ..entity.event(EventKind::ComponentReceived, frame, 13)
+    };
+    let directory = write_files("truncated_tail", Selection::default(), &[received(4), received(5)]);
+    cut_tail(&directory.join("3.ktrace"));
+
+    let files = read_directory(&directory).unwrap();
+    assert_eq!(files.len(), 1);
+    let source = files[0].source().unwrap();
+    let history = SourceHistory::new(&source);
+    assert_eq!(history.entities.len(), 1);
+    assert_eq!(history.entities[0].components.len(), 1);
+    let cells = &history.entities[0].components[0].runs[0].cells;
+    assert!(cells.len() == 1 && cells[0].frame == 4);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn stream_reader_exposes_header_metadata_and_streams_records() {
+    let entity = Replicated::new(9, 17, 2, 33);
+    let received = |frame| Event {
+        name: b"StreamedComponent",
+        ..entity.event(EventKind::ComponentReceived, frame, 44)
+    };
+    let directory = write_files("stream_reader", Selection::default(), &[received(7), received(8)]);
+    let path = directory.join("9.ktrace");
+    let size = fs::read(&path).unwrap().len() as u64;
+
+    let mut reader = StreamReader::open(&path).unwrap();
+    assert!(reader.header().role == Role::Client && reader.header().client == 9);
+    assert_eq!(reader.header().recorded_unix_ns, 1_000_000);
+    assert_eq!(reader.data_offset(), 31);
+    assert_eq!(reader.file_size(), size);
+    assert_eq!(reader.position(), 31);
+
+    let name = reader.read_next().unwrap().unwrap();
+    assert!(name.event.kind == EventKind::ComponentName && name.event.component == Entity::from_bits(44));
+    assert!(reader.position() > 31);
+    let first = reader.read_next().unwrap().unwrap();
+    assert!(first.event.kind == EventKind::ComponentReceived && first.event.frame == 7);
+    let second = reader.read_next().unwrap().unwrap();
+    assert!(second.event.kind == EventKind::ComponentReceived && second.event.frame == 8);
+    assert!(reader.read_next().unwrap().is_none());
+    assert_eq!(reader.position(), size);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn stream_reader_accepts_short_client_id_headers_from_recent_captures() {
+    let received = Event {
+        subject: Subject { local_entity: Entity::from_bits(77), ..Subject::none() },
+        component: Entity::from_bits(88),
+        ..Event::new(EventKind::ComponentReceived, Role::Client, 4, 11)
+    };
+    let path = write_files("short_client_header", Selection::default(), &[received]).join("4.ktrace");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.drain(20..27);
+    fs::write(&path, &bytes).unwrap();
+
+    let mut reader = StreamReader::open(&path).unwrap();
+    assert_eq!(reader.header().client, 4);
+    assert_eq!(reader.data_offset(), 24);
+    let record = reader.read_next().unwrap().unwrap();
+    assert!(record.event.kind == EventKind::ComponentReceived && record.event.frame == 11);
+    assert!(reader.read_next().unwrap().is_none());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn stream_reader_stops_after_complete_records_when_final_record_is_truncated() {
+    let entity = Replicated::new(6, 12, 1, 55);
+    let received = |frame| entity.event(EventKind::ComponentReceived, frame, 66);
+    let path = write_files("stream_truncated_tail", Selection::default(), &[received(3), received(4)]).join("6.ktrace");
+    cut_tail(&path);
+
+    let mut reader = StreamReader::open(&path).unwrap();
+    let first = reader.read_next().unwrap().unwrap();
+    assert!(first.event.kind == EventKind::ComponentReceived && first.event.frame == 3);
+    assert!(reader.read_next().unwrap().is_none());
+    assert_eq!(reader.position(), reader.file_size());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn flush_writes_everything_so_far_and_append_keeps_it() {
+    let directory = directory("append");
+    let connected = Event::new(EventKind::ClientConnected, Role::Server, 1, 0);
+    let path = directory.join("server.ktrace");
+
+    let mut writer = DirectoryWriter::start(WriterOptions::new(directory.clone())).unwrap();
+    writer.trace(&connected);
+    writer.flush().unwrap();
+    let size = fs::read(&path).unwrap().len();
+    assert_eq!(size, 31 + 113);
+    writer.trace(&connected);
+    writer.close().unwrap();
+    assert_eq!(fs::read(&path).unwrap().len(), size + 113);
+
+    let options = WriterOptions { truncate_existing: false, ..WriterOptions::new(directory.clone()) };
+    let mut writer = DirectoryWriter::start(options).unwrap();
+    writer.trace(&connected);
+    drop(writer);
+    assert_eq!(fs::read(&path).unwrap().len(), 2 * size + 113);
+
+    let mut writer = DirectoryWriter::start(WriterOptions::new(directory)).unwrap();
+    writer.trace(&connected);
+    writer.close().unwrap();
+    assert_eq!(fs::read(&path).unwrap().len(), size);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_writer_reports_a_file_that_it_cannot_open() {
+    let directory = directory("cannot_open");
+    fs::create_dir_all(directory.join("server.ktrace")).unwrap();
+    let mut writer = DirectoryWriter::start(WriterOptions::new(directory)).unwrap();
+    writer.trace(&Event::new(EventKind::ClientConnected, Role::Server, 1, 0));
+    assert!(writer.flush().is_err());
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn a_writer_refuses_an_empty_directory_and_an_empty_queue() {
+    assert!(DirectoryWriter::start(WriterOptions::new(PathBuf::new())).is_err());
+    let options = WriterOptions { queue_capacity_bytes: 0, ..WriterOptions::new(directory("no_queue")) };
+    assert!(DirectoryWriter::start_with_clock(options, stopped_clock()).is_err());
+}

@@ -1,0 +1,341 @@
+//! The components, tags and cue of the C++ ball stress, with the same encodings: each component as its bytes are in
+//! memory, as C++'s `UnsafeNativeLayoutSyncComponentTraits` sends them.
+
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    ArchetypeId, Entry, Frames, Interpolation, NetworkOwner, References, Replicate, ReplicateTag, Replicated, SyncCodec,
+};
+use cue::{CueCodec, CueQueue, Played};
+use registry::{Key, Registry, SingletonKey};
+use schema::Schema;
+use storage::Entity;
+
+const POSITION: usize = 0;
+const VISUAL: usize = 1;
+const HEALTH: usize = 2;
+const POISON: usize = 3;
+/// The bytes after a bounce's energy, which are sent as zeros.
+const BOUNCE_PADDING_BITS: usize = 56;
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Position {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Visual {
+    pub radius: f32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Health {
+    pub value: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Poison {
+    pub remaining: i32,
+    pub tick_accumulator: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Bounce {
+    pub sequence: u32,
+    pub energy: u8,
+}
+
+pub type Components =
+    (Entry<PositionCodec>, (Entry<VisualCodec>, (Entry<HealthCodec>, (Entry<PoisonCodec>, ()))));
+pub type Cues = (BounceCodec, ());
+pub type BallSchema = Schema<Components, Cues>;
+
+/// What a side needs of its schema after the schema has gone to its server or client.
+#[derive(Clone, Drop)]
+pub struct Keys {
+    pub position: Key<Position>,
+    pub visual: Key<Visual>,
+    pub health: Key<Health>,
+    pub poison: Key<Poison>,
+    pub replicated: Key<Replicated>,
+    pub emitted: Rc<SingletonKey<CueQueue>>,
+    pub spawn_tagged: Entity,
+    pub bounced: Entity,
+    pub ball: ArchetypeId,
+}
+
+#[unconfined]
+fn registered<T: std::any::Any + Drop>(registry: &mut Registry, name: &str) -> Key<T> {
+    match registry.register::<T>(name) {
+        Ok(key) => key,
+        Err(_) => panic!("{name} is taken"),
+    }
+}
+
+/// The schema of one side. Clients that interpolate positions say so.
+#[unconfined]
+pub fn new_schema(registry: &mut Registry, seconds_per_frame: f64, interpolates_position: bool) -> (BallSchema, Keys) {
+    let position = registered(registry, "BallPosition");
+    let visual = registered(registry, "BallVisual");
+    let health = registered(registry, "BallHealth");
+    let poison = registered(registry, "BallPoison");
+    let owner = registered::<NetworkOwner>(registry, "NetworkOwner");
+    let spawn_tagged = registry.register_tag("BallSpawnTagged").unwrap();
+    let bounced = registry.register_tag("BallBounced").unwrap();
+    let components = (
+        Entry { key: position.clone(), codec: PositionCodec },
+        (
+            Entry { key: visual.clone(), codec: VisualCodec },
+            (Entry { key: health.clone(), codec: HealthCodec }, (Entry { key: poison.clone(), codec: PoisonCodec }, ())),
+        ),
+    );
+    let Ok(mut schema) = Schema::new(registry, owner, components, (BounceCodec, ()), seconds_per_frame) else {
+        panic!("the schema's names are taken");
+    };
+    let tags = [
+        ReplicateTag { tag: spawn_tagged, audience: component::Audience::All },
+        ReplicateTag { tag: bounced, audience: component::Audience::All },
+    ];
+    let interpolation = if interpolates_position { Interpolation::Interpolate } else { Interpolation::Step };
+    let components = [
+        Replicate { interpolation, ..Replicate::to_all(POSITION) },
+        Replicate::to_all(VISUAL),
+        Replicate::to_all(HEALTH),
+        Replicate::to_all(POISON),
+    ];
+    let ball = schema.define(registry, "StressBall", &tags, &components).unwrap();
+    let keys = Keys {
+        position,
+        visual,
+        health,
+        poison,
+        replicated: schema.replicated.clone(),
+        emitted: schema.emitted.clone(),
+        spawn_tagged,
+        bounced,
+        ball,
+    };
+    (schema, keys)
+}
+
+fn write_word(out: &mut BitBuffer, word: u32) {
+    out.write_unsigned_bits(word as u64, 32);
+}
+
+fn read_word(input: &mut BitBuffer) -> Result<u32, DecodeError> {
+    Ok(input.read_unsigned_bits(32)? as u32)
+}
+
+fn read_float(input: &mut BitBuffer) -> Result<f32, DecodeError> {
+    Ok(f32::from_bits(read_word(input)?))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PositionCodec;
+
+impl SyncCodec for PositionCodec {
+    type Value = Position;
+    type Quantized = (f32, (f32, f32));
+    type Error = ();
+
+    const INTERPOLATES: bool = true;
+
+    fn quantize(&self, value: &Position) -> (f32, (f32, f32)) {
+        (value.x, (value.y, value.z))
+    }
+
+    fn dequantize(&self, quantized: (f32, (f32, f32))) -> Position {
+        Position { x: quantized.0, y: quantized.1.0, z: quantized.1.1 }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, (f32, f32))>,
+        current: (f32, (f32, f32)),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        write_word(out, current.0.to_bits());
+        write_word(out, current.1.0.to_bits());
+        write_word(out, current.1.1.to_bits());
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, (f32, f32))>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(f32, (f32, f32)), DecodeError> {
+        let x = read_float(input)?;
+        let y = read_float(input)?;
+        Ok((x, (y, read_float(input)?)))
+    }
+
+    fn interpolate(&self, from: (f32, (f32, f32)), to: (f32, (f32, f32)), alpha: f32) -> (f32, (f32, f32)) {
+        let between = |from: f32, to: f32| from + (to - from) * alpha;
+        (between(from.0, to.0), (between(from.1.0, to.1.0), between(from.1.1, to.1.1)))
+    }
+
+    fn error_between(&self, _: (f32, (f32, f32)), _: (f32, (f32, f32))) {}
+}
+
+/// The radius, then the color's bytes in one word, as they are in memory.
+#[derive(Clone, Copy, Drop)]
+pub struct VisualCodec;
+
+impl SyncCodec for VisualCodec {
+    type Value = Visual;
+    type Quantized = (f32, u32);
+    type Error = ();
+
+    fn quantize(&self, value: &Visual) -> (f32, u32) {
+        (value.radius, u32::from_le_bytes([value.r, value.g, value.b, value.a]))
+    }
+
+    fn dequantize(&self, quantized: (f32, u32)) -> Visual {
+        let [r, g, b, a] = quantized.1.to_le_bytes();
+        Visual { radius: quantized.0, r, g, b, a }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<(f32, u32)>, current: (f32, u32), _: &mut R, out: &mut BitBuffer) {
+        write_word(out, current.0.to_bits());
+        write_word(out, current.1);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, u32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(f32, u32), DecodeError> {
+        let radius = read_float(input)?;
+        Ok((radius, read_word(input)?))
+    }
+
+    fn error_between(&self, _: (f32, u32), _: (f32, u32)) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct HealthCodec;
+
+impl SyncCodec for HealthCodec {
+    type Value = Health;
+    type Quantized = i32;
+    type Error = ();
+
+    fn quantize(&self, value: &Health) -> i32 {
+        value.value
+    }
+
+    fn dequantize(&self, quantized: i32) -> Health {
+        Health { value: quantized }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<i32>, current: i32, _: &mut R, out: &mut BitBuffer) {
+        write_word(out, current.cast_unsigned());
+    }
+
+    fn deserialize<R: References>(&self, _: Frames, _: Option<i32>, _: &R, input: &mut BitBuffer) -> Result<i32, DecodeError> {
+        Ok(read_word(input)?.cast_signed())
+    }
+
+    fn error_between(&self, _: i32, _: i32) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PoisonCodec;
+
+impl SyncCodec for PoisonCodec {
+    type Value = Poison;
+    type Quantized = (i32, f32);
+    type Error = ();
+
+    fn quantize(&self, value: &Poison) -> (i32, f32) {
+        (value.remaining, value.tick_accumulator)
+    }
+
+    fn dequantize(&self, quantized: (i32, f32)) -> Poison {
+        Poison { remaining: quantized.0, tick_accumulator: quantized.1 }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<(i32, f32)>, current: (i32, f32), _: &mut R, out: &mut BitBuffer) {
+        write_word(out, current.0.cast_unsigned());
+        write_word(out, current.1.to_bits());
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(i32, f32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(i32, f32), DecodeError> {
+        let remaining = read_word(input)?.cast_signed();
+        Ok((remaining, read_float(input)?))
+    }
+
+    fn error_between(&self, _: (i32, f32), _: (i32, f32)) {}
+}
+
+/// The sequence, the energy, and seven bytes of padding, which C++ sends as they are.
+#[derive(Clone, Copy, Drop)]
+pub struct BounceCodec;
+
+impl CueCodec for BounceCodec {
+    type Value = Bounce;
+    type Stored = (u32, u8);
+
+    ghost stored = { λ bounce. (bounce.sequence, bounce.energy) };
+    ghost restored = { λ words. record { sequence = words.0; energy = words.1 } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "BallBounceCue";
+
+    fn serialize<R: References>(&self, value: &Bounce, _: &mut R, out: &mut BitBuffer) {
+        write_word(out, value.sequence);
+        out.write_unsigned_bits(value.energy as u64, 8);
+        out.write_unsigned_bits(0, BOUNCE_PADDING_BITS);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Bounce, DecodeError> {
+        let sequence = read_word(input)?;
+        let energy = input.read_unsigned_bits(8)? as u8;
+        let _padding = input.read_unsigned_bits(BOUNCE_PADDING_BITS)?;
+        Ok(Bounce { sequence, energy })
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, _: &Bounce, _: Played) -> bool {
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Bounce) {}
+
+    fn same(&self, left: &Bounce, right: &Bounce) -> bool {
+        left.sequence == right.sequence && left.energy == right.energy
+    }
+
+    fn store(value: &Bounce) -> (u32, u8) {
+        (value.sequence, value.energy)
+    }
+
+    fn restore((sequence, energy): (u32, u8)) -> Bounce {
+        Bounce { sequence, energy }
+    }
+}
+
+/// How many bits each slot of a ball's record takes: the tags' presence bits, and then the components'.
+pub const SLOT_BITS: [usize; 5] = [2, 96, 64, 32, 64];
+pub const SLOT_NAMES: [&str; 5] = ["tags", "BallPosition", "BallVisual", "BallHealth", "BallPoison"];
+/// A bounce's bits after its cue header.
+pub const BOUNCE_BITS: usize = 32 + 8 + BOUNCE_PADDING_BITS;

@@ -1,0 +1,53 @@
+-- What codecs promise, of values and of the words that they are stored as.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, eqb, false, length, true, ℕ, ⊤, ◌++◌, ◌≡◌
+from Rattle.bit_buffer.specs use Buffer, append
+from Rattle.component.specs.Words use counted
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.wire.specs use unread
+from native.List use get_elem?
+
+abbrev pub Holds : {A : Type 0} (predicate : A → Bool) → A → Type 0
+Holds predicate value = predicate value ≡ true
+
+abbrev pub Appends : (old new : Buffer) → Type 0
+Appends old new = (bits : List Bool) × (new ≡ append old bits)
+
+-- Reading words back into a place: as `ReadsBack`, but what is read isn't in the result.
+abbrev pub ReadsInto : {E : Type 0} (encoded : List ℕ → List Bool) (Fits : List ℕ → Type 0) (old new : Buffer)
+    (place : List ℕ) → Result ⊤ E → Type 0
+ReadsInto encoded Fits old new place result =
+    (words : List ℕ) (rest : List Bool) → Fits words → unread old ≡ encoded words ++ rest
+    → (result ≡ Ok tt) × (place ≡ words) × (unread new ≡ rest)
+
+-- There are as many words as the component at an index has.
+abbrev pub IsSize : (sizes : List ℕ) (index : ℕ) (words : List ℕ) → Type 0
+IsSize sizes index words = get_elem? sizes index ≡ Some (length words)
+
+abbrev pub IsCount : (sizes : List ℕ) (index count : ℕ) → Type 0
+IsCount sizes index count = (size : ℕ) × (get_elem? sizes index ≡ Some size) × (count ≡ counted size)
+
+-- Storing what the words load as gives the same words.
+abbrev pub is_stored : {A : Type 0} (stored : A → List ℕ) (loaded : List ℕ → A) (words : List ℕ) → Bool
+is_stored stored loaded words = list_eq eqb words (stored (loaded words))
+
+-- What is so of the first of some components, or else of the rest.
+abbrev pub first_or {ℓ} : {A : Type ℓ} → A → (ℕ → A) → ℕ → A
+first_or here _ zero = here
+first_or _ rest (suc index) = rest index
+
+-- What `quantize` does: the words of the value if there is one, with true, and nothing and false if not.
+abbrev pub Reads : Option (List ℕ) → Bool → (old new : List ℕ) → Type 0
+Reads (Some words) result _ new = (result ≡ true) × (new ≡ words)
+Reads None result old new = (result ≡ false) × (new ≡ old)
+
+abbrev pub mapped_some : {A B : Type 0} → (A → B) → Option A → Option B
+mapped_some _ None = None
+mapped_some f (Some x) = Some (f x)
+
+-- What is so of a result that worked; an error promises nothing.
+abbrev pub IfOk : {A E : Type 0} (Holds : A → Type 0) → Result A E → Type 0
+IfOk Holds (Ok value) = Holds value
+IfOk _ (Err _) = ⊤

@@ -1,0 +1,230 @@
+use component::{ClientId, Components};
+use std::num::MaybeNan;
+use storage::Entity;
+
+use crate::frames::FramePool;
+use crate::host::PeerId;
+use crate::inputs::{InputStats, Inputs};
+use crate::replication::Replication;
+
+/// More than there are ids.
+const IDS: usize = 256;
+
+#[derive(Drop)]
+#[keyed_by(Components)]
+pub(crate) struct Client<C: Components> {
+    pub id: ClientId,
+    pub peer: PeerId,
+    pub is_local: bool,
+    /// There once the client is ready, unless it is local.
+    pub replication: Option<Replication>,
+    pub inputs: Option<Inputs<C>>,
+    pub silent_seconds: MaybeNan<f64>,
+    pub since_response: MaybeNan<f64>,
+    /// The last frame that an input was asked for, and whether there was one.
+    input_frame: u32,
+    has_input: bool,
+}
+
+impl<C: Components> Client<C> {
+    pub fn local(id: ClientId, inputs: Option<Inputs<C>>) -> Client<C> {
+        Client {
+            id,
+            peer: PeerId::MAX,
+            is_local: true,
+            replication: None,
+            inputs,
+            silent_seconds: MaybeNan::new(0.0),
+            since_response: MaybeNan::new(0.0),
+            input_frame: 0,
+            has_input: false,
+        }
+    }
+
+    pub fn remote(id: ClientId, peer: PeerId, inputs: Option<Inputs<C>>, since_response: MaybeNan<f64>) -> Client<C> {
+        Client {
+            id,
+            peer,
+            is_local: false,
+            replication: None,
+            inputs,
+            silent_seconds: MaybeNan::new(0.0),
+            since_response,
+            input_frame: 0,
+            has_input: false,
+        }
+    }
+
+    pub fn flushes_itself(&self) -> bool {
+        match &self.replication {
+            Some(replication) => !replication.shares_budget,
+            None => false,
+        }
+    }
+
+    pub fn acknowledged_input(&self) -> u32 {
+        match &self.inputs {
+            Some(inputs) => inputs.acknowledged(),
+            None => 0,
+        }
+    }
+
+    pub fn input_stats(&self) -> InputStats {
+        match &self.inputs {
+            Some(inputs) => inputs.stats(),
+            None => InputStats::default(),
+        }
+    }
+}
+
+/// The clients, in no lasting order.
+#[derive(Drop)]
+#[keyed_by(Components)]
+pub(crate) struct Clients<C: Components> {
+    pub all: Vec<Client<C>>,
+    /// Each id's place in `all`, if there is such a client.
+    places: [Option<u8>; IDS],
+    /// Each client's peer, by its place.
+    peers: Vec<PeerId>,
+    next_id: ClientId,
+}
+
+impl<C: Components> Clients<C> {
+    pub fn new() -> Clients<C> {
+        Clients { all: Vec::new(), places: [None; IDS], peers: Vec::new(), next_id: 1 }
+    }
+
+    pub fn place_of(&self, id: ClientId) -> Option<usize> {
+        match self.places[id as usize] {
+            Some(place) => Some(place as usize),
+            None => None,
+        }
+    }
+
+    pub fn place_of_peer(&self, peer: PeerId) -> Option<usize> {
+        for i in 0..self.peers.len() {
+            if self.peers[i] == peer && self.is_remote(i) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn is_remote(&self, place: usize) -> bool {
+        match self.all.get(place) {
+            Some(client) => !client.is_local,
+            None => false,
+        }
+    }
+
+    /// False if there are as many clients as places can tell apart, which there never are, since ids are fewer.
+    pub fn add(&mut self, client: Client<C>) -> bool {
+        let count = self.all.len();
+        if count > u8::MAX as usize {
+            return false;
+        }
+        self.places[client.id as usize] = Some(count as u8);
+        self.peers.push(client.peer);
+        if client.id >= self.next_id {
+            self.next_id = id_after(client.id);
+        }
+        self.all.push(client);
+        true
+    }
+
+    /// None if there is no such place. `add` gives no place that doesn't fit in a `u8`.
+    pub fn remove(&mut self, place: usize) -> Option<Client<C>> {
+        if place >= self.all.len() || place >= self.peers.len() || place > u8::MAX as usize {
+            return None;
+        }
+        let removed = self.all.swap_remove(place);
+        self.peers.swap_remove(place);
+        self.places[removed.id as usize] = None;
+        if let Some(moved) = self.all.get(place) {
+            self.places[moved.id as usize] = Some(place as u8);
+        }
+        Some(removed)
+    }
+
+    /// The first id that no client has, starting with those that were never used.
+    pub fn free_id(&self) -> Option<ClientId> {
+        let mut candidate = self.next_id;
+        for _ in 0..IDS {
+            if self.places[candidate as usize].is_none() {
+                return Some(candidate);
+            }
+            candidate = id_after(candidate);
+        }
+        None
+    }
+
+    /// Whether the client at this place is sent to at every tick.
+    pub fn flushes_itself(&self, place: usize) -> bool {
+        match self.all.get(place) {
+            Some(client) => client.flushes_itself(),
+            None => false,
+        }
+    }
+
+    pub fn local(&self) -> Option<ClientId> {
+        for i in 0..self.all.len() {
+            if self.all[i].is_local {
+                return Some(self.all[i].id);
+            }
+        }
+        None
+    }
+
+    pub fn local_inputs(&mut self) -> Option<&mut Inputs<C>> {
+        let place = self.place_of(self.local()?)?;
+        self.all.get_mut(place)?.inputs.as_mut()
+    }
+
+    pub fn let_time_pass(&mut self, seconds: MaybeNan<f64>) {
+        for client in self.all.iter_mut() {
+            client.silent_seconds += seconds;
+        }
+    }
+
+    pub fn grow(&mut self, slots: usize) {
+        for client in self.all.iter_mut() {
+            if let Some(replication) = &mut client.replication {
+                replication.entities.grow(slots);
+            }
+        }
+    }
+
+    pub fn mark_dirty(&mut self, slots: &[u32], frame: u32, frames: &FramePool) {
+        for client in self.all.iter_mut() {
+            if let Some(replication) = &mut client.replication {
+                for j in 0..slots.len() {
+                    replication.entities.mark_dirty(slots[j], frame, frames);
+                }
+            }
+        }
+    }
+
+    pub fn destroy(&mut self, slot: u32, entity: Entity, frame: u32, frames: &mut FramePool) {
+        for client in self.all.iter_mut() {
+            if let Some(replication) = &mut client.replication {
+                replication.destroy(slot, entity, frame, frames);
+            }
+        }
+    }
+
+    /// The inputs whose selected one to simulate this frame with, for as many entities as the client owns.
+    pub fn input_for(&mut self, id: ClientId, frame: u32) -> Option<&Inputs<C>> {
+        let place = self.place_of(id)?;
+        let client = self.all.get_mut(place)?;
+        let inputs = client.inputs.as_mut()?;
+        if client.input_frame != frame {
+            client.input_frame = frame;
+            client.has_input = inputs.select(frame);
+        }
+        if client.has_input { Some(inputs) } else { None }
+    }
+}
+
+fn id_after(id: ClientId) -> ClientId {
+    if id >= ClientId::MAX - 1 { 1 } else { id + 1 }
+}

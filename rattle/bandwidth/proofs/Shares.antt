@@ -1,0 +1,105 @@
+-- Nothing is lent that isn't there.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Shares ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, drop, length, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.bandwidth.types use sharing-Turn
+use Rattle.bandwidth.crate.needs as needs
+from Rattle.bandwidth.crate.proofs.Sums use drop_set, sum-drop_next, sum-has, sum-insert, sum-set, sum-take_set
+from Rattle.bandwidth.specs use allowance_of, sum_of, weight_of
+from RattleLanguage.Target use address_space
+from native.List use get_elem?, length-set, set, take_of_length-le
+from native.Nat use add-mul, div-mul-le_self, le_of_mul-le-mul_right, mul-add
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌
+
+at_both : {A B : Type 0} (P : A → B → Type 0) {a c : A} {b d : B} → a ≡ c → b ≡ d → P a b → P c d
+at_both P {a} {c} {b} one other holds = subst (λ it. P c it) other (subst (λ it. P it b) one holds)
+
+part-fits : (total weight rest unallotted all : ℕ) → 0 < all → total * (weight + rest) ≤ unallotted * all
+    → (total * weight / all ≤ unallotted) × (total * rest ≤ (unallotted - total * weight / all) * all)
+part-fits total weight rest unallotted all some_weight enough =
+    let part = total * weight / all in
+    let rounded_down : part * all ≤ total * weight = div-mul-le_self (total * weight) all in
+    let split = mul-add total weight rest in
+    let fits : part ≤ unallotted = le_of_mul-le-mul_right (omega only (rounded_down, enough, split)) some_weight in
+    let left : unallotted ≡ (unallotted - part) + part = omega only fits in
+    let kept = ap (λ it. it * all) left ∙ add-mul (unallotted - part) part all in
+    (fits, omega only (rounded_down, enough, split, kept))
+
+pub sharing-impl-Sharing-line_up-loop-sender-preserved {𝓁} : needs.sharing-impl-Sharing-line_up-loop-sender-preserved-goal {𝓁}
+sharing-impl-Sharing-line_up-loop-sender-preserved known = grind (sum-insert weight_of)
+
+-- The turn at `i`, as the two borrows of the list see it.
+pub written : {turns before after new : List sharing-Turn} (i : ℕ) (x : sharing-Turn)
+    → before ≡ turns → after ≡ new → after ≡ set before i x → new ≡ set turns i x
+written i x is_before is_after is = sym is_after ∙ is ∙ ap (λ list. set list i x) is_before
+
+first_of-rest : (turns : List sharing-Turn) (i : ℕ) {total unallotted all : ℕ} {x : sharing-Turn}
+    → 0 < all → get_elem? turns i ≡ some x
+    → total * sum_of weight_of (drop i turns) ≤ unallotted * all
+    → (total * x.share.weight / all ≤ unallotted)
+      × (total * sum_of weight_of (drop (i + 1) turns) ≤ (unallotted - total * x.share.weight / all) * all)
+first_of-rest turns i {total} {unallotted} {all} {x} some_weight found enough =
+    part-fits total x.share.weight (sum_of weight_of (drop (i + 1) turns)) unallotted all some_weight
+      (subst (λ it. total * it ≤ unallotted * all) (sum-drop_next weight_of turns i found) enough)
+
+pub sharing-impl-Sharing-allot-part_of-allowance-requires {𝓁} : needs.sharing-impl-Sharing-allot-part_of-allowance-requires-goal {𝓁}
+sharing-impl-Sharing-allot-part_of-allowance-requires known =
+    let turns = known.loop-i.self-turns in
+    let found = subst (λ it. get_elem? it known.loop-i.i ≡ some known.element-value.value) known.deref.ensures.value known.element-value.is in
+    (omega (sum-drop_next weight_of turns known.loop-i.i found, known.loop-i.invariant.2), known.requires.1)
+
+pub sharing-impl-Sharing-allot-overflow_sub-unallotted {𝓁} : needs.sharing-impl-Sharing-allot-overflow_sub-unallotted-goal {𝓁}
+sharing-impl-Sharing-allot-overflow_sub-unallotted known =
+    let found = subst (λ it. get_elem? it known.loop-i.i ≡ some known.element-value.value) known.deref.ensures.value known.element-value.is in
+    let fits = first_of-rest known.loop-i.self-turns known.loop-i.i known.requires.1 found known.loop-i.invariant.3 in
+    subst (λ it. it ≤ known.loop-i.unallotted) (sym known.part_of-allowance.ensures.value) fits.0
+
+pub sharing-impl-Sharing-allot-loop-i-preserved {𝓁} : needs.sharing-impl-Sharing-allot-loop-i-preserved-goal {𝓁}
+sharing-impl-Sharing-allot-loop-i-preserved known =
+    let turns = known.loop-i.self-turns in
+    let i = known.loop-i.i in
+    let part = known.part_of-allowance.result in
+    let found = subst (λ it. get_elem? it i ≡ some known.element-value.value) known.deref.ensures.value known.element-value.is in
+    let new = record known.element-value-2.value { allowance = part } in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = grind in
+    let is = written i new known.deref_mut.ensures.before known.deref_mut.ensures.after known.end-value in
+    let fits = first_of-rest known.loop-i.self-turns known.loop-i.i known.requires.1 found known.loop-i.invariant.3 in
+    let below : i < length turns = omega in
+    let rest = drop_set turns i new in
+    let step = sum-drop_next weight_of turns i found in
+    let left : known.unallotted.result ≡ known.loop-i.unallotted - known.args.total_bytes * known.element-value.value.share.weight / known.args.total_weight =
+          known.unallotted.is ∙ ap (λ it. known.loop-i.unallotted - it) known.part_of-allowance.ensures.value in
+    let len : length known.borrow-deref_mut.new ≡ length turns = ap length is ∙ length-set turns i new in
+    (omega,
+      at_both (λ n list. sum_of allowance_of (take n list) + known.unallotted.result ≡ known.args.total_bytes) (sym next) (sym is)
+        (omega (sum-take_set allowance_of turns i new below, known.loop-i.invariant.1, fits.0, left)),
+      at_both (λ n list. sum_of weight_of (drop n list) ≤ known.args.total_weight) (sym next) (sym is)
+        (subst (λ it. sum_of weight_of it ≤ known.args.total_weight) (sym rest) (omega (step, known.loop-i.invariant.2))),
+      at_both (λ n list. known.args.total_bytes * sum_of weight_of (drop n list) ≤ known.unallotted.result * known.args.total_weight) (sym next) (sym is)
+        (subst (λ it. known.args.total_bytes * sum_of weight_of it ≤ known.unallotted.result * known.args.total_weight) (sym rest)
+          (subst (λ it. known.args.total_bytes * sum_of weight_of (drop (i + 1) turns) ≤ it * known.args.total_weight) (sym left) fits.1)))
+
+pub sharing-impl-Sharing-allot-loop-i-2-init {𝓁} : needs.sharing-impl-Sharing-allot-loop-i-2-init-goal {𝓁}
+sharing-impl-Sharing-allot-loop-i-2-init known =
+    let turns = known.loop-i.self-turns in
+    let all = ap (sum_of allowance_of) (take_of_length-le turns {i = known.loop-i.i} omega) in
+    (omega, omega (all, known.loop-i.invariant.1))
+
+pub sharing-impl-Sharing-allot-overflow_add-allowance {𝓁} : needs.sharing-impl-Sharing-allot-overflow_add-allowance-goal {𝓁}
+sharing-impl-Sharing-allot-overflow_add-allowance known =
+    let found = subst (λ it. get_elem? it known.loop-i-2.i ≡ some known.element-value.value) known.deref_mut-2.ensures.before known.element-value.is in
+    omega (sum-has allowance_of known.loop-i-2.self-turns known.loop-i-2.i found, known.loop-i-2.invariant.1)
+
+pub sharing-impl-Sharing-allot-loop-i-2-preserved {𝓁} : needs.sharing-impl-Sharing-allot-loop-i-2-preserved-goal {𝓁}
+sharing-impl-Sharing-allot-loop-i-2-preserved known =
+    let turns = known.loop-i-2.self-turns in
+    let i = known.loop-i-2.i in
+    let old = known.element-value.value in
+    let new = record old { allowance = old.allowance + 1 } in
+    let found = subst (λ it. get_elem? it i ≡ some old) known.deref_mut-2.ensures.before known.element-value.is in
+    let is = written i new known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.end-value in
+    (omega (ap length is, length-set turns i new, known.loop-i-2.invariant.0),
+      omega (ap (sum_of allowance_of) is, sum-set allowance_of turns i new found, known.loop-i-2.invariant.1))

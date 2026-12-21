@@ -1,0 +1,167 @@
+use bit_buffer::BitBuffer;
+use replay::FrameKind;
+use storage::Entity;
+
+use crate::game::{Game, Recording, SECONDS_PER_FRAME};
+
+#[unconfined]
+fn read(payload: &mut BitBuffer, bits: usize) -> u64 {
+    payload.read_unsigned_bits(bits).unwrap()
+}
+
+/// Reads up to the first cue.
+#[unconfined]
+fn skip_records(payload: &mut BitBuffer) -> u64 {
+    let records = read(payload, 16);
+    for _ in 0..records {
+        let is_destroyed = read(payload, 1) != 0;
+        read(payload, 32);
+        if is_destroyed {
+            continue;
+        }
+        payload.skip_bits(32 + 64 + 64).unwrap();
+        for _ in 0..read(payload, 16) {
+            read(payload, 16);
+            let bits = read(payload, 16) as usize;
+            payload.skip_bits(bits).unwrap();
+        }
+    }
+    records
+}
+
+#[test]
+#[unconfined]
+fn records_full_and_dirty_replicated_state() {
+    let (mut game, mut server) = Game::with_server();
+    let mut recording = Recording::new(&mut server, 60, 1);
+    let entity = game.spawn(server.schema(), game.actor, 1.0, 2.0);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    assert_eq!(recording.frames.len(), 1);
+    assert_eq!(recording.frames[0].kind, FrameKind::Full);
+    assert_eq!(recording.frames[0].frame, 1);
+    let mut full = recording.frames[0].payload.clone();
+    assert_eq!(read(&mut full, 16), 1);
+    assert_eq!(read(&mut full, 1), 0);
+    assert_eq!(read(&mut full, 32), 1);
+    assert_eq!(read(&mut full, 32), game.actor.0 as u64);
+    assert_eq!(read(&mut full, 64), 0);
+    assert_eq!(read(&mut full, 64), 1);
+    assert_eq!(read(&mut full, 16), 1);
+    assert_eq!(read(&mut full, 16), 0);
+    assert_eq!(read(&mut full, 16), 64);
+
+    game.move_to(entity, 3.0, 2.0);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    assert_eq!(recording.frames.len(), 2);
+    assert_eq!(recording.frames[1].kind, FrameKind::Delta);
+    let mut delta = recording.frames[1].payload.clone();
+    assert_eq!(read(&mut delta, 16), 1);
+    assert_eq!(read(&mut delta, 1), 0);
+    assert_eq!(read(&mut delta, 32), 1);
+}
+
+#[test]
+#[unconfined]
+fn records_destroyed_replicated_slots() {
+    let (mut game, mut server) = Game::with_server();
+    let mut recording = Recording::new(&mut server, 60, 1);
+    let entity = game.spawn(server.schema(), game.actor, 1.0, 2.0);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+
+    game.registry.destroy(entity);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    assert_eq!(recording.frames.len(), 2);
+    assert_eq!(recording.frames[1].kind, FrameKind::Delta);
+    let mut payload = recording.frames[1].payload.clone();
+    assert_eq!(read(&mut payload, 16), 1);
+    assert_eq!(read(&mut payload, 1), 1);
+    assert_eq!(read(&mut payload, 32), 1);
+}
+
+#[test]
+#[unconfined]
+fn the_frame_recorded_after_a_pause_has_what_changed_while_it_was_paused() {
+    let (mut game, mut server) = Game::with_server();
+    let mut recording = Recording::new(&mut server, 60, 1);
+    let gone = game.spawn(server.schema(), game.actor, 1.0, 2.0);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+
+    recording.attached = false;
+    game.registry.destroy(gone);
+    game.spawn(server.schema(), game.actor, 3.0, 4.0);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    recording.attached = true;
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+
+    assert_eq!(recording.frames.len(), 2);
+    assert_eq!(recording.frames[1].frame, 3);
+    assert_eq!(recording.frames[1].kind, FrameKind::Delta);
+    let mut payload = recording.frames[1].payload.clone();
+    assert_eq!(read(&mut payload, 16), 2);
+    assert_eq!(read(&mut payload, 1), 1);
+    assert_eq!(read(&mut payload, 32), 1);
+    assert_eq!(read(&mut payload, 1), 0);
+    assert_eq!(read(&mut payload, 32), 1);
+}
+
+#[test]
+#[unconfined]
+fn records_replicated_slots_added_after_the_first_frame() {
+    let (mut game, mut server) = Game::with_server();
+    let mut recording = Recording::new(&mut server, 60, 1);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    assert_eq!(recording.frames.len(), 1);
+
+    game.spawn(server.schema(), game.actor, 1.0, 2.0);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    assert_eq!(recording.frames.len(), 2);
+    assert_eq!(recording.frames[1].kind, FrameKind::Delta);
+    let mut payload = recording.frames[1].payload.clone();
+    assert_eq!(read(&mut payload, 16), 1);
+    assert_eq!(read(&mut payload, 1), 0);
+    assert_eq!(read(&mut payload, 32), 1);
+    assert_eq!(read(&mut payload, 32), game.actor.0 as u64);
+}
+
+#[test]
+#[unconfined]
+fn records_queued_cues_after_the_records() {
+    let (mut game, mut server) = Game::with_server();
+    let mut recording = Recording::new(&mut server, 60, 1);
+    let entity = game.spawn(server.schema(), game.actor, 1.0, 2.0);
+    game.shoot(server.schema(), 1, entity, 42, Entity::default(), 0.5);
+    server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+    assert_eq!(recording.frames.len(), 1);
+
+    let mut payload = recording.frames[0].payload.clone();
+    assert_eq!(skip_records(&mut payload), 1);
+    assert_eq!(read(&mut payload, 1), 1);
+    assert_eq!(read(&mut payload, 32), 1);
+    assert_eq!(wire::read_cue_frame(&mut payload, 1).unwrap(), 1);
+    assert_eq!(read(&mut payload, 16), 0);
+    assert_eq!(f32::from_bits(read(&mut payload, 32) as u32), 0.5);
+    assert_eq!(read(&mut payload, 1), 0);
+    let value_bits = read(&mut payload, 16) as usize;
+    assert_eq!(read(&mut payload, 16), 42);
+    payload.skip_bits(value_bits - 16).unwrap();
+    assert_eq!(read(&mut payload, 1), 0);
+}
+
+#[test]
+#[unconfined]
+fn a_cue_expires_in_the_same_frame_when_played_whatever_its_relevance() {
+    for seconds in [0.0, 0.001, 0.1, 0.25, 1.0 / 60.0, 0.3, 0.7, 3.3, 1000.1] {
+        let (mut game, mut server) = Game::with_server();
+        let mut recording = Recording::new(&mut server, 60, 1);
+        let entity = game.spawn(server.schema(), game.actor, 1.0, 2.0);
+        game.shoot(server.schema(), 1, entity, 42, Entity::default(), seconds);
+        server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut recording);
+        let mut payload = recording.frames[0].payload.clone();
+        skip_records(&mut payload);
+        payload.skip_bits(1 + 32).unwrap();
+        wire::read_cue_frame(&mut payload, 1).unwrap();
+        read(&mut payload, 16);
+        let recorded = f32::from_bits(read(&mut payload, 32) as u32);
+        assert_eq!(cue::expiry(1, recorded, SECONDS_PER_FRAME), cue::expiry(1, seconds, SECONDS_PER_FRAME));
+    }
+}

@@ -1,0 +1,292 @@
+//! Three clients behind links that lose, delay and repeat packets, while the server's entities change, die and are
+//! replaced. When the links heal, every client must see what the server has.
+
+use bit_buffer::BitBuffer;
+use client::ClientOptions;
+use component::ArchetypeId;
+use fixture::{
+    ClientHost, Health, NetworkedPosition, PlainClient, PlainServer, SECONDS_PER_FRAME, World, define_networked_with_health,
+};
+use link::Mt19937;
+use registry::Registry;
+use server::{Decision, PeerId, ServerOptions};
+use storage::Entity;
+use wire::Protocol;
+
+use crate::fault_link::{Fault, FaultLink};
+use crate::seeds::stress_seeds;
+
+const FULL: u8 = 1;
+const POSITION_ONLY: u8 = 2;
+const LOSSY: u8 = 3;
+const POSITION_MASK: u64 = 1;
+const ENTITIES: usize = 12;
+
+#[derive(Clone, Copy, Drop)]
+struct ServerEntity {
+    entity: Entity,
+    serial: u32,
+    updates: u32,
+}
+
+#[derive(Drop)]
+struct Node {
+    id: u8,
+    world: World,
+    client: PlainClient,
+    host: ClientHost,
+}
+
+/// What the server sends goes onto the downstream link, with faults that depend on the tick and the client.
+#[derive(Drop)]
+struct Downstream {
+    link: FaultLink<u8>,
+    tick: u64,
+    faults: bool,
+}
+
+impl server::Host for Downstream {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        let client = peer as u8;
+        let fault = if self.faults { downstream_fault(self.tick, client) } else { Fault::default() };
+        self.link.send(client, packet, self.tick, fault);
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn decide(&mut self, client: u8, _: Entity) -> Decision {
+        if client == POSITION_ONLY { Decision { components: POSITION_MASK, ..Decision::ALWAYS } } else { Decision::ALWAYS }
+    }
+}
+
+fn downstream_fault(tick: u64, client: u8) -> Fault {
+    Fault {
+        delay_ticks: (tick + client as u64 * 3) % 9,
+        drop: client == LOSSY && tick % 7 < 3,
+        duplicates: if tick % 29 == 0 { 1 } else { 0 },
+        flipped_bit: None,
+    }
+}
+
+fn upstream_fault(tick: u64, client: u8) -> Fault {
+    Fault {
+        delay_ticks: (tick * 5 + client as u64) % 11,
+        drop: (client == FULL && tick % 13 < 5) || (client == LOSSY && tick % 5 == 0),
+        duplicates: if tick % 31 == 0 { 1 } else { 0 },
+        flipped_bit: None,
+    }
+}
+
+#[derive(Drop)]
+struct Chaos {
+    random: Mt19937,
+    world: World,
+    archetype: ArchetypeId,
+    server: PlainServer,
+    downstream: Downstream,
+    upstream: FaultLink<u8>,
+    nodes: Vec<Node>,
+    entities: Vec<ServerEntity>,
+    next_serial: u32,
+}
+
+impl Chaos {
+    fn new(seed: u32, clients: &[u8]) -> Chaos {
+        let (mut world, mut schema) = World::new();
+        let archetype = define_networked_with_health(&world, &mut schema);
+        let options = ServerOptions {
+            bytes_per_tick: 72,
+            mtu_bytes: 72,
+            decision_interval_frames: 1,
+            ..ServerOptions::new(Protocol::default())
+        };
+        let server = PlainServer::new(&mut world.registry, schema, options);
+        let downstream = Downstream { link: FaultLink::new(), tick: 0, faults: true };
+        let mut chaos = Chaos {
+            random: Mt19937::new(seed),
+            world,
+            archetype,
+            server,
+            downstream,
+            upstream: FaultLink::new(),
+            nodes: Vec::new(),
+            entities: Vec::new(),
+            next_serial: 1,
+        };
+        for id in clients {
+            chaos.add_node(*id);
+        }
+        chaos.spawn_until(ENTITIES);
+        chaos
+    }
+
+    fn add_node(&mut self, id: u8) {
+        let (mut world, mut schema) = World::new();
+        define_networked_with_health(&world, &mut schema);
+        let client = PlainClient::new(&mut world.registry, schema, ClientOptions::connected(Protocol::default(), id));
+        self.nodes.push(Node { id, world, client: client.ok().unwrap(), host: ClientHost::default() });
+        assert!(self.server.add_client(id, &mut self.downstream));
+    }
+
+    fn run_generated_tick(&mut self) {
+        self.exchange();
+        self.mutate_world();
+        self.tick_server();
+        if self.nodes.len() > 1 {
+            self.check_health_never_leaks();
+        }
+    }
+
+    fn exchange(&mut self) {
+        self.deliver_downstream();
+        self.tick_clients();
+        self.deliver_upstream();
+    }
+
+    fn tick_server(&mut self) {
+        assert!(self.server.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.downstream));
+        self.downstream.tick += 1;
+    }
+
+    /// Runs without faults until everything that was on its way has arrived and been answered.
+    fn converge(&mut self, ticks: usize) {
+        self.downstream.faults = false;
+        for _ in 0..ticks {
+            self.exchange();
+            self.tick_server();
+        }
+        self.exchange();
+    }
+
+    fn mutate_all_then_converge(&mut self, ticks: usize) {
+        for tracked in self.entities.iter() {
+            let position = self.world.registry.write(&self.world.keys.networked, tracked.entity).unwrap();
+            position.x += 0.1;
+            position.y += 0.1;
+            self.world.registry.write(&self.world.keys.health, tracked.entity).unwrap().value += 1;
+        }
+        self.converge(ticks);
+    }
+
+    fn deliver_downstream(&mut self) {
+        for arrived in self.downstream.link.arrived(self.downstream.tick) {
+            let node = self.node(arrived.endpoint);
+            node.client.process(&mut node.world.registry, &mut arrived.packet.clone(), &mut node.host);
+        }
+    }
+
+    fn tick_clients(&mut self) {
+        let tick = self.downstream.tick;
+        let faults = self.downstream.faults;
+        for node in self.nodes.iter_mut() {
+            assert!(node.client.tick(&mut node.world.registry, SECONDS_PER_FRAME, &mut node.host));
+            for packet in std::mem::take(&mut node.host.sent) {
+                let fault = if faults { upstream_fault(tick, node.id) } else { Fault::default() };
+                self.upstream.send(node.id, &packet, tick, fault);
+            }
+        }
+    }
+
+    fn deliver_upstream(&mut self) {
+        for arrived in self.upstream.arrived(self.downstream.tick) {
+            self.server.process(arrived.endpoint as u64, &mut arrived.packet.clone(), &mut self.downstream);
+        }
+    }
+
+    fn node(&mut self, id: u8) -> &mut Node {
+        self.nodes.iter_mut().find(|node| node.id == id).unwrap()
+    }
+
+    fn spawn_until(&mut self, count: usize) {
+        while self.entities.len() < count {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            let entity = self.world.spawn(self.server.schema(), self.archetype);
+            self.world.set_networked(entity, NetworkedPosition { x: 0.0, y: 0.0 });
+            self.world.set_health(entity, Health { value: 100 + serial as i32 });
+            self.entities.push(ServerEntity { entity, serial, updates: 0 });
+        }
+    }
+
+    fn pick(&mut self) -> usize {
+        (self.random.next_u32() as usize) % self.entities.len()
+    }
+
+    fn mutate_world(&mut self) {
+        let tick = self.downstream.tick;
+        for change in 0..4 {
+            let index = self.pick();
+            let tracked = &mut self.entities[index];
+            tracked.updates += 1;
+            let phase = tracked.updates as f32 / 20.0;
+            *self.world.registry.write(&self.world.keys.networked, tracked.entity).unwrap() =
+                NetworkedPosition { x: phase, y: phase };
+            if (tick + change) % 3 == 0 {
+                self.world.registry.write(&self.world.keys.health, tracked.entity).unwrap().value -= 1;
+            }
+        }
+        if tick != 0 && tick % 37 == 0 {
+            let index = self.pick();
+            assert!(self.world.registry.destroy(self.entities.remove(index).entity));
+            self.spawn_until(ENTITIES);
+        }
+    }
+
+    fn check_health_never_leaks(&self) {
+        let hidden = self.nodes.iter().find(|node| node.id == POSITION_ONLY).unwrap();
+        for tracked in self.entities.iter() {
+            let id = self.server.network_id_of(POSITION_ONLY, tracked.entity);
+            if let Some(local) = hidden.client.local_entity(id) {
+                assert_eq!(hidden.world.health(local), None);
+            }
+        }
+    }
+
+    fn check_converged(&self, seed: u32) {
+        for node in self.nodes.iter() {
+            for tracked in self.entities.iter() {
+                let context = format!("seed {seed}, client {}, entity {}", node.id, tracked.serial);
+                let id = self.server.network_id_of(node.id, tracked.entity);
+                assert!(id.is_some(), "{context}");
+                let local = node.client.local_entity(id).expect(&context);
+                let expected = self.world.networked(tracked.entity).unwrap();
+                let actual = node.world.networked(local).expect(&context);
+                assert!((actual.x - expected.x).abs() <= 0.11 && (actual.y - expected.y).abs() <= 0.11, "{context}");
+                let expected_health = if node.id == POSITION_ONLY { None } else { self.world.health(tracked.entity) };
+                assert_eq!(node.world.health(local), expected_health, "{context}");
+            }
+        }
+        let retained = self.server.retained_frames();
+        assert!(retained <= self.entities.len() * self.nodes.len() * 2, "seed {seed}: {retained} frames retained");
+    }
+
+    fn check_health_converged(&self, serial: u32) {
+        let tracked = self.entities.iter().find(|tracked| tracked.serial == serial).unwrap();
+        let node = self.nodes.iter().find(|node| node.id == FULL).unwrap();
+        let local = node.client.local_entity(self.server.network_id_of(FULL, tracked.entity)).unwrap();
+        assert_eq!(node.world.health(local), self.world.health(tracked.entity));
+    }
+}
+
+#[test]
+fn clients_converge_after_loss_reordering_duplication_and_churn() {
+    for seed in stress_seeds() {
+        let mut chaos = Chaos::new(seed, &[FULL, POSITION_ONLY, LOSSY]);
+        for _ in 0..400 {
+            chaos.run_generated_tick();
+        }
+        assert!(chaos.downstream.link.dropped > 0 && chaos.upstream.dropped > 0);
+        chaos.converge(512);
+        chaos.check_converged(seed);
+    }
+}
+
+#[test]
+fn a_change_that_the_budget_put_off_arrives_after_its_ack_is_lost() {
+    let mut chaos = Chaos::new(1, &[FULL]);
+    for _ in 0..9 {
+        chaos.run_generated_tick();
+    }
+    chaos.mutate_all_then_converge(64);
+    chaos.check_health_converged(7);
+}

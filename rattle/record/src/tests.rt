@@ -1,0 +1,43 @@
+//! Ported from what tests/serialization_context.test.cpp checks of how a record starts. The rest of its record tests
+//! are in tests/record, since the prover can't follow them yet.
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::ArchetypeId;
+use wire::NetworkIdWidth;
+
+use crate::{
+    RecordKind, StateKind, destroy_record_bits, read_record_kind, read_state_kind, write_destroy, write_update_start,
+};
+
+const FRAME: u32 = 100;
+
+#[test]
+#[partial]
+fn record_starts_read_back() {
+    let width = NetworkIdWidth::standard();
+    let mut bits = BitBuffer::new();
+    write_destroy(&mut bits, 5, width);
+    assert!(bits.bit_size() == destroy_record_bits(5, width));
+    write_update_start(&mut bits, 70_000, width, FRAME, StateKind::Full(ArchetypeId(3)));
+    write_update_start(&mut bits, 6, width, FRAME, StateKind::DeltaFrom(FRAME - 2));
+    write_update_start(&mut bits, 7, width, FRAME, StateKind::DeltaFrom(FRAME - 90));
+
+    assert!(read_record_kind(&mut bits, width) == Ok(RecordKind { network_id: 5, destroys: true }));
+    assert!(read_record_kind(&mut bits, width) == Ok(RecordKind { network_id: 70_000, destroys: false }));
+    assert!(read_state_kind(&mut bits, FRAME) == Ok(StateKind::Full(ArchetypeId(3))));
+    assert!(read_record_kind(&mut bits, width) == Ok(RecordKind { network_id: 6, destroys: false }));
+    assert!(read_state_kind(&mut bits, FRAME) == Ok(StateKind::DeltaFrom(FRAME - 2)));
+    assert!(read_record_kind(&mut bits, width) == Ok(RecordKind { network_id: 7, destroys: false }));
+    assert!(read_state_kind(&mut bits, FRAME) == Ok(StateKind::DeltaFrom(FRAME - 90)));
+    assert!(read_record_kind(&mut bits, width) == Err(DecodeError::Truncated));
+}
+
+#[test]
+#[partial]
+fn a_record_of_no_entity_is_refused() {
+    let width = NetworkIdWidth::standard();
+    let mut bits = BitBuffer::new();
+    write_destroy(&mut bits, 0, width);
+    assert!(read_record_kind(&mut bits, width) == Err(DecodeError::Invalid));
+}

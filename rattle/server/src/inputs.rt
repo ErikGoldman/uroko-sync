@@ -1,0 +1,262 @@
+use std::marker::PhantomData;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{Components, Frames, NoReferences};
+use schema::Input;
+use wire::{INPUT_COUNT_BITS, read_flag, read_number};
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct InputStats {
+    pub applied: u64,
+    /// The frames whose input wasn't there in time.
+    pub starved: u64,
+    /// The starved frames in which an older input was used instead.
+    pub reused: u64,
+    pub latest_received: u32,
+    pub latest_applied: u32,
+}
+
+/// The inputs that a client has sent, by frame.
+#[derive(Drop)]
+#[keyed_by(Components)]
+pub(crate) struct Inputs<C: Components> {
+    /// Which component the input is, and how many words it has.
+    component: usize,
+    size: usize,
+    /// The frame that is stored at each place, or 0. A frame's place is its number modulo the length.
+    frames: Vec<u32>,
+    words: Vec<u32>,
+    latest: Vec<u32>,
+    applied: Vec<u32>,
+    acknowledged: u32,
+    applied_frame: u32,
+    has_latest: bool,
+    has_applied: bool,
+    decoded: Vec<u32>,
+    previous: Vec<u32>,
+    stats: InputStats,
+    codecs: PhantomData<C>,
+    ghost is_input: { get_elem? C-Components.sizes component ≡ Some size },
+    ghost ring: { 0 < length frames × length words ≡ length frames * size },
+    ghost sized: {
+        (length latest ≡ size) × (length applied ≡ size) × (length decoded ≡ size) × (length previous ≡ size)
+    },
+}
+
+impl<C: Components> Inputs<C> {
+    /// `capacity` is a power of two. None if it is 0, or if the inputs of so many frames don't fit in memory.
+    pub fn new(input: Input, capacity: usize) -> Option<Inputs<C>>
+        requires { specs.IsInput C-Components.sizes input }
+    {
+        if capacity == 0 {
+            return None;
+        }
+        let Input { component, words: size } = input;
+        let words = capacity.checked_mul(size)?;
+        Some(Inputs {
+            component,
+            size,
+            frames: vec![0; capacity],
+            words: vec![0; words],
+            latest: vec![0; size],
+            applied: vec![0; size],
+            acknowledged: 0,
+            applied_frame: 0,
+            has_latest: false,
+            has_applied: false,
+            decoded: vec![0; size],
+            previous: vec![0; size],
+            stats: InputStats::default(),
+            codecs: PhantomData,
+        })
+    }
+
+    /// The latest frame that the client needn't send again.
+    pub fn acknowledged(&self) -> u32 {
+        self.acknowledged
+    }
+
+    pub fn stats(&self) -> InputStats {
+        self.stats
+    }
+
+    fn place(&self, frame: u32) -> usize
+        ensures { result < length self.now.frames }
+        ensures small { result < 2 ^ 32 }
+    {
+        frame as usize & (self.frames.len() - 1)
+    }
+
+    fn stored(&self, frame: u32) -> Option<&[u32]> {
+        let place = self.place(frame);
+        if frame != 0 && self.frames[place] == frame { Some(input_at(&self.words, place, self.size)) } else { None }
+    }
+
+    /// Takes the input of the client that is on the server itself. Panics if it hasn't the input's size.
+    #[partial]
+    pub fn set_local(&mut self, frame: u32, input: &[u32]) {
+        assert!(input.len() == self.size, "an input has the size of its component");
+        put(&mut self.frames, &mut self.words, self.size, frame, input);
+        self.latest.copy_from_slice(input);
+        self.has_latest = true;
+        self.acknowledged = self.acknowledged.max(frame);
+        self.stats.latest_received = self.stats.latest_received.max(frame);
+    }
+
+    /// Reads the inputs that end a packet. They may repeat some that are known, and build on one that isn't.
+    pub fn read(&mut self, input: &mut BitBuffer, components: &C) -> Result<(), DecodeError> {
+        let baseline = read_number(input, 32)?;
+        let first_is_full = read_flag(input)?;
+        let first = if first_is_full {
+            read_number(input, 32)?
+        } else {
+            baseline.wrapping_add(1)
+        };
+        let count = read_number(input, INPUT_COUNT_BITS)?;
+        self.acknowledged = self.acknowledged.max(baseline);
+        if !first_is_full && !self.load_baseline(baseline) {
+            return Ok(());
+        }
+        if first == 0 {
+            return Ok(());
+        }
+        let mut has_previous = !first_is_full;
+        for i in 0..count {
+            let frame = first.wrapping_add(i);
+            self.read_one(input, components, frame, has_previous)?;
+            has_previous = true;
+        }
+        Ok(())
+    }
+
+    /// Puts the input that the packet builds on into `decoded`. False if it isn't known any more.
+    fn load_baseline(&mut self, frame: u32) -> bool {
+        if frame == 0 {
+            self.decoded.fill(0);
+            return true;
+        }
+        let place = self.place(frame);
+        if self.frames[place] == frame {
+            self.decoded.copy_from_slice(input_at(&self.words, place, self.size));
+            return true;
+        }
+        let is_latest = self.has_latest && frame == self.acknowledged;
+        if is_latest {
+            self.decoded.copy_from_slice(&self.latest);
+        }
+        is_latest
+    }
+
+    fn read_one(
+        &mut self,
+        input: &mut BitBuffer,
+        components: &C,
+        frame: u32,
+        has_previous: bool,
+    ) -> Result<(), DecodeError> {
+        let before = input.remaining_bits();
+        std::mem::swap(&mut self.previous, &mut self.decoded);
+        let baseline = if has_previous { Some(self.previous.as_slice()) } else { None };
+        let frames = Frames { current: frame, baseline: if has_previous { frame.wrapping_sub(1) } else { 0 } };
+        components.deserialize(
+            self.component,
+            frames,
+            baseline,
+            &NoReferences,
+            input,
+            &mut self.decoded,
+        )?;
+        if input.remaining_bits() == before {
+            return Err(DecodeError::Invalid);
+        }
+        if frame > self.acknowledged {
+            put(&mut self.frames, &mut self.words, self.size, frame, &self.decoded);
+            self.latest.copy_from_slice(&self.decoded);
+            self.has_latest = true;
+            self.acknowledged = frame;
+            self.stats.latest_received = frame;
+        }
+        Ok(())
+    }
+
+    /// Chooses the input to simulate this frame with: the newest one that has come and wasn't used, or else the last
+    /// one again. False if none has come yet.
+    pub fn select(&mut self, frame: u32) -> bool {
+        let newest = self.newest_unused(frame);
+        if newest != frame {
+            self.stats.starved = self.stats.starved.saturating_add(1);
+        }
+        if newest != 0 {
+            let place = self.place(newest);
+            self.applied.copy_from_slice(input_at(&self.words, place, self.size));
+            self.applied_frame = newest;
+            self.has_applied = true;
+            self.stats.latest_applied = newest;
+            self.stats.applied = self.stats.applied.saturating_add(1);
+        } else if self.has_applied {
+            self.stats.reused = self.stats.reused.saturating_add(1);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// The newest frame up to this one that has an input and is after the one applied last, or 0. Only frames that the
+    /// ring still holds are looked at.
+    fn newest_unused(&self, frame: u32) -> u32 {
+        let window = self.frames.len().min(u32::MAX as usize) as u32;
+        for back in 0..window {
+            if back >= frame {
+                break;
+            }
+            let candidate = frame - back;
+            if candidate <= self.applied_frame {
+                break;
+            }
+            if self.stored(candidate).is_some() {
+                return candidate;
+            }
+        }
+        0
+    }
+
+    pub fn selected(&self) -> &[u32]
+        ensures { specs.IsSize C-Components.sizes self.now.component result.now }
+    {
+        &self.applied
+    }
+
+    /// The frame that the selected input was meant for, or 0 if there is none.
+    pub fn selected_frame(&self) -> u32 {
+        self.applied_frame
+    }
+
+    pub fn component(&self) -> usize
+        ensures { result ≡ self.now.component }
+        ensures within { result < length C-Components.sizes }
+    {
+        self.component
+    }
+}
+
+/// The input at a place of the ring.
+fn input_at(words: &[u32], place: usize, size: usize) -> &[u32]
+    requires { (place + 1) * size ≤ length words.now }
+    requires small { place < 2 ^ 32 }
+    ensures { length result.now ≡ size }
+{
+    &words[place * size..(place + 1) * size]
+}
+
+/// Stores an input in the ring.
+fn put(frames: &mut Vec<u32>, words: &mut Vec<u32>, size: usize, frame: u32, input: &[u32])
+    requires { 0 < length frames.old × length words.old ≡ length frames.old * size × length input.now ≡ size }
+    ensures { length frames.new ≡ length frames.old × length words.new ≡ length words.old }
+{
+    let place = frame as usize & (frames.len() - 1);
+    frames[place] = frame;
+    words[place * size..(place + 1) * size].copy_from_slice(input);
+}

@@ -1,0 +1,133 @@
+//! Packets taken apart, made by hand, or changed, to check what the client does with them.
+
+use bit_buffer::BitBuffer;
+use client::{Event, PacketProblem};
+use record::write_destroy;
+use wire::{
+    ACK_COUNT_BITS, INPUT_COUNT_BITS, Message, NetworkIdWidth, Protocol, UpdateHeader, read_flag, read_message,
+    read_number, read_update_header, write_message, write_update_header,
+};
+
+use super::*;
+
+/// The ids of the server's packets that these client packets acknowledge.
+#[unconfined]
+pub fn acks_in(packets: &[BitBuffer]) -> Vec<u32> {
+    let id_bits = Protocol::default().packet_id_bits();
+    let mut acks = Vec::new();
+    for packet in packets {
+        let mut packet = packet.clone();
+        let message = read_message(&mut packet).unwrap();
+        if message == Message::ClientAck || message == Message::Input {
+            let count = read_number(&mut packet, ACK_COUNT_BITS).unwrap();
+            for _ in 0..count {
+                acks.push(read_number(&mut packet, id_bits).unwrap());
+            }
+        }
+    }
+    acks
+}
+
+#[unconfined]
+pub fn packet_id_of(update: &BitBuffer) -> u32 {
+    let mut packet = update.clone();
+    assert_eq!(read_message(&mut packet), Ok(Message::ServerUpdate));
+    read_update_header(&mut packet, Protocol::default()).unwrap().packet_id
+}
+
+/// The server's update with another frame and packet id.
+pub fn restamped(packet: &BitBuffer, frame: u32, packet_id: u32) -> BitBuffer {
+    with_header(packet, |header| UpdateHeader { frame, packet_id, ..header })
+}
+
+/// The server's update, saying that the server has the client's inputs up to this frame.
+pub fn with_input_ack(packet: &BitBuffer, input_ack: u32) -> BitBuffer {
+    with_header(packet, |header| UpdateHeader { input_ack, ..header })
+}
+
+#[unconfined]
+fn with_header<F: FnOnce(UpdateHeader) -> UpdateHeader + Drop>(packet: &BitBuffer, change: F) -> BitBuffer {
+    let protocol = Protocol::default();
+    let mut rest = packet.clone();
+    assert_eq!(read_message(&mut rest), Ok(Message::ServerUpdate));
+    let header = read_update_header(&mut rest, protocol).unwrap();
+    let mut out = BitBuffer::new();
+    write_message(&mut out, Message::ServerUpdate);
+    write_update_header(&mut out, protocol, change(header));
+    let remaining = rest.remaining_bits();
+    rest.read_buffer_bits(&mut out, remaining).unwrap();
+    out
+}
+
+/// An update whose records `write` writes.
+#[unconfined]
+pub fn update<F: FnOnce(&mut BitBuffer, NetworkIdWidth) + Drop>(
+    frame: u32,
+    packet_id: u32,
+    records: u16,
+    write: F,
+) -> BitBuffer {
+    let protocol = Protocol::default();
+    let mut out = BitBuffer::new();
+    write_message(&mut out, Message::ServerUpdate);
+    write_update_header(&mut out, protocol, UpdateHeader { frame, packet_id, input_ack: 0, records });
+    write(&mut out, protocol.network_ids());
+    out
+}
+
+#[unconfined]
+pub fn destroy_packet(frame: u32, packet_id: u32, wire_id: u32) -> BitBuffer {
+    update(frame, packet_id, 1, |out, width| write_destroy(out, wire_id, width))
+}
+
+/// The problems of the bad packets that the events report.
+#[unconfined]
+pub fn problems(events: &[Event]) -> Vec<PacketProblem> {
+    let mut problems = Vec::new();
+    for event in events {
+        if let Event::BadPacket { problem, .. } = event {
+            problems.push(*problem);
+        }
+    }
+    problems
+}
+
+/// What an input packet says, apart from the inputs themselves.
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct InputPacket {
+    pub acks: Vec<u32>,
+    /// The last frame whose input the client knows that the server has.
+    pub acknowledged: u32,
+    pub first_is_full: bool,
+    pub first: u32,
+    pub count: u32,
+}
+
+impl InputPacket {
+    pub fn last(&self) -> u32 {
+        self.first + self.count - 1
+    }
+}
+
+const FRAME_BITS: usize = 32;
+
+/// The input packets among these client packets.
+#[unconfined]
+pub fn input_packets(packets: &[BitBuffer]) -> Vec<InputPacket> {
+    let id_bits = Protocol::default().packet_id_bits();
+    let mut found = Vec::new();
+    for packet in packets {
+        let mut packet = packet.clone();
+        if read_message(&mut packet) != Ok(Message::Input) {
+            continue;
+        }
+        let ack_count = read_number(&mut packet, ACK_COUNT_BITS).unwrap();
+        let acks = (0..ack_count).map(|_| read_number(&mut packet, id_bits).unwrap()).collect();
+        let acknowledged = read_number(&mut packet, FRAME_BITS).unwrap();
+        let first_is_full = read_flag(&mut packet).unwrap();
+        let first = if first_is_full { read_number(&mut packet, FRAME_BITS).unwrap() } else { acknowledged + 1 };
+        let count = read_number(&mut packet, INPUT_COUNT_BITS).unwrap();
+        found.push(InputPacket { acks, acknowledged, first_is_full, first, count });
+    }
+    found
+}

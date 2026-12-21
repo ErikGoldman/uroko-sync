@@ -1,0 +1,20 @@
+//! Tests of what a server and a client trace.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod cues;
+#[cfg(test)]
+mod events;
+#[cfg(test)]
+mod frames;
+#[cfg(test)]
+mod inputs;
+#[cfg(test)]
+mod packet_log;
+#[cfg(test)]
+mod pair;
+#[cfg(test)]
+mod payloads;
+#[cfg(test)]
+mod writer;

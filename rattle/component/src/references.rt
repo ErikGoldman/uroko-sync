@@ -1,0 +1,107 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use storage::Entity;
+use wire::{NetworkIdWidth, read_flag, read_network_id, write_flag, write_network_id};
+
+use crate::{NetworkId, Words};
+
+/// How entities are named on the wire to one client. The server gives an entity an id when something first refers to it.
+pub trait References {
+    /// How many bits a short id has.
+    ghost short_bits: { Self → ℕ };
+    ghost resolved: { Self → ℕ → specs.EntityReference };
+
+    fn width(&self) -> NetworkIdWidth
+        ensures { result.bits ≡ short_bits self.now };
+
+    /// The id that the client knows this entity by, or 0 if it can't have one.
+    fn wire_id(&mut self, entity: Entity) -> u32
+        ensures { short_bits self.new ≡ short_bits self.old };
+
+    /// What this side calls a wire id, and its entity for it if there is one yet.
+    fn resolve(&self, wire_id: u32) -> EntityReference
+        ensures { result ≡ resolved self.now wire_id };
+}
+
+/// For a value that refers to no entities.
+#[derive(Clone, Copy)]
+pub struct NoReferences;
+
+impl References for NoReferences {
+    ghost short_bits = { λ _. 11 };
+    ghost resolved = { λ _ _. specs.no_reference };
+
+    fn width(&self) -> NetworkIdWidth {
+        NetworkIdWidth::standard()
+    }
+
+    fn wire_id(&mut self, entity: Entity) -> u32 {
+        let _ = entity;
+        0
+    }
+
+    fn resolve(&self, wire_id: u32) -> EntityReference {
+        let _ = wire_id;
+        EntityReference::default()
+    }
+}
+
+/// A component's field that refers to an entity. On a client, the network id is known before the entity exists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct EntityReference {
+    pub entity: Entity,
+    pub network_id: NetworkId,
+}
+
+impl Words for EntityReference {
+    ghost size = { 4 };
+    ghost stored = { specs.reference_words };
+    ghost loaded = { specs.reference_of };
+    ghost Fits = { specs.ReferenceFits };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { specs.reference_back };
+
+    fn count() -> usize {
+        4
+    }
+
+    fn store(self, out: &mut [u32]) {
+        (self.entity, self.network_id.to_bits()).store(out);
+    }
+
+    fn load(words: &[u32]) -> EntityReference {
+        let (entity, bits) = <(Entity, u64)>::load(words);
+        EntityReference { entity, network_id: NetworkId::from_bits(bits) }
+    }
+}
+
+/// Writes that there is no reference if the client can't know the entity.
+pub fn write_reference<R: References>(out: &mut BitBuffer, entity: Entity, references: &mut R)
+    ensures {
+        (id : ℕ) × (id < 2 ^ 32)
+        × (out.new ≡ specs.append out.old (specs.reference (R-References.short_bits references.old) id))
+    }
+{
+    let wire_id = if entity == Entity::default() { 0 } else { references.wire_id(entity) };
+    write_flag(out, wire_id != 0);
+    if wire_id != 0 {
+        write_network_id(out, wire_id, references.width());
+    }
+}
+
+pub fn read_reference<R: References>(input: &mut BitBuffer, references: &R) -> Result<EntityReference, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsReference (R-References.short_bits references.now) (R-References.resolved references.now)
+            input.old input.new result
+    }
+    ensures refuses {
+        (reference : _) → result ≡ Ok reference → (reference ≡ specs.no_reference) ⊎ (reference.network_id ≢ 0)
+    }
+{
+    if !read_flag(input)? {
+        return Ok(EntityReference::default());
+    }
+    let reference = references.resolve(read_network_id(input, references.width())?);
+    if reference.network_id.is_some() { Ok(reference) } else { Err(DecodeError::Invalid) }
+}

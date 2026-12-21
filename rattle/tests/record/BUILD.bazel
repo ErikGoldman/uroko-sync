@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The tests of `record` that the prover can't follow yet.
+rattle_library(
+    name = "record_tests",
+    proved = False,
+    deps = [
+        "//component",
+        "//cue",
+        "//record",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "record_test",
+    size = "small",
+    crate = ":record_tests",
+    proved = False,
+)

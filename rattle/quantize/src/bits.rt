@@ -1,0 +1,27 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+ghost { from Rattle.bit_buffer.specs use low_bits };
+
+/// Reads an unsigned number of at most 64 bits. `wire::read_number` is the same for 32.
+pub(crate) fn read_wide_number(input: &mut BitBuffer, bits: usize) -> Result<u64, DecodeError>
+    requires { (0 < bits) × (bits ≤ 64) }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack (low_bits bits) (λ value. value < 2 ^ bits) input.old input.new result }
+{
+    Ok(input.read_unsigned_bits(bits)?)
+}
+
+pub(crate) fn write_wide_number(out: &mut BitBuffer, value: u64, bits: usize)
+    requires { (0 < bits) × (bits ≤ 64) }
+    ensures { out.new ≡ specs.append out.old (low_bits bits value) }
+{
+    out.write_unsigned_bits(value, bits);
+}
+
+/// The fewest bits that can hold every number up to `most`. It is never 0.
+pub(crate) fn bits_for(most: u64) -> usize
+    ensures { specs.IsWidthOf most result }
+{
+    if most == 0 { 1 } else { (64 - most.leading_zeros()) as usize }
+}

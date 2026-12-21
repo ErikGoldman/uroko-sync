@@ -1,0 +1,53 @@
+-- The bytes that stand for the enums of an event.
+
+mod Codes where
+
+from RattleGenerated.Prelude use ℕ
+from Rattle.trace.types use
+    codes-EventKind as EventKind, codes-Mode as Mode, codes-PayloadSource as PayloadSource, codes-Role as Role
+
+abbrev pub kind_byte : EventKind → ℕ
+kind_byte EventKind.ClientConnected = 1
+kind_byte EventKind.ClientDisconnected = 2
+kind_byte EventKind.EntityStartedSyncing = 3
+kind_byte EventKind.EntityReceived = 4
+kind_byte EventKind.ComponentSent = 5
+kind_byte EventKind.ComponentReceived = 6
+kind_byte EventKind.ComponentApplied = 7
+kind_byte EventKind.ComponentRemoved = 8
+kind_byte EventKind.TagSent = 9
+kind_byte EventKind.TagApplied = 10
+kind_byte EventKind.ModeChanged = 11
+kind_byte EventKind.BufferedStarved = 12
+kind_byte EventKind.PredictionRollbackConflict = 13
+kind_byte EventKind.FrameComponent = 14
+kind_byte EventKind.CueEmitted = 15
+kind_byte EventKind.CueSent = 16
+kind_byte EventKind.CueReceived = 17
+kind_byte EventKind.CuePlayed = 18
+kind_byte EventKind.CueRolledBack = 19
+kind_byte EventKind.CueConfirmed = 20
+kind_byte EventKind.TagReceived = 21
+kind_byte EventKind.EntityDestroyed = 22
+kind_byte EventKind.ResimulatedFrameComponent = 23
+kind_byte EventKind.ComponentName = 24
+kind_byte EventKind.CueName = 25
+kind_byte EventKind.RollbackReason = 26
+kind_byte EventKind.InputStarved = 27
+kind_byte EventKind.PacketLog = 28
+kind_byte EventKind.ClockSkew = 29
+kind_byte EventKind.SerializationPayload = 30
+kind_byte EventKind.SerializationPayloadTagName = 31
+
+abbrev pub role_byte : Role → ℕ
+role_byte Role.Server = 1
+role_byte Role.Client = 2
+
+abbrev pub mode_byte : Mode → ℕ
+mode_byte Mode.Snap = 0
+mode_byte Mode.BufferedInterpolation = 1
+mode_byte Mode.Predict = 2
+
+abbrev pub source_byte : PayloadSource → ℕ
+source_byte PayloadSource.Network = 1
+source_byte PayloadSource.Replay = 2

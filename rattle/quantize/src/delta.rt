@@ -1,0 +1,150 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use wire::{read_flag, write_flag};
+
+use crate::QuantizedFloat;
+use crate::bits::{read_wide_number, write_wide_number};
+
+ghost { from Rattle.bit_buffer.specs use low_bits };
+
+/// Floats of which only those that have changed are sent. The range is as a `QuantizedFloat`'s, but its steps fit in 32
+/// bits, and a step's float isn't clamped to `max`, which rounding may leave it just past.
+#[derive(Clone, Copy)]
+pub struct DeltaFloat {
+    range: QuantizedFloat,
+    ghost short_steps: { range.steps < 2 ^ 32 },
+}
+
+impl DeltaFloat {
+    /// `None` if there is no such `QuantizedFloat`, or if a step needs more than 32 bits.
+    pub fn new(min: f32, max: f32, resolution: f32) -> Option<DeltaFloat>
+        ensures {
+            (floats : _) → result ≡ Some floats
+            → (floats.range.min ≡ min) × (floats.range.max ≡ max) × (floats.range.resolution ≡ resolution)
+        }
+    {
+        let range = QuantizedFloat::new(min, max, resolution)?;
+        if range.steps() <= u32::MAX as u64 { Some(DeltaFloat { range }) } else { None }
+    }
+
+    pub fn bits(&self) -> usize
+        ensures { result ≡ self.now.range.bits }
+    {
+        self.range.bits()
+    }
+
+    /// The step nearest to `value`, or to the end of the range that it is past. A NaN's is 0.
+    pub fn quantize(&self, value: f32) -> u32
+        ensures { result ≡ specs.step self.now.range value }
+        ensures within { result ≤ self.now.range.steps }
+    {
+        self.range.quantize(value) as u32
+    }
+
+    /// The float at a step, or at the last step if this is past it.
+    pub fn dequantize(&self, step: u32) -> f32
+        ensures { result ≡ specs.unclamped_float_at self.now.range (min step self.now.range.steps) }
+    {
+        self.range.unclamped_float_at((step as u64).min(self.range.steps()))
+    }
+
+    pub fn write(&self, out: &mut BitBuffer, value: f32)
+        ensures { out.new ≡ specs.append out.old (specs.quantized_float self.now.range value) }
+    {
+        self.range.write(out, value);
+    }
+
+    pub fn read(&self, input: &mut BitBuffer) -> Result<f32, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.quantized_float self.now.range) (specs.unclamped_float self.now.range)
+              input.old input.new result
+        }
+    {
+        Ok(self.range.unclamped_float_at(self.range.read_step(input)?))
+    }
+
+    /// Writes one bit if `current` is at the same step as `previous`, and otherwise its step after that bit.
+    pub fn write_delta(&self, out: &mut BitBuffer, previous: f32, current: f32)
+        ensures { out.new ≡ specs.append out.old (specs.float_delta self.now.range previous current) }
+    {
+        let step = self.range.quantize(current);
+        let has_changed = self.range.quantize(previous) != step;
+        write_flag(out, has_changed);
+        if has_changed {
+            self.range.write_step(out, step);
+        }
+    }
+
+    /// If nothing has changed, it gives the float at `previous`'s step, as a read of the whole value would.
+    pub fn read_delta(&self, input: &mut BitBuffer, previous: f32) -> Result<f32, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.float_delta self.now.range previous) (specs.unclamped_float self.now.range)
+              input.old input.new result
+        }
+    {
+        if read_flag(input)? {
+            self.read(input)
+        } else {
+            Ok(self.range.unclamped_float_at(self.range.quantize(previous)))
+        }
+    }
+}
+
+/// Integers sent as how much they have changed, in so many bits.
+#[derive(Clone, Copy)]
+pub struct DeltaInt {
+    bits: usize,
+    ghost some: { (0 < bits) × (bits ≤ 64) },
+}
+
+impl DeltaInt {
+    /// `None` unless `bits` is from 1 to 64.
+    pub fn new(bits: usize) -> Option<DeltaInt>
+        ensures { (width : _) → result ≡ Some width → width.bits ≡ bits }
+    {
+        if bits > 0 && bits <= 64 { Some(DeltaInt { bits }) } else { None }
+    }
+
+    /// Writes one bit if nothing has changed, and otherwise the zigzagged difference after that bit.
+    ///
+    /// Only the low bits of a difference that doesn't fit are written, so it reads back as some other value.
+    pub fn write(&self, out: &mut BitBuffer, previous: i64, current: i64)
+        ensures { out.new ≡ specs.append out.old (specs.int_delta self.now.bits previous current) }
+    {
+        let has_changed = previous != current;
+        write_flag(out, has_changed);
+        if has_changed {
+            write_wide_number(out, zigzag_encode(current.wrapping_sub(previous)), self.bits);
+        }
+    }
+
+    pub fn read(&self, input: &mut BitBuffer, previous: i64) -> Result<i64, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsBack (specs.int_delta self.now.bits previous) (specs.DeltaFits self.now.bits previous)
+              input.old input.new result
+        }
+    {
+        if !read_flag(input)? {
+            return Ok(previous);
+        }
+        Ok(previous.wrapping_add(zigzag_decode(read_wide_number(input, self.bits)?)))
+    }
+}
+
+/// Numbers near 0 on either side become small ones: 0, -1, 1, -2 and so on.
+pub fn zigzag_encode(value: i64) -> u64
+    ensures { result ≡ specs.zigzag value }
+{
+    let bits = value.cast_unsigned();
+    if value >= 0 { 2 * bits } else { 2 * !bits + 1 }
+}
+
+pub fn zigzag_decode(value: u64) -> i64
+    ensures { result ≡ specs.unzigzag value }
+{
+    let half = (value / 2).cast_signed();
+    if value % 2 == 0 { half } else { -1 - half }
+}

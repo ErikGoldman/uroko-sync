@@ -1,0 +1,69 @@
+-- How the bit buffer's own contracts, which are about cursors, say what is left unread.
+
+mod Stream where
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, drop, length, refl, take, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.specs use Buffer, Read, append, low_bits, number, slice
+from Rattle.bit_buffer.specs.Lemmas.Bits use length-low_bits
+from Rattle.bit_buffer.specs.Lemmas.RoundTrip use number-low_bits
+from Rattle.bit_buffer.types use error-BitBufferError as BitBufferError
+from Rattle.wire.specs use ReadsBack, unread
+from native.List use drop-drop, drop_left, length-append, length-drop, take_left
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub read_unread_within : {A : Type 0} (Gives : A → List Bool → Type 0) (bits rest : List Bool) (count : ℕ)
+    (old new : Buffer) (result : Result A BitBufferError)
+    → unread old ≡ bits ++ rest → length bits ≡ count → old.cursor ≤ length old.bits → Read count old new result Gives
+    → (value : A) × (result ≡ Ok value) × Gives value bits × (unread new ≡ rest)
+read_unread_within Gives bits rest count old new (Err _) is size within (short, _, _) =
+    absurd (omega only (short, size, within, length-drop old.cursor old.bits, ap length is, length-append bits rest))
+read_unread_within Gives bits rest count old new (Ok value) is size _ (_, moved, gives) =
+    let taken : take (old.cursor + count - old.cursor) (drop old.cursor old.bits) ≡ bits =
+      ap (λ n. take n (drop old.cursor old.bits)) {y = length bits} (omega only size)
+      ∙ ap (take (length bits)) is ∙ take_left bits rest in
+    (value, refl, subst (Gives value) taken gives,
+      ap unread moved ∙ ap (λ n. drop (old.cursor + n) old.bits) (sym size)
+        ∙ sym (drop-drop (length bits) old.cursor old.bits) ∙ ap (drop (length bits)) is ∙ drop_left bits rest)
+
+pub read_unread : {A : Type 0} (Gives : A → List Bool → Type 0) (bits rest : List Bool) (count : ℕ)
+    (old new : Buffer) (result : Result A BitBufferError)
+    → unread old ≡ bits ++ rest → length bits ≡ count → 0 < count → Read count old new result Gives
+    → (value : A) × (result ≡ Ok value) × Gives value bits × (unread new ≡ rest)
+read_unread Gives bits rest count old new result is size some =
+    read_unread_within Gives bits rest count old new result is size
+      (omega only (size, some, length-drop old.cursor old.bits, ap length is, length-append bits rest))
+
+pub read_number_unread : (count value : ℕ) (rest : List Bool) (old new : Buffer) (result : Result ℕ BitBufferError)
+    → value < 2 ^ count → 0 < count → unread old ≡ low_bits count value ++ rest
+    → Read count old new result (λ value bits. value ≡ number bits)
+    → (result ≡ Ok value) × (unread new ≡ rest)
+read_number_unread count value rest old new result small some is reads =
+    let (read, is_ok, gives, left) =
+      read_unread (λ value bits. value ≡ number bits) (low_bits count value) rest count old new result is
+        (length-low_bits count value) some reads in
+    (is_ok ∙ ap Ok (gives ∙ number-low_bits count value ∙ mod-eq_of_lt small), left)
+
+pub append_twice : (buffer : Buffer) (first second : List Bool)
+    → append (append buffer first) second ≡ append buffer (first ++ second)
+append_twice buffer first second =
+    ap (λ bits. record { bits = bits; cursor = buffer.cursor }) (append_assoc buffer.bits first second)
+
+pub append_then : (old : Buffer) (first more : List Bool) {middle new : Buffer}
+    → middle ≡ append old first → new ≡ append middle more → new ≡ append old (first ++ more)
+append_then old first more is next = next ∙ ap (λ it. append it more) is ∙ append_twice old first more
+
+-- One field of several is read, and the rest of them come next.
+pub read_field : {A E : Type 0} (encoded : A → List Bool) (Fits : A → Type 0) (old new : Buffer) (result : Result A E)
+    → ReadsBack encoded Fits old new result → (value : A) (more rest : List Bool) → Fits value
+    → unread old ≡ (encoded value ++ more) ++ rest → (result ≡ Ok value) × (unread new ≡ more ++ rest)
+read_field encoded Fits old new result reads_back value more rest fits is =
+    reads_back value (more ++ rest) fits (is ∙ append_assoc (encoded value) more rest)
+
+pub read_number_field : {E : Type 0} (bits : ℕ) (old new : Buffer) (result : Result ℕ E)
+    → ReadsBack (low_bits bits) (λ value. value < 2 ^ bits) old new result → (value : ℕ) (more rest : List Bool)
+    → value < 2 ^ bits → unread old ≡ (low_bits bits value ++ more) ++ rest
+    → (result ≡ Ok value) × (unread new ≡ more ++ rest)
+read_number_field bits = read_field (low_bits bits) (λ value. value < 2 ^ bits)

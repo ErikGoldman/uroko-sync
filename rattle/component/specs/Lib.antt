@@ -1,0 +1,24 @@
+-- What a component's words and bits mean.
+
+pub mod Archetypes
+pub mod Codecs
+pub mod Frames
+pub mod Ids
+pub mod Lemmas
+pub mod Local
+pub mod References
+pub mod Words
+
+pub from Archetypes use *
+pub from Codecs use *
+pub from Frames use *
+pub from Ids use *
+pub from Local use *
+pub from native.Bits use test_bit
+pub from References use *
+pub from Words use *
+pub from Rattle.bit_buffer.specs use f32_of_bits, f32_to_bits, signed, unsigned
+pub from Rattle.core.specs.Numbers.Int use Fits
+pub from Rattle.codec.specs use IfSome, mapped, now_of
+pub from Rattle.storage.types use entity-Entity as Entity
+pub from Rattle.wire.specs use Buffer, ReadsBack, append

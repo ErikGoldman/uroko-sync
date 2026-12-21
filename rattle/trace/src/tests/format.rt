@@ -1,0 +1,143 @@
+use storage::Entity;
+
+use crate::{
+    DecodeError, Event, EventKind, HAS_PAYLOADS, Header, HeaderError, INCOMING, Mode, NO_CLIENT, NO_PARENT, Payload,
+    PayloadSource, Role, Scope, Subject, Unread, read_header, read_record, read_records, write_header, write_record,
+};
+
+const HEADER: Header = Header { role: Role::Client, client: 5, recorded_unix_ns: 0x0102_0304_0506_0708, flags: HAS_PAYLOADS };
+
+fn full_event<'a>(scopes: &'a [Scope<'a>]) -> Event<'a> {
+    Event {
+        subject: Subject {
+            server_entity: Entity::from_bits(0x1_0000_0002),
+            local_entity: Entity::from_bits(3),
+            client_network_id: 4,
+            wire_network_id: 5,
+            network_version: 6,
+            archetype: 7,
+        },
+        component: Entity::from_bits(8),
+        tag: Entity::from_bits(9),
+        cue_type: 10,
+        previous_mode: Mode::BufferedInterpolation,
+        mode: Mode::Predict,
+        remove: true,
+        text: b"x=1",
+        name: b"Position",
+        payload: Payload { source: PayloadSource::Replay, wire_bits: 11, payload_bits: 12, tags: INCOMING, scopes },
+        ..Event::new(EventKind::SerializationPayload, Role::Client, 13, 14)
+    }
+}
+
+#[test]
+#[partial]
+fn a_record_has_the_bytes_of_the_format() {
+    let scope = Scope { id: 1, parent: NO_PARENT, name: b"s", begin_bits: 2, end_bits: 3, payload_bits: 4 };
+    let mut bytes = Vec::new();
+    write_record(&mut bytes, 0x0a0b, &full_event(&[scope])).unwrap();
+    let expected = [
+        30, 0x0b, 0x0a, 0, 0, 0, 0, 0, 0, 148, 0, 0, 0, // The kind, the time and the size.
+        2, 13, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, // The role, the client and the frame.
+        2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0,
+        8, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 1, 2, 1, // The component to `remove`.
+        3, 0, 0, 0, b'x', b'=', b'1', 8, 0, 0, 0, b'P', b'o', b's', b'i', b't', b'i', b'o', b'n',
+        2, 11, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, // The payload up to its count of scopes.
+        1, 0, 0, 0, 255, 255, 255, 255, 1, 0, 0, 0, b's',
+        2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(bytes.as_slice(), expected.as_slice());
+}
+
+#[test]
+#[partial]
+fn a_record_reads_back() {
+    let scopes = [
+        Scope { id: 0, parent: NO_PARENT, name: b"packet", begin_bits: 0, end_bits: 24, payload_bits: 24 },
+        Scope { id: 1, parent: 0, name: b"", begin_bits: 0, end_bits: 8, payload_bits: 8 },
+    ];
+    let event = full_event(&scopes);
+    let mut bytes = Vec::new();
+    write_record(&mut bytes, 77, &event).unwrap();
+    let mut input = Unread::new(&bytes);
+    let record = read_record(&mut input).unwrap().unwrap();
+    assert!(input.is_empty());
+    assert_eq!(record.timestamp_us, 77);
+    assert!(record.event.subject == event.subject && record.event.payload.scopes.as_slice() == &scopes);
+    assert!(record.event.text == event.text && record.event.name == event.name && record.event.remove);
+    assert!(record.event.mode == event.mode && record.event.previous_mode == event.previous_mode);
+}
+
+#[test]
+#[partial]
+fn a_record_that_is_cut_off_is_the_end() {
+    let mut bytes = Vec::new();
+    write_record(&mut bytes, 1, &Event::new(EventKind::ClientConnected, Role::Server, 1, 2)).unwrap();
+    for length in 0..bytes.len() {
+        assert!(read_records(&bytes[..length]).unwrap().is_empty());
+    }
+    assert_eq!(read_records(&bytes).unwrap().len(), 1);
+}
+
+#[test]
+#[partial]
+fn a_malformed_record_is_an_error() {
+    let mut bytes = Vec::new();
+    write_record(&mut bytes, 1, &Event::new(EventKind::ClientConnected, Role::Server, 1, 2)).unwrap();
+
+    let mut unknown_kind = bytes.clone();
+    unknown_kind[0] = 99;
+    assert!(read_records(&unknown_kind).is_err_and(|error| error == DecodeError::UnknownValue));
+
+    // The low byte of the record's size, which is 100.
+    let mut too_long = bytes.clone();
+    too_long[9] = 101;
+    too_long.push(0);
+    assert!(read_records(&too_long).is_err_and(|error| error == DecodeError::TrailingBytes));
+
+    let mut too_short = bytes.clone();
+    too_short[9] = 99;
+    too_short.pop();
+    assert!(read_records(&too_short).is_err_and(|error| error == DecodeError::Truncated));
+}
+
+#[test]
+#[partial]
+fn a_header_has_the_bytes_of_the_format_and_reads_back() {
+    let mut bytes = Vec::new();
+    write_header(&mut bytes, HEADER);
+    let expected = [
+        b'K', b'T', b'R', b'A', b'C', b'E', b'0', b'3', 8, 0, 2, 8, 7, 6, 5, 4, 3, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0,
+    ];
+    assert_eq!(bytes.as_slice(), expected.as_slice());
+    assert!(read_header(&bytes).is_ok_and(|it| it == (HEADER, 31)));
+}
+
+#[test]
+#[partial]
+fn a_header_of_a_recent_capture_has_a_short_client() {
+    let mut bytes = Vec::new();
+    write_header(&mut bytes, HEADER);
+    write_record(&mut bytes, 0, &Event::new(EventKind::ClientConnected, Role::Client, 5, 1)).unwrap();
+    bytes.drain(20..27);
+    assert!(read_header(&bytes).is_ok_and(|it| it == (HEADER, 24)));
+}
+
+#[test]
+#[partial]
+fn other_files_have_no_header() {
+    let mut bytes = Vec::new();
+    write_header(&mut bytes, Header { role: Role::Server, client: NO_CLIENT, recorded_unix_ns: 0, flags: 0 });
+    for length in 0..bytes.len() {
+        assert!(read_header(&bytes[..length]).is_err_and(|error| error == HeaderError::Truncated));
+    }
+    let mut other_version = bytes.clone();
+    other_version[8] = 7;
+    assert!(read_header(&other_version).is_err_and(|error| error == HeaderError::BadVersion(7)));
+    let mut other_role = bytes.clone();
+    other_role[10] = 3;
+    assert!(read_header(&other_role).is_err_and(|error| error == HeaderError::UnknownRole(3)));
+    bytes[7] = b'2';
+    assert!(read_header(&bytes).is_err_and(|error| error == HeaderError::BadMagic(*b"KTRACE02")));
+}

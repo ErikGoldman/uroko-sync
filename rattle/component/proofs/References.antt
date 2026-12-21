@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod References ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, [], eqb, false, inl, inr, not, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.crate.needs use references-write_reference-returns-goal
+from Rattle.component.specs use append, reference
+from Rattle.wire.specs use network_id
+from Rattle.wire.specs.Lemmas.Stream use append_then
+from std.Path use ap, sym, ◌∙◌
+
+some_reference : (short_bits id : ℕ) → id ≢ 0
+    → (not (eqb id 0) ∷ []) ++ network_id short_bits id ≡ reference short_bits id
+some_reference short_bits id some =
+    let named : eqb id 0 ≡ false = grind_qf only some in
+    grind only named
+
+no_reference : (short_bits id : ℕ) → id ≡ 0 → not (eqb id 0) ∷ [] ≡ reference short_bits id
+no_reference short_bits id none =
+    let unnamed : eqb id 0 ≡ true = grind_qf only none in
+    grind only unnamed
+
+pub references-write_reference-returns {𝓁} :
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ → references-write_reference-returns-goal {𝓁}
+references-write_reference-returns g known =
+    let old = known.args.out.old in
+    let id = known.if-eq.wire_id in
+    let short_bits = g.R-References.short_bits known.args.references.old in
+    let flag = known.write_flag.ensures.value in
+    let written : known.args.out.new ≡ append old (reference short_bits id) = elim known.if-wire_id-ne0.branch [
+      | inl way ↦
+          let kept : way.width.result.bits ≡ short_bits =
+            way.width.ensures.value ∙ grind only known.if-eq.branch in
+          append_then old (not (eqb id 0) ∷ []) (network_id way.width.result.bits id)
+            {middle = known.borrow-write_flag.new} {new = known.args.out.new} flag way.write_network_id.ensures.value
+          ∙ ap (λ bits. append old ((not (eqb id 0) ∷ []) ++ network_id bits id)) kept
+          ∙ ap (append old) (some_reference short_bits id way.if-wire_id-ne0.is)
+      | inr way ↦ way.end-out ∙ flag ∙ ap (append old) (no_reference short_bits id way.if-wire_id-ne0.is)
+    ] in
+    (id, known.ranges-if-eq.wire_id, written)

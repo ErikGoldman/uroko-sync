@@ -1,0 +1,68 @@
+-- What the writes append.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Fields ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use cond, false, inl, inr, length, ltb, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.specs use low_bits
+from Rattle.bit_buffer.specs.Lemmas.Bits use length-low_bits
+use Rattle.wire.crate.needs as needs
+from Rattle.wire.specs use either_width
+from Rattle.wire.specs.Lemmas.Stream use append_twice
+from native.Nat use mod-eq_of_lt, one-mul, pow-le-pow_right
+from std.List use [], ◌∷◌
+from std.Path use ap, ◌∙◌
+
+shifted : (bits : ℕ) → bits < 32 → 1 * 2 ^ bits % 2 ^ 32 ≡ 2 ^ bits
+shifted bits small =
+    let at_most : bits ≤ 31 = omega only small in
+    let below : 2 ^ bits ≤ 2 ^ 31 = pow-le-pow_right omega at_most in
+    ap (λ it. it % 2 ^ 32) (one-mul (2 ^ bits)) ∙ mod-eq_of_lt (omega only below)
+
+pub bits-fits_in-returns {𝓁} : needs.bits-fits_in-returns-goal {𝓁}
+bits-fits_in-returns known = ap (ltb known.args.value) (shifted known.args.bits known.requires)
+
+pub frames-write_earlier_frame-returns {𝓁} : needs.frames-write_earlier_frame-returns-goal {𝓁}
+frames-write_earlier_frame-returns known =
+    let old = known.args.out.old in
+    grind (append_twice old [ false ] (low_bits known.args.delta_bits (known.args.current - known.args.frame)),
+      append_twice old [ true ] (low_bits 32 known.args.frame))
+
+length-either_width : (narrow wide value : ℕ)
+    → length (either_width narrow wide value) ≡ 1 + cond (ltb value (2 ^ narrow)) narrow wide
+unfolding either_width
+length-either_width narrow wide value = grind (length-low_bits narrow value, length-low_bits wide value)
+
+pub network_id-impl-NetworkIdWidth-encoded_bits-returns {𝓁} : needs.network_id-impl-NetworkIdWidth-encoded_bits-returns-goal {𝓁}
+network_id-impl-NetworkIdWidth-encoded_bits-returns known =
+    grind (length-low_bits known.args.self.bits known.args.id, length-either_width 23 32 known.args.id)
+
+pub network_id-write_network_id-returns {𝓁} : needs.network_id-write_network_id-returns-goal {𝓁}
+network_id-write_network_id-returns known =
+    let old = known.args.out.old in
+    let id = known.args.id in
+    grind (append_twice old [ false ] (low_bits known.args.width.bits id), append_twice old [ true ] (either_width 23 32 id))
+
+pub network_id-write_either_width-returns {𝓁} : needs.network_id-write_either_width-returns-goal {𝓁}
+unfolding either_width
+network_id-write_either_width-returns known =
+    let old = known.args.out.old in
+    let value = known.args.value in
+    grind (append_twice old [ false ] (low_bits known.args.narrow value), append_twice old [ true ] (low_bits known.args.wide value))
+
+pub network_id-read_either_width-returns-clause-reads_back {𝓁} : needs.network_id-read_either_width-returns-clause-reads_back-goal {𝓁}
+unfolding either_width
+network_id-read_either_width-returns-clause-reads_back known value rest small is =
+    let narrow = low_bits known.args.narrow value ++ rest in
+    let wide = low_bits known.args.wide value ++ rest in
+    let flag = known.read_flag.ensures.reads_back in
+    elim known.if-read_flag.branch [
+      | inl way ↦ grind (flag false narrow (record {}), flag true wide (record {}), way.read_number.ensures.reads_back value rest)
+      | inr way ↦ grind (flag false narrow (record {}), flag true wide (record {}), way.read_number-else-read_flag.ensures.reads_back value rest)
+    ]
+
+pub network_id-read_either_width-returns-in_err-read_flag-clause-reads_back {𝓁} : needs.network_id-read_either_width-returns-in_err-read_flag-clause-reads_back-goal {𝓁}
+unfolding either_width
+network_id-read_either_width-returns-in_err-read_flag-clause-reads_back known value rest small is =
+    let flag = known.read_flag.ensures.reads_back in
+    grind (flag false (low_bits known.args.narrow value ++ rest) (record {}), flag true (low_bits known.args.wide value ++ rest) (record {}))

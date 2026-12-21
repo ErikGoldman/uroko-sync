@@ -1,0 +1,108 @@
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameKind {
+    /// It has all entities.
+    Full,
+    /// It has the entities that have changed since the last recorded frame.
+    Delta,
+}
+
+impl FrameKind {
+    /// The number that C++ has for it, for those who write recordings to a file.
+    pub fn number(self) -> u32 {
+        match self {
+            FrameKind::Full => 1,
+            FrameKind::Delta => 2,
+        }
+    }
+
+    pub fn from_number(number: u32) -> Option<FrameKind> {
+        match number {
+            1 => Some(FrameKind::Full),
+            2 => Some(FrameKind::Delta),
+            _ => None,
+        }
+    }
+}
+
+/// What a recording says of one frame of the server.
+#[derive(Clone, Drop)]
+pub struct RecordedFrame {
+    pub frame: u32,
+    pub kind: FrameKind,
+    pub payload: BitBuffer,
+}
+
+/// The last frames that were recorded, in order.
+#[derive(Drop)]
+pub struct Recording {
+    /// Shared with the playbacks, which may still show frames that are dropped here.
+    frames: VecDeque<Rc<RecordedFrame>>,
+    max_frames: usize,
+}
+
+impl Recording {
+    /// Keeps at most so many frames, or all of them if that is 0.
+    pub fn new(max_frames: usize) -> Recording {
+        Recording { frames: VecDeque::new(), max_frames }
+    }
+
+    /// Adds the next frame. One that isn't later than the last starts a new recording, and drops all others.
+    pub fn push(&mut self, frame: RecordedFrame) {
+        if let Some(last) = self.frames.back() {
+            if frame.frame <= last.frame {
+                self.frames.clear();
+            }
+        }
+        if self.max_frames != 0 && self.frames.len() >= self.max_frames {
+            let _ = self.frames.pop_front();
+        }
+        self.frames.push_back(Rc::new(frame));
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// The last full frame up to and including this one.
+    pub(crate) fn last_full(&self, latest: u32) -> Option<&Rc<RecordedFrame>> {
+        let mut place = self.first_after(latest);
+        while place > 0 {
+            place -= 1;
+            if self.frames[place].kind == FrameKind::Full {
+                return Some(&self.frames[place]);
+            }
+        }
+        None
+    }
+
+    /// Adds the frames after `after`, up to and including `until`, to `out`.
+    pub(crate) fn share_between(&self, after: u32, until: u32, out: &mut VecDeque<Rc<RecordedFrame>>) {
+        for place in self.first_after(after)..self.first_after(until) {
+            out.push_back(self.frames[place].clone());
+        }
+    }
+
+    /// The position of the first frame that is later than this one. Playbacks mostly ask near the end.
+    fn first_after(&self, frame: u32) -> usize
+        ensures { result ≤ length self.now.frames }
+    {
+        let mut place = self.frames.len();
+        while place > 0 && self.frames[place - 1].frame > frame {
+            place -= 1;
+        }
+        place
+    }
+}

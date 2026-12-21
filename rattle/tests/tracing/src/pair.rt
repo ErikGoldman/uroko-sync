@@ -1,0 +1,143 @@
+//! A server and a client that report to tracers of their own, with ways to look through what they reported.
+
+use bit_buffer::BitBuffer;
+use client::ClientOptions;
+use component::ArchetypeId;
+use fixture::{ClientHost, SECONDS_PER_FRAME, ServerHost, TestClient, TestSchema, TestServer, World};
+use server::ServerOptions;
+use storage::Entity;
+use trace::{EventKind, MemoryTrace, Record, Role, Selection};
+use wire::Protocol;
+
+pub const CLIENT: u8 = 1;
+
+pub type Traced = Option<MemoryTrace>;
+
+/// What a tracer records besides the usual events.
+#[derive(Clone, Copy, Default)]
+pub struct Wants {
+    pub frame_data: bool,
+    pub packet_logs: bool,
+    pub payloads: bool,
+}
+
+pub const NOTHING_MORE: Wants = Wants { frame_data: false, packet_logs: false, payloads: false };
+pub const FRAME_DATA: Wants = Wants { frame_data: true, packet_logs: false, payloads: false };
+pub const PACKET_LOGS: Wants = Wants { frame_data: false, packet_logs: true, payloads: false };
+pub const PAYLOADS: Wants = Wants { frame_data: false, packet_logs: false, payloads: true };
+
+pub fn tracer(wants: Wants) -> Traced {
+    let Wants { frame_data, packet_logs, payloads } = wants;
+    Some(MemoryTrace::new(Selection { frame_data, packet_logs, payloads, payload_clients: Vec::new() }))
+}
+
+pub type Define = fn(&World, &mut TestSchema) -> ArchetypeId;
+
+/// One side of a connection, with its registry and its host.
+#[derive(Drop)]
+pub struct ServerSide {
+    pub world: World,
+    pub server: TestServer<Traced>,
+    pub host: ServerHost,
+    pub archetype: ArchetypeId,
+}
+
+#[derive(Drop)]
+pub struct ClientSide {
+    pub world: World,
+    pub client: TestClient<Traced>,
+    pub host: ClientHost,
+}
+
+impl ServerSide {
+    /// A server with the archetype, whose schema may have an input too.
+    pub fn new(define: Define, input: Option<usize>, options: ServerOptions, traced: Traced) -> ServerSide {
+        let (mut world, mut schema) = World::new();
+        let archetype = define(&world, &mut schema);
+        if let Some(input) = input {
+            schema.set_input(input);
+        }
+        let server = TestServer::with_tracer(&mut world.registry, schema, options, traced);
+        ServerSide { world, server, host: ServerHost::default(), archetype }
+    }
+
+    /// A server whose client 1 is connected from the start.
+    pub fn with_client(define: Define, traced: Traced) -> ServerSide {
+        let mut side = ServerSide::new(define, None, ServerOptions::new(Protocol::default()), traced);
+        assert!(side.server.add_client(CLIENT, &mut side.host));
+        side
+    }
+
+    pub fn spawn(&mut self) -> Entity {
+        self.world.spawn(self.server.schema(), self.archetype)
+    }
+
+    /// One frame, and the packets that it sent.
+    pub fn tick(&mut self) -> Vec<BitBuffer> {
+        assert!(self.server.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.host));
+        self.host.take_sent()
+    }
+
+    pub fn process(&mut self, packet: &BitBuffer) -> bool {
+        self.server.process(CLIENT as u64, &mut packet.clone(), &mut self.host)
+    }
+
+    pub fn trace(&mut self) -> &mut MemoryTrace {
+        self.server.tracer().as_mut().unwrap()
+    }
+}
+
+impl ClientSide {
+    pub fn new(define: Define, input: Option<usize>, options: ClientOptions, traced: Traced) -> ClientSide {
+        let (mut world, mut schema) = World::new();
+        define(&world, &mut schema);
+        if let Some(input) = input {
+            schema.set_input(input);
+        }
+        let client = TestClient::with_tracer(&mut world.registry, schema, options, traced).ok().unwrap();
+        ClientSide { world, client, host: ClientHost::default() }
+    }
+
+    /// A client that the server has added as client 1.
+    pub fn connected(define: Define, traced: Traced) -> ClientSide {
+        ClientSide::new(define, None, ClientOptions::connected(Protocol::default(), CLIENT), traced)
+    }
+
+    pub fn process(&mut self, packet: &BitBuffer) -> bool {
+        self.client.process(&mut self.world.registry, &mut packet.clone(), &mut self.host)
+    }
+
+    /// Lets time pass, and returns what was sent.
+    pub fn tick(&mut self, frames: f64) -> Vec<BitBuffer> {
+        assert!(self.client.tick(&mut self.world.registry, SECONDS_PER_FRAME * frames, &mut self.host));
+        std::mem::take(&mut self.host.sent)
+    }
+
+    pub fn trace(&mut self) -> &mut MemoryTrace {
+        self.client.tracer().as_mut().unwrap()
+    }
+}
+
+pub fn text<'a>(record: &Record<'a>) -> &'a str {
+    std::str::from_utf8(record.event.text).unwrap()
+}
+
+pub fn name<'a>(record: &Record<'a>) -> &'a str {
+    std::str::from_utf8(record.event.name).unwrap()
+}
+
+/// The records of this kind.
+pub fn of_kind<'a>(trace: &'a MemoryTrace, kind: EventKind) -> Vec<Record<'a>> {
+    trace.records().unwrap().into_iter().filter(|record| record.event.kind == kind).collect()
+}
+
+pub fn has(trace: &MemoryTrace, kind: EventKind) -> bool {
+    !of_kind(trace, kind).is_empty()
+}
+
+/// Whether a packet log of this side has all the fields.
+pub fn has_log(trace: &MemoryTrace, role: Role, fields: &[&str]) -> bool {
+    of_kind(trace, EventKind::PacketLog)
+        .iter()
+        .any(|record| record.event.role == role && fields.iter().all(|field| text(record).contains(field)))
+}

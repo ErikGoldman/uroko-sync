@@ -1,0 +1,66 @@
+use client::ClientOptions;
+use fixture::{NETWORKED, NetworkedPosition, NetworkedCodec, define_networked_actor, message_of};
+use trace::{EventKind, INCOMING, OUTGOING, Record, Role};
+use wire::{Message, Protocol};
+
+use crate::pair::{CLIENT, ClientSide, NOTHING_MORE, PAYLOADS, ServerSide, name, of_kind, text, tracer};
+
+fn has_scope(record: &Record<'_>, scope: &str) -> bool {
+    record.event.payload.scopes.iter().any(|it| it.name == scope.as_bytes() && it.payload_bits != 0)
+}
+
+#[test]
+fn update_payloads_are_traced_once_they_are_sent() {
+    let mut server = ServerSide::with_client(define_networked_actor, tracer(PAYLOADS));
+    let entity = server.spawn();
+    server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
+    assert_eq!(server.tick().len(), 1);
+
+    let payloads = of_kind(server.trace(), EventKind::SerializationPayload);
+    let update = payloads.iter().find(|record| text(record).contains("server_update_record")).unwrap();
+    assert_eq!(update.event.client, CLIENT);
+    assert_eq!(update.event.subject.server_entity, entity);
+    assert_ne!(update.event.payload.wire_bits, 0);
+    assert_eq!(update.event.payload.tags & OUTGOING, OUTGOING);
+    assert!(!text(update).contains("direction="));
+    assert!(has_scope(update, "NetworkedPosition"));
+}
+
+#[test]
+fn acknowledgements_have_payload_scopes() {
+    let mut server = ServerSide::with_client(define_networked_actor, tracer(NOTHING_MORE));
+    let entity = server.spawn();
+    server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
+    let update = server.tick().remove(0);
+    let mut client = ClientSide::connected(define_networked_actor, tracer(PAYLOADS));
+    assert!(client.process(&update));
+    let sent = client.tick(1.0);
+    let ack = sent.iter().find(|packet| message_of(packet) == Some(Message::ClientAck)).unwrap();
+
+    let payloads = of_kind(client.trace(), EventKind::SerializationPayload);
+    let traced = payloads.iter().find(|record| text(record).contains("message=client_ack")).unwrap();
+    assert_eq!(traced.event.role, Role::Client);
+    assert_eq!(traced.event.payload.wire_bits, ack.bit_size() as u64);
+    assert_eq!(traced.event.payload.tags & INCOMING, INCOMING);
+    assert!(!text(traced).contains("direction="));
+    assert!(has_scope(traced, "ack"));
+}
+
+/// Rattle doesn't look into what a codec writes, so the inputs are one scope rather than one for each frame.
+#[test]
+fn input_packets_have_payload_scopes_and_the_input_component() {
+    let options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let mut client = ClientSide::new(define_networked_actor, Some(NETWORKED), options, tracer(PAYLOADS));
+    let owned = client.world.registry.create();
+    assert!(client.client.schema().set_owner(&mut client.world.registry, owned, CLIENT));
+    client.client.set_input(&mut client.world.registry, &NetworkedCodec, &NetworkedPosition { x: 5.0, y: 6.0 });
+    let sent = client.tick(1.0);
+    assert!(sent.iter().any(|packet| message_of(packet) == Some(Message::Input)));
+
+    let payloads = of_kind(client.trace(), EventKind::SerializationPayload);
+    let traced = payloads.iter().find(|record| text(record).contains("message=client_input")).unwrap();
+    assert_eq!(name(traced), "NetworkedPosition");
+    assert_eq!(traced.event.payload.tags & INCOMING, INCOMING);
+    assert!(!text(traced).contains("direction="));
+    assert!(has_scope(traced, "inputs"));
+}

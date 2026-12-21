@@ -1,0 +1,136 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{Archetype, ArchetypeId, ClientId, FrameView, NetworkId, SyncCodec, Words};
+use registry::Registry;
+use storage::Entity;
+use wire::Message;
+
+use crate::options::Mode;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Connection {
+    Connecting,
+    /// The server has accepted the client, but hasn't sent it anything yet.
+    Accepted,
+    Ready,
+    Rejected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PacketProblem {
+    NoMessage,
+    /// Clients aren't sent such messages.
+    WrongMessage,
+    Malformed,
+    /// It answers a ping that wasn't sent, or that was answered already.
+    UnknownPing,
+    EmptyUpdate,
+    UnknownArchetype,
+    /// It says that a known entity has another archetype.
+    ArchetypeMismatch,
+    /// It is from before what is known already, or from before the entity was destroyed.
+    Stale,
+    /// It says what changed of an entity that isn't known.
+    UnknownEntity,
+    /// It says what changed since a frame that isn't kept.
+    MissingBaseline,
+}
+
+impl From<DecodeError> for PacketProblem {
+    fn from(_: DecodeError) -> PacketProblem {
+        PacketProblem::Malformed
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub enum Event {
+    /// `reason` is what the server says if it rejects the client, and empty otherwise.
+    Connection { from: Connection, to: Connection, client: ClientId, reason: Vec<u8> },
+    /// The rest of the packet is ignored.
+    BadPacket { message: Option<Message>, problem: PacketProblem },
+    /// No more bad packets with this message are reported.
+    BadPacketsSilenced { message: Option<Message> },
+    /// So many of the frames whose input the server lacks don't fit in a packet.
+    InputCut { frames: u32 },
+}
+
+/// The first state of an entity.
+#[derive(Clone, Copy)]
+pub struct NewEntity<'a> {
+    pub id: NetworkId,
+    pub archetype_id: ArchetypeId,
+    pub archetype: &'a Archetype,
+    pub frame: u32,
+    pub state: FrameView<'a>,
+}
+
+impl<'a> NewEntity<'a> {
+    pub fn has_tag(&self, tag: Entity) -> bool {
+        let tags = self.archetype.tags();
+        for i in 0..tags.len() {
+            if tags[i].tag == tag {
+                return self.state.tags >> i & 1 != 0;
+            }
+        }
+        false
+    }
+
+    /// The value of the component with this index in the schema's components, whose codec this has to be.
+    #[partial]
+    pub fn value<S: SyncCodec>(&self, component: usize, codec: &S) -> Option<S::Value> {
+        let components = self.archetype.components();
+        if self.state.words.len() != self.archetype.words() {
+            return None;
+        }
+        for i in 0..components.len() {
+            if components[i].index == component {
+                return Some(load_value(codec, self.state.component(self.archetype, i)?));
+            }
+        }
+        None
+    }
+}
+
+/// The value that the words stand for. Panics if the codec's values haven't so many words.
+#[partial]
+pub(crate) fn load_value<S: SyncCodec>(codec: &S, words: &[u32]) -> S::Value {
+    let size = <S::Quantized as Words>::count();
+    assert!(words.len() == size && size < usize::MAX, "the codec is that of the component");
+    codec.dequantize(<S::Quantized as Words>::load(words))
+}
+
+/// The predicted entities were set back to what the server says of frame `to`, and will be simulated again up to and
+/// including `until`.
+#[derive(Clone, Copy)]
+pub struct Rollback<'a> {
+    pub to: u32,
+    pub until: u32,
+    pub entities: &'a [Entity],
+}
+
+/// What the client asks of the program that it runs in.
+pub trait Host {
+    fn send(&mut self, packet: &BitBuffer);
+
+    /// Runs one frame of the game, ahead of the server.
+    fn simulate(&mut self, registry: &mut Registry, frame: u32);
+
+    /// Runs a past frame again, with only those jobs that also run on the server, and only for these entities unless
+    /// there are none given. Everything else is where it was in that frame, as far as that is known.
+    fn resimulate(&mut self, registry: &mut Registry, frame: u32, entities: Option<&[Entity]>);
+
+    /// How to follow a new entity. None is the default mode. The client panics if this asks to predict an entity with a
+    /// component that can't be.
+    fn choose_mode(&mut self, entity: NewEntity<'_>) -> Option<Mode> {
+        let _ = entity;
+        None
+    }
+
+    fn rolled_back(&mut self, registry: &mut Registry, rollback: Rollback<'_>) {
+        let _ = (registry, rollback);
+    }
+
+    fn event(&mut self, event: Event) {
+        let _ = event;
+    }
+}

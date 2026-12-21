@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, ltb, refl, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌
+from Rattle.wire.specs use either_width, low_bits
+pub from Rattle.wire.specs use ReadsBack, append
+from RattleGenerated.Prelude use eqb, ◌/◌, ◌*◌, ◌+◌, ◌≤◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from RattleIntegers.Integer use leb_ℤ, neg_ℤ, pos, positive_part, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.example.types use Walk, Still, North, East, West
+
+-- A coordinate's change from its baseline: one bit for whether it went back, then how far, in 6 bits if that is
+-- enough and in 14 if not.
+abbrev pub change : (baseline value : ℕ) → List Bool
+change baseline value = ltb value baseline ∷ either_width 6 14 (cond (ltb value baseline) (baseline - value) (value - baseline))
+
+-- A position's bits: both coordinates in 14 bits each, or each one's change from the baseline's.
+abbrev pub position_bits : Option (ℕ × ℕ) → ℕ × ℕ → List Bool
+position_bits None position = low_bits 14 position.0 ++ low_bits 14 position.1
+position_bits (Some baseline) position = change baseline.0 position.0 ++ change baseline.1 position.1
+
+-- ---- What the codecs quantize
+
+
+abbrev pub walk_number : Walk → ℕ
+walk_number = elim [ | Still ↦ 0 | North ↦ 1 | East ↦ 2 | West ↦ 3 ]
+
+abbrev pub walk_of : ℕ → Walk
+walk_of n = cond (eqb n 1) North (cond (eqb n 2) East (cond (eqb n 3) West Still))
+
+pub walk_rounds_once : (n : ℕ) → n < 4 → walk_number (walk_of n) ≡ n
+walk_rounds_once zero _ = refl
+walk_rounds_once (suc zero) _ = refl
+walk_rounds_once (suc (suc zero)) _ = refl
+walk_rounds_once (suc (suc (suc zero))) _ = refl
+walk_rounds_once (suc (suc (suc (suc n)))) four = absurd (omega only four)
+
+-- Millimetres from the middle as centimetres from 80 m west or south of it, to the nearest, at most 16000.
+abbrev pub centimetres : ℤ → ℕ
+centimetres mm =
+    cond (leb_ℤ mm (neg_ℤ (pos 80000))) 0
+      (cond (leb_ℤ (pos 80000) mm) 16000 ((positive_part (mm +ℤ pos 80000) + 5) / 10))
+
+abbrev pub millimetres : ℕ → ℤ
+millimetres cm = pos (cond (ltb 16383 cm) 16383 cm * 10) -ℤ pos 80000
+
+pub centimetres_fit : (mm : ℤ) → centimetres mm ≤ 16000
+centimetres_fit mm = grind
+
+pub centimetres_round_once : (cm : ℕ) → cm ≤ 16000 → centimetres (millimetres cm) ≡ cm
+centimetres_round_once cm few = grind
+
+pub position_rounds_once : (position : ℕ × ℕ) → (position.0 ≤ 16000) × (position.1 ≤ 16000)
+    → (centimetres (millimetres position.0), centimetres (millimetres position.1)) ≡ position
+position_rounds_once position fits =
+    grind (centimetres_round_once position.0 fits.0, centimetres_round_once position.1 fits.1)

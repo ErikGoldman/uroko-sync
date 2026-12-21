@@ -1,0 +1,216 @@
+//! What a server and its clients have to agree on: the components and cues that there are, and what entities send.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::rc::Rc;
+
+use component::{
+    Archetype, ArchetypeError, ArchetypeId, ClientId, Components, NetworkOwner, Replicate, ReplicateTag, Replicated,
+};
+use cue::{CueQueue, Cues};
+use registry::{Key, NameTaken, Registry, SingletonKey};
+use storage::Entity;
+
+#[cfg(test)]
+mod tests;
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.component.specs use now_of };
+
+/// The frame that is simulated, for jobs to read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct FrameInfo {
+    pub frame: u32,
+    /// Whether this is the server, or the replay of one, rather than a client that predicts.
+    pub authoritative: bool,
+}
+
+/// The component that clients send as their input, and how many words it has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Input {
+    pub component: usize,
+    pub words: usize,
+}
+
+/// Each side makes its own, for its own registry, with the same archetypes in the same order.
+///
+/// What it holds agrees with its components' and cues' codecs, so the code that uses it needn't check that again.
+#[derive(Drop)]
+#[keyed_by(Components, Cues)]
+pub struct Schema<C: Components, Q: Cues> {
+    pub components: C,
+    pub cues: Q,
+    pub replicated: Key<Replicated>,
+    pub owner: Key<NetworkOwner>,
+    /// The frame that is simulated. This and `emitted` are shared, so that jobs can have their own.
+    pub frame: Rc<SingletonKey<FrameInfo>>,
+    /// Where jobs emit cues.
+    pub emitted: Rc<SingletonKey<CueQueue>>,
+    archetypes: Vec<Archetype>,
+    input: Option<Input>,
+    seconds_per_frame: f64,
+    ghost few_archetypes: { length archetypes < 2 ^ 32 },
+    ghost sized: { specs.AllSized C-Components.sizes C-Components.error_sizes archetypes },
+    ghost of_components: { specs.Each (λ archetype. specs.AreOf (C-Components.ids components) C-Components.sizes C-Components.error_sizes archetype.components) archetypes },
+    ghost is_input: { specs.IfSome (specs.IsInput C-Components.sizes) input },
+    /// Cue kinds are sent in 16 bits.
+    ghost few_kinds: { Q-Cues.kinds < 2 ^ 16 },
+}
+
+impl<C: Components, Q: Cues> Schema<C, Q> {
+    /// Registers what replication needs of its own. The owner's key comes from the caller, since owners can be
+    /// replicated too, as any component. Panics if `seconds_per_frame` isn't a positive number.
+    #[partial]
+    pub fn new(
+        registry: &mut Registry,
+        owner: Key<NetworkOwner>,
+        components: C,
+        cues: Q,
+        seconds_per_frame: f64,
+    ) -> Result<Schema<C, Q>, NameTaken>
+        ensures {
+            (schema : _) → result ≡ Ok schema
+            → (schema.archetypes ≡ []) × (schema.input ≡ None) × (schema.seconds_per_frame ≡ seconds_per_frame)
+        }
+    {
+        assert!(seconds_per_frame > 0.0 && seconds_per_frame < f64::INFINITY);
+        assert!(Q::count() <= u16::MAX as usize, "cue kinds are sent in 16 bits");
+        let replicated = registry.register::<Replicated>("uroko.sync.Replicated")?;
+        let info = FrameInfo { frame: 0, authoritative: true };
+        let frame = registry.register_singleton("uroko.sync.FrameInfo", info).map_err(|(taken, _)| taken)?;
+        let queue = CueQueue::new(seconds_per_frame);
+        let emitted = registry.register_singleton("uroko.sync.CueQueue", queue).map_err(|(taken, _)| taken)?;
+        Ok(Schema {
+            components,
+            cues,
+            replicated,
+            owner,
+            frame: Rc::new(frame),
+            emitted: Rc::new(emitted),
+            archetypes: Vec::new(),
+            input: None,
+            seconds_per_frame,
+        })
+    }
+
+    pub fn define(
+        &mut self,
+        registry: &Registry,
+        name: &str,
+        tags: &[ReplicateTag],
+        components: &[Replicate],
+    ) -> Result<ArchetypeId, ArchetypeError>
+        ensures defines {
+            (id : _) → result ≡ Ok id → (archetype : _) × (self.new.archetypes ≡ self.old.archetypes ++ [ archetype ])
+              × (id.field-0 ≡ length self.old.archetypes) × specs.AreTags registry.now archetype.tags
+              × specs.AreOf (C-Components.ids self.old.components) C-Components.sizes C-Components.error_sizes
+                  archetype.components
+        }
+        ensures refuses { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        if self.archetypes.len() >= u32::MAX as usize {
+            return Err(ArchetypeError::TooManyArchetypes);
+        }
+        let archetype = Archetype::new(registry, &self.components, name, tags, components)?;
+        self.archetypes.push(archetype);
+        Ok(ArchetypeId(self.archetypes.len() as u32 - 1))
+    }
+
+    /// Says which component clients send as their input. Panics if there is no such component.
+    #[partial]
+    pub fn set_input(&mut self, component: usize)
+        ensures { (input : _) × (self.new.input ≡ Some input) × (input.component ≡ component) }
+        ensures is_a_component { component < length C-Components.sizes }
+        ensures archetypes { self.new.archetypes ≡ self.old.archetypes }
+    {
+        assert!(component < C::count(), "the input is one of the components");
+        let words = self.components.traits(component).words;
+        // A count of `usize::MAX` may stand for more.
+        assert!(words < usize::MAX, "the input fits in memory");
+        self.input = Some(Input { component, words });
+    }
+
+    pub fn input(&self) -> Option<Input>
+        ensures { result ≡ self.now.input }
+        ensures is_input { specs.IfSome (specs.IsInput C-Components.sizes) result }
+    {
+        self.input
+    }
+
+    pub fn seconds_per_frame(&self) -> f64
+        ensures { result ≡ self.now.seconds_per_frame }
+    {
+        self.seconds_per_frame
+    }
+
+    pub fn archetype(&self, id: ArchetypeId) -> Option<&Archetype>
+        ensures { now_of result ≡ get_elem? self.now.archetypes id.field-0 }
+        ensures sized {
+            specs.IfSome (λ archetype. specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components)
+              result
+        }
+        ensures are_of {
+            specs.IfSome (λ archetype. specs.AreOf (C-Components.ids self.now.components) C-Components.sizes
+              C-Components.error_sizes archetype.now.components) result
+        }
+    {
+        let index = id.0 as usize;
+        if index < self.archetypes.len() { Some(&self.archetypes[index]) } else { None }
+    }
+
+    pub fn archetypes(&self) -> &[Archetype]
+        ensures { result.now ≡ self.now.archetypes }
+        ensures few { length result.now < 2 ^ 32 }
+        ensures sized { specs.AllSized C-Components.sizes C-Components.error_sizes result.now }
+    {
+        &self.archetypes
+    }
+
+    /// The kind of a cue, as it is sent.
+    pub fn cue_kind(&self, value: &Q::Value) -> u16
+        ensures { result ≡ Q-Cues.kind_of value.now }
+        ensures within { result < Q-Cues.kinds }
+    {
+        let _ = &self.cues;
+        Q::kind(value) as u16
+    }
+
+    pub fn cue_kinds(&self) -> u16
+        ensures { result ≡ Q-Cues.kinds }
+    {
+        let _ = &self.cues;
+        Q::count() as u16
+    }
+
+    /// This and the rest panic if the registry isn't the one that the schema was made for.
+    #[partial]
+    pub fn owner_of(&self, registry: &Registry, entity: Entity) -> ClientId {
+        assert!(registry.owns(&self.owner));
+        match registry.get(&self.owner, entity) {
+            Some(owner) => owner.client,
+            None => component::NO_CLIENT,
+        }
+    }
+
+    #[partial]
+    pub fn set_frame(&self, registry: &mut Registry, info: FrameInfo) {
+        assert!(registry.owns_singleton(&self.frame));
+        *registry.write_singleton(&self.frame) = info;
+    }
+
+    /// False if the entity isn't alive.
+    #[partial]
+    pub fn replicate(&self, registry: &mut Registry, entity: Entity, archetype: ArchetypeId) -> bool {
+        assert!(registry.owns(&self.replicated));
+        registry.add(&self.replicated, entity, Replicated { archetype }).is_ok()
+    }
+
+    /// False if the entity isn't alive.
+    #[partial]
+    pub fn set_owner(&self, registry: &mut Registry, entity: Entity, client: ClientId) -> bool {
+        assert!(registry.owns(&self.owner));
+        registry.add(&self.owner, entity, NetworkOwner { client }).is_ok()
+    }
+}
+

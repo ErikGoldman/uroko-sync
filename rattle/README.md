@@ -1,0 +1,166 @@
+# Uroko Sync's crates
+
+The [repository's README](../README.md) has an overview, a usage example, the architecture and what is proved. This file
+is for working on the crates: how they differ from the C++ library they port, how parity with it is checked, and what
+the port found along the way. "C++" below is ashiato-sync at commit `5bddfeb` of this repository, the last commit that
+has it whole.
+
+## Checking parity with C++
+
+`difftest/cpp/build.sh OUT` takes the C++ library from this repository's history and builds its drivers and benchmarks
+into `OUT`. The client driver is built with `difftest/cpp/fixes.patch`, which mends the C++ bugs listed below that the
+client difftest would otherwise trip on. It and `replay_traced_cpp` have tracing compiled in.
+
+| Check | Command, from `rattle/` |
+|---|---|
+| Server packets | `python3 difftest/run.py SERVER_DIFFTEST OUT/server_cpp SEEDS STEPS` |
+| Client packets, display and cues | `python3 difftest/run.py CLIENT_DIFFTEST OUT/client_cpp SEEDS STEPS` |
+| Traced events | the same, with `trace` after `STEPS`; `run.py` lists what it leaves out of the comparison and why |
+| Trace files | `CLIENT_DIFFTEST SEED STEPS trace DIR` also writes both sides' `.ktrace` files, for the C++ reader |
+| Replay files | `python3 difftest/replay/run.py REPLAY_DIFFTEST OUT/replay_cpp SEEDS STEPS` |
+| Replay payload traces | `python3 difftest/replay/run.py REPLAY_DIFFTEST OUT/replay_traced_cpp SEEDS STEPS trace` |
+| Speed | `python3 bench/compare.py SYNC_BENCHMARK OUT/build/benchmarks/ashiato_sync_benchmark RUNS [PART_OF_NAME...]` |
+| Allocations, stress | `bench/compare_memory.py` and `bench/compare_stress.py` with the matching C++ programs |
+
+`SERVER_DIFFTEST` and the others are the binaries of `//difftest/server:server_difftest`,
+`//difftest/client:client_difftest`, `//difftest/replay:replay_difftest` and `//bench:sync_benchmark`. Build them with
+Bazel and run them from where `bazel cquery --output=files` puts them. At the end of the port, every server, client and
+traced seed tried was the same (thousands of each), and every replay file and its traced payloads were the C++
+writer's, bit for bit.
+
+## C++'s callbacks and listeners
+
+Rattle has no callbacks to register: the program passes a `Host` to each call, and the host's methods are the hooks.
+
+| C++ | Rattle |
+|---|---|
+| `ReplicationServerOptions::transport`, `ReplicationClient::set_packet_sender` | `Host::send` |
+| `ServerRegistryDirtyFrameListener`, subscribed with `subscribe_registry_dirty_frame_listener` | `server::Host::simulated` |
+| `ServerFrameBatchListener`, subscribed with `subscribe_frame_batch_listener` | `server::Host::frames_completed` |
+| `ReplicationReplayWriterOptions::write` | what `Recorder::record` returns |
+| `ReplicationReplayWriter::attach`, `detach` | `Recorder::new`, which subscribes to the server, and `Recorder::stop`; calling `record` or not pauses |
+| `ReplicationReplayWriterOptions::serialization_tracer` | `Recorder::with_tracer` |
+| `ReplicationClient::tick` without a packet sender, then `drain_packets` | `Client::advance`, then `Client::send` |
+| `ReplicationClient::drain_ack_packets` | `Client::send_acks` |
+
+`frames_completed` comes after every client has been sent its updates. A C++ batch listener that subscribed before a
+client was added comes before that client's updates. A recorder that pauses still gets what changed meanwhile, which
+C++'s writer doesn't (see below), so the replay difftest doesn't pause its recorder.
+
+## Differences from C++
+
+**Both sides**
+- Components and cues have static codecs in nested pairs, `(a, (b, ()))`, instead of being registered at run time.
+  Each cue codec says how its value is stored as words between the job that emits it and the frame that sends it, as
+  C++ stores cues as bytes; there is no `emit_raw`.
+- Callbacks are methods of a `Host` that is passed in; warnings and log lines are events that it gets.
+- Quantizing: step counts of 2^64 and more are refused, a NaN step is 0, `DeltaInt` wraps.
+
+**Server**
+- Dirty marks are cleared only for the components that some archetype sends.
+- No empty update when a component changes that the entity's archetype doesn't send.
+- An ack, input or ping from a client that isn't ready is always reported as a bad packet.
+- Clients are flushed in another order. Entities that change in the same frame and have the same priority are sent in
+  the order of the archetypes' components, where C++ has that of a hash map.
+- No `rediscover_all_replicated_entities`: every change of `Replicated` is seen at the next tick.
+- Sharing bandwidth: a weight of 0 gets no turn.
+- `server::Display` replaces `FractionalTickSampler` for a server: fed from `Host::simulated`, it keeps the last two
+  frames and interpolates with `Server::frame_fraction`.
+
+**Client**
+- A component that the server took away is always removed. C++ can leave it behind if it wasn't what changed.
+- Predictions, pending rollbacks and displayed frames don't outlive a change of mode or the entity. In C++ they do, and
+  cause rollbacks to a frame of another life.
+- Switching the mode of a buffered entity that the server has destroyed removes it. In C++ it lives on for ever.
+- A wire id that was never seen counts as version 1, and advancing it always gives the next one. In C++ the first
+  advance does nothing, so a reference to an entity that is gone can count as pending.
+- The tombstones of destroyed entities aren't evicted.
+- Which inputs the server has isn't forgotten when `set_input` is called twice before the first frame, and `set_input`
+  doesn't bring back the baseline of an acknowledged input that has left the ring. In C++ the second makes the server
+  read wrong inputs.
+- When the clock goes back so far that the last recorded input is overwritten, acknowledgements go in their own packet.
+- `roll_back` of a cue can't fail a tick.
+- A gap of many frames is clamped to the capacity of the ring, where C++ loops over all of them.
+- Displayed components that don't blend errors aren't corrected smoothly, where C++ asserts.
+- Played cues older than the delta baseline by 64 frames are forgotten, and at most 64 pings are pending.
+- Frame 0 and wire ids that are out of range are refused as malformed.
+- An entity is found by its wire id even if the client's own id has changed.
+- Starvation is counted from the start, not in a window of 120 frames.
+- Options refuse an MTU too small for one acknowledgement, a ring of more than 65536 frames, and clock buffers whose
+  capacity isn't a power of two.
+- Being connected from the start isn't reported as an event.
+
+**Clock, bandwidth, link**
+- The clock's options are grouped; two counters that nothing wrote are gone; a range of frames is an `Option`;
+  `PacketLoss::new` takes the highest id.
+- `begin_tick` never leaves less than 0 bytes. `uniform` follows libstdc++.
+
+**Trace**
+- No `BinarySyncTraceWriter`, whose format nothing reads. One writer thread for all files. Errors of files are reported
+  by `flush` or `close`. Unknown kinds, roles, modes and sources are errors. An event of 4 GiB is refused.
+- The server and the client are generic over a `Tracer` (`NoTrace` by default), not given one at run time. With
+  `NoTrace` no tracing code is compiled.
+- What a codec writes inside a component or cue is one range of bits, not scopes per field, and the bits of a client's
+  inputs are one `inputs` range. The server names the ranges of an update by reading it back (`server/src/dissect.rt`),
+  so its hot path knows nothing of tracing.
+- Tracing never allocates network ids. In C++ it does, so turning tracing on changes what the C++ server sends.
+- Every event about an entity has its mode, and the server's input events have the wire id and archetype when they are
+  known. Clock events report the state after inputs were filled in, and the buffered frame after the update.
+- `apply_failure=` names a `PacketProblem`, and every update that can't be read is logged, each time it arrives.
+  Updates are logged after they are processed. Entity numbers in the server's packet log are Rattle entity bits.
+- A component that a state doesn't have is reported removed whenever it is taken off the local entity.
+
+**Replay**
+- References to entities that come later in the same frame are found; C++ loses them until the entity's next record.
+- An unknown component index, an undecodable cue, id 0 or one over 20 bits, frame 0 and a bad relevance are errors.
+- Pushing a frame that isn't later than the last one starts a new recording. The end frame saturates.
+- A component over 65535 bits, or a frame of more than 65535 records, asserts. C++ cuts the frame off there. Changes to a
+  component that the archetype doesn't send aren't recorded.
+- The recorder subscribes to the server's changes as a client does: the server keeps adding up what changed for it until
+  it takes them with `SimulatedFrame::take_changes`, so the frame that it records after a pause has what changed while
+  it was paused. Cues that come while it is paused are left out. When the server's clock goes back, the next recorded
+  frame is a full one.
+
+## Bugs found on the way
+
+In C++, which the port doesn't have:
+- `KTraceDirectoryWriter::flush` can wait for ever; opening a trace in append mode writes a second header mid-file.
+- The client keeps a stale baseline for an acknowledged input, leaves buffered entities in limbo after a mode switch,
+  leaves components behind, and lets predictions and rollbacks outlive a mode or an entity (see "Client" above).
+- Tracing allocates network ids, so turning it on changes what the server sends.
+- Replay playback throws when a full frame has an entity of another archetype in a reused slot; the streamer reads
+  references at the default id width; an entity with nothing left writes an uncounted header; a component over 65535
+  bits gets a clamped size but is written whole.
+
+In both, fixed here: a replay writer that is detached and attached again writes a delta of what changed in the frames
+it was given, so an entity that was created, changed or destroyed while it was detached is missing from the recording,
+or kept after it is gone, until it changes again. Writing out what a recording means, for the proofs, showed it. The
+recorder now subscribes to the server's changes, as a client does.
+
+In the port, latent, fixed here: `Watch::add` resized an id's sync slots to `archetype + 1`, which shrinks them if they
+are longer, so watching an id for an earlier archetype after a later one would stop the later one's changes from being
+counted. `Watch::new` goes through the archetypes in order, so it never happened. Proving that every archetype's
+components are watched showed it; `add` now only grows the list.
+
+In both, not fixed, because the fix changes the protocol: when a wire id already has a destroy tombstone and a later
+entity with that id is destroyed, a destroy that reaches the client before the entity's full state is taken for the
+old one, and the client's version of the id falls one behind the server's (`tests/stress`, the ignored test
+`a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on`). Telling the two destroys apart needs
+the version on the wire.
+
+## Toolchain issues
+
+- **An `-O3` miscompile.** `(product as u32) < range` followed by `(product >> 32) as i32` of a `u64` product gives a
+  high word of 0 with `o3 = True`, and the right one without. The stress benchmarks' `bench/src/random.rt` works around
+  it with `carrying_mul`. A proof says nothing about this, since it is below the semantics that proofs are about.
+- Under the test runner, `assert!` and `panic!` messages with format arguments print only "panicked"; `expect("literal")` prints its message.
+
+## Suggested Uroko changes
+
+- `BitBuffer::write_buffer_bits` and `read_unsigned_bits` went byte by byte (`packed::load`/`store`), which made
+  `BM_BitBufferAppendBits` up to 490× and `BM_BitBufferUnalignedReadUnsigned` 3× slower than C++. A byte-aligned copy in
+  `append_slice` and word loads in `packed::load`, proved, make both faster than C++. Until Uroko has them,
+  `MODULE.bazel` applies them to the pinned commit as `patches/uroko-bit-buffer-word-access.patch`. Unaligned
+  appends still store byte by byte; a word store would need a benchmark that writes at an odd bit offset first.
+- A registry query that proves a component is ordinary (`IsOrdinary`), and a lemma that `IsKeyOf` implies
+  `IsComponent`, would let the server and client drop some run-time `is_component` checks.

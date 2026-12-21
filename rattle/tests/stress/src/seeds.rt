@@ -1,0 +1,21 @@
+/// Sets how many seeds the randomized stress tests run; the default takes seconds.
+pub const SEED_COUNT_VARIABLE: &str = "UROKO_SYNC_STRESS_SEED_COUNT";
+const DEFAULT_SEED_COUNT: usize = 256;
+const FIXED_SEEDS: [u32; 4] = [1, 0xC0FFEE, 0xA11CE, 0xDEADBEEF];
+
+/// The C++ tests' seeds: four fixed ones, then more by a formula, as many as the environment asks for. The default is
+/// the C++ nightly run's count.
+#[unconfined]
+#[partial]
+pub fn stress_seeds() -> Vec<u32> {
+    let count = std::env::var(SEED_COUNT_VARIABLE).ok().and_then(|text| text.parse::<usize>().ok());
+    let count = count.filter(|count| *count != 0).unwrap_or(DEFAULT_SEED_COUNT);
+    (0..count).map(seed).collect()
+}
+
+fn seed(index: usize) -> u32 {
+    if index < FIXED_SEEDS.len() {
+        return FIXED_SEEDS[index];
+    }
+    0x9E37_79B9u32.wrapping_mul(index as u32 + 1).wrapping_add(0x7F4A_7C15)
+}

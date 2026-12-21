@@ -1,0 +1,45 @@
+//! What the environment asks of a run: `UROKO_SYNC_FUZZ_SEED`, `UROKO_SYNC_FUZZ_ITERATIONS`, and
+//! `UROKO_SYNC_FUZZ_VERBOSE`, which prints each case before it runs, to find the one that crashes.
+
+const DEFAULT_SEED: u32 = 0x5EED;
+const DEFAULT_ITERATIONS: u32 = 200_000;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Settings {
+    pub seed: u32,
+    pub iterations: u32,
+    pub verbose: bool,
+}
+
+#[unconfined]
+#[partial]
+pub fn settings() -> Settings {
+    Settings {
+        seed: number("UROKO_SYNC_FUZZ_SEED").unwrap_or(DEFAULT_SEED),
+        iterations: number("UROKO_SYNC_FUZZ_ITERATIONS").unwrap_or(DEFAULT_ITERATIONS),
+        verbose: std::env::var("UROKO_SYNC_FUZZ_VERBOSE").is_ok(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn number(variable: &str) -> Option<u32> {
+    std::env::var(variable).ok().and_then(|text| text.parse::<u32>().ok())
+}
+
+impl Settings {
+    /// Each test draws its own numbers from the seed.
+    pub fn random(self, test: &str) -> crate::generate::Random {
+        let salt = test.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte as u32));
+        crate::generate::Random::new(self.seed ^ salt)
+    }
+}
+
+/// Prints the case before it runs, if asked to.
+#[unconfined]
+#[partial]
+pub fn announce(settings: Settings, case: &str) {
+    if settings.verbose {
+        eprintln!("{case}");
+    }
+}

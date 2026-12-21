@@ -1,0 +1,80 @@
+use crate::{
+    Capture, Event, EventKind, MemoryTrace, NO_CLIENT, NoTrace, PayloadSource, Role, Selection, Tracer,
+};
+
+/// Reports a packet of a header with 8 bits and a body with 16, as a server does.
+fn send_packet<T: Tracer>(tracer: &mut T, client: u8) {
+    if T::ENABLED && tracer.wants(EventKind::SerializationPayload, client) {
+        let mut capture = Capture::new();
+        let _ = capture.begin(b"packet", 0);
+        let header = capture.begin(b"header", 0);
+        capture.end(header, 8);
+        let body = capture.begin(b"body", 8);
+        capture.end(body, 24);
+        capture.finish(24);
+        let event = Event::new(EventKind::SerializationPayload, Role::Server, client, 1);
+        tracer.trace(&Event { payload: capture.payload(PayloadSource::Network, 0), ..event });
+    }
+}
+
+#[test]
+#[partial]
+fn serialization_payload_tracing_is_opt_in_scoped_and_client_filtered() {
+    let mut tracer = MemoryTrace::default();
+    send_packet(&mut tracer, 7);
+    assert!(tracer.records().unwrap().is_empty());
+
+    tracer.selection.payloads = true;
+    tracer.selection.payload_clients = vec![8];
+    send_packet(&mut tracer, 7);
+    assert!(tracer.records().unwrap().is_empty());
+
+    tracer.selection.payload_clients = vec![7];
+    send_packet(&mut tracer, 7);
+    let records = tracer.records().unwrap();
+    assert_eq!(records.len(), 1);
+    let event = &records[0].event;
+    assert!(event.kind == EventKind::SerializationPayload && event.payload.wire_bits == 24);
+    let scopes = &event.payload.scopes;
+    assert_eq!(scopes.len(), 3);
+    assert!(scopes[0].name == b"packet");
+    assert!(scopes[1].name == b"header" && scopes[1].payload_bits == 8);
+    assert!(scopes[2].name == b"body" && scopes[2].payload_bits == 16);
+}
+
+#[test]
+#[partial]
+fn a_tracer_ignores_events_that_it_does_not_want() {
+    let mut tracer = MemoryTrace::default();
+    tracer.trace(&Event::new(EventKind::PacketLog, Role::Server, NO_CLIENT, 1));
+    tracer.trace(&Event::new(EventKind::SerializationPayload, Role::Server, 1, 1));
+    tracer.trace(&Event::new(EventKind::ClientConnected, Role::Server, 1, 1));
+    let records = tracer.records().unwrap();
+    assert!(records.len() == 1 && records[0].event.kind == EventKind::ClientConnected);
+
+    tracer.clear();
+    assert!(tracer.records().unwrap().is_empty());
+}
+
+#[test]
+#[partial]
+fn an_event_about_no_client_passes_the_client_filter() {
+    let selection = Selection { payloads: true, payload_clients: vec![8], ..Selection::default() };
+    assert!(selection.wants(EventKind::SerializationPayload, NO_CLIENT));
+    assert!(selection.wants(EventKind::SerializationPayload, 8));
+    assert!(!selection.wants(EventKind::SerializationPayload, 7));
+}
+
+#[test]
+#[partial]
+fn an_absent_tracer_wants_nothing() {
+    let mut absent: Option<MemoryTrace> = None;
+    assert!(!absent.wants(EventKind::ClientConnected, 1) && !absent.wants_frame_data());
+    absent.trace(&Event::new(EventKind::ClientConnected, Role::Server, 1, 1));
+
+    let mut present = Some(MemoryTrace::default());
+    present.trace(&Event::new(EventKind::ClientConnected, Role::Server, 1, 1));
+    assert_eq!(present.unwrap().records().unwrap().len(), 1);
+
+    assert!(!NoTrace::ENABLED && !NoTrace.wants(EventKind::ClientConnected, 1));
+}

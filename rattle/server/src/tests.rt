@@ -1,0 +1,29 @@
+//! Unit tests of what the server keeps for itself. The server's behaviour is tested from outside, in `tests/server`.
+
+use component::{Entry, OwnerCodec};
+use schema::Input;
+
+use crate::inputs::Inputs;
+
+type Owners = (Entry<OwnerCodec>, ());
+
+const OWNER_INPUT: Input = Input { component: 0, words: 1 };
+
+#[test]
+#[partial]
+fn a_ring_of_no_frames_is_refused() {
+    assert!(Inputs::<Owners>::new(OWNER_INPUT, 0).is_none());
+}
+
+#[test]
+#[partial]
+fn the_newest_input_is_selected_and_the_last_one_is_reused_when_none_comes() {
+    let mut inputs = Inputs::<Owners>::new(OWNER_INPUT, 4).unwrap();
+    assert!(!inputs.select(1));
+    inputs.set_local(2, &[7]);
+    inputs.set_local(3, &[8]);
+    assert!(inputs.select(3) && inputs.selected()[0] == 8 && inputs.selected_frame() == 3);
+    assert!(inputs.select(4) && inputs.selected()[0] == 8 && inputs.selected_frame() == 3);
+    let stats = inputs.stats();
+    assert!(stats.applied == 1 && stats.starved == 2 && stats.reused == 1 && stats.latest_received == 3);
+}

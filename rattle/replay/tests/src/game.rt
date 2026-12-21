@@ -1,0 +1,390 @@
+//! A small game, which can be recorded and played back.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    ArchetypeId, ClientId, Components, Entry, EntityReference, Frames, NetworkOwner, References, Replicate, SyncCodec,
+    read_reference, write_reference,
+};
+use cue::{CueCodec, CueValue, Cues, NoCue, Played};
+use registry::{Key, Registry};
+use replay::{RecordedFrame, Recorder, RecorderOptions};
+use schema::Schema;
+use server::{Event, Host, PeerId, Server, ServerOptions, SimulatedFrame};
+use storage::Entity;
+use wire::Protocol;
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Position {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Death {
+    pub is_dead: bool,
+}
+
+/// Refers to another entity.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Target {
+    pub at: EntityReference,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PositionCodec;
+
+impl SyncCodec for PositionCodec {
+    type Value = Position;
+    type Quantized = (f32, f32);
+    type Error = ();
+
+    fn quantize(&self, value: &Position) -> (f32, f32) {
+        (value.x, value.y)
+    }
+
+    fn dequantize(&self, quantized: (f32, f32)) -> Position {
+        Position { x: quantized.0, y: quantized.1 }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, f32)>,
+        current: (f32, f32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        out.write_unsigned_bits(current.0.to_bits() as u64, 32);
+        out.write_unsigned_bits(current.1.to_bits() as u64, 32);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, f32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(f32, f32), DecodeError> {
+        let x = f32::from_bits(input.read_unsigned_bits(32)? as u32);
+        Ok((x, f32::from_bits(input.read_unsigned_bits(32)? as u32)))
+    }
+
+    fn error_between(&self, _: (f32, f32), _: (f32, f32)) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct DeathCodec;
+
+impl SyncCodec for DeathCodec {
+    type Value = Death;
+    type Quantized = bool;
+    type Error = ();
+
+    fn quantize(&self, value: &Death) -> bool {
+        value.is_dead
+    }
+
+    fn dequantize(&self, quantized: bool) -> Death {
+        Death { is_dead: quantized }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<bool>, current: bool, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(current as u64, 1);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<bool>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<bool, DecodeError> {
+        Ok(input.read_unsigned_bits(1)? != 0)
+    }
+
+    fn error_between(&self, _: bool, _: bool) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct TargetCodec;
+
+impl SyncCodec for TargetCodec {
+    type Value = Target;
+    type Quantized = EntityReference;
+    type Error = ();
+
+    const HAS_REFERENCES: bool = true;
+
+    fn quantize(&self, value: &Target) -> EntityReference {
+        value.at
+    }
+
+    fn dequantize(&self, quantized: EntityReference) -> Target {
+        Target { at: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        current: EntityReference,
+        references: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        write_reference(out, current.entity, references);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<EntityReference, DecodeError> {
+        read_reference(input, references)
+    }
+
+    fn error_between(&self, _: EntityReference, _: EntityReference) {}
+}
+
+/// A shot, maybe at someone.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Shot {
+    pub id: u32,
+    pub at: EntityReference,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct SeenShot {
+    pub by: Entity,
+    pub shot: Shot,
+    pub frame: u32,
+}
+
+/// The shots that were shown, in order.
+pub type SeenShots = Rc<RefCell<Vec<SeenShot>>>;
+
+#[derive(Drop)]
+pub struct ShotCodec {
+    seen: SeenShots,
+}
+
+impl CueCodec for ShotCodec {
+    type Value = Shot;
+    type Stored = (u32, EntityReference);
+
+    ghost stored = { λ shot. (shot.id, shot.at) };
+    ghost restored = { λ words. record { id = words.0; at = words.1 } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Shot";
+    const HAS_REFERENCES: bool = true;
+
+    fn serialize<R: References>(&self, value: &Shot, references: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(value.id as u64, 16);
+        write_reference(out, value.at.entity, references);
+    }
+
+    fn deserialize<R: References>(&self, references: &R, input: &mut BitBuffer) -> Result<Shot, DecodeError> {
+        let id = input.read_unsigned_bits(16)? as u32;
+        Ok(Shot { id, at: read_reference(input, references)? })
+    }
+
+    fn play(&self, _: &mut Registry, entity: Entity, value: &Shot, played: Played) -> bool {
+        self.seen.borrow_mut().push(SeenShot { by: entity, shot: *value, frame: played.frame });
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Shot) {}
+
+    fn same(&self, one: &Shot, other: &Shot) -> bool {
+        one.id == other.id
+    }
+
+    fn store(value: &Shot) -> (u32, EntityReference) {
+        (value.id, value.at)
+    }
+
+    fn restore((id, at): (u32, EntityReference)) -> Shot {
+        Shot { id, at }
+    }
+}
+
+pub type All = (Entry<PositionCodec>, (Entry<DeathCodec>, (Entry<TargetCodec>, ())));
+pub type AllCues = (ShotCodec, ());
+pub type GameSchema = Schema<All, AllCues>;
+
+#[derive(Clone, Drop)]
+pub struct Keys {
+    pub position: Key<Position>,
+    pub death: Key<Death>,
+    pub target: Key<Target>,
+}
+
+/// A registry whose schema has two archetypes with all components, so that entities can have different ones.
+#[derive(Drop)]
+pub struct Game {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub seen: SeenShots,
+    pub actor: ArchetypeId,
+    pub other_actor: ArchetypeId,
+}
+
+#[unconfined]
+fn key<T: std::any::Any + Drop>(registry: &mut Registry, name: &str) -> Key<T> {
+    match registry.register::<T>(name) {
+        Ok(key) => key,
+        Err(_) => panic!("taken"),
+    }
+}
+
+impl Game {
+    #[unconfined]
+    pub fn new() -> (Game, GameSchema) {
+        let mut registry = Registry::new();
+        let keys = Keys {
+            position: key(&mut registry, "Position"),
+            death: key(&mut registry, "Death"),
+            target: key(&mut registry, "Target"),
+        };
+        let owner = key::<NetworkOwner>(&mut registry, "NetworkOwner");
+        let components = (
+            Entry { key: keys.position.clone(), codec: PositionCodec },
+            (
+                Entry { key: keys.death.clone(), codec: DeathCodec },
+                (Entry { key: keys.target.clone(), codec: TargetCodec }, ()),
+            ),
+        );
+        let seen: SeenShots = Rc::new(RefCell::new(Vec::new()));
+        let cues = (ShotCodec { seen: seen.clone() }, ());
+        let mut schema = match Schema::new(&mut registry, owner, components, cues, SECONDS_PER_FRAME) {
+            Ok(schema) => schema,
+            Err(_) => panic!("taken"),
+        };
+        let all = [Replicate::to_all(0), Replicate::to_all(1), Replicate::to_all(2)];
+        let actor = schema.define(&registry, "Actor", &[], &all).unwrap();
+        let other_actor = schema.define(&registry, "OtherActor", &[], &all).unwrap();
+        (Game { registry, keys, seen, actor, other_actor }, schema)
+    }
+
+    #[unconfined]
+    pub fn with_server() -> (Game, GameServer) {
+        let (mut game, schema) = Game::new();
+        let server = Server::new(&mut game.registry, schema, ServerOptions::new(Protocol::default()));
+        (game, server)
+    }
+
+    #[unconfined]
+    pub fn spawn(&mut self, schema: &GameSchema, archetype: ArchetypeId, x: f32, y: f32) -> Entity {
+        let entity = self.registry.create();
+        self.move_to(entity, x, y);
+        schema.replicate(&mut self.registry, entity, archetype);
+        entity
+    }
+
+    #[unconfined]
+    pub fn move_to(&mut self, entity: Entity, x: f32, y: f32) {
+        let _ = self.registry.add(&self.keys.position, entity, Position { x, y });
+    }
+
+    #[unconfined]
+    pub fn aim(&mut self, entity: Entity, at: Entity) {
+        let _ = self.registry.add(&self.keys.target, entity, Target { at: reference_to(at) });
+    }
+
+    #[unconfined]
+    pub fn shoot(&mut self, schema: &GameSchema, frame: u32, by: Entity, id: u32, at: Entity, seconds: f32) {
+        let shot = CueValue::First(Shot { id, at: reference_to(at) });
+        self.registry.write_singleton(&schema.emitted).emit::<AllCues>(frame, by, shot, seconds, false).unwrap();
+    }
+
+    #[unconfined]
+    pub fn position(&self, entity: Entity) -> Position {
+        *self.registry.get(&self.keys.position, entity).unwrap()
+    }
+
+    #[unconfined]
+    pub fn target(&self, entity: Entity) -> Entity {
+        self.registry.get(&self.keys.target, entity).unwrap().at.entity
+    }
+}
+
+pub type GameServer = Server<All, AllCues>;
+pub type GameCue = CueValue<Shot, NoCue>;
+
+pub fn reference_to(entity: Entity) -> EntityReference {
+    EntityReference { entity, ..EntityReference::default() }
+}
+
+/// Records what the server simulates, and keeps what it sends.
+#[derive(Drop)]
+pub struct Recording {
+    pub recorder: Recorder,
+    pub frames: Vec<RecordedFrame>,
+    /// Whether the recorder is given the frames.
+    pub attached: bool,
+}
+
+impl Recording {
+    pub fn new(server: &mut GameServer, full_interval_frames: u32, interval_frames: u32) -> Recording {
+        let recorder = Recorder::new(RecorderOptions { full_interval_frames, interval_frames }, server);
+        Recording { recorder, frames: Vec::new(), attached: true }
+    }
+}
+
+impl Host for Recording {
+    fn send(&mut self, _: PeerId, _: &BitBuffer) {}
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn simulated<C: Components, Q: Cues>(&mut self, mut frame: SimulatedFrame<'_, C, Q>) {
+        if !self.attached {
+            return;
+        }
+        if let Some(recorded) = self.recorder.record(&mut frame) {
+            self.frames.push(recorded);
+        }
+    }
+}
+
+/// Accepts everyone with the token as one client, and keeps what is sent.
+#[derive(Drop)]
+pub struct Showing {
+    pub token: Vec<u8>,
+    pub client: ClientId,
+    pub sent: Vec<BitBuffer>,
+    pub is_ready: bool,
+}
+
+impl Showing {
+    pub fn new(token: &[u8], client: ClientId) -> Showing {
+        Showing { token: token.to_vec(), client, sent: Vec::new(), is_ready: false }
+    }
+}
+
+impl Host for Showing {
+    #[unconfined]
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    #[unconfined]
+    fn connect(&mut self, _: PeerId, token: &[u8], _: ClientId) -> Result<ClientId, Vec<u8>> {
+        if *token == *self.token { Ok(self.client) } else { Err(Vec::new()) }
+    }
+
+    fn event(&mut self, event: Event) {
+        if let Event::Ready { .. } = event {
+            self.is_ready = true;
+        }
+    }
+}

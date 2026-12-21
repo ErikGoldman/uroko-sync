@@ -1,0 +1,32 @@
+//! The client: it follows what the server says of its entities, shows them between frames, and predicts the player's own
+//! ahead of the server.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod client;
+mod display;
+mod entities;
+mod errors;
+mod float;
+mod host;
+mod inputs;
+mod layout;
+mod members;
+mod options;
+mod prediction;
+mod replica;
+mod ring;
+mod session;
+mod stats;
+#[cfg(test)]
+mod tests;
+mod tracing;
+mod update;
+mod world;
+
+pub use client::{Client, ClientError, ModeError};
+pub use display::{Display, Sample, SampleSource};
+pub use host::{Connection, Event, Host, NewEntity, PacketProblem, Rollback};
+pub use options::{ClientOptions, Mode, RollbackScope};
+pub use stats::ClientStats;

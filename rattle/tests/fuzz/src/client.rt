@@ -1,0 +1,112 @@
+use bit_buffer::BitBuffer;
+use client::Connection;
+use fixture::message_of;
+use wire::Message;
+
+use crate::generate::Random;
+use crate::peers::{ClientSide, ServerSide, ValidPackets, with_message};
+use crate::reports::{Before, check_client_report};
+use crate::settings::{announce, settings};
+
+const TO_CLIENT: [Message; 3] = [Message::ServerUpdate, Message::ConnectResponse, Message::Pong];
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+enum Start {
+    Connected,
+    /// Connected, with the server's first update.
+    Seeded,
+    Connecting,
+}
+
+/// What a packet could change that a test can see. A refused update may change it, since the records before the one
+/// that was wrong are taken in, so with a forged frame they can make the next true update look stale.
+#[derive(PartialEq, Debug, Drop)]
+struct Seen {
+    entities: usize,
+    last_server_frame: Option<u32>,
+    connection: Connection,
+}
+
+impl Seen {
+    fn of(side: &ClientSide) -> Seen {
+        Seen {
+            entities: side.client.entity_count(),
+            last_server_frame: side.client.last_server_frame(),
+            connection: side.client.connection(),
+        }
+    }
+}
+
+fn start_client(start: Start, valid: &ValidPackets) -> ClientSide {
+    match start {
+        Start::Connected => ClientSide::connected(),
+        Start::Seeded => {
+            let mut side = ClientSide::connected();
+            assert!(side.process(&valid.first_update));
+            side
+        }
+        Start::Connecting => ClientSide::connecting(),
+    }
+}
+
+fn packet_for_client(random: &mut Random, valid: &ValidPackets) -> BitBuffer {
+    match random.below(3) {
+        0 => random.noise(),
+        1 => random.after_message(&TO_CLIENT),
+        _ => random.mutated(&valid.to_client),
+    }
+}
+
+/// The packet that a client in this state takes next.
+fn check_takes_next_packet(side: &mut ClientSide, start: Start, valid: &ValidPackets, case: &str) {
+    match start {
+        Start::Connected => {
+            assert!(side.process(&valid.first_update), "{case}");
+            assert_eq!(side.client.entity_count(), 1, "{case}");
+        }
+        Start::Seeded => {
+            assert!(side.process(&valid.second_update), "{case}");
+            assert_eq!(side.client.last_server_frame(), Some(2), "{case}");
+        }
+        Start::Connecting => {
+            assert!(side.process(&valid.accepted), "{case}");
+            assert_eq!(side.client.connection(), Connection::Accepted, "{case}");
+        }
+    }
+}
+
+/// A client that is ready pings, and takes the server's answer.
+fn check_ping_is_answered(side: &mut ClientSide, responder: &mut ServerSide, case: &str) {
+    let ping = with_message(&side.tick(0.0), Message::Ping);
+    assert!(responder.process(&ping), "{case}");
+    let pong = with_message(&responder.host.take_sent(), Message::Pong);
+    assert!(side.process(&pong), "{case}");
+}
+
+#[test]
+fn a_client_reports_every_packet_that_it_refuses_and_takes_valid_ones_after_it() {
+    let settings = settings();
+    let valid = ValidPackets::new();
+    let mut random = settings.random("client");
+    let (mut responder, _) = ServerSide::connected();
+    let starts = [Start::Connected, Start::Seeded, Start::Connecting];
+    for iteration in 0..settings.iterations {
+        let start = starts[random.index(starts.len())];
+        let mut side = start_client(start, &valid);
+        let packet = packet_for_client(&mut random, &valid);
+        let case = format!("client seed={} iteration={iteration} {start:?} {:?}", settings.seed, packet.bytes());
+        announce(settings, &case);
+
+        let seen = Seen::of(&side);
+        let before = Before::client(&side);
+        let accepted = side.process(&packet);
+        check_client_report(&side, before, &packet, accepted, &case);
+        if !accepted && message_of(&packet) != Some(Message::ServerUpdate) {
+            assert_eq!(Seen::of(&side), seen, "{case}");
+            check_takes_next_packet(&mut side, start, &valid, &case);
+        }
+        if side.client.connection() == Connection::Ready {
+            check_ping_is_answered(&mut side, &mut responder, &case);
+        }
+    }
+}

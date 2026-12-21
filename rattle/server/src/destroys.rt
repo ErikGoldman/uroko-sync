@@ -1,0 +1,73 @@
+use storage::Entity;
+
+use crate::network_ids::{NetworkIds, WireId};
+
+/// An entity that is gone, which is sent until the client acknowledges it.
+#[derive(Clone, Copy)]
+pub(crate) struct Destroy {
+    pub entity: Entity,
+    pub network_id: u32,
+    pub version: u32,
+    /// The last frame in which it was sent, or in which it was destroyed.
+    pub frame: u32,
+    /// How many flushes the client had had when it was last sent, or 0. The longest unsent ones go first.
+    pub sent_in: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Destroys {
+    pub pending: Vec<Destroy>,
+}
+
+impl Destroys {
+    pub fn new() -> Destroys {
+        Destroys { pending: Vec::new() }
+    }
+
+    pub fn add(&mut self, entity: Entity, id: WireId, frame: u32) {
+        self.pending.push(Destroy { entity, network_id: id.number, version: id.version, frame, sent_in: 0 });
+    }
+
+    pub fn awaits(&self, entity: Entity, frame: u32) -> bool {
+        self.place_of(entity, frame).is_some()
+    }
+
+    fn place_of(&self, entity: Entity, frame: u32) -> Option<usize>
+        ensures { (place : ℕ) → result ≡ Some place → place < length self.now.pending }
+    {
+        for i in 0..self.pending.len() {
+            if self.pending[i].entity == entity && frame <= self.pending[i].frame {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The client knows of it, so its number can be used again.
+    pub fn acknowledge(&mut self, entity: Entity, frame: u32, ids: &mut NetworkIds) -> bool {
+        match self.place_of(entity, frame) {
+            Some(place) => {
+                ids.free(self.pending.remove(place).network_id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Puts the positions of all into `order`, the longest unsent ones first.
+    pub fn order_into(&self, order: &mut Vec<u32>) {
+        order.clear();
+        let count = self.pending.len().min(u32::MAX as usize) as u32;
+        for i in 0..count {
+            order.push(i);
+        }
+        order.sort_by_key(|&i| (sent_in_at(&self.pending, i), i));
+    }
+}
+
+fn sent_in_at(pending: &[Destroy], place: u32) -> u64 {
+    match pending.get(place as usize) {
+        Some(destroy) => destroy.sent_in,
+        None => 0,
+    }
+}

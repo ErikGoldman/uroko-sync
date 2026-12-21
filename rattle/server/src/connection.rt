@@ -1,0 +1,285 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{ClientId, Components, NO_CLIENT};
+use cue::Cues;
+use trace::Tracer;
+use wire::{CLIENT_ID_BITS, 
+    ACK_COUNT_BITS, Message, Moment, Pong, SUBFRAMES, read_message, read_number, read_text, write_flag, write_message,
+    write_number, write_pong, write_text,
+};
+
+use crate::clients::Client;
+use crate::host::{Event, Host, PacketProblem, PeerId};
+use crate::server::Server;
+
+
+impl From<DecodeError> for PacketProblem {
+    fn from(_: DecodeError) -> PacketProblem {
+        PacketProblem::Malformed
+    }
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+    /// Keeps a packet for the next tick.
+    pub fn receive(&mut self, peer: PeerId, packet: BitBuffer) {
+        self.received.push((peer, packet));
+    }
+
+    pub(crate) fn process_queued<H: Host>(&mut self, host: &mut H) {
+        let mut received = std::mem::take(&mut self.received);
+        for (peer, packet) in received.iter_mut() {
+            self.process(*peer, packet, host);
+        }
+        received.clear();
+        self.received = received;
+    }
+
+    /// Handles a packet right away. False if it was refused, or if it acknowledges what isn't waited for.
+    pub fn process<H: Host>(&mut self, peer: PeerId, packet: &mut BitBuffer, host: &mut H) -> bool {
+        let Ok(message) = read_message(packet) else {
+            self.report_bad_packet(peer, None, PacketProblem::NoMessage, host);
+            return false;
+        };
+        match self.process_message(peer, message, packet, host) {
+            Ok(was_awaited) => was_awaited,
+            Err(problem) => {
+                self.report_bad_packet(peer, Some(message), problem, host);
+                false
+            }
+        }
+    }
+
+    fn process_message<H: Host>(
+        &mut self,
+        peer: PeerId,
+        message: Message,
+        packet: &mut BitBuffer,
+        host: &mut H,
+    ) -> Result<bool, PacketProblem> {
+        if message == Message::ConnectRequest {
+            return self.process_connect_request(peer, packet, host);
+        }
+        let Some(place) = self.clients.place_of_peer(peer) else {
+            return Err(PacketProblem::UnknownPeer);
+        };
+        let Some(client) = self.clients.all.get_mut(place) else {
+            return Err(PacketProblem::UnknownPeer);
+        };
+        client.silent_seconds = MaybeNan::new(0.0);
+        let (id, is_ready) = (client.id, client.replication.is_some());
+        if message == Message::ConnectAck {
+            return self.process_connect_ack(place, packet, host);
+        }
+        if is_ready {
+            self.log_received(id, message, packet);
+        }
+        match message {
+            Message::Ping | Message::ClientAck | Message::Input if !is_ready => Err(PacketProblem::NotReady),
+            Message::Ping => self.answer_ping(place, packet, host),
+            Message::ClientAck => self.process_acks(place, packet),
+            Message::Input => self.process_input(place, packet),
+            _ => Err(PacketProblem::WrongMessage),
+        }
+    }
+
+    fn report_bad_packet<H: Host>(
+        &mut self,
+        peer: PeerId,
+        message: Option<Message>,
+        problem: PacketProblem,
+        host: &mut H,
+    ) {
+        self.stats.bad_packets = self.stats.bad_packets.saturating_add(1);
+        let limit = self.options.max_warnings_per_peer;
+        let count = self.bad_packets_by_peer.entry(peer).or_insert(0);
+        if limit == 0 || *count < limit {
+            *count = count.saturating_add(1);
+            host.event(Event::BadPacket { peer, message, problem });
+            return;
+        }
+        self.stats.silenced_bad_packets = self.stats.silenced_bad_packets.saturating_add(1);
+        if *count == limit {
+            *count = count.saturating_add(1);
+            host.event(Event::BadPacketsSilenced { peer });
+        }
+    }
+
+    fn process_connect_request<H: Host>(
+        &mut self,
+        peer: PeerId,
+        packet: &mut BitBuffer,
+        host: &mut H,
+    ) -> Result<bool, PacketProblem> {
+        let token = read_text(packet)?;
+        if let Some(place) = self.clients.place_of_peer(peer) {
+            if let Some(client) = self.clients.all.get_mut(place) {
+                client.silent_seconds = MaybeNan::new(0.0);
+            }
+            self.send_accepted(place, host);
+            return Ok(true);
+        }
+        let proposed = self.clients.free_id().unwrap_or(NO_CLIENT);
+        let accepted = match host.connect(peer, &token, proposed) {
+            Ok(NO_CLIENT) => Err(b"client id out of range".to_vec()),
+            decision => decision,
+        };
+        match accepted {
+            Ok(client) => {
+                if !self.connect(peer, client, false, host) {
+                    return Ok(false);
+                }
+                if let Some(place) = self.clients.place_of(client) {
+                    self.send_accepted(place, host);
+                }
+            }
+            Err(reason) => self.reject(peer, reason, host),
+        }
+        Ok(true)
+    }
+
+    fn reject<H: Host>(&mut self, peer: PeerId, reason: Vec<u8>, host: &mut H) {
+        let mut response = BitBuffer::new();
+        write_message(&mut response, Message::ConnectResponse);
+        write_flag(&mut response, false);
+        write_text(&mut response, &reason);
+        host.send(peer, &response);
+        self.stats.rejected = self.stats.rejected.saturating_add(1);
+        host.event(Event::Rejected { peer, reason });
+    }
+
+    fn send_accepted<H: Host>(&mut self, place: usize, host: &mut H) {
+        let Some(client) = self.clients.all.get_mut(place) else {
+            return;
+        };
+        let mut response = BitBuffer::new();
+        write_message(&mut response, Message::ConnectResponse);
+        write_flag(&mut response, true);
+        write_number(&mut response, client.id as u32, CLIENT_ID_BITS);
+        host.send(client.peer, &response);
+        client.since_response = MaybeNan::new(0.0);
+    }
+
+    fn process_connect_ack<H: Host>(
+        &mut self,
+        place: usize,
+        packet: &mut BitBuffer,
+        host: &mut H,
+    ) -> Result<bool, PacketProblem> {
+        let acknowledged = read_number(packet, CLIENT_ID_BITS)? as ClientId;
+        let Some(client) = self.clients.all.get(place) else {
+            return Err(PacketProblem::UnknownPeer);
+        };
+        let (id, peer, is_ready) = (client.id, client.peer, client.replication.is_some());
+        if acknowledged != id {
+            return Err(PacketProblem::WrongClient);
+        }
+        if is_ready {
+            return Ok(true);
+        }
+        let replication = self.new_replication(id, peer);
+        let Some(client) = self.clients.all.get_mut(place) else {
+            return Err(PacketProblem::UnknownPeer);
+        };
+        client.replication = Some(replication);
+        self.stats.ready = self.stats.ready.saturating_add(1);
+        host.event(Event::Ready { peer, client: id });
+        Ok(true)
+    }
+
+    fn answer_ping<H: Host>(
+        &mut self,
+        place: usize,
+        packet: &mut BitBuffer,
+        host: &mut H,
+    ) -> Result<bool, PacketProblem> {
+        let sequence = read_number(packet, 32)?;
+        let now = self.now();
+        let mut answer = BitBuffer::new();
+        write_message(&mut answer, Message::Pong);
+        let pong = Pong { sequence, received: now, sent: now };
+        write_pong(&mut answer, pong);
+        let Some(client) = self.clients.all.get(place) else {
+            return Err(PacketProblem::UnknownPeer);
+        };
+        let peer = client.peer;
+        self.log_pong(place, pong);
+        host.send(peer, &answer);
+        Ok(true)
+    }
+
+    fn now(&self) -> Moment {
+        let passed = self.frames_passed();
+        let subframes: MaybeNan<f64> = SUBFRAMES.cast();
+        let last: MaybeNan<f64> = (SUBFRAMES - 1).cast();
+        let subframe = (passed * subframes).floor().min(last);
+        Moment { frame: self.frame, subframe: subframe.cast() }
+    }
+
+    fn process_acks(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem> {
+        let Some(Client { replication: Some(replication), .. }) = self.clients.all.get_mut(place) else {
+            return Err(PacketProblem::NotReady);
+        };
+        let mut all_awaited = true;
+        for _ in 0..read_number(packet, ACK_COUNT_BITS)? {
+            let id = read_number(packet, self.options.protocol.packet_id_bits())?;
+            let awaited =
+                replication.acknowledge(id, self.frame, &self.options, &self.world.slots, &mut self.world.frames);
+            all_awaited = all_awaited && awaited;
+        }
+        replication.drop_superseded_packets(self.frame, &self.options, &self.world.slots);
+        Ok(all_awaited)
+    }
+
+    fn process_input(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem> {
+        if !matches!(self.clients.all.get(place), Some(Client { inputs: Some(_), .. })) {
+            return Err(PacketProblem::NoInput);
+        }
+        self.process_acks(place, packet)?;
+        if let Some(Client { inputs: Some(inputs), .. }) = self.clients.all.get_mut(place) {
+            inputs.read(packet, &self.schema.components)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn resend_connect_responses<H: Host>(&mut self, seconds: f64, host: &mut H) {
+        let resend = MaybeNan::new(self.options.connect_resend_seconds);
+        for place in 0..self.clients.all.len() {
+            let Some(client) = self.clients.all.get_mut(place) else {
+                continue;
+            };
+            if client.is_local || client.replication.is_some() {
+                continue;
+            }
+            client.since_response += MaybeNan::new(seconds);
+            if client.since_response >= resend {
+                self.send_accepted(place, host);
+            }
+        }
+    }
+
+    pub(crate) fn remove_silent_clients<H: Host>(&mut self, host: &mut H) {
+        let limit = self.options.idle_timeout_seconds;
+        if limit == 0.0 {
+            return;
+        }
+        let limit = MaybeNan::new(limit);
+        let mut place = 0;
+        // Each turn either passes a client or removes one, so there are no more turns than clients.
+        for _ in 0..self.clients.all.len() {
+            let Some(client) = self.clients.all.get(place) else {
+                break;
+            };
+            if client.is_local || client.silent_seconds < limit {
+                place += 1;
+                continue;
+            }
+            let (peer, id) = (client.peer, client.id);
+            self.stats.timed_out = self.stats.timed_out.saturating_add(1);
+            host.event(Event::TimedOut { peer, client: id });
+            self.remove_client(id, host);
+        }
+    }
+}

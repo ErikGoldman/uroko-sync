@@ -1,0 +1,19 @@
+//! A fuzzer of the protocol, as a test: whatever arrives, a server and a client mustn't crash, must report what they
+//! refuse, and must go on taking valid packets.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod client;
+#[cfg(test)]
+mod generate;
+#[cfg(test)]
+mod peers;
+#[cfg(test)]
+mod reports;
+#[cfg(test)]
+mod sequence;
+#[cfg(test)]
+mod server;
+#[cfg(test)]
+mod settings;

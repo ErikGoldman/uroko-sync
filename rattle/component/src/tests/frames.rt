@@ -1,0 +1,79 @@
+use registry::Registry;
+
+use super::{HEALTH, POINT, all_components};
+use crate::{Archetype, FrameData, Replicate, changed_components};
+
+#[partial]
+fn actor() -> Archetype
+    ensures { (length result.components ≡ 2) }
+    panics_only_if { ⊤ }
+{
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let made = Archetype::new(&registry, &all, "Actor", &[], &[Replicate::to_all(HEALTH), Replicate::to_all(POINT)]);
+    let archetype = made.unwrap();
+    assert!(archetype.components().len() == 2);
+    archetype
+}
+
+#[partial]
+fn write(frame: &mut FrameData, archetype: &Archetype, component: usize, words: &[u32])
+    requires { component < length archetype.now.components }
+    requires fits { length frame.old.words ≡ archetype.now.words }
+    ensures { length frame.new.words ≡ archetype.now.words }
+    panics_only_if { ⊤ }
+{
+    let out = frame.component_mut(archetype, component);
+    assert!(out.len() == words.len());
+    out.copy_from_slice(words);
+}
+
+#[test]
+#[partial]
+fn a_frame_has_the_components_that_were_written() {
+    let archetype = actor();
+    let mut frame = FrameData::new();
+    frame.reset(&archetype);
+    assert!(!frame.view().has(0) && !frame.view().has(1));
+    write(&mut frame, &archetype, 1, &[10, 20]);
+    assert!(frame.view().component(&archetype, 0).is_none());
+    assert!(frame.view().component(&archetype, 1) == Some(&[10, 20][..]));
+    assert!(frame.present == 2);
+}
+
+#[test]
+#[partial]
+fn copies_are_equal_and_a_frame_can_be_used_again() {
+    let archetype = actor();
+    let mut frame = FrameData::new();
+    frame.reset(&archetype);
+    write(&mut frame, &archetype, 0, &[7]);
+    frame.tags = 5;
+    let mut copy = FrameData::new();
+    copy.copy_from(frame.view());
+    assert!(copy.tags == 5 && copy.present == 1);
+    assert!(copy.words == frame.words);
+    frame.reset(&archetype);
+    assert!(frame.tags == 0 && frame.present == 0);
+    assert!(frame.words == [0, 0, 0]);
+    assert!(copy.view().component(&archetype, 0) == Some(&[7][..]));
+}
+
+#[test]
+#[partial]
+fn components_have_changed_if_they_are_new_or_differ() {
+    let archetype = actor();
+    let mut old = FrameData::new();
+    old.reset(&archetype);
+    write(&mut old, &archetype, 1, &[10, 20]);
+    let mut new = FrameData::new();
+    new.reset(&archetype);
+    write(&mut new, &archetype, 0, &[7]);
+    write(&mut new, &archetype, 1, &[10, 20]);
+    assert!(changed_components(&archetype, old.view(), new.view()) == 1);
+    assert!(changed_components(&archetype, new.view(), new.view()) == 0);
+    write(&mut new, &archetype, 1, &[10, 21]);
+    assert!(changed_components(&archetype, old.view(), new.view()) == 3);
+    // A component that is gone isn't a change of its value.
+    assert!(changed_components(&archetype, new.view(), old.view()) == 2);
+}

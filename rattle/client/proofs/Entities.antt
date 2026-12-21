@@ -1,0 +1,23 @@
+-- The client's names for entities.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Entities ⦃this_target : ThisTarget⦄ where
+
+from Rattle.client.crate.needs use
+    entities-impl-Entities-V-get-returns-then-index-len-goal, entities-impl-Entities-V-wire-returns-goal
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
+from native.List use get_elem?-eq-none
+
+-- Past the end of a list, there is nothing.
+ruleset beyond = (auto, get_elem?-eq-none)
+
+pub entities-impl-Entities-V-get-returns-then-index-len {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → entities-impl-Entities-V-get-returns-then-index-len-goal {𝓁}
+entities-impl-Entities-V-get-returns-then-index-len generics known = grind beyond
+
+pub entities-impl-Entities-V-wire-returns {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → entities-impl-Entities-V-wire-returns-goal {𝓁}
+entities-impl-Entities-V-wire-returns generics known = grind beyond

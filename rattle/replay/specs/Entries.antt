@@ -1,0 +1,63 @@
+-- The components that a state says an entity has: each one's place in the archetype, the component, and its words, in
+-- the order that they are written.
+
+mod Entries where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, length, true, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌, ◌^◌
+from native.List use get_elem?
+from Rattle.wire.specs use low_bits
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.registry.specs use World
+from Rattle.component.specs use test_bit
+
+abbrev pub Entry : Type 0
+Entry = ℕ × ArchetypeComponent × List ℕ
+
+-- What `write_component` writes of one, given each component's encoding by its index.
+abbrev pub entry_bits : (encoded : ℕ → List ℕ → List Bool) → Entry → List Bool
+entry_bits encoded entry =
+    low_bits 16 entry.0 ++ low_bits 16 (length (encoded entry.1.index entry.2)) ++ encoded entry.1.index entry.2
+
+abbrev pub entries_bits : (encoded : ℕ → List ℕ → List Bool) → List Entry → List Bool
+entries_bits _ [] = []
+entries_bits encoded (entry ∷ rest) = entry_bits encoded entry ++ entries_bits encoded rest
+
+-- Each is the component at its place, its words read back as they were written, and its fields fit.
+abbrev pub Readable : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (components : List ArchetypeComponent)
+    → List Entry → Type 0
+Readable encoded portable components entries =
+    (k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry
+    → (get_elem? components entry.0 ≡ Some entry.1) × (portable entry.1.index entry.2 ≡ true)
+      × (entry.0 < 2 ^ 16) × (length (encoded entry.1.index entry.2) < 2 ^ 16)
+
+-- No two are at the same place.
+abbrev pub PlacesApart : List Entry → Type 0
+PlacesApart entries =
+    (i j : ℕ) (one other : Entry) → get_elem? entries i ≡ Some one → get_elem? entries j ≡ Some other
+    → one.0 ≡ other.0 → i ≡ j
+
+-- The entity has the words that playback makes of each of the first `count`.
+abbrev pub AppliedUpTo : (words_now : ℕ → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ) (entries : List Entry)
+    (count : ℕ) → Type 0
+AppliedUpTo words_now requantized entries count =
+    (k : ℕ) (entry : Entry) → k < count → get_elem? entries k ≡ Some entry
+    → words_now entry.1.index ≡ Some (requantized entry.1.index entry.2)
+
+-- Only the storage of the archetype's components changed, and no entity was made or destroyed.
+abbrev pub KeptOutside : List ArchetypeComponent → (old new : World) → Type 0
+KeptOutside components old new =
+    ((at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? components place ≡ Some one → at ≡ one.id.index → ⊥)
+      → new.components at ≡ old.components at)
+    × (new.entities ≡ old.entities)
+
+-- The entries are the archetype's components whose bit in `present` is set: one for each, and no other.
+abbrev pub CoversPresent : List ArchetypeComponent → (present : ℕ) → List Entry → Type 0
+CoversPresent components present entries =
+    ((k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry → test_bit present entry.0 ≡ true)
+    × ((place : ℕ) (component : ArchetypeComponent) → get_elem? components place ≡ Some component
+        → test_bit present place ≡ true → (k : ℕ) × (entry : Entry) × (get_elem? entries k ≡ Some entry) × (entry.0 ≡ place))
+
+-- The words of the entry at this place, if there is one.
+abbrev pub words_at : List Entry → (place : ℕ) → Option (List ℕ)
+words_at [] _ = None
+words_at (entry ∷ rest) place = cond (eqb entry.0 place) (Some entry.2) (words_at rest place)

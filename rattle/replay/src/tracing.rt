@@ -1,0 +1,182 @@
+//! Traces the payloads that a recorder writes, as `SerializationPayload` events from `PayloadSource::Replay`. A frame is
+//! read back once it is written, so that writing it needn't know of tracing.
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{ArchetypeId, Components};
+use cue::Cues;
+use server::SimulatedFrame;
+use storage::Entity;
+use trace::{Capture, Event, EventKind, NO_CLIENT, PayloadSource, Role, Subject, Tracer};
+use wire::{read_flag, read_number};
+
+use crate::format::read_cue_head;
+use crate::recording::FrameKind;
+
+const COUNT_BITS: usize = 16;
+const ID_BITS: usize = 32;
+const ARCHETYPE_BITS: usize = 32;
+const MASK_BITS: usize = 64;
+
+/// Traces the value of a cue as it is noted for the next recorded frame.
+#[partial]
+pub(crate) fn trace_cue<T: Tracer>(tracer: &mut T, frame: u32, entity: Entity, kind: u16, name: &str, value: &BitBuffer) {
+    if !T::ENABLED || !tracer.wants(EventKind::SerializationPayload, NO_CLIENT) {
+        return;
+    }
+    let bits = value.bit_size() as u64;
+    let mut capture = Capture::new();
+    let _ = capture.begin(b"replay_cue_payload", 0);
+    let _ = capture.begin(name.as_bytes(), 0);
+    capture.finish(bits);
+    let text = format!("payload_kind=cue,payload_bits={bits},payload_bytes={}", bits.div_ceil(8));
+    tracer.trace(&Event {
+        subject: Subject { server_entity: entity, ..Subject::none() },
+        cue_type: kind,
+        name: name.as_bytes(),
+        text: text.as_bytes(),
+        payload: capture.payload(PayloadSource::Replay, 0),
+        ..Event::new(EventKind::SerializationPayload, Role::Server, NO_CLIENT, frame)
+    });
+}
+
+/// Traces a recorded frame, with a scope for each field. Panics if the frame isn't one that was just recorded from
+/// `simulated`.
+#[partial]
+pub(crate) fn trace_frame<T: Tracer, C: Components, Q: Cues>(
+    tracer: &mut T,
+    simulated: &SimulatedFrame<'_, C, Q>,
+    kind: FrameKind,
+    payload: &BitBuffer,
+) {
+    if !T::ENABLED || !tracer.wants(EventKind::SerializationPayload, NO_CLIENT) {
+        return;
+    }
+    let (root, text): (&[u8], &[u8]) = match kind {
+        FrameKind::Full => (b"replay_full_frame", b"source=replay,kind=full"),
+        FrameKind::Delta => (b"replay_delta_frame", b"source=replay,kind=delta"),
+    };
+    let mut parts = Parts { size: payload.bit_size(), input: payload.clone(), capture: Capture::new() };
+    let whole = parts.begin(root);
+    let read = read_records(&mut parts, simulated).and_then(|()| read_cues(&mut parts, simulated.frame));
+    assert!(read.is_ok(), "a recorded frame can be read back");
+    parts.end(whole);
+    tracer.trace(&Event {
+        text,
+        payload: parts.capture.payload(PayloadSource::Replay, 0),
+        ..Event::new(EventKind::SerializationPayload, Role::Server, NO_CLIENT, simulated.frame)
+    });
+}
+
+#[partial]
+fn read_records<'a, C: Components, Q: Cues>(
+    parts: &mut Parts<'a>,
+    simulated: &SimulatedFrame<'a, C, Q>,
+) -> Result<(), DecodeError> {
+    let records = parts.number(b"record_count", COUNT_BITS)?;
+    for _ in 0..records {
+        if peek_flag(parts)? {
+            let record = parts.begin(b"destroy_record");
+            parts.number(b"destroy", 1)?;
+            parts.number(b"entity", ID_BITS)?;
+            parts.end(record);
+            continue;
+        }
+        let header = parts.begin(b"entity_record_header");
+        parts.number(b"destroy", 1)?;
+        parts.number(b"entity", ID_BITS)?;
+        parts.end(header);
+        let metadata = parts.begin(b"entity_metadata");
+        let archetype = parts.number(b"archetype", ARCHETYPE_BITS)?;
+        parts.skip(b"tag_mask", MASK_BITS)?;
+        parts.skip(b"present_mask", MASK_BITS)?;
+        parts.end(metadata);
+        let components = parts.number(b"component_count", COUNT_BITS)?;
+        for _ in 0..components {
+            read_component(parts, simulated, ArchetypeId(archetype))?;
+        }
+    }
+    Ok(())
+}
+
+#[partial]
+fn read_component<'a, C: Components, Q: Cues>(
+    parts: &mut Parts<'a>,
+    simulated: &SimulatedFrame<'a, C, Q>,
+    archetype: ArchetypeId,
+) -> Result<(), DecodeError> {
+    let record = parts.begin(b"component_record");
+    let index = parts.number(b"component_index", COUNT_BITS)?;
+    let bits = parts.number(b"payload_bits", COUNT_BITS)?;
+    let Some(component) = simulated.schema.archetype(archetype).and_then(|it| it.components().get(index as usize)) else {
+        return Err(DecodeError::Invalid);
+    };
+    assert!(simulated.registry.is_component(component.id), "the registry isn't the one that the schema was made for");
+    parts.skip(simulated.registry.name_of(component.id).as_bytes(), bits as usize)?;
+    parts.end(record);
+    Ok(())
+}
+
+#[partial]
+fn read_cues(parts: &mut Parts<'_>, frame: u32) -> Result<(), DecodeError> {
+    let cues = parts.begin(b"cue_entries");
+    loop {
+        let mut cue = parts.input.clone();
+        let Some(head) = read_cue_head(&mut cue, frame)? else {
+            parts.number(b"has_cue", 1)?;
+            break;
+        };
+        parts.number(b"has_cue", 1)?;
+        let head_bits = parts.input.remaining_bits().saturating_sub(cue.remaining_bits());
+        let entry_bits = head_bits.saturating_add(head.value_bits as usize);
+        let entry = parts.begin(b"cue_entry");
+        parts.skip(b"payload", entry_bits)?;
+        parts.end(entry);
+    }
+    parts.end(cues);
+    Ok(())
+}
+
+fn peek_flag(parts: &Parts<'_>) -> Result<bool, DecodeError> {
+    read_flag(&mut parts.input.clone())
+}
+
+/// Bits that are read under names.
+#[derive(Drop)]
+struct Parts<'a> {
+    input: BitBuffer,
+    size: usize,
+    capture: Capture<'a>,
+}
+
+impl<'a> Parts<'a> {
+    fn position(&self) -> u64 {
+        self.size.saturating_sub(self.input.remaining_bits()) as u64
+    }
+
+    fn begin(&mut self, name: &'a [u8]) -> u32 {
+        let position = self.position();
+        self.capture.begin(name, position)
+    }
+
+    fn end(&mut self, scope: u32) {
+        let position = self.position();
+        self.capture.end(scope, position);
+    }
+
+    fn number(&mut self, name: &'a [u8], bits: usize) -> Result<u32, DecodeError>
+        requires { (0 < bits) × (bits ≤ 32) }
+    {
+        let scope = self.begin(name);
+        let value = read_number(&mut self.input, bits)?;
+        self.end(scope);
+        Ok(value)
+    }
+
+    fn skip(&mut self, name: &'a [u8], bits: usize) -> Result<(), DecodeError> {
+        let scope = self.begin(name);
+        self.input.skip_bits(bits)?;
+        self.end(scope);
+        Ok(())
+    }
+}

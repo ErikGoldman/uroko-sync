@@ -1,0 +1,22 @@
+//! The C++ `ashiato_sync_ball_stress`, with its options and its report. `--help` lists the options.
+
+#![targets("x86_64-linux")]
+
+mod args;
+mod ball;
+mod numbers;
+mod random;
+mod stopwatch;
+
+use crate::args::{Args, exit_with};
+use crate::ball::config::{USAGE, parse};
+
+#[unconfined]
+fn main() {
+    let config = match parse(&mut Args::from_env()) {
+        Ok(config) => config,
+        Err(error) => exit_with(error, USAGE),
+    };
+    let report = ball::run::run(&config);
+    print!("{}", if config.json { report.json() } else { report.text() });
+}

@@ -1,0 +1,355 @@
+use component::{Archetype, Audience, Components, Replicated};
+use cue::Cues;
+use registry::Registry;
+use schema::Schema;
+use storage::{Entity, SparseSet};
+
+use crate::slots::Slots;
+
+ghost { from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of };
+ghost { from native.List use get_elem?, get_or };
+ghost { from Rattle.storage.specs.Sets use is_dirty, is_dirty_at };
+ghost { from Rattle.registry.specs use members_at, value_of };
+use crate::world::{entities_with, entity_at};
+
+const NOT_SENT: u8 = u8::MAX;
+
+/// A component or a tag that some archetype sends.
+#[derive(Drop)]
+struct Watched {
+    id: Entity,
+    /// The sync slot that it has in each archetype, or `NOT_SENT`.
+    sync_slots: Vec<u8>,
+}
+
+impl Watched {
+    /// Changes count in this sync slot of the archetype. What counted in other archetypes still does.
+    fn send_in(&mut self, archetype: usize, sync_slot: u8)
+        requires sent { sync_slot < 2 ^ 8 - 1 }
+        ensures sends { specs.sends_place self.new.sync_slots archetype ≡ true }
+        ensures kept {
+            (other : ℕ) → specs.sends_place self.old.sync_slots other ≡ true → specs.sends_place self.new.sync_slots other ≡ true
+        }
+        ensures same_id { self.new.id ≡ self.old.id }
+    {
+        while self.sync_slots.len() <= archetype {
+            self.sync_slots.push(NOT_SENT);
+        }
+        self.sync_slots[archetype] = sync_slot;
+    }
+}
+
+/// What the server looks at in the registry to find out what has changed.
+#[derive(Drop)]
+pub(crate) struct Watch {
+    watched: Vec<Watched>,
+    /// For each archetype, the sync slots that look different when an entity's owner changes.
+    seen_by_some: Vec<Vec<u8>>,
+}
+
+impl Watch {
+    pub fn new<C: Components, Q: Cues>(schema: &Schema<C, Q>) -> Watch
+        ensures watches {
+            specs.WatchesUpTo result.watched schema.now.archetypes (length schema.now.archetypes)
+        }
+    {
+        let mut watch = Watch { watched: Vec::new(), seen_by_some: Vec::new() };
+        let archetypes = schema.archetypes();
+        for i in 0..archetypes.len() {
+            let archetype = &archetypes[i];
+            for tag in 0..archetype.tags().len() {
+                watch.add(archetype.tags()[tag].tag, i, 0);
+            }
+            for component in 0..archetype.components().len() {
+                watch.add(archetype.components()[component].id, i, component as u8 + 1);
+            }
+            watch.seen_by_some.push(slots_seen_by_some(archetype));
+        }
+        watch
+    }
+
+    fn add(&mut self, id: Entity, archetype: usize, sync_slot: u8)
+        requires { archetype < 2 ^ 32 }
+        requires sent { sync_slot < 2 ^ 8 - 1 }
+        ensures added { specs.IsWatched self.new.watched id archetype }
+        ensures kept {
+            (other : specs.Entity) (other_archetype : ℕ) → specs.IsWatched self.old.watched other other_archetype
+            → specs.IsWatched self.new.watched other other_archetype
+        }
+    {
+        let place = match self.place_of(id) {
+            Some(place) => place,
+            None => {
+                self.watched.push(Watched { id, sync_slots: Vec::new() });
+                self.watched.len() - 1
+            }
+        };
+        self.watched[place].send_in(archetype, sync_slot);
+    }
+
+    fn place_of(&self, id: Entity) -> Option<usize>
+        ensures {
+            (place : ℕ) → result ≡ Some place
+            → (entry : types.changes-Watched) × (get_elem? self.now.watched place ≡ Some entry) × (entry.id ≡ id)
+        }
+    {
+        for place in 0..self.watched.len() {
+            if self.watched[place].id == id {
+                return Some(place);
+            }
+        }
+        None
+    }
+
+    /// Counts up what has changed since the last call, and lists the slots of all entities with changes.
+    #[partial]
+    pub fn count_changes<C: Components, Q: Cues>(
+        &self,
+        registry: &Registry,
+        schema: &Schema<C, Q>,
+        slots: &mut Slots,
+        changed: &mut ChangedSlots,
+    )
+        ensures watched {
+            (k : ℕ) (watched : types.changes-Watched) → get_elem? self.now.watched k ≡ Some watched
+            → specs.CountsDirty registry.now watched.id (specs.sends watched.sync_slots (specs.archetypes_of slots.old.slots))
+                slots.old.by_entity_index changed.new.listed
+        }
+        ensures owner {
+            specs.CountsDirty registry.now schema.now.owner.id (specs.has_slot (specs.archetypes_of slots.old.slots))
+              slots.old.by_entity_index changed.new.listed
+        }
+        ensures kept { specs.Keeps changed.old.listed changed.new.listed }
+        ensures shape { specs.SameShape slots.old slots.new }
+    {
+        for i in 0..self.watched.len() {
+            let watched = &self.watched[i];
+            each_changed(entities_with(registry, watched.id), &SentChange { sync_slots: &watched.sync_slots }, slots, changed);
+        }
+        let owner = OwnerChange { seen_by_some: &self.seen_by_some };
+        each_changed(entities_with(registry, schema.owner.id()), &owner, slots, changed);
+    }
+
+    /// Forgets the changes, so that they aren't counted again.
+    #[partial]
+    pub fn clear<C: Components, Q: Cues>(&self, registry: &mut Registry, schema: &Schema<C, Q>) {
+        for watched in &self.watched {
+            clear_all_dirty(registry, watched.id);
+        }
+        clear_all_dirty(registry, schema.owner.id());
+        clear_all_dirty(registry, schema.replicated.id());
+    }
+}
+
+/// Panics if the registry hasn't the component, as it has if the schema was made for it.
+#[partial]
+fn clear_all_dirty(registry: &mut Registry, id: Entity) {
+    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
+    registry.clear_all_dirty(id);
+}
+
+/// What `each_changed` does with the index of an entity whose component or tag changed.
+trait CountChange {
+    /// Whether a change counts for the slot, given each slot's archetype.
+    ghost counts: { Self → specs.Archetypes → ℕ → Bool };
+
+    fn count(&self, slots: &mut Slots, changed: &mut ChangedSlots, index: u32)
+        ensures listed {
+            (slot : ℕ) → specs.slot_of_index slots.old.by_entity_index index ≡ Some slot
+            → counts self.now (specs.archetypes_of slots.old.slots) slot ≡ true → specs.IsListed changed.new.listed slot
+        }
+        ensures kept { specs.Keeps changed.old.listed changed.new.listed }
+        ensures shape { specs.SameShape slots.old slots.new };
+}
+
+/// A change of a component or tag, which counts if the entity is replicated and its archetype sends it.
+#[derive(Drop)]
+struct SentChange<'a> {
+    /// The sync slot that it has in each archetype, or `NOT_SENT`.
+    sync_slots: &'a [u8],
+}
+
+impl CountChange for SentChange<'_> {
+    ghost counts = { λ it archetypes slot. specs.sends it.sync_slots.now archetypes slot };
+
+    fn count(&self, slots: &mut Slots, changed: &mut ChangedSlots, index: u32) {
+        let Some(slot) = slots.of_entity_index(index) else {
+            return;
+        };
+        let Some(sync_slot) = sync_slot_sent(slots, self.sync_slots, slot) else {
+            return;
+        };
+        slots.bump(slot, sync_slot);
+        changed.add(slot);
+    }
+}
+
+/// The sync slot that a change to this component or tag is counted in, for the slot's archetype. None if the archetype
+/// doesn't send it.
+fn sync_slot_sent(slots: &Slots, sync_slots: &[u8], slot: u32) -> Option<u8>
+    ensures { is_some result ≡ specs.sends sync_slots.now (specs.archetypes_of slots.now.slots) slot }
+{
+    let entry = slots.find(slot)?;
+    match sync_slots.get(entry.archetype.0 as usize) {
+        Some(&sync_slot) if sync_slot != NOT_SENT => Some(sync_slot),
+        _ => None,
+    }
+}
+
+/// A change of an entity's owner, which changes what some clients may see of it, so it counts if it is replicated.
+#[derive(Drop)]
+struct OwnerChange<'a> {
+    /// For each archetype, the sync slots that look different when an entity's owner changes.
+    seen_by_some: &'a [Vec<u8>],
+}
+
+impl CountChange for OwnerChange<'_> {
+    ghost counts = { λ _ archetypes slot. specs.has_slot archetypes slot };
+
+    fn count(&self, slots: &mut Slots, changed: &mut ChangedSlots, index: u32) {
+        let Some(slot) = slots.of_entity_index(index) else {
+            return;
+        };
+        let Some(entry) = slots.find(slot) else {
+            return;
+        };
+        let archetype = entry.archetype;
+        if let Some(affected) = self.seen_by_some.get(archetype.0 as usize) {
+            for &sync_slot in affected {
+                slots.bump(slot, sync_slot);
+            }
+        }
+        changed.add(slot);
+    }
+}
+
+fn slots_seen_by_some(archetype: &Archetype) -> Vec<u8> {
+    let mut slots = Vec::new();
+    for i in 0..archetype.tags().len() {
+        if archetype.tags()[i].audience != Audience::All {
+            slots.push(0);
+            break;
+        }
+    }
+    for i in 0..archetype.components().len() {
+        if archetype.components()[i].audience != Audience::All {
+            slots.push(i as u8 + 1);
+        }
+    }
+    slots
+}
+
+/// Slots, each listed once.
+#[derive(Drop)]
+pub struct ChangedSlots {
+    pub listed: Vec<u32>,
+    is_listed: Vec<bool>,
+    ghost once: { NoneTwice listed },
+    ghost marks: { (slot : ℕ) → get_or is_listed slot false ≡ is_some (place_of listed slot) },
+}
+
+impl ChangedSlots {
+    pub fn new() -> ChangedSlots
+        ensures { result.listed ≡ [] }
+    {
+        ChangedSlots { listed: Vec::new(), is_listed: Vec::new() }
+    }
+
+    pub fn add(&mut self, slot: u32)
+        ensures { self.new.listed ≡ cond (is_some (place_of self.old.listed slot)) self.old.listed (self.old.listed ++ [ slot ]) }
+    {
+        let place = slot as usize;
+        while self.is_listed.len() <= place {
+            self.is_listed.push(false);
+        }
+        if !self.is_listed[place] {
+            self.is_listed[place] = true;
+            self.listed.push(slot);
+        }
+    }
+
+    pub fn contains(&self, slot: u32) -> bool
+        ensures { result ≡ is_some (place_of self.now.listed slot) }
+    {
+        self.is_listed.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    pub fn clear(&mut self)
+        ensures { self.new.listed ≡ [] }
+    {
+        for &slot in &self.listed {
+            self.is_listed[slot as usize] = false;
+        }
+        self.listed.clear();
+    }
+}
+
+/// Counts the change of each entity whose value was written, added or removed.
+fn each_changed<C: CountChange>(entities: &SparseSet, change: &C, slots: &mut Slots, changed: &mut ChangedSlots)
+    ensures listed {
+        (index slot : ℕ) → is_dirty entities.now index ≡ true → specs.slot_of_index slots.old.by_entity_index index ≡ Some slot
+        → C-CountChange.counts change.now (specs.archetypes_of slots.old.slots) slot ≡ true
+        → specs.IsListed changed.new.listed slot
+    }
+    ensures kept { specs.Keeps changed.old.listed changed.new.listed }
+    ensures shape { specs.SameShape slots.old slots.new }
+{
+    let members = entities.members();
+    for position in 0..members.len() {
+        if entities.is_dirty_at(position) {
+            change.count(slots, changed, members[position]);
+        }
+    }
+    let removals = entities.removals();
+    for i in 0..removals.len() {
+        change.count(slots, changed, removals[i].entity.index());
+    }
+}
+
+/// The entities that started or stopped being replicated since the last tick.
+#[derive(Drop)]
+pub(crate) struct Arrivals {
+    pub gone: Vec<u32>,
+    pub marked: Vec<(Entity, Replicated)>,
+}
+
+impl Arrivals {
+    pub fn new() -> Arrivals {
+        Arrivals { gone: Vec::new(), marked: Vec::new() }
+    }
+
+    /// Collects those that changed, or all that there are.
+    #[partial]
+    pub fn collect<C: Components, Q: Cues>(&mut self, registry: &Registry, schema: &Schema<C, Q>, all: bool)
+        ensures gone {
+            (set : _) → members_at registry.now schema.now.replicated.id ≡ Some set
+            → (index : ℕ) → is_some (set.removals index) ≡ true → specs.IsListed self.new.gone index
+        }
+        ensures marked {
+            (set : _) → members_at registry.now schema.now.replicated.id ≡ Some set
+            → (place index : ℕ) → get_elem? set.members place ≡ Some index → (all || is_dirty_at set place) ≡ true
+            → (entity : specs.Entity) → entity.index ≡ index
+            → (replicated : _) → value_of schema.now.replicated this-call.ends registry.now entity ≡ Some replicated
+            → specs.Holds self.new.marked (entity, replicated)
+        }
+        ensures distinct_marked { specs.Distinct (specs.marked_indices self.new.marked) }
+    {
+        self.gone.clear();
+        self.marked.clear();
+        assert!(registry.owns(&schema.replicated), "the registry isn't the one that the schema was made for");
+        let entities = entities_with(registry, schema.replicated.id());
+        let removals = entities.removals();
+        for i in 0..removals.len() {
+            self.gone.push(removals[i].entity.index());
+        }
+        let members = entities.members();
+        for position in 0..members.len() {
+            if all || entities.is_dirty_at(position) {
+                let entity = entity_at(registry, members[position]);
+                if let Some(replicated) = registry.get(&schema.replicated, entity) {
+                    self.marked.push((entity, *replicated));
+                }
+            }
+        }
+    }
+}

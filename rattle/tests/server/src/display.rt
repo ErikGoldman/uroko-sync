@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+use component::Replicate;
+use sample::{DeltaCodec, DeltaPosition, Health, HealthCodec};
+use server::{Display, Server};
+use storage::Entity;
+
+use crate::fixtures::{DELTA, Game, GameServer, HEALTH, Net, World, options};
+
+/// A server with one frame a second, whose entity's `DeltaPosition` is displayed between frames and whose `Health` is
+/// not, and a host that shows what client 1 may see.
+fn shown_server(x: i32, y: i32) -> (World, GameServer, Net, Entity) {
+    let (mut world, mut schema) = World::new(1.0);
+    let components = [Replicate::to_all(DELTA).interpolated().displayed(), Replicate::to_all(HEALTH)];
+    let archetype = schema.define(&world.registry, "Shown", &[], &components).unwrap();
+    let server = Server::new(&mut world.registry, schema, options());
+    let entity = world.spawn(server.schema(), archetype, x, y);
+    world.registry.add(&world.keys.health, entity, Health { value: 25 }).ok().unwrap();
+    let mut net = Net::new();
+    net.display = Some((Display::new(), 1));
+    (world, server, net, entity)
+}
+
+/// The one entity's place as the display shows it now, and the frame that it shows.
+fn shown_place(server: &GameServer, net: &Net) -> (DeltaPosition, f64) {
+    let (display, _) = net.display.as_ref().unwrap();
+    assert_eq!(display.entities().len(), 1);
+    let fraction = server.frame_fraction() as f32;
+    let archetypes = server.schema().archetypes();
+    let place = display.value(archetypes, &display.entities()[0], DELTA, &DeltaCodec, fraction).unwrap();
+    (place, display.target_frame(fraction))
+}
+
+#[test]
+fn a_displayed_value_is_interpolated_between_the_last_two_frames() {
+    let (mut world, mut server, mut net, entity) = shown_server(0, 0);
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    world.move_to(entity, 10, 20);
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    assert!(server.tick(&mut world.registry, 0.5, &mut net));
+
+    assert_eq!(net.simulated, [1, 2]);
+    assert_eq!(shown_place(&server, &net), (DeltaPosition { x: 5, y: 10 }, 1.5));
+}
+
+#[test]
+fn each_frame_of_a_tick_with_several_is_shown() {
+    let (mut world, mut server, mut net, _) = shown_server(0, 0);
+    net.game = Game::FollowFrame(world.keys.clone());
+    assert!(server.tick(&mut world.registry, 2.5, &mut net));
+    assert_eq!(shown_place(&server, &net), (DeltaPosition { x: 15, y: 30 }, 1.5));
+}
+
+#[test]
+fn the_first_frame_is_shown_as_it_is() {
+    let (mut world, mut server, mut net, _) = shown_server(3, 4);
+    assert!(server.tick(&mut world.registry, 1.5, &mut net));
+    assert_eq!(shown_place(&server, &net), (DeltaPosition { x: 3, y: 4 }, 0.5));
+}
+
+#[test]
+fn a_component_that_is_not_displayed_has_no_value_to_show() {
+    let (mut world, mut server, mut net, _) = shown_server(3, 4);
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    let (display, _) = net.display.as_ref().unwrap();
+    let archetypes = server.schema().archetypes();
+    assert!(display.value(archetypes, &display.entities()[0], HEALTH, &HealthCodec, 0.0).is_none());
+}

@@ -1,0 +1,20 @@
+-- The limits of the rate.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Rates ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ◌≤◌
+use Rattle.bandwidth.crate.needs as needs
+from Rattle.bandwidth.specs use IsAtMost, as_float
+from RattleIeee.Compare use le
+from RattleIeee.Float use binary64
+from RattleSep.Proofs.Ieee.Numbers use is_true
+from RattleSep.Proofs.Ieee.Order use round_mono
+
+in_order : (low high : ℕ) → low ≤ high → IsAtMost (as_float low) (as_float high)
+in_order low high ordered =
+    is_true (le (as_float low) (as_float high)) (round_mono binary64 low 1 high 1 omega omega (omega only ordered))
+
+pub budget-impl-Budget-set_target-returns-clause-rate {𝓁} : needs.budget-impl-Budget-set_target-returns-clause-rate-goal {𝓁}
+budget-impl-Budget-set_target-returns-clause-rate known ordered =
+    grind (in_order known.args.options.now.min_bytes_per_second known.args.options.now.max_bytes_per_second ordered)

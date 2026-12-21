@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# What the tests of a server and a client share: the components of the C++ tests, and hosts that keep what they get.
+rattle_library(
+    name = "fixture",
+    proved = False,
+    visibility = ["//tests:__subpackages__"],
+    deps = [
+        "//client",
+        "//component",
+        "//cue",
+        "//record",
+        "//schema",
+        "//server",
+        "//trace",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

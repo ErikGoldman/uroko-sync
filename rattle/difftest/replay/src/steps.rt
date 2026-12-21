@@ -1,0 +1,26 @@
+/// The xorshift64 generator that both drivers choose their steps with.
+#[derive(Drop)]
+pub struct Steps {
+    state: u64,
+}
+
+impl Steps {
+    pub fn new(seed: u64) -> Steps {
+        Steps { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    pub fn below(&mut self, count: u64) -> u64 {
+        self.next() % count
+    }
+
+    pub fn one_of(&mut self, choices: &[u32]) -> u32 {
+        choices[self.below(choices.len() as u64) as usize]
+    }
+}

@@ -1,0 +1,168 @@
+-- What `Arrivals::collect` gathers: every entity index that stopped being replicated is in `gone`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Arrivals ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, ℕ, ◌<◌, ◌≡◌, ◌∷◌
+from Prim.Native.Nat use suc
+from Rattle.server.crate.needs use changes-impl-Arrivals-collect-loop-position-init-goal,
+    changes-impl-Arrivals-collect-returns-clause-gone-goal, changes-impl-Arrivals-collect-loop-position-preserved-goal,
+    changes-impl-Arrivals-collect-returns-clause-marked-goal
+from Rattle.server.crate.proofs.Counting use latest_found, some_of
+from Rattle.storage.specs.Sets use latest_in
+from RattleGenerated.Prelude use Bool, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ◌++◌
+
+from Rattle.server.specs use Distinct, Entity, Holds, marked_indices
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from native.List use get_elem?
+from Rattle.component.types use builtin-Replicated as Replicated
+from Rattle.server.crate.proofs.Lists use at_pushed, below_or_at, distinct_after_push, found_inside, kept_by_append,
+    map_append, none_twice_distinct, pushed_at_end, some_of_mapped
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+
+pub changes-impl-Arrivals-collect-loop-position-init {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Arrivals-collect-loop-position-init-goal {𝓁}
+changes-impl-Arrivals-collect-loop-position-init generics known =
+    let empty : known.borrow-clear-2.new ≡ [] = known.clear-2.ensures.empties in
+    (λ k removal at.
+      let inside = found_inside known.removals-removals.result.now k removal at in
+      known.loop-i.invariant k removal (omega (inside, known.loop-i-test.is, known.len.ensures.value)) at,
+     λ place index before. absurd (omega (before)),
+     λ place other item at _.
+       let impossible : Some item ≡ None = grind (at, empty) in
+       absurd (cc impossible),
+     λ k marked at.
+       let impossible : Some marked ≡ None = grind (at, empty) in
+       absurd (cc impossible))
+
+pub changes-impl-Arrivals-collect-returns-clause-gone {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Arrivals-collect-returns-clause-gone-goal {𝓁}
+changes-impl-Arrivals-collect-returns-clause-gone generics known = λ set at index removed.
+    let removals = known.removals-removals.result.now in
+    let same_set : known.entities_with-entities.result.now ≡ set =
+      grind (known.entities_with-entities.ensures.value, known.id.ensures.value, at) in
+    let (removal, is) = some_of (set.removals index) removed in
+    let latest : latest_in removals index ≡ Some removal =
+      grind (known.removals-removals.ensures.value, same_set, is) in
+    let (k, found, of) = latest_found removals index removal latest in
+    grind (known.loop-position.invariant.0 k removal found, of, known.end-self)
+
+-- Only a live entity has a value.
+alive_if_some : {A : Type 0} (alive : Bool) (value : Option A) {got : A} → cond alive value None ≡ Some got → alive ≡ true
+alive_if_some true _ _ = refl
+alive_if_some false _ none = absurd (cc none)
+
+-- What the marked arrivals' indices are, before the member at `position` and after it.
+abbrev MarkedUpTo : List (Entity × Replicated) → List ℕ → ℕ → Type 0
+MarkedUpTo marked members position =
+    Distinct (marked_indices marked)
+    × ((k : ℕ) (it : Entity × Replicated) → get_elem? marked k ≡ Some it
+        → (place : ℕ) × (place < position) × (get_elem? members place ≡ Some it.0.index))
+
+marked_kept : (marked : List (Entity × Replicated)) (members : List ℕ) (position : ℕ)
+    → MarkedUpTo marked members position → MarkedUpTo marked members (suc position)
+marked_kept marked members position (apart, from) =
+    (apart, λ k it at. let (place, below, is) = from k it at in (place, omega (below), is))
+
+-- Marking the entity of the member at `position` keeps the marked indices apart: no earlier member has its index.
+marked_pushed : (marked : List (Entity × Replicated)) (members : List ℕ) (position : ℕ) (it : Entity × Replicated)
+    → Distinct members → get_elem? members position ≡ Some it.0.index
+    → MarkedUpTo marked members position → MarkedUpTo (marked ++ [ it ]) members (suc position)
+marked_pushed marked members position it members_apart at (apart, from) =
+    let indices_are = map_append (λ marked. marked.0.index) marked [ it ] in
+    let absent : (k : ℕ) → get_elem? (marked_indices marked) k ≡ Some it.0.index → ⊥ = λ k found.
+      let (other, at_other, same) = some_of_mapped (λ marked. marked.0.index) marked k it.0.index found in
+      let (place, below, is) = from k other at_other in
+      let same_place = members_apart place position it.0.index (grind (is, same)) at in
+      absurd (omega (below, same_place)) in
+    (grind (indices_are, distinct_after_push (marked_indices marked) it.0.index apart absent),
+     λ k entry found. elim (at_pushed marked it k entry found) [
+       | inl last ↦ (position, omega, grind (at, last.1))
+       | inr before ↦ let (place, below, is) = from k entry before in (place, omega (below), is)
+     ])
+
+pub changes-impl-Arrivals-collect-loop-position-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Arrivals-collect-loop-position-preserved-goal {𝓁}
+changes-impl-Arrivals-collect-loop-position-preserved generics known =
+    let old = known.loop-position.self-marked in
+    let kept : (x : _) → Holds old x → Holds known.after-if-all.self-marked x = λ x held.
+      elim known.after-if-all.branch [
+        | inl way ↦ elim way.after-match-get.branch [
+            | inl got ↦ let (k, found) = held in (k, grind (with_elements, kept_by_append _ _ k _ found, got.push-in-Some.ensures.value, got.self-marked-is, way.self-marked-is))
+            | inr none ↦ grind (held, none.self-marked-is, way.self-marked-is)
+          ]
+        | inr way ↦ grind (held, way.self-marked-is)
+      ] in
+    let members = known.members-members.result.now in
+    let position = known.loop-position.position in
+    let members_apart = none_twice_distinct members known.members-members.ensures.distinct in
+    let before : MarkedUpTo old members position = (known.loop-position.invariant.2, known.loop-position.invariant.3) in
+    let next : MarkedUpTo known.after-if-all.self-marked members (suc position) =
+      elim known.after-if-all.branch [
+        | inl way ↦
+            let at : get_elem? members position ≡ Some way.entity_at-entity.result.index =
+              grind (way.element-members.is, way.entity_at-entity.ensures.at_index) in
+            elim way.after-match-get.branch [
+              | inl got ↦
+                  let pushed = marked_pushed old members position (way.entity_at-entity.result, got.in-Some.field-0.now)
+                    members_apart at before in
+                  grind (with_elements, pushed, got.push-in-Some.ensures.value, got.self-marked-is, way.self-marked-is)
+              | inr none ↦ grind (marked_kept old members position before, none.self-marked-is, way.self-marked-is)
+            ]
+        | inr way ↦ grind (marked_kept old members position before, way.self-marked-is)
+      ] in
+    (known.loop-position.invariant.0, λ place index below at chosen entity same_index replicated has.
+      elim (below_or_at place known.loop-position.position (omega (below, known.loop-position-test.is))) [
+        | inl before ↦ kept _ (known.loop-position.invariant.1 place index before at chosen entity same_index replicated has)
+        | inr here ↦ elim known.after-if-all.branch [
+            | inl way ↦
+                let alive = alive_if_some _ _ has in
+                let is_member : entity.index ≡ way.element-members.value =
+                  grind (same_index, at, here, way.element-members.is) in
+                let same : entity ≡ way.entity_at-entity.result =
+                  way.entity_at-entity.ensures.the_live_one entity is_member alive in
+                elim way.after-match-get.branch [
+                  | inl got ↦
+                      let value : replicated ≡ got.in-Some.field-0.now =
+                        grind (way.get.ensures.value, got.in-Some.is, same, has) in
+                      (length old, grind (with_elements, pushed_at_end old _, got.push-in-Some.ensures.value,
+                        got.self-marked-is, way.self-marked-is, same, value))
+                  | inr none ↦
+                      let impossible : Some replicated ≡ None = grind (way.get.ensures.value, none.in-None.is, same, has) in
+                      absurd (cc impossible)
+                ]
+            | inr way ↦
+                let impossible : true ≡ false =
+                  grind (chosen, here, way.if-all.is, way.is_dirty_at.ensures.value, way.if-is_dirty_at.is) in
+                absurd (cc impossible)
+          ]
+      ],
+     grind (next.0), grind (next.1))
+
+pub changes-impl-Arrivals-collect-returns-clause-marked {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Arrivals-collect-returns-clause-marked-goal {𝓁}
+changes-impl-Arrivals-collect-returns-clause-marked generics known = λ set at place index member chosen entity same_index
+      replicated has.
+    let same_set : known.entities_with-entities.result.now ≡ set =
+      grind (known.entities_with-entities.ensures.value, known.id.ensures.value, at) in
+    let members_are : known.members-members.result.now ≡ set.members = grind (known.members-members.ensures.value, same_set) in
+    let found : get_elem? known.members-members.result.now place ≡ Some index = grind (members_are, member) in
+    let inside = found_inside known.members-members.result.now place index found in
+    let held = known.loop-position.invariant.1 place index
+      (omega (inside, known.loop-position-test.is, known.len-2.ensures.value)) found (grind (chosen, same_set)) entity
+      same_index replicated has in
+    grind (held, known.end-self)

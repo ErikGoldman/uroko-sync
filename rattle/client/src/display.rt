@@ -1,0 +1,596 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use component::{Archetype, ArchetypeComponent, ArchetypeId, Components, FrameView, Interpolation, NetworkId, SyncCodec};
+use cue::Cues;
+use registry::Registry;
+use trace::Tracer;
+use storage::Entity;
+
+use crate::client::Client;
+use crate::errors::Errors;
+use crate::float::{plain, plain_single};
+use crate::host::load_value;
+use crate::layout::{place_of, sized_archetype, stride_of, take_lowest};
+use crate::options::Mode;
+use crate::replica::{Displayed, Following, Predicted, Replica, existing};
+
+ghost { from native.List use get_elem? };
+
+const NOWHERE: u32 = u32::MAX;
+
+/// Where a sample is from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampleSource {
+    /// There is no state for the time to show, so this is what was shown before.
+    Previous,
+    /// There is no state for the time to show, nor was there one before, so this is the last one that there is.
+    LatestBuffered,
+    Buffered,
+    Predicted,
+    /// What the entity has in the registry.
+    Live,
+}
+
+/// An entity as it is to be shown at one moment between two frames.
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub id: NetworkId,
+    /// The local entity. A buffered one may not have one yet, or not any more.
+    pub entity: Option<Entity>,
+    pub archetype: ArchetypeId,
+    pub mode: Mode,
+    pub source: SampleSource,
+    /// The frame that it was sampled in, and how far toward the next one.
+    pub frame: u32,
+    pub alpha: f32,
+    /// Whether the next frame was there to interpolate to.
+    pub has_next: bool,
+    /// The components of the archetype that were sampled.
+    present: u64,
+    /// Where the values are.
+    offset: usize,
+}
+
+/// The samples of all entities at one moment.
+#[derive(Drop)]
+struct Samples {
+    entities: Vec<Sample>,
+    words: Vec<u32>,
+    /// Where each entity's sample is.
+    places: Vec<u32>,
+}
+
+/// What is shown, and memory to sample the next moment.
+#[derive(Drop)]
+pub(crate) struct Shown {
+    current: Samples,
+    next: Samples,
+    /// Memory for the error of one component.
+    error: Vec<u32>,
+}
+
+/// The entities as they are to be shown.
+#[derive(Clone, Copy)]
+pub struct Display<'a> {
+    samples: &'a Samples,
+    archetypes: &'a [Archetype],
+}
+
+impl<'a> Display<'a> {
+    pub fn samples(self) -> &'a [Sample] {
+        &self.samples.entities
+    }
+
+    /// The value of the component with this index in the schema's components, whose codec this has to be. None if the
+    /// entity doesn't have it, or if its archetype doesn't say that it is displayed.
+    #[partial]
+    pub fn value<S: SyncCodec>(self, sample: &Sample, component: usize, codec: &S) -> Option<S::Value> {
+        let components = self.archetypes.get(sample.archetype.0 as usize)?.components();
+        for i in 0..components.len() {
+            let place = &components[i];
+            if place.index == component && sample.present >> i & 1 != 0 {
+                let start = sample.offset.checked_add(place.offset)?;
+                return Some(load_value(codec, self.samples.words.get(start..start.checked_add(place.words)?)?));
+            }
+        }
+        None
+    }
+}
+
+impl Samples {
+    fn new() -> Samples {
+        Samples { entities: Vec::new(), words: Vec::new(), places: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.places.fill(NOWHERE);
+        self.entities.clear();
+        self.words.clear();
+    }
+
+    /// Adds a sample whose values are the last so many words.
+    fn add(&mut self, index: u32, sample: Sample) {
+        if index as usize >= self.places.len() {
+            self.places.resize(index as usize + 1, NOWHERE);
+        }
+        self.places[index as usize] = u32::try_from(self.entities.len()).unwrap_or(NOWHERE);
+        self.entities.push(sample);
+    }
+
+    fn find(&self, index: u32, id: NetworkId) -> Option<&Sample> {
+        let place = *self.places.get(index as usize)?;
+        let sample = self.entities.get(place as usize)?;
+        if sample.id == id { Some(sample) } else { None }
+    }
+
+    /// The values of a sample, unless they aren't there in full.
+    fn words_of(&self, sample: &Sample, archetypes: &[Archetype]) -> Option<&[u32]> {
+        let archetype = archetypes.get(sample.archetype.0 as usize)?;
+        self.words.get(sample.offset..sample.offset.checked_add(archetype.words())?)
+    }
+
+    /// Makes room for the values of an entity, and returns where.
+    fn add_words(&mut self, archetype: &Archetype) -> usize
+        ensures { result + archetype.now.words ≤ length self.new.words }
+    {
+        let offset = self.words.len();
+        self.words.resize(offset + stride_of(archetype), 0);
+        offset
+    }
+}
+
+impl Shown {
+    pub fn new() -> Shown {
+        Shown { current: Samples::new(), next: Samples::new(), error: Vec::new() }
+    }
+}
+
+/// The moment to show, between two buffered frames.
+#[derive(Clone, Copy)]
+struct Moment {
+    frame: u32,
+    alpha: f32,
+}
+
+/// The states to sample between. Without a second one, it is the first.
+#[derive(Clone, Copy)]
+struct Between<'a> {
+    from: FrameView<'a>,
+    to: Option<FrameView<'a>>,
+    alpha: f32,
+}
+
+impl Between<'_> {
+    /// Whether the states have the archetype's words.
+    fn fits(&self, archetype: &Archetype) -> bool
+        ensures from { result ≡ true → length self.now.from.words.now ≡ archetype.now.words }
+        ensures to { (to : _) → self.now.to ≡ Some to → result ≡ true → length to.words.now ≡ archetype.now.words }
+    {
+        self.from.words.len() == archetype.words() && self.to.is_none_or(|to| to.words.len() == archetype.words())
+    }
+}
+
+/// Whether a buffered entity could be shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Or it isn't to be shown at the moment.
+    Sampled,
+    Missing,
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+    /// What `update_display` has last made.
+    pub fn display(&self) -> Display<'_> {
+        Display { samples: &self.shown.current, archetypes: self.schema.archetypes() }
+    }
+
+    /// Samples all entities for the moment to show, which lies between two frames. Call it once for each image. If a
+    /// buffered entity can't be shown at all, everything is left as it was.
+    pub fn update_display(&mut self, registry: &Registry) {
+        let elapsed = self.clock.take_undisplayed_seconds();
+        if plain(elapsed) > 0.0 && plain(elapsed) < f64::INFINITY {
+            self.shrink_errors(plain_single(elapsed.cast()));
+        }
+        self.update_display_at(registry, plain(self.clock.display_target_frame()));
+    }
+
+    /// The same for a moment of your choice, in frames, without letting corrections fade.
+    pub fn update_display_at(&mut self, registry: &Registry, frame: f64) {
+        let mut next = std::mem::replace(&mut self.shown.next, Samples::new());
+        next.clear();
+        let is_complete = self.sample_all(registry, moment_at(frame), &mut next);
+        if is_complete || self.shown.current.entities.is_empty() {
+            std::mem::swap(&mut self.shown.current, &mut next);
+        }
+        self.shown.next = next;
+    }
+
+    fn shrink_errors(&mut self, seconds: f32) {
+        // Each turn takes an entity off the list or goes on to the next.
+        let mut place = 0;
+        for _ in 0..self.entities.with_errors.len() {
+            let Some(index) = self.entities.with_errors.get(place) else {
+                break;
+            };
+            if self.shrink_errors_of(index, seconds) {
+                place += 1;
+            } else {
+                self.entities.note_errors(index);
+            }
+        }
+    }
+
+    /// Whether the entity has errors left.
+    fn shrink_errors_of(&mut self, index: u32, seconds: f32) -> bool {
+        let Some(Replica { archetype, errors, .. }) = self.entities.get_mut(index) else {
+            return false;
+        };
+        if let Some(archetype) = sized_archetype(&self.schema, *archetype) {
+            errors.blend_out(&self.schema.components, archetype, seconds);
+        }
+        !errors.is_empty()
+    }
+
+    /// False if there is a buffered entity that can't be shown.
+    fn sample_all(&mut self, registry: &Registry, moment: Option<Moment>, out: &mut Samples) -> bool {
+        let mut is_complete = moment.is_some() || self.entities.buffered.is_empty();
+        for place in 0..self.entities.all.len() {
+            let Some(index) = self.entities.all.get(place) else {
+                break;
+            };
+            let Some(replica) = self.entities.get(index) else {
+                continue;
+            };
+            if replica.mode() == Mode::Buffered {
+                is_complete = self.sample_buffered(index, moment, out) == Outcome::Sampled && is_complete;
+            } else if self.entities.is_shown(registry, index) {
+                if !self.sample_predicted(index, out) {
+                    self.sample_live(registry, index, out);
+                }
+            }
+        }
+        is_complete
+    }
+
+    fn sample_buffered(&self, index: u32, moment: Option<Moment>, out: &mut Samples) -> Outcome {
+        let Some(replica) = self.entities.get(index) else {
+            return Outcome::Sampled;
+        };
+        let Following::Buffered(buffered) = &replica.following else {
+            return Outcome::Sampled;
+        };
+        if let Some(moment) = moment {
+            if let Some(kept) = buffered.states.get(moment.frame) {
+                if kept.exists {
+                    let next = if moment.alpha > 0.0 && moment.frame != u32::MAX {
+                        existing(buffered.states.get(moment.frame + 1))
+                    } else {
+                        None
+                    };
+                    let between = Between { from: kept.state, to: next, alpha: moment.alpha };
+                    self.sample_states(index, SampleSource::Buffered, moment.frame, between, None, out);
+                }
+                return Outcome::Sampled;
+            }
+        }
+
+        let received = &replica.received;
+        if !received.exists && moment.is_none_or(|moment| moment.frame >= received.frame) {
+            return Outcome::Missing;
+        }
+        if let Some(previous) = self.shown.current.find(index, replica.id) {
+            if let Some(words) = self.shown.current.words_of(previous, self.schema.archetypes()) {
+                let offset = out.words.len();
+                out.words.extend_from_slice(words);
+                out.add(index, Sample { source: SampleSource::Previous, has_next: false, offset, ..*previous });
+            }
+            return Outcome::Sampled;
+        }
+        let frame = if received.exists { Some(received.frame) } else { buffered.states.latest() };
+        let latest = match frame {
+            Some(frame) if received.exists => received.state_at(frame),
+            Some(frame) => existing(buffered.states.get(frame)),
+            None => None,
+        };
+        let (Some(frame), Some(latest)) = (frame, latest) else {
+            return Outcome::Missing;
+        };
+        let between = Between { from: latest, to: None, alpha: 0.0 };
+        self.sample_states(index, SampleSource::LatestBuffered, frame, between, None, out);
+        Outcome::Sampled
+    }
+
+    /// Adds a sample of the entity, unless it has no component that is displayed.
+    fn sample_states(
+        &self,
+        index: u32,
+        source: SampleSource,
+        frame: u32,
+        between: Between<'_>,
+        errors: Option<&Errors>,
+        out: &mut Samples,
+    ) {
+        let Some(replica) = self.entities.get(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        if !between.fits(archetype) {
+            return;
+        }
+        let present = between.from.present & archetype.displayed();
+        if present == 0 {
+            return;
+        }
+        let offset = out.add_words(archetype);
+        let words = &mut out.words[offset..];
+        let mut left = present;
+        for _ in 0..left.count_ones() {
+            let i = take_lowest(&mut left);
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            let value = &mut words[place.offset..place.offset + place.words];
+            let from = &between.from.words[place.offset..place.offset + place.words];
+            match between.to {
+                Some(to) if to.has(i) && place.interpolation == Interpolation::Interpolate => {
+                    let to = &to.words[place.offset..place.offset + place.words];
+                    self.schema.components.interpolate(place.index, from, to, between.alpha, value);
+                }
+                _ => value.copy_from_slice(from),
+            }
+            if let Some(errors) = errors {
+                self.add_error(archetype, place, i, errors, value);
+            }
+        }
+        let has_next = between.to.is_some();
+        out.add(
+            index,
+            Sample {
+                id: replica.id,
+                entity: replica.local.entity,
+                archetype: replica.archetype,
+                mode: replica.mode(),
+                source,
+                frame,
+                alpha: if has_next { between.alpha } else { 0.0 },
+                has_next,
+                present,
+                offset,
+            },
+        );
+    }
+
+    fn add_error(
+        &self,
+        archetype: &Archetype,
+        place: &ArchetypeComponent,
+        component: usize,
+        errors: &Errors,
+        value: &mut [u32],
+    )
+        requires is_place { specs.IsPlace C-Components.sizes C-Components.error_sizes archetype.now place.now }
+        requires few { component < 64 }
+        requires size { length value.old ≡ place.now.words }
+    {
+        if let Some(error) = errors.get(archetype, place, component) {
+            self.schema.components.add_error(place.index, error, value);
+        }
+    }
+
+    /// Samples between the last two predicted frames. False if the entity isn't predicted, or not yet.
+    fn sample_predicted(&mut self, index: u32, out: &mut Samples) -> bool {
+        let Some(last) = self.prediction.last else {
+            return false;
+        };
+        let Some(replica) = self.entities.get_mut(index) else {
+            return false;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return false;
+        };
+        let Following::Predicted(predicted) = &mut replica.following else {
+            return false;
+        };
+        let per_frame: f32 = self.schema.seconds_per_frame().cast();
+        let error = &mut self.shown.error;
+        let before = last.wrapping_sub(1);
+        let from = predicted.display(&self.schema.components, archetype, per_frame, before, None, error);
+        let from = from.filter(|from| from.exists);
+        // If the states were predicted again since the first one was displayed, the second one has to lead there from
+        // what was displayed.
+        let anchor = if from.is_some_and(|from| from.is_apart) { Some(before) } else { None };
+        let to = predicted.display(&self.schema.components, archetype, per_frame, last, anchor, error);
+        let Some(to) = to.filter(|to| to.exists) else {
+            return false;
+        };
+
+        let Some(replica) = self.entities.get(index) else {
+            return false;
+        };
+        let Following::Predicted(predicted) = &replica.following else {
+            return false;
+        };
+        let Some(end) = predicted.displayed.get(last) else {
+            return false;
+        };
+        let errors = if to.is_apart { None } else { Some(&replica.errors) };
+        let start = if from.is_some() { predicted.displayed.get(before) } else { None };
+        let (frame, between) = match start {
+            Some(start) => {
+                let alpha: f32 = plain(self.clock.predicted_subframe()).cast();
+                (before, Between { from: start.state, to: Some(end.state), alpha })
+            }
+            None => (last, Between { from: end.state, to: None, alpha: 0.0 }),
+        };
+        self.sample_states(index, SampleSource::Predicted, frame, between, errors, out);
+        true
+    }
+
+    fn sample_live(&self, registry: &Registry, index: u32, out: &mut Samples) {
+        let Some(replica) = self.entities.get(index) else {
+            return;
+        };
+        let Some(entity) = replica.local.entity else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let offset = out.add_words(archetype);
+        let words = &mut out.words[offset..];
+        let mut present = 0;
+        let mut left = archetype.displayed();
+        for _ in 0..left.count_ones() {
+            let i = take_lowest(&mut left);
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            let value = &mut words[place.offset..place.offset + place.words];
+            if self.schema.components.quantize(place.index, registry, entity, value) {
+                present |= 1 << i;
+                self.add_error(archetype, place, i, &replica.errors, value);
+            }
+        }
+        out.add(
+            index,
+            Sample {
+                id: replica.id,
+                entity: Some(entity),
+                archetype: replica.archetype,
+                mode: replica.mode(),
+                source: SampleSource::Live,
+                frame: replica.received.frame,
+                alpha: 0.0,
+                has_next: false,
+                present,
+                offset,
+            },
+        );
+    }
+}
+
+fn moment_at(target: f64) -> Option<Moment> {
+    if !(target >= 0.0 && target <= u32::MAX as f64) {
+        return None;
+    }
+    let frame = target.floor();
+    Some(Moment { frame: frame.cast(), alpha: (target - frame).cast() })
+}
+
+/// A predicted state that was made ready for display.
+#[derive(Clone, Copy)]
+struct Ready {
+    exists: bool,
+    /// It isn't the predicted state, or not any more.
+    is_apart: bool,
+}
+
+impl Predicted {
+    /// Copies a predicted state to be displayed, unless there is a copy already. What was displayed once is kept, even if
+    /// the frame is predicted again. With an `anchor`, which is the frame before, a new copy leads on from what was
+    /// displayed of that. None if the frame wasn't predicted.
+    fn display<C: Components>(
+        &mut self,
+        components: &C,
+        archetype: &Archetype,
+        seconds_per_frame: f32,
+        frame: u32,
+        anchor: Option<u32>,
+        error: &mut Vec<u32>,
+    ) -> Option<Ready>
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        if let Some(displayed) = self.displayed.get(frame) {
+            let is_current = match self.states.get(frame) {
+                Some(kept) => kept.extra == displayed.extra.version,
+                None => false,
+            };
+            return Some(Ready {
+                exists: displayed.exists,
+                is_apart: displayed.extra.is_adjusted || !is_current,
+            });
+        }
+        let kept = self.states.get(frame)?;
+        let displayed = Displayed { version: kept.extra, is_adjusted: false };
+        if !kept.exists {
+            self.displayed.put_nothing(frame, displayed);
+            return Some(Ready { exists: false, is_apart: false });
+        }
+        self.displayed.put(frame, kept.state, displayed);
+        let is_adjusted = match anchor {
+            Some(anchor) => self.lead_on(components, archetype, seconds_per_frame, anchor, frame, error),
+            None => false,
+        };
+        Some(Ready { exists: true, is_apart: is_adjusted })
+    }
+
+    /// Moves what will be displayed of a frame toward what was displayed of the one before. False if that isn't possible
+    /// for any component.
+    fn lead_on<C: Components>(
+        &mut self,
+        components: &C,
+        archetype: &Archetype,
+        seconds_per_frame: f32,
+        anchor: u32,
+        frame: u32,
+        error: &mut Vec<u32>,
+    ) -> bool
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        let mut has_led = false;
+        let mut left = archetype.displayed();
+        for _ in 0..left.count_ones() {
+            let i = take_lowest(&mut left);
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            error.clear();
+            error.resize(place.traits.error_words, 0);
+            if place.traits.blends_errors && self.error_shown_of(components, archetype, place, i, anchor, error) {
+                let next = self.displayed.rewrite(frame);
+                if *next.present >> i & 1 != 0 && next.words.len() == archetype.words() {
+                    components.blend_out(place.index, error, seconds_per_frame);
+                    components.add_error(place.index, error, &mut next.words[place.offset..place.offset + place.words]);
+                    // Even without an error left, as that is where the frame before leads.
+                    next.extra.is_adjusted = true;
+                    has_led = true;
+                }
+            }
+        }
+        has_led
+    }
+
+    /// How far what was displayed of a component is from what is predicted now. False if it isn't in both.
+    fn error_shown_of<C: Components>(
+        &self,
+        components: &C,
+        archetype: &Archetype,
+        place: &ArchetypeComponent,
+        component: usize,
+        frame: u32,
+        error: &mut [u32],
+    ) -> bool
+        requires is_place { specs.IsPlace C-Components.sizes C-Components.error_sizes archetype.now place.now }
+        requires listed { component < length archetype.now.components }
+        requires at { get_elem? archetype.now.components component ≡ Some place.now }
+        requires size { length error.old ≡ place.now.traits.error_words }
+    {
+        let (Some(shown), Some(actual)) = (existing(self.displayed.get(frame)), existing(self.states.get(frame)))
+        else {
+            return false;
+        };
+        if shown.words.len() != archetype.words() || actual.words.len() != archetype.words() {
+            return false;
+        }
+        match (shown.component(archetype, component), actual.component(archetype, component)) {
+            (Some(shown), Some(actual)) => {
+                components.error_between(place.index, shown, actual, error);
+                true
+            }
+            _ => false,
+        }
+    }
+}

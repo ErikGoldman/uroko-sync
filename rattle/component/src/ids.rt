@@ -1,0 +1,89 @@
+use std::marker::Model;
+
+use crate::Audience;
+
+pub type ClientId = u8;
+
+pub const NO_CLIENT: ClientId = u8::MAX;
+
+const WIRE_BITS: u32 = 20;
+const VERSION_BITS: u32 = 32;
+
+/// What a client calls a replicated entity: the id on the wire, how often that id has been used again, and the client
+/// itself, so that ids from several clients in one process don't clash.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct NetworkId(u64);
+
+impl Model for NetworkId {
+    ghost Value = { ℕ };
+    ghost NetworkId = { λ bits. bits };
+}
+
+/// No id.
+impl Default for NetworkId {
+    ghost is_default = { λ id. id ≡ 0 };
+
+    fn default() -> NetworkId {
+        NetworkId(0)
+    }
+}
+
+impl NetworkId {
+    pub const NONE: NetworkId = NetworkId(0);
+    pub const MAX_WIRE_ID: u32 = (1 << WIRE_BITS) - 1;
+
+    /// Only the low 20 bits of `wire_id` count.
+    pub fn new(client: ClientId, wire_id: u32, version: u32) -> NetworkId
+        ensures { result ≡ specs.network_id client wire_id version }
+    {
+        let named = client as u64 * (1 << WIRE_BITS) + (wire_id % (1 << WIRE_BITS)) as u64;
+        NetworkId(named * (1 << VERSION_BITS) + version as u64)
+    }
+
+    pub fn from_bits(bits: u64) -> NetworkId
+        ensures { result ≡ bits }
+    {
+        NetworkId(bits)
+    }
+
+    pub fn to_bits(self) -> u64
+        ensures { result ≡ self }
+    {
+        self.0
+    }
+
+    pub fn is_some(self) -> bool
+        ensures { result ≡ not (eqb self 0) }
+    {
+        self.0 != 0
+    }
+
+    pub fn client(self) -> ClientId
+        ensures { result ≡ specs.client_of self }
+    {
+        (self.0 / (1 << VERSION_BITS) / (1 << WIRE_BITS) % 256) as u8
+    }
+
+    pub fn wire_id(self) -> u32
+        ensures { result ≡ specs.wire_id_of self }
+    {
+        (self.0 / (1 << VERSION_BITS) % (1 << WIRE_BITS)) as u32
+    }
+
+    pub fn version(self) -> u32
+        ensures { result ≡ specs.version_of self }
+    {
+        (self.0 % (1 << VERSION_BITS)) as u32
+    }
+}
+
+/// Whether a client may see what is replicated to this audience of an entity with this owner.
+pub fn audience_includes(audience: Audience, owner: ClientId, client: ClientId) -> bool
+    ensures { result ≡ specs.sees audience owner client }
+{
+    match audience {
+        Audience::All => true,
+        Audience::Owner => owner != NO_CLIENT && owner == client,
+        Audience::EveryoneExceptOwner => owner == NO_CLIENT || owner != client,
+    }
+}

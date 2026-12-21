@@ -1,0 +1,36 @@
+-- Masks of components, bit by bit, and the length of a component's words.
+
+from RattleGenerated.Prelude use
+    List, Some, bit_and, bit_or, cond, eqb, length, ltb, not, refl, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌||◌
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use low_bit, one_shifted
+from Rattle.core.specs.Sequences.Slice use between
+from native.Bits use
+    test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, test_bit-mod-two-pow, test_bit-two-pow, test_bit_def
+from native.List use get_elem?, length-drop, length-take, take
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, sym, ◌∙◌
+
+pub length-between : (words : List ℕ) (offset count : ℕ) → offset + count ≤ length words
+    → length (between words offset (offset + count)) ≡ count
+length-between words offset count fits =
+    omega only (fits, length-drop offset (take (offset + count) words), length-take (offset + count) words)
+
+pub shifted_down : (mask i : ℕ) → not (eqb (bit_and (mask / 2 ^ i) 1) 0) ≡ test_bit mask i
+shifted_down mask i = grind only (low_bit (mask / 2 ^ i), test_bit_def mask i)
+
+pub set_in : (mask i k : ℕ) → test_bit (bit_or mask (2 ^ i)) k ≡ (test_bit mask k || eqb k i)
+set_in mask i k = grind only (test_bit-bit_or mask (2 ^ i) k, test_bit-two-pow i k)
+
+-- `mask & !(1 << i)`
+pub cleared_in : (mask i k : ℕ) → mask < 2 ^ 64 → i < 64
+    → test_bit (bit_and mask (2 ^ 64 - 1 - 1 * 2 ^ i % 2 ^ 64)) k ≡ (test_bit mask k && not (eqb k i))
+cleared_in mask i k small below =
+    let short : test_bit mask k ≡ (ltb k 64 && test_bit mask k) =
+      ap (λ it. test_bit it k) (sym (mod-eq_of_lt small)) ∙ test_bit-mod-two-pow 64 mask k in
+    let one : test_bit (1 * 2 ^ i) k ≡ eqb k i =
+      ap (λ it. test_bit it k) (let same : 1 * 2 ^ i ≡ 2 ^ i = omega only in same) ∙ test_bit-two-pow i k in
+    grind only (short, one, test_bit-bit_and mask (2 ^ 64 - 1 - 1 * 2 ^ i % 2 ^ 64) k, test_bit-bit_not 64 (1 * 2 ^ i) k)
+
+pub same_part : {A : Type 0} {part : List ℕ} (list : List A) (i : ℕ) (one other : A) (size_of : A → ℕ)
+    → get_elem? list i ≡ Some one → get_elem? list i ≡ Some other → length part ≡ size_of one → length part ≡ size_of other
+same_part list i one other size_of is is' size = size ∙ ap size_of (grind only (is, is'))

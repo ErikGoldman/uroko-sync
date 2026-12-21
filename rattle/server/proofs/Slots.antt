@@ -1,0 +1,605 @@
+-- Which entity each slot holds.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Slots ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use inl, inr
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_front
+from Rattle.server.specs use Indexed, actives, entities_of, entity_indices, replica, slot_of_index
+from Rattle.server.types use slots-Slot as Slot
+from Rattle.server.crate.proofs.Changes use get_elem?_map
+from Rattle.server.crate.proofs.Lists use at_pushed, cleared_elsewhere, cleared_here, distinct_after_push, found_inside,
+    get_set_elsewhere, get_set_here, get_take, kept_by_append, pushed_at_end, pushed_empty, some_of_mapped, length_set, map_append, map_set, same_or_not
+from RattleGenerated.Prelude use Bool, false, length, take, true, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.server.crate.needs use slots-impl-Slots-remove_index-in_bounds-value-2-goal,
+    slots-impl-Slots-remove_index-invariant_of-self-goal, slots-impl-Slots-take_slot-invariant_of-self-goal,
+    slots-impl-Slots-take_slot-returns-in-Some-clause-not_free-goal, slots-impl-Slots-take_slot-invariant_of-self-2-goal,
+    slots-impl-Slots-take_slot-returns-clause-unused-goal, slots-impl-Slots-take_slot-returns-clause-kept-goal, slots-impl-Slots-add-in_bounds-value-goal, slots-impl-Slots-add-invariant_of-self-goal, slots-impl-Slots-add-loop-self-preserved-goal,
+    slots-impl-Slots-add-returns-clause-indexed-goal, slots-impl-Slots-add-returns-clause-others-goal,
+    slots-impl-Slots-add-returns-clause-replicas-goal, slots-impl-Slots-of_entity-returns-clause-found-goal,
+    slots-impl-Slots-add-returns-clause-replica-goal, slots-impl-Slots-remove_index-returns-clause-gone-goal,
+    slots-impl-Slots-remove_index-returns-clause-others-goal, slots-impl-Slots-remove_index-returns-clause-entities-goal, slots-impl-Slots-remove_index-returns-clause-removed-goal,
+    slots-impl-Slots-remove_index-in_bounds-value-3-goal, slots-impl-Slots-remove_index-known-5,
+    slots-impl-Slots-entity_in-returns-goal, slots-impl-Slots-find-returns-goal,
+    slots-impl-Slots-of_entity_index-returns-goal, slots-impl-Slots-bump-returns-goal,
+    slots-impl-Slots-bump-invariant_of-self-goal, slots-impl-Slots-remember_frame-invariant_of-self-goal,
+    slots-impl-Slots-forget_frames_before-invariant_of-self-goal, slots-impl-Slots-remove_index-in_bounds-value-goal
+from native.List use get_elem?, get_elem?-eq-none, length-append, length-map, set
+from RattleGenerated.Prelude use List, None, Option, Some, refl, ℕ, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from std.List use map, [], ◌∷◌
+
+pub slots-impl-Slots-entity_in-returns {𝓁} : slots-impl-Slots-entity_in-returns-goal {𝓁}
+slots-impl-Slots-entity_in-returns known =
+    elim known.after-match-get.branch [
+      | inl way ↦ grind (with_elements, known.get.ensures.value, known.deref.ensures.value, way.in-Some.is,
+          way.if-active.is, way.value-is)
+      | inr way ↦
+          elim way.not-in-Some.branch [
+            | inl none ↦ grind (with_elements, get_elem?-eq-none, known.get.ensures.value, known.deref.ensures.value,
+                none.in-None.is, way.value-is)
+            | inr off ↦ grind (with_elements, known.get.ensures.value, known.deref.ensures.value, off.in-Some.is,
+                off.if-active.is, way.value-is)
+          ]
+    ]
+
+pub slots-impl-Slots-find-returns {𝓁} : slots-impl-Slots-find-returns-goal {𝓁}
+slots-impl-Slots-find-returns known = elim known.if-place-len.branch [
+  | inl way ↦ grind only (way.value-is, way.element-value.is, way.deref.ensures.value, known.place.is)
+  | inr way ↦ grind only (way.value-is, known.place.is, known.len.ensures.value, way.if-place-len.is,
+      get_elem?-eq-none known.args.self.now.slots {n = known.place.result})
+]
+
+pub slots-impl-Slots-of_entity_index-returns {𝓁} : slots-impl-Slots-of_entity_index-returns-goal {𝓁}
+slots-impl-Slots-of_entity_index-returns known =
+    elim known.after-match-get.branch [
+      | inl way ↦ grind (with_elements, known.get.ensures.value, known.deref.ensures.value, way.in-Some.is,
+          way.if-get-ne4294967295.is, way.value-is)
+      | inr way ↦
+          elim way.not-in-Some.branch [
+            | inl none ↦ grind (with_elements, get_elem?-eq-none, known.get.ensures.value, known.deref.ensures.value,
+                none.in-None.is, way.value-is)
+            | inr off ↦ grind (with_elements, known.get.ensures.value, known.deref.ensures.value, off.in-Some.is,
+                off.if-get-ne4294967295.is, way.value-is)
+          ]
+    ]
+
+-- Putting in a different item with the same image leaves the images of a list the same.
+pub map_set_same : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x y : A) → get_elem? xs i ≡ Some x → f y ≡ f x
+    → map f (set xs i y) ≡ map f xs
+map_set_same f [] i x y found _ = absurd (cc found)
+map_set_same f (z ∷ zs) zero x y found same = grind (found, same)
+map_set_same f (z ∷ zs) (suc i) x y found same = grind (map_set_same f zs i x y found same)
+
+pub slots-impl-Slots-bump-returns {𝓁} : slots-impl-Slots-bump-returns-goal {𝓁}
+slots-impl-Slots-bump-returns known = elim known.if-place-len.branch [
+  | inl way ↦ grind (with_elements, way.end-value, way.element-value.is, way.deref_mut.ensures.before,
+      map_set_same (λ slot. slot.archetype) way.deref_mut.result.old known.place.result way.element-value.value
+        (record way.element-value.value { generations = way.borrow-bump_generation.new }) way.element-value.is refl,
+      map_set_same (λ slot. slot.entity) way.deref_mut.result.old known.place.result way.element-value.value
+        (record way.element-value.value { generations = way.borrow-bump_generation.new }) way.element-value.is refl,
+      way.deref_mut.ensures.after, way.self-slots-is, known.end-self)
+  | inr way ↦ grind (way.self-slots-is, known.end-self)
+]
+
+-- The same entity and activity in a slot, after a change of something else in it, leaves the index as it was.
+indexed_after_set : (slots : List Slot) (place : ℕ) (old new : Slot) → get_elem? slots place ≡ Some old
+    → new.entity ≡ old.entity → new.active ≡ old.active
+    → (entity_indices (set slots place new) ≡ entity_indices slots) × (actives (set slots place new) ≡ actives slots)
+indexed_after_set slots place old new found same_entity same_active =
+    (map_set_same (λ slot. slot.entity.index) slots place old new found (grind (same_entity)),
+     map_set_same (λ slot. slot.active) slots place old new found same_active)
+
+indexed_kept : (old new : List Slot) (by_index free : List ℕ) → entity_indices new ≡ entity_indices old
+    → actives new ≡ actives old
+    → Indexed (entity_indices old) (actives old) by_index free → Indexed (entity_indices new) (actives new) by_index free
+indexed_kept old new by_index free indices active was = grind (indices, active, was)
+
+-- The slots after a change of one slot that keeps its entity and activity.
+pub slots_kept : (old new : List Slot) (place : ℕ) (was changed : Slot) (by_index free : List ℕ)
+    → get_elem? old place ≡ Some was → new ≡ set old place changed → changed.entity ≡ was.entity
+    → changed.active ≡ was.active → length old ≤ 4294967295
+    → Indexed (entity_indices old) (actives old) by_index free
+    → (length new ≤ 4294967295) × Indexed (entity_indices new) (actives new) by_index free
+slots_kept old new place was changed by_index free found is_set same_entity same_active few indexed =
+    let same = indexed_after_set old place was changed found same_entity same_active in
+    (grind (is_set, few, length_set old place changed),
+     indexed_kept old new by_index free (grind (is_set, same.0)) (grind (is_set, same.1)) indexed)
+
+pub slots-impl-Slots-bump-invariant_of-self {𝓁} : slots-impl-Slots-bump-invariant_of-self-goal {𝓁}
+slots-impl-Slots-bump-invariant_of-self known = elim known.if-place-len.branch [
+  | inl way ↦
+      let found : get_elem? known.args.self.old.slots known.place.result ≡ Some way.element-value.value =
+        grind (with_elements, way.element-value.is, way.deref_mut.ensures.before) in
+      let changed = record way.element-value.value { generations = way.borrow-bump_generation.new } in
+      let kept = slots_kept known.args.self.old.slots known.if-place-len.self-slots known.place.result way.element-value.value
+        changed known.args.self.old.by_entity_index known.args.self.old.free found
+        (grind (with_elements, way.end-value, way.deref_mut.ensures.before, way.deref_mut.ensures.after,
+          way.self-slots-is)) refl refl known.ranges.self-invariant.few known.ranges.self-invariant.indexed in
+      record { few = kept.0; indexed = kept.1 }
+  | inr way ↦ grind (way.self-slots-is, known.ranges.self-invariant)
+]
+
+pub slots-impl-Slots-remember_frame-invariant_of-self {𝓁} : slots-impl-Slots-remember_frame-invariant_of-self-goal {𝓁}
+slots-impl-Slots-remember_frame-invariant_of-self known =
+    let found : get_elem? known.args.self.old.slots known.place.result ≡ Some known.element-value.value =
+      grind (with_elements, known.element-value.is, known.deref_mut.ensures.before) in
+    let changed = record known.element-value.value { latest = known.borrow-push.new } in
+    let kept = slots_kept known.args.self.old.slots known.borrow-deref_mut.new known.place.result known.element-value.value
+      changed known.args.self.old.by_entity_index known.args.self.old.free found
+      (grind (with_elements, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after)) refl refl
+      known.ranges.self-invariant.few known.ranges.self-invariant.indexed in
+    record { few = kept.0; indexed = kept.1 }
+
+pub slots-impl-Slots-forget_frames_before-invariant_of-self {𝓁} : slots-impl-Slots-forget_frames_before-invariant_of-self-goal {𝓁}
+slots-impl-Slots-forget_frames_before-invariant_of-self known = elim known.if-latest_frame-frame.branch [
+  | inl way ↦
+      let found : get_elem? known.args.self.old.slots known.place.result ≡ Some way.element-value-2.value =
+        grind (with_elements, way.element-value-2.is, way.deref_mut.ensures.before) in
+      let dated = record way.element-value-2.value { latest_frame = known.args.frame } in
+      let middle = slots_kept known.args.self.old.slots way.borrow-deref_mut.new known.place.result way.element-value-2.value
+        dated known.args.self.old.by_entity_index known.args.self.old.free found
+        (grind (with_elements, way.end-value, way.deref_mut.ensures.before, way.deref_mut.ensures.after)) refl refl
+        known.ranges.self-invariant.few known.ranges.self-invariant.indexed in
+      let found_again : get_elem? way.borrow-deref_mut.new known.place.result ≡ Some way.element-value-3.value =
+        grind (with_elements, way.element-value-3.is, way.deref_mut-then-latest_frame-frame.ensures.before) in
+      let cleared = record way.element-value-3.value { latest = way.borrow-clear.new } in
+      let kept = slots_kept way.borrow-deref_mut.new known.if-latest_frame-frame.self-slots known.place.result
+        way.element-value-3.value cleared known.args.self.old.by_entity_index known.args.self.old.free found_again
+        (grind (with_elements, way.end-value-2, way.deref_mut-then-latest_frame-frame.ensures.before,
+          way.deref_mut-then-latest_frame-frame.ensures.after, way.self-slots-is)) refl refl middle.0 middle.1 in
+      record { few = kept.0; indexed = kept.1 }
+  | inr way ↦ grind (way.self-slots-is, known.ranges.self-invariant)
+]
+
+-- A slot that an index points at is one of the slots.
+pub slot_inside : (slots : List Slot) (by_index free : List ℕ) (index slot : ℕ)
+    → Indexed (entity_indices slots) (actives slots) by_index free → slot_of_index by_index index ≡ Some slot
+    → slot < length slots
+slot_inside slots by_index free index slot indexed has =
+    let at = indexed.0 index slot has in
+    grind (found_inside (entity_indices slots) slot index at.0, length-map)
+
+-- The slot that `remove_index` found.
+removed_slot {𝓁} : (known : slots-impl-Slots-remove_index-known-5 {𝓁}) → known.in_ok-slot.field-0 < length known.args.self.old.slots
+removed_slot known = slot_inside known.args.self.old.slots known.args.self.old.by_entity_index known.args.self.old.free
+    known.args.index known.in_ok-slot.field-0 known.ranges.self-invariant.indexed
+    (grind (known.of_entity_index-slot.ensures.value, known.in_ok-slot.is))
+
+pub slots-impl-Slots-remove_index-in_bounds-value {𝓁} : slots-impl-Slots-remove_index-in_bounds-value-goal {𝓁}
+slots-impl-Slots-remove_index-in_bounds-value known =
+    grind (with_elements, slot_inside known.args.self.old.slots known.args.self.old.by_entity_index known.args.self.old.free
+      known.args.index known.in_ok-slot.field-0 known.ranges.self-invariant.indexed
+      (grind (known.of_entity_index-slot.ensures.value, known.in_ok-slot.is)), known.place.is,
+      known.deref-entity.ensures.value)
+
+-- An index with a slot is inside the index of entities.
+pub indexed_inside : (by_index : List ℕ) (index slot : ℕ) → slot_of_index by_index index ≡ Some slot
+    → index < length by_index
+indexed_inside [] index slot has = absurd (cc has)
+indexed_inside (b ∷ bs) zero slot has = grind
+indexed_inside (b ∷ bs) (suc index) slot has = grind (indexed_inside bs index slot has)
+
+pub slots-impl-Slots-remove_index-in_bounds-value-2 {𝓁} : slots-impl-Slots-remove_index-in_bounds-value-2-goal {𝓁}
+slots-impl-Slots-remove_index-in_bounds-value-2 known =
+    grind (with_elements, removed_slot known, known.place.is, known.deref_mut.ensures.before)
+
+
+pub slots-impl-Slots-remove_index-in_bounds-value-3 {𝓁} : slots-impl-Slots-remove_index-in_bounds-value-3-goal {𝓁}
+slots-impl-Slots-remove_index-in_bounds-value-3 known =
+    grind (with_elements, indexed_inside known.args.self.old.by_entity_index known.args.index known.in_ok-slot.field-0
+      (grind (known.of_entity_index-slot.ensures.value, known.in_ok-slot.is)), known.deref_mut-2.ensures.before)
+
+-- Emptying the slot that an index points at, forgetting the index, and freeing the slot keeps the slots indexed.
+pub indexed_after_remove : (slots : List Slot) (by_index free : List ℕ) (index slot : ℕ) (was : Slot)
+    → Indexed (entity_indices slots) (actives slots) by_index free
+    → slot_of_index by_index index ≡ Some slot → get_elem? slots slot ≡ Some was
+    → Indexed (entity_indices (set slots slot (record was { active = false })))
+        (actives (set slots slot (record was { active = false }))) (set by_index index (2 ^ 32 - 1)) (free ++ [ slot ])
+indexed_after_remove slots by_index free index slot was indexed has found =
+    let emptied = set slots slot (record was { active = false }) in
+    let at = indexed.0 index slot has in
+    let inside_by = indexed_inside by_index index slot has in
+    let inside = slot_inside slots by_index free index slot indexed has in
+    let same_indices : entity_indices emptied ≡ entity_indices slots =
+      map_set_same (λ slot. slot.entity.index) slots slot was (record was { active = false }) found refl in
+    let actives_are : actives emptied ≡ set (actives slots) slot false =
+      map_set (λ slot. slot.active) slots slot (record was { active = false }) in
+    let off_here : get_elem? (actives emptied) slot ≡ Some false =
+      grind (actives_are, get_set_here (actives slots) slot false (grind (inside, length-map))) in
+    let off_elsewhere : (other : ℕ) → (other ≡ slot → ⊥) → get_elem? (actives emptied) other ≡ get_elem? (actives slots) other =
+      λ other apart. grind (actives_are, get_set_elsewhere (actives slots) slot other false apart) in
+    let points : (other s : ℕ) → slot_of_index (set by_index index (2 ^ 32 - 1)) other ≡ Some s
+        → (get_elem? (entity_indices emptied) s ≡ Some other) × (get_elem? (actives emptied) s ≡ Some true) =
+      λ other s has_now. elim (same_or_not other index) [
+        | inl same ↦
+            let none = cleared_here by_index index inside_by in
+            let impossible : None ≡ Some s = grind (none, has_now, same) in
+            absurd (cc impossible)
+        | inr apart ↦
+            let was_at = indexed.0 other s (grind (has_now, cleared_elsewhere by_index index other apart)) in
+            elim (same_or_not s slot) [
+              | inl same ↦
+                  let impossible : other ≡ index = grind (was_at.0, at.0, same) in
+                  absurd (apart impossible)
+              | inr other_slot ↦ (grind (same_indices, was_at.0), grind (off_elsewhere s other_slot, was_at.1))
+            ]
+      ] in
+    let pointed : (s other : ℕ) → get_elem? (entity_indices emptied) s ≡ Some other → get_elem? (actives emptied) s ≡ Some true
+        → slot_of_index (set by_index index (2 ^ 32 - 1)) other ≡ Some s =
+      λ s other at_s on. elim (same_or_not s slot) [
+        | inl same ↦
+            let impossible : Some true ≡ Some false = grind (on, off_here, same) in
+            absurd (cc impossible)
+        | inr other_slot ↦
+            let was_on : get_elem? (actives slots) s ≡ Some true = grind (on, off_elsewhere s other_slot) in
+            let old = indexed.1 s other (grind (at_s, same_indices)) was_on in
+            elim (same_or_not other index) [
+              | inl same ↦
+                  let impossible : s ≡ slot = grind (old, has, same) in
+                  absurd (other_slot impossible)
+              | inr apart ↦ grind (old, cleared_elsewhere by_index index other apart)
+            ]
+      ] in
+    let freed : (place s : ℕ) → get_elem? (free ++ [ slot ]) place ≡ Some s → get_elem? (actives emptied) s ≡ Some false =
+      λ place s at_place. elim (same_or_not s slot) [
+        | inl same ↦ grind (off_here, same)
+        | inr other_slot ↦ elim (at_pushed free slot place s at_place) [
+            | inl last ↦ absurd (other_slot last.1)
+            | inr before ↦ grind (off_elsewhere s other_slot, indexed.2 place s before)
+          ]
+      ] in
+    let absent : (place : ℕ) → get_elem? free place ≡ Some slot → ⊥ = λ place at_place.
+      let impossible : Some true ≡ Some false = grind (at.1, indexed.2 place slot at_place) in
+      cc impossible in
+    (points, pointed, freed, distinct_after_push free slot indexed.3 absent)
+
+pub slots-impl-Slots-remove_index-invariant_of-self {𝓁} : slots-impl-Slots-remove_index-invariant_of-self-goal {𝓁}
+slots-impl-Slots-remove_index-invariant_of-self known =
+    let old = known.args.self.old in
+    let slot = known.in_ok-slot.field-0 in
+    let has : slot_of_index old.by_entity_index known.args.index ≡ Some slot =
+      grind (known.of_entity_index-slot.ensures.value, known.in_ok-slot.is) in
+    let found : get_elem? old.slots slot ≡ Some known.element-value.value =
+      grind (with_elements, known.element-value.is, known.deref_mut.ensures.before, known.place.is) in
+    let emptied = record known.element-value.value { active = false } in
+    let new_slots : known.borrow-deref_mut.new ≡ set old.slots slot emptied =
+      grind (with_elements, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.place.is) in
+    let new_by_index : known.borrow-deref_mut-2.new ≡ set old.by_entity_index known.args.index (2 ^ 32 - 1) =
+      grind (with_elements, known.end-value-2, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after) in
+    let new_free : known.borrow-push.new ≡ old.free ++ [ slot ] = grind (known.push.ensures.value) in
+    let after = indexed_after_remove old.slots old.by_entity_index old.free known.args.index slot known.element-value.value
+      known.ranges.self-invariant.indexed has found in
+    record {
+      few = grind (new_slots, length_set old.slots slot emptied, known.ranges.self-invariant.few);
+      indexed = grind (new_slots, new_by_index, new_free, after);
+    }
+
+pub slots-impl-Slots-remove_index-returns-clause-gone {𝓁} : slots-impl-Slots-remove_index-returns-clause-gone-goal {𝓁}
+slots-impl-Slots-remove_index-returns-clause-gone known =
+    let old = known.args.self.old in
+    let has : slot_of_index old.by_entity_index known.args.index ≡ Some known.in_ok-slot.field-0 =
+      grind (known.of_entity_index-slot.ensures.value, known.in_ok-slot.is) in
+    let new_by_index : known.borrow-deref_mut-2.new ≡ set old.by_entity_index known.args.index (2 ^ 32 - 1) =
+      grind (with_elements, known.end-value-2, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after) in
+    grind (known.end-self, new_by_index,
+      cleared_here old.by_entity_index known.args.index (indexed_inside old.by_entity_index known.args.index _ has))
+
+pub slots-impl-Slots-remove_index-returns-clause-others {𝓁} : slots-impl-Slots-remove_index-returns-clause-others-goal {𝓁}
+slots-impl-Slots-remove_index-returns-clause-others known = λ other apart.
+    let new_by_index : known.borrow-deref_mut-2.new ≡ set known.args.self.old.by_entity_index known.args.index (2 ^ 32 - 1) =
+      grind (with_elements, known.end-value-2, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after) in
+    grind (known.end-self, new_by_index, cleared_elsewhere known.args.self.old.by_entity_index known.args.index other apart)
+
+pub slots-impl-Slots-remove_index-returns-clause-removed {𝓁} : slots-impl-Slots-remove_index-returns-clause-removed-goal {𝓁}
+slots-impl-Slots-remove_index-returns-clause-removed known = λ slot entity returned.
+    let old = known.args.self.old in
+    let has : slot_of_index old.by_entity_index known.args.index ≡ Some known.in_ok-slot.field-0 =
+      grind (known.of_entity_index-slot.ensures.value, known.in_ok-slot.is) in
+    let found : get_elem? old.slots known.in_ok-slot.field-0 ≡ Some known.element-value.value =
+      grind (with_elements, known.element-value.is, known.deref_mut.ensures.before, known.place.is) in
+    let at = known.ranges.self-invariant.indexed.0 known.args.index known.in_ok-slot.field-0 has in
+    let its_index : known.element-value.value.entity.index ≡ known.args.index =
+      grind (at.0, found, get_elem?_map (λ slot. slot.entity.index) old.slots known.in_ok-slot.field-0) in
+    let is_entity : entity ≡ known.element-value.value.entity =
+      grind (returned, with_elements, known.deref-entity.ensures.value, known.element-value.is, known.deref_mut.ensures.before,
+        found) in
+    let is_slot : slot ≡ known.in_ok-slot.field-0 = grind (returned) in
+    (grind (is_slot, has), grind (is_entity, its_index),
+     grind (has, is_slot, is_entity, found, get_elem?_map (λ slot. slot.entity) old.slots known.in_ok-slot.field-0))
+
+-- Keeping the first of the free slots keeps the slots indexed.
+pub indexed_after_take : (indices : List ℕ) (active : List Bool) (by_index free : List ℕ) (n : ℕ)
+    → Indexed indices active by_index free → Indexed indices active by_index (take n free)
+indexed_after_take indices active by_index free n indexed =
+    (indexed.0, indexed.1,
+     λ place slot at. indexed.2 place slot (get_take n place free slot at).1,
+     λ place other item at_place at_other.
+       indexed.3 place other item (get_take n place free item at_place).1 (get_take n other free item at_other).1)
+
+-- A new slot that isn't used keeps the slots indexed.
+pub indexed_after_push : (slots : List Slot) (by_index free : List ℕ) (new : Slot) → new.active ≡ false
+    → Indexed (entity_indices slots) (actives slots) by_index free
+    → Indexed (entity_indices (slots ++ [ new ])) (actives (slots ++ [ new ])) by_index free
+indexed_after_push slots by_index free new unused indexed =
+    let indices_are = map_append (λ slot. slot.entity.index) slots [ new ] in
+    let actives_are = map_append (λ slot. slot.active) slots [ new ] in
+    (λ index slot has.
+       let at = indexed.0 index slot has in
+       (grind (indices_are, kept_by_append (entity_indices slots) _ slot index at.0),
+        grind (actives_are, kept_by_append (actives slots) _ slot true at.1)),
+     λ slot index at on.
+       elim (at_pushed (actives slots) new.active slot true (grind (on, actives_are))) [
+         | inl last ↦
+             let impossible : true ≡ false = grind (last.1, unused) in
+             absurd (cc impossible)
+         | inr before ↦ elim (at_pushed (entity_indices slots) new.entity.index slot index (grind (at, indices_are))) [
+             | inl last ↦
+                 let outside = found_inside (actives slots) slot true before in
+                 let impossible : slot < slot = grind (outside, last.0, length-map) in
+                 absurd (omega (impossible))
+             | inr at_before ↦ indexed.1 slot index at_before before
+           ]
+       ],
+     λ place slot at.
+       let off = indexed.2 place slot at in
+       grind (actives_are, kept_by_append (actives slots) _ slot false off),
+     indexed.3)
+
+pub slots-impl-Slots-take_slot-invariant_of-self {𝓁} : slots-impl-Slots-take_slot-invariant_of-self-goal {𝓁}
+slots-impl-Slots-take_slot-invariant_of-self known =
+    let old = known.args.self.old in
+    let kept = indexed_after_take (entity_indices old.slots) (actives old.slots) old.by_entity_index old.free
+      (length old.free - 1) known.ranges.self-invariant.indexed in
+    record { few = known.ranges.self-invariant.few; indexed = grind (kept, known.pop.ensures.rest) }
+
+pub slots-impl-Slots-take_slot-returns-in-Some-clause-not_free {𝓁} :
+    slots-impl-Slots-take_slot-returns-in-Some-clause-not_free-goal {𝓁}
+slots-impl-Slots-take_slot-returns-in-Some-clause-not_free known = λ place at.
+    let free = known.args.self.old.free in
+    let last = length free - 1 in
+    let popped : get_elem? free last ≡ Some known.in-Some.field-0 = grind (known.pop.ensures.last, known.in-Some.is) in
+    let (below, at_old) = get_take last place free known.in-Some.field-0 (grind (at, known.pop.ensures.rest, known.end-self)) in
+    let same = known.ranges.self-invariant.indexed.3 place last known.in-Some.field-0 at_old popped in
+    absurd (omega (below, same))
+
+pub slots-impl-Slots-take_slot-invariant_of-self-2 {𝓁} : slots-impl-Slots-take_slot-invariant_of-self-2-goal {𝓁}
+slots-impl-Slots-take_slot-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let taken = indexed_after_take (entity_indices old.slots) (actives old.slots) old.by_entity_index old.free
+      (length old.free - 1) known.ranges.self-invariant.indexed in
+    let fresh : Slot = record {
+      entity = known.args.entity; archetype = known.args.id; generations = known.new.result; seen_alike = false;
+      active = false; latest = known.new-2.result; latest_frame = 0;
+    } in
+    let pushed = indexed_after_push old.slots old.by_entity_index (take (length old.free - 1) old.free) fresh refl taken in
+    record {
+      few = grind (known.push.ensures.value, known.assert!if-slot.is, known.len-slot.ensures.value, length-append);
+      indexed = grind (pushed, known.push.ensures.value, known.pop.ensures.rest);
+    }
+
+pub slots-impl-Slots-take_slot-returns-clause-unused {𝓁} : slots-impl-Slots-take_slot-returns-clause-unused-goal {𝓁}
+slots-impl-Slots-take_slot-returns-clause-unused known =
+    let old = known.args.self.old.slots in
+    let fresh : Slot = record {
+      entity = known.args.entity; archetype = known.args.id; generations = known.new.result; seen_alike = false;
+      active = false; latest = known.new-2.result; latest_frame = 0;
+    } in
+    let at_end = pushed_at_end (actives old) false in
+    grind (at_end, map_append (λ slot. slot.active) old [ fresh ], length-map, known.push.ensures.value, known.end-self,
+      known.at-cast-result, known.len-slot.ensures.value)
+
+pub slots-impl-Slots-add-in_bounds-value {𝓁} : slots-impl-Slots-add-in_bounds-value-goal {𝓁}
+slots-impl-Slots-add-in_bounds-value known =
+    let inside = found_inside (actives known.borrow-take_slot.new.slots) known.take_slot-slot.result false
+      known.take_slot-slot.ensures.unused in
+    grind (with_elements, inside, length-map, known.deref_mut.ensures.before)
+
+pub slots-impl-Slots-add-loop-self-preserved {𝓁} : slots-impl-Slots-add-loop-self-preserved-goal {𝓁}
+slots-impl-Slots-add-loop-self-preserved known = λ other.
+    grind (pushed_empty known.loop-self.self-by_entity_index other, known.loop-self.invariant other, known.push.ensures.value)
+
+-- Pointing an index at a slot: it has that slot, and the other indices keep theirs.
+pub pointed_here : (by_index : List ℕ) (index slot : ℕ) → index < length by_index → slot < 2 ^ 32 - 1
+    → slot_of_index (set by_index index slot) index ≡ Some slot
+pointed_here by_index index slot inside small = grind (get_set_here by_index index slot inside, small)
+
+pub pointed_elsewhere : (by_index : List ℕ) (index slot other : ℕ) → (other ≡ index → ⊥)
+    → slot_of_index (set by_index index slot) other ≡ slot_of_index by_index other
+pointed_elsewhere by_index index slot other apart = grind (get_set_elsewhere by_index index other slot apart)
+
+-- Putting an entity in a slot that is neither used nor free, and pointing its index, which had no slot, at it keeps
+-- the slots indexed. `grown` is the index of entities, made long enough, with the same slots.
+pub indexed_after_add : (slots : List Slot) (by_index grown free : List ℕ) (index slot : ℕ) (new : Slot)
+    → Indexed (entity_indices slots) (actives slots) by_index free
+    → get_elem? (actives slots) slot ≡ Some false → ((place : ℕ) → get_elem? free place ≡ Some slot → ⊥)
+    → slot_of_index by_index index ≡ None → new.entity.index ≡ index → new.active ≡ true
+    → ((other : ℕ) → slot_of_index grown other ≡ slot_of_index by_index other) → index < length grown
+    → slot < 2 ^ 32 - 1
+    → Indexed (entity_indices (set slots slot new)) (actives (set slots slot new)) (set grown index slot) free
+indexed_after_add slots by_index grown free index slot new indexed unused not_free unindexed its_index on same inside small =
+    let inside_slots : slot < length (actives slots) = found_inside (actives slots) slot false unused in
+    let indices_are : entity_indices (set slots slot new) ≡ set (entity_indices slots) slot index =
+      grind (map_set (λ slot. slot.entity.index) slots slot new, its_index) in
+    let actives_are : actives (set slots slot new) ≡ set (actives slots) slot true =
+      grind (map_set (λ slot. slot.active) slots slot new, on) in
+    let index_here : get_elem? (entity_indices (set slots slot new)) slot ≡ Some index =
+      grind (indices_are, get_set_here (entity_indices slots) slot index (grind (inside_slots, length-map))) in
+    let on_here : get_elem? (actives (set slots slot new)) slot ≡ Some true =
+      grind (actives_are, get_set_here (actives slots) slot true inside_slots) in
+    let indices_elsewhere : (s : ℕ) → (s ≡ slot → ⊥)
+        → get_elem? (entity_indices (set slots slot new)) s ≡ get_elem? (entity_indices slots) s =
+      λ s apart. grind (indices_are, get_set_elsewhere (entity_indices slots) slot s index apart) in
+    let actives_elsewhere : (s : ℕ) → (s ≡ slot → ⊥) → get_elem? (actives (set slots slot new)) s ≡ get_elem? (actives slots) s =
+      λ s apart. grind (actives_are, get_set_elsewhere (actives slots) slot s true apart) in
+    let not_slot : (s : ℕ) → get_elem? (actives slots) s ≡ Some true → s ≡ slot → ⊥ = λ s was_on same.
+      let impossible : Some true ≡ Some false = grind (was_on, unused, same) in
+      cc impossible in
+    let points : (other s : ℕ) → slot_of_index (set grown index slot) other ≡ Some s
+        → (get_elem? (entity_indices (set slots slot new)) s ≡ Some other)
+          × (get_elem? (actives (set slots slot new)) s ≡ Some true) =
+      λ other s has. elim (same_or_not other index) [
+        | inl same ↦
+            let is_slot : s ≡ slot = grind (has, same, pointed_here grown index slot inside small) in
+            (grind (index_here, is_slot, same), grind (on_here, is_slot))
+        | inr apart ↦
+            let was = indexed.0 other s (grind (has, pointed_elsewhere grown index slot other apart, same other)) in
+            let elsewhere = not_slot s was.1 in
+            (grind (indices_elsewhere s elsewhere, was.0), grind (actives_elsewhere s elsewhere, was.1))
+      ] in
+    let pointed : (s other : ℕ) → get_elem? (entity_indices (set slots slot new)) s ≡ Some other
+        → get_elem? (actives (set slots slot new)) s ≡ Some true → slot_of_index (set grown index slot) other ≡ Some s =
+      λ s other at_s on_s. elim (same_or_not s slot) [
+        | inl same ↦
+            let is_index : other ≡ index = grind (at_s, same, index_here) in
+            grind (pointed_here grown index slot inside small, is_index, same)
+        | inr elsewhere ↦
+            let was_on : get_elem? (actives slots) s ≡ Some true = grind (on_s, actives_elsewhere s elsewhere) in
+            let old = indexed.1 s other (grind (at_s, indices_elsewhere s elsewhere)) was_on in
+            elim (same_or_not other index) [
+              | inl same ↦
+                  let impossible : None ≡ Some s = grind (unindexed, old, same) in
+                  absurd (cc impossible)
+              | inr apart ↦ grind (old, pointed_elsewhere grown index slot other apart, same other)
+            ]
+      ] in
+    let freed : (place s : ℕ) → get_elem? free place ≡ Some s → get_elem? (actives (set slots slot new)) s ≡ Some false =
+      λ place s at. elim (same_or_not s slot) [
+        | inl same ↦ absurd (not_free place (grind (at, same)))
+        | inr elsewhere ↦ grind (actives_elsewhere s elsewhere, indexed.2 place s at)
+      ] in
+    (points, pointed, freed, indexed.3)
+
+pub slots-impl-Slots-add-invariant_of-self {𝓁} : slots-impl-Slots-add-invariant_of-self-goal {𝓁}
+slots-impl-Slots-add-invariant_of-self known =
+    let taken = known.borrow-take_slot.new in
+    let slot = known.take_slot-slot.result in
+    let index = known.args.entity.index in
+    let grown = known.loop-self.self-by_entity_index in
+    let reset = known.borrow-reset.new in
+    let new_slots : known.borrow-deref_mut.new ≡ set taken.slots slot reset =
+      grind (with_elements, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
+        known.at-cast-slot) in
+    let new_by_index : known.borrow-deref_mut-2.new ≡ set grown index slot =
+      grind (with_elements, known.end-value-2, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after,
+        known.at-cast-index, known.index.ensures.value, known.at-cast-slot) in
+    let inside_slots = found_inside (actives taken.slots) slot false known.take_slot-slot.ensures.unused in
+    let small : slot < 2 ^ 32 - 1 = omega (inside_slots, length-map, known.ranges-returned-self.self-invariant.few) in
+    let after = indexed_after_add taken.slots taken.by_entity_index grown taken.free index slot reset
+      known.ranges-returned-self.self-invariant.indexed known.take_slot-slot.ensures.unused
+      known.take_slot-slot.ensures.not_free
+      (grind (known.requires.unindexed, known.take_slot-slot.ensures.by_index))
+      (grind (known.reset.ensures.entity)) known.reset.ensures.active
+      (λ other. grind (known.loop-self.invariant other, known.take_slot-slot.ensures.by_index))
+      (omega (known.loop-self-test.is, known.len.ensures.value, known.index.ensures.value, known.at-cast-index)) small in
+    record {
+      few = grind (new_slots, length_set taken.slots slot reset, known.ranges-returned-self.self-invariant.few);
+      indexed = grind (new_slots, new_by_index, after);
+    }
+
+-- After a slot that no index pointed at is taken and changed, an index that keeps its slot keeps its replica.
+replica_kept_at : (old taken : List Slot) (old_by new_by free : List ℕ) (slot other : ℕ) (new : Slot)
+    → Indexed (entity_indices old) (actives old) old_by free
+    → ((s : ℕ) (it : Slot) → get_elem? old s ≡ Some it → get_elem? taken s ≡ Some it)
+    → get_elem? (actives taken) slot ≡ Some false
+    → slot_of_index new_by other ≡ slot_of_index old_by other
+    → (pointed : Option ℕ) → slot_of_index old_by other ≡ pointed
+    → replica (set taken slot new) new_by other ≡ replica old old_by other
+replica_kept_at old taken old_by new_by free slot other new indexed kept unused same None none = grind (same, none)
+replica_kept_at old taken old_by new_by free slot other new indexed kept unused same (Some s) some =
+    let on = (indexed.0 other s some).1 in
+    let (it, at, active) = some_of_mapped (λ slot. slot.active) old s true on in
+    let at_taken = kept s it at in
+    let elsewhere : s ≡ slot → ⊥ = λ here.
+      let impossible : Some true ≡ Some false =
+        grind (unused, here, at_taken, active, get_elem?_map (λ slot. slot.active) taken s) in
+      cc impossible in
+    let at_new : get_elem? (set taken slot new) s ≡ Some it = grind (at_taken, get_set_elsewhere taken slot s new elsewhere) in
+    grind (same, some, at_new, at, get_elem?_map (λ slot. slot.entity) (set taken slot new) s,
+      get_elem?_map (λ slot. slot.entity) old s)
+
+pub replica_kept : (old taken : List Slot) (old_by new_by free : List ℕ) (slot other : ℕ) (new : Slot)
+    → Indexed (entity_indices old) (actives old) old_by free
+    → ((s : ℕ) (it : Slot) → get_elem? old s ≡ Some it → get_elem? taken s ≡ Some it)
+    → get_elem? (actives taken) slot ≡ Some false
+    → slot_of_index new_by other ≡ slot_of_index old_by other
+    → replica (set taken slot new) new_by other ≡ replica old old_by other
+replica_kept old taken old_by new_by free slot other new indexed kept unused same =
+    replica_kept_at old taken old_by new_by free slot other new indexed kept unused same (slot_of_index old_by other) refl
+
+pub slots-impl-Slots-add-returns-clause-indexed {𝓁} : slots-impl-Slots-add-returns-clause-indexed-goal {𝓁}
+slots-impl-Slots-add-returns-clause-indexed known =
+    let slot = known.take_slot-slot.result in
+    let index = known.args.entity.index in
+    let grown = known.loop-self.self-by_entity_index in
+    let new_by_index : known.borrow-deref_mut-2.new ≡ set grown index slot =
+      grind (with_elements, known.end-value-2, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after,
+        known.at-cast-index, known.index.ensures.value, known.at-cast-slot) in
+    let inside_slots = found_inside (actives known.borrow-take_slot.new.slots) slot false known.take_slot-slot.ensures.unused in
+    let small : slot < 2 ^ 32 - 1 = omega (inside_slots, length-map, known.ranges-returned-self.self-invariant.few) in
+    grind (known.end-self, new_by_index, pointed_here grown index slot
+      (omega (known.loop-self-test.is, known.len.ensures.value, known.index.ensures.value, known.at-cast-index)) small)
+
+pub slots-impl-Slots-add-returns-clause-others {𝓁} : slots-impl-Slots-add-returns-clause-others-goal {𝓁}
+slots-impl-Slots-add-returns-clause-others known = λ other apart.
+    let grown = known.loop-self.self-by_entity_index in
+    let new_by_index : known.borrow-deref_mut-2.new ≡ set grown known.args.entity.index known.take_slot-slot.result =
+      grind (with_elements, known.end-value-2, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after,
+        known.at-cast-index, known.index.ensures.value, known.at-cast-slot) in
+    grind (known.end-self, new_by_index,
+      pointed_elsewhere grown known.args.entity.index known.take_slot-slot.result other apart,
+      known.loop-self.invariant other, known.take_slot-slot.ensures.by_index)
+
+pub slots-impl-Slots-remove_index-returns-clause-entities {𝓁} : slots-impl-Slots-remove_index-returns-clause-entities-goal {𝓁}
+slots-impl-Slots-remove_index-returns-clause-entities known =
+    let old = known.args.self.old in
+    let slot = known.in_ok-slot.field-0 in
+    let found : get_elem? old.slots slot ≡ Some known.element-value.value =
+      grind (with_elements, known.element-value.is, known.deref_mut.ensures.before, known.place.is) in
+    let emptied = record known.element-value.value { active = false } in
+    let new_slots : known.borrow-deref_mut.new ≡ set old.slots slot emptied =
+      grind (with_elements, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.place.is) in
+    grind (known.end-self, new_slots, map_set_same (λ slot. slot.entity) old.slots slot known.element-value.value emptied found refl)
+
+pub slots-impl-Slots-take_slot-returns-clause-kept {𝓁} : slots-impl-Slots-take_slot-returns-clause-kept-goal {𝓁}
+slots-impl-Slots-take_slot-returns-clause-kept known = λ slot it found.
+    grind (known.push.ensures.value, known.end-self, kept_by_append known.args.self.old.slots _ slot it found)
+
+pub slots-impl-Slots-add-returns-clause-replicas {𝓁} : slots-impl-Slots-add-returns-clause-replicas-goal {𝓁}
+slots-impl-Slots-add-returns-clause-replicas known = λ other apart.
+    let taken = known.borrow-take_slot.new in
+    let slot = known.take_slot-slot.result in
+    let new_slots : known.borrow-deref_mut.new ≡ set taken.slots slot known.borrow-reset.new =
+      grind (with_elements, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
+        known.at-cast-slot) in
+    let same_index = slots-impl-Slots-add-returns-clause-others known other apart in
+    grind (known.end-self, new_slots,
+      replica_kept known.args.self.old.slots taken.slots known.args.self.old.by_entity_index known.args.self.new.by_entity_index
+        known.args.self.old.free slot other known.borrow-reset.new known.ranges.self-invariant.indexed
+        known.take_slot-slot.ensures.kept known.take_slot-slot.ensures.unused same_index)
+
+pub slots-impl-Slots-of_entity-returns-clause-found {𝓁} : slots-impl-Slots-of_entity-returns-clause-found-goal {𝓁}
+slots-impl-Slots-of_entity-returns-clause-found known = λ slot returned. elim known.if-eq.branch [
+  | inl way ↦
+      let is_slot : slot ≡ known.in_ok-slot.field-0 = grind (returned, way.value-is) in
+      grind (is_slot, known.of_entity_index-slot.ensures.value, known.in_ok-slot.is, known.index.ensures.value,
+        known.find.ensures.value, known.in_ok-find.is, known.eq.ensures.value, way.if-eq.is,
+        get_elem?_map (λ slot. slot.entity) known.args.self.now.slots known.in_ok-slot.field-0)
+  | inr way ↦
+      let impossible : None ≡ Some slot = grind (returned, way.value-is) in
+      absurd (cc impossible)
+]
+
+pub slots-impl-Slots-add-returns-clause-replica {𝓁} : slots-impl-Slots-add-returns-clause-replica-goal {𝓁}
+slots-impl-Slots-add-returns-clause-replica known =
+    let taken = known.borrow-take_slot.new in
+    let slot = known.take_slot-slot.result in
+    let new_slots : known.borrow-deref_mut.new ≡ set taken.slots slot known.borrow-reset.new =
+      grind (with_elements, known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
+        known.at-cast-slot) in
+    let inside = found_inside (actives taken.slots) slot false known.take_slot-slot.ensures.unused in
+    let at : get_elem? known.borrow-deref_mut.new slot ≡ Some known.borrow-reset.new =
+      grind (new_slots, get_set_here taken.slots slot known.borrow-reset.new (grind (inside, length-map))) in
+    grind (known.end-self, slots-impl-Slots-add-returns-clause-indexed known, at, known.reset.ensures.entity,
+      get_elem?_map (λ slot. slot.entity) known.borrow-deref_mut.new slot)

@@ -1,0 +1,108 @@
+use bit_buffer::BitBuffer;
+use component::{Archetype, Components, FrameView, Frames, References};
+use wire::{bits_for, write_flag, write_number};
+
+ghost { from native.List use length };
+
+const COUNT_BITS: usize = 16;
+
+/// A frame of an entity as it is sent.
+#[derive(Clone, Copy)]
+pub struct Sent<'a> {
+    pub frame: u32,
+    pub data: FrameView<'a>,
+}
+
+/// Writes the whole state: which slots it has, and their values. Components that aren't in `mask` are left out.
+///
+/// The slots are a mask or a list of numbers, whichever is shorter.
+pub fn write_full<C: Components, R: References>(
+    out: &mut BitBuffer,
+    components: &C,
+    archetype: &Archetype,
+    current: Sent<'_>,
+    mask: u64,
+    references: &mut R,
+)
+    requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires fits { length current.data.words.now ≡ archetype.now.words }
+{
+    let sent = current.data.present & mask;
+    let has_tags = !archetype.tags().is_empty();
+    let slots = archetype.slots();
+    let slot_bits = bits_for(slots as u32 - 1);
+    let count = sent.count_ones() as usize + has_tags as usize;
+    let as_mask = slots < COUNT_BITS + count * slot_bits;
+    write_flag(out, as_mask);
+    if as_mask {
+        out.write_unsigned_bits(sent << 1 | has_tags as u64, slots);
+    } else {
+        write_number(out, count as u32, COUNT_BITS);
+    }
+
+    if has_tags {
+        if !as_mask {
+            write_number(out, 0, slot_bits);
+        }
+        out.write_unsigned_bits(current.data.tags, archetype.tags().len());
+    }
+    let frames = Frames { current: current.frame, baseline: 0 };
+    for i in 0..archetype.components().len() {
+        if sent >> i & 1 == 0 {
+            continue;
+        }
+        if !as_mask {
+            write_number(out, i as u32 + 1, slot_bits);
+        }
+        let place = &archetype.components()[i];
+        let words = &current.data.words[place.offset..place.offset + place.words];
+        components.serialize(place.index, frames, None, words, references, out);
+    }
+}
+
+/// Writes which slots differ from the baseline, and the values of those. Components that aren't in `mask` count as
+/// unchanged. Both frames must have the same components present.
+pub fn write_delta<C: Components, R: References>(
+    out: &mut BitBuffer,
+    components: &C,
+    archetype: &Archetype,
+    current: Sent<'_>,
+    baseline: Sent<'_>,
+    mask: u64,
+    references: &mut R,
+)
+    requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires fits { length current.data.words.now ≡ archetype.now.words }
+    requires baseline_fits { length baseline.data.words.now ≡ archetype.now.words }
+{
+    let tags_changed = current.data.tags != baseline.data.tags;
+    let mut changed: u64 = 0;
+    for i in 0..archetype.components().len() {
+        if (current.data.present & mask) >> i & 1 != 0 {
+            let place = &archetype.components()[i];
+            let end = place.offset + place.words;
+            if current.data.words[place.offset..end] != baseline.data.words[place.offset..end] {
+                changed |= 1 << i;
+            }
+        }
+    }
+    out.write_unsigned_bits(changed << 1 | tags_changed as u64, archetype.slots());
+
+    if tags_changed {
+        out.write_unsigned_bits(current.data.tags, archetype.tags().len());
+    }
+    let frames = Frames { current: current.frame, baseline: baseline.frame };
+    while changed != 0 {
+        let place = &archetype.components()[changed.trailing_zeros() as usize];
+        let end = place.offset + place.words;
+        components.serialize(
+            place.index,
+            frames,
+            Some(&baseline.data.words[place.offset..end]),
+            &current.data.words[place.offset..end],
+            references,
+            out,
+        );
+        changed &= changed - 1;
+    }
+}

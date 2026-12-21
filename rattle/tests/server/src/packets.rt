@@ -1,0 +1,332 @@
+//! Packets as a client writes them, and updates as a client reads them, in the plainest way.
+
+#![dialect(Rust)]
+
+use bit_buffer::BitBuffer;
+use cue::CueValue;
+use component::{ArchetypeId, EntityReference, FrameData, Frames, NetworkId, References, Words};
+use record::{ReceivedCue, StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind};
+use server::PeerId;
+use storage::Entity;
+use wire::{
+    ACK_COUNT_BITS, Message, NetworkIdWidth, Pong, Protocol, read_message, read_pong, read_text, read_update_header,
+    write_message, write_number, write_text,
+};
+
+use crate::fixtures::{DELTA, GameSchema, ShotCue, TARGET};
+
+pub fn ack(ids: &[u32], protocol: Protocol) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::ClientAck);
+    write_acks(&mut packet, ids, protocol);
+    packet
+}
+
+fn write_acks(packet: &mut BitBuffer, ids: &[u32], protocol: Protocol) {
+    write_number(packet, ids.len() as u32, ACK_COUNT_BITS);
+    for id in ids {
+        write_number(packet, *id, protocol.packet_id_bits());
+    }
+}
+
+pub fn connect_request(token: &[u8]) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::ConnectRequest);
+    write_text(&mut packet, token);
+    packet
+}
+
+pub fn connect_ack(client: u8) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::ConnectAck);
+    write_number(&mut packet, client as u32, 8);
+    packet
+}
+
+pub fn ping(sequence: u32) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::Ping);
+    write_number(&mut packet, sequence, 32);
+    packet
+}
+
+/// Inputs as `DeltaCodec` writes them: whole, or by the step from the one before.
+pub struct Inputs {
+    pub acks: Vec<u32>,
+    /// The latest frame whose input the server has, which a first input that isn't whole builds on.
+    pub baseline: u32,
+    /// The frame of the first input, if it is whole. Otherwise it is the one after the baseline.
+    pub first_whole: Option<u32>,
+    pub values: Vec<(i32, i32)>,
+}
+
+impl Inputs {
+    pub fn packet(&self, protocol: Protocol) -> BitBuffer {
+        let mut packet = BitBuffer::new();
+        write_message(&mut packet, Message::Input);
+        write_acks(&mut packet, &self.acks, protocol);
+        write_number(&mut packet, self.baseline, 32);
+        packet.write_bool(self.first_whole.is_some());
+        if let Some(first) = self.first_whole {
+            write_number(&mut packet, first, 32);
+        }
+        write_number(&mut packet, self.values.len() as u32, 5);
+        let mut previous = (0, 0);
+        for (i, value) in self.values.iter().enumerate() {
+            if i == 0 && self.first_whole.is_some() {
+                packet.write_unsigned_bits(value.0 as u32 as u64, 32);
+                packet.write_unsigned_bits(value.1 as u32 as u64, 32);
+            } else {
+                packet.write_unsigned_bits((value.0.wrapping_sub(previous.0) & 0xff) as u64, 8);
+                packet.write_unsigned_bits((value.1.wrapping_sub(previous.1) & 0xff) as u64, 8);
+            }
+            previous = *value;
+        }
+        packet
+    }
+}
+
+pub fn message_of(packet: &BitBuffer) -> Message {
+    read_message(&mut packet.clone()).unwrap()
+}
+
+/// What a connect response says: the client's id, or why it was rejected.
+pub fn connect_response(packet: &BitBuffer) -> Result<u8, Vec<u8>> {
+    let mut packet = packet.clone();
+    assert_eq!(read_message(&mut packet).unwrap(), Message::ConnectResponse);
+    if packet.read_bool().unwrap() {
+        Ok(packet.read_unsigned_bits(8).unwrap() as u8)
+    } else {
+        Err(read_text(&mut packet).unwrap())
+    }
+}
+
+pub fn pong(packet: &BitBuffer) -> Pong {
+    let mut packet = packet.clone();
+    assert_eq!(read_message(&mut packet).unwrap(), Message::Pong);
+    read_pong(&mut packet).unwrap()
+}
+
+#[derive(Clone)]
+pub struct Update {
+    pub frame: u32,
+    pub packet_id: u32,
+    pub input_ack: u32,
+    pub records: Vec<Record>,
+    pub bytes: usize,
+}
+
+impl Update {
+    pub fn ack(&self, protocol: Protocol) -> BitBuffer {
+        ack(&[self.packet_id], protocol)
+    }
+
+    pub fn network_ids(&self) -> Vec<u32> {
+        self.records.iter().map(|record| record.network_id).collect()
+    }
+}
+
+/// What an update says of one entity.
+#[derive(Clone)]
+pub struct Record {
+    pub network_id: u32,
+    pub destroys: bool,
+    /// None if it destroys.
+    pub kind: Option<StateKind>,
+    pub archetype: ArchetypeId,
+    /// The slots that it sent: bit 0 for the tags, bit i + 1 for the archetype's component i.
+    pub slots: u64,
+    /// What the entity is after this record.
+    pub state: FrameData,
+    pub cues: Vec<ReceivedCue<ShotCue>>,
+}
+
+impl Record {
+    pub fn is_full(&self) -> bool {
+        matches!(self.kind, Some(StateKind::Full(_)))
+    }
+
+    pub fn baseline(&self) -> Option<u32> {
+        match self.kind {
+            Some(StateKind::DeltaFrom(frame)) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// The archetype's position of the schema's component.
+    fn place(&self, schema: &GameSchema, component: usize) -> usize {
+        let archetype = schema.archetype(self.archetype).unwrap();
+        archetype.components().iter().position(|place| place.index == component).unwrap()
+    }
+
+    /// Whether the record has a value for the schema's component.
+    pub fn sends(&self, schema: &GameSchema, component: usize) -> bool {
+        self.slots >> (self.place(schema, component) + 1) & 1 != 0
+    }
+
+    /// The components that it sent, by their index in the schema.
+    pub fn sent_components(&self, schema: &GameSchema) -> Vec<usize> {
+        let archetype = schema.archetype(self.archetype).unwrap();
+        let mut sent = Vec::new();
+        for (i, place) in archetype.components().iter().enumerate() {
+            if self.slots >> (i + 1) & 1 != 0 {
+                sent.push(place.index);
+            }
+        }
+        sent
+    }
+
+    /// The value that the entity has of the schema's component after this record.
+    pub fn value<W: Words>(&self, schema: &GameSchema, component: usize) -> Option<W> {
+        let archetype = schema.archetype(self.archetype).unwrap();
+        let words = self.state.view().component(archetype, self.place(schema, component))?;
+        Some(W::load(words))
+    }
+
+    pub fn delta(&self, schema: &GameSchema) -> (i32, i32) {
+        self.value::<(i32, i32)>(schema, DELTA).unwrap()
+    }
+
+    pub fn target(&self, schema: &GameSchema) -> u32 {
+        self.value::<EntityReference>(schema, TARGET).unwrap().network_id.wire_id()
+    }
+
+    /// The frame, id and target's wire id of each shot.
+    pub fn shots(&self) -> Vec<(u32, u32, u32)> {
+        let mut shots = Vec::new();
+        for cue in self.cues.iter() {
+            if let CueValue::First(shot) = cue.value {
+                shots.push((cue.frame, shot.id, shot.at.network_id.wire_id()));
+            }
+        }
+        shots
+    }
+}
+
+/// A client's reading of updates, which keeps what each peer was sent so that it can read deltas.
+pub struct Decoder {
+    protocol: Protocol,
+    /// The state of each peer's entities at each frame.
+    known: Vec<(PeerId, u32, u32, ArchetypeId, FrameData)>,
+}
+
+/// Reads references as their wire ids.
+struct WireIds(NetworkIdWidth);
+
+impl References for WireIds {
+    fn width(&self) -> NetworkIdWidth {
+        self.0
+    }
+
+    fn wire_id(&mut self, _: Entity) -> u32 {
+        0
+    }
+
+    fn resolve(&self, wire_id: u32) -> EntityReference {
+        EntityReference { entity: Entity::default(), network_id: NetworkId::new(0, wire_id, 1) }
+    }
+}
+
+impl Decoder {
+    pub fn new(protocol: Protocol) -> Decoder {
+        Decoder { protocol, known: Vec::new() }
+    }
+
+    pub fn read(&mut self, schema: &GameSchema, peer: PeerId, packet: &BitBuffer) -> Update {
+        let bytes = packet.byte_size();
+        let mut packet = packet.clone();
+        assert_eq!(read_message(&mut packet).unwrap(), Message::ServerUpdate);
+        let header = read_update_header(&mut packet, self.protocol).unwrap();
+        let mut records = Vec::new();
+        for _ in 0..header.records {
+            records.push(self.read_record(schema, peer, header.frame, &mut packet));
+        }
+        assert_eq!(packet.remaining_bits(), 0);
+        Update { frame: header.frame, packet_id: header.packet_id, input_ack: header.input_ack, records, bytes }
+    }
+
+    fn read_record(&mut self, schema: &GameSchema, peer: PeerId, frame: u32, packet: &mut BitBuffer) -> Record {
+        let width = self.protocol.network_ids();
+        let references = WireIds(width);
+        let start = read_record_kind(packet, width).unwrap();
+        let mut record = Record {
+            network_id: start.network_id,
+            destroys: start.destroys,
+            kind: None,
+            archetype: ArchetypeId(0),
+            slots: 0,
+            state: FrameData::new(),
+            cues: Vec::new(),
+        };
+        if start.destroys {
+            return record;
+        }
+        let kind = read_state_kind(packet, frame).unwrap();
+        record.kind = Some(kind);
+        match kind {
+            StateKind::Full(archetype) => {
+                record.archetype = archetype;
+                let layout = schema.archetype(archetype).unwrap();
+                record.slots =
+                    read_full(packet, &schema.components, layout, frame, &references, &mut record.state).unwrap();
+            }
+            StateKind::DeltaFrom(baseline) => {
+                let (archetype, known) = self.known_state(peer, start.network_id, baseline);
+                record.archetype = archetype;
+                let layout = schema.archetype(archetype).unwrap();
+                let frames = Frames { current: frame, baseline };
+                record.slots = read_delta(
+                    packet,
+                    &schema.components,
+                    layout,
+                    frames,
+                    known.view(),
+                    &references,
+                    &mut record.state,
+                )
+                .unwrap();
+            }
+        }
+        while let Some(cue) = read_cue(packet, &schema.cues, frame, &references).unwrap() {
+            record.cues.push(cue);
+        }
+        self.known.push((peer, start.network_id, frame, record.archetype, record.state.clone()));
+        record
+    }
+
+    fn known_state(&self, peer: PeerId, network_id: u32, frame: u32) -> (ArchetypeId, FrameData) {
+        let found = self.known.iter().rev().find(|known| known.0 == peer && known.1 == network_id && known.2 == frame);
+        let (_, _, _, archetype, state) = found.expect("the baseline of a delta was never sent");
+        (*archetype, state.clone())
+    }
+}
+
+/// How many bytes an update of this many bits takes.
+pub fn update_bytes(protocol: Protocol, record_bits: usize) -> usize {
+    (protocol.update_header_bits() + record_bits).div_ceil(8)
+}
+
+/// The bits of a record that first tells of an entity, by a mask of its slots, without cues.
+pub fn full_record_bits(network_id: u32, slots: usize, value_bits: usize) -> usize {
+    let start = 1 + NetworkIdWidth::standard().encoded_bits(network_id) + 1 + 32;
+    let no_more_cues = 1;
+    start + 1 + slots + value_bits + no_more_cues
+}
+
+/// The bits of a record that first tells of an entity with this id and one `DeltaPosition`.
+pub fn full_moving_bits(network_id: u32) -> usize {
+    full_record_bits(network_id, 2, 64)
+}
+
+/// The bits of a record of a `DeltaPosition` that changed since a recent baseline.
+pub fn delta_moving_bits(network_id: u32) -> usize {
+    let start = 1 + NetworkIdWidth::standard().encoded_bits(network_id) + 1 + 1 + 5;
+    let slots = 2;
+    let cues = 1;
+    start + slots + 16 + cues
+}
+
+/// The size of a packet that tells of one moving entity, so that budgets can be given in records.
+pub fn one_moving_bytes() -> usize {
+    update_bytes(Protocol::default(), full_moving_bits(1))
+}

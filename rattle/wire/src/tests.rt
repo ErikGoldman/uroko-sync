@@ -1,0 +1,161 @@
+use bit_buffer::BitBuffer;
+
+use crate::{
+    Message, Moment, NetworkIdWidth, Pong, Protocol, UpdateHeader, bits_for, read_baseline_frame, read_cue_frame,
+    read_message, read_network_id, read_pong, read_text, read_update_header, write_baseline_frame, write_cue_frame,
+    write_message, write_network_id, write_pong, write_text, write_update_header,
+};
+
+#[test]
+#[partial]
+fn network_ids_take_the_bits_that_their_tier_says() {
+    let width = NetworkIdWidth::standard();
+    for (id, bits) in [(1, 12), (2047, 12), (2048, 25), (8_388_607, 25), (8_388_608, 34), (u32::MAX, 34)] {
+        let mut buffer = BitBuffer::new();
+        write_network_id(&mut buffer, id, width);
+        assert!(buffer.bit_size() == bits);
+        assert!(width.encoded_bits(id) == bits);
+        assert!(read_network_id(&mut buffer, width) == Ok(id));
+        assert!(buffer.remaining_bits() == 0);
+    }
+}
+
+#[test]
+#[partial]
+fn recent_frames_are_sent_as_deltas() {
+    for (current, frame, bits) in [(100, 100, 6), (100, 69, 6), (100, 68, 33), (100, 101, 33), (0, u32::MAX, 33)] {
+        let mut buffer = BitBuffer::new();
+        write_baseline_frame(&mut buffer, current, frame);
+        assert!(buffer.bit_size() == bits);
+        assert!(read_baseline_frame(&mut buffer, current) == Ok(frame));
+    }
+    let mut buffer = BitBuffer::new();
+    write_cue_frame(&mut buffer, 200, 73);
+    assert!(buffer.bit_size() == 8);
+    assert!(read_cue_frame(&mut buffer, 200) == Ok(73));
+}
+
+#[test]
+#[partial]
+fn a_delta_before_the_first_frame_is_refused() {
+    let mut buffer = BitBuffer::new();
+    write_baseline_frame(&mut buffer, 20, 0);
+    assert!(read_baseline_frame(&mut buffer, 19).is_err());
+}
+
+#[test]
+#[partial]
+fn cut_off_fields_are_refused() {
+    let width = NetworkIdWidth::standard();
+    let mut buffer = BitBuffer::new();
+    write_network_id(&mut buffer, 5000, width);
+    buffer.truncate_bits(24);
+    assert!(read_network_id(&mut buffer, width).is_err());
+    assert!(read_network_id(&mut BitBuffer::new(), width).is_err());
+}
+
+#[test]
+#[partial]
+fn messages_read_back_from_three_bits() {
+    let messages = [
+        Message::ServerUpdate,
+        Message::ClientAck,
+        Message::ConnectRequest,
+        Message::ConnectResponse,
+        Message::ConnectAck,
+        Message::Ping,
+        Message::Pong,
+        Message::Input,
+    ];
+    let mut buffer = BitBuffer::new();
+    for message in messages {
+        write_message(&mut buffer, message);
+    }
+    assert!(buffer.bit_size() == 24);
+    // The numbers 0 to 7, from the lowest bit up.
+    assert!(buffer.bytes()[0] == 0b1000_1000 && buffer.bytes()[1] == 0b1100_0110 && buffer.bytes()[2] == 0b1111_1010);
+    for message in messages {
+        assert!(read_message(&mut buffer) == Ok(message));
+    }
+    assert!(read_message(&mut buffer).is_err());
+}
+
+#[test]
+#[partial]
+fn packet_ids_take_as_many_bits_as_the_pending_acks_need() {
+    for (most, bits) in [(0, 1), (1, 1), (2, 2), (3, 2), (255, 8), (256, 9), (u32::MAX, 32)] {
+        assert!(bits_for(most) == bits);
+    }
+    assert!(Protocol::new(NetworkIdWidth::standard(), 0).is_none());
+    for (pending, bits, last) in [(1, 1, 1), (255, 8, 255), (256, 9, 511), (u32::MAX, 32, u32::MAX)] {
+        let protocol = Protocol::new(NetworkIdWidth::standard(), pending).unwrap();
+        assert!(protocol.packet_id_bits() == bits);
+        assert!(protocol.max_packet_id() == last);
+        assert!(protocol.max_pending_acks() == pending);
+    }
+    assert!(Protocol::new(NetworkIdWidth::standard(), 255) == Some(Protocol::default()));
+}
+
+#[test]
+#[partial]
+fn update_headers_read_back_and_have_the_size_that_the_protocol_says() {
+    let header = UpdateHeader { frame: u32::MAX, packet_id: 255, input_ack: 7, records: 0xffff };
+    let protocol = Protocol::default();
+    let mut buffer = BitBuffer::new();
+    write_message(&mut buffer, Message::ServerUpdate);
+    write_update_header(&mut buffer, protocol, header);
+    assert!(buffer.bit_size() == protocol.update_header_bits());
+    assert!(read_message(&mut buffer) == Ok(Message::ServerUpdate));
+    assert!(read_update_header(&mut buffer, protocol) == Ok(header));
+
+    for bits in 3..protocol.update_header_bits() {
+        let mut cut = buffer.clone();
+        cut.reset_read();
+        cut.truncate_bits(bits);
+        assert!(read_message(&mut cut).is_ok());
+        assert!(read_update_header(&mut cut, protocol).is_err());
+    }
+}
+
+#[test]
+#[partial]
+fn pongs_read_back() {
+    let pong = Pong {
+        sequence: 9,
+        received: Moment { frame: 100, subframe: 0xffff },
+        sent: Moment { frame: 101, subframe: 0 },
+    };
+    let mut buffer = BitBuffer::new();
+    write_pong(&mut buffer, pong);
+    assert!(buffer.bit_size() == 128);
+    assert!(read_pong(&mut buffer) == Ok(pong));
+    buffer.reset_read();
+    buffer.truncate_bits(127);
+    assert!(read_pong(&mut buffer).is_err());
+}
+
+#[test]
+#[partial]
+fn texts_read_back_and_long_ones_are_cut_off() {
+    for (text, bits) in [("", 16), ("a", 24), ("connect here", 112)] {
+        let mut buffer = BitBuffer::new();
+        write_text(&mut buffer, text.as_bytes());
+        assert!(buffer.bit_size() == bits);
+        assert!(read_text(&mut buffer).unwrap().as_slice() == text.as_bytes());
+        assert!(buffer.remaining_bits() == 0);
+    }
+    let mut long: Vec<u8> = Vec::new();
+    long.extend_with_copies(7, 70_000);
+    let mut buffer = BitBuffer::new();
+    write_text(&mut buffer, &long);
+    assert!(read_text(&mut buffer).unwrap().len() == 65_535);
+}
+
+#[test]
+#[partial]
+fn a_text_that_says_it_is_longer_than_the_packet_is_refused() {
+    let mut buffer = BitBuffer::new();
+    write_text(&mut buffer, "four".as_bytes());
+    buffer.truncate_bits(16 + 31);
+    assert!(read_text(&mut buffer).is_err());
+}

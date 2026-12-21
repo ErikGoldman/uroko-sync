@@ -1,0 +1,20 @@
+//! How many bytes may be sent to a client each tick, and how several senders share them.
+//!
+//! A `Budget` is a plain value. It earns bytes at a rate that goes down when packets are lost or slow, and up when they
+//! arrive. Whoever owns it calls `begin_tick`, asks `sendable_bytes` before each packet, and says with `spend` what was
+//! sent. When several senders have one connection, `Sharing::run` splits what there is between them.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod budget;
+mod float;
+mod options;
+mod sharing;
+#[cfg(test)]
+mod tests;
+mod window;
+
+pub use budget::Budget;
+pub use options::BandwidthOptions;
+pub use sharing::{Flushed, Share, Sharing};

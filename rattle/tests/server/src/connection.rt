@@ -1,0 +1,297 @@
+#![dialect(Rust)]
+
+use client::{Client, ClientOptions, Connection};
+use component::NO_CLIENT;
+use server::{Event, PacketProblem, ServerOptions};
+use wire::{Message, Protocol};
+
+use crate::fixtures::{Net, Player, SECONDS_PER_FRAME, World, define_moving, moving_server, options, step};
+use crate::packets::{ack, connect_ack, connect_request, connect_response, message_of};
+
+const PEER: u64 = 99;
+
+fn token_net(client: u8) -> Net {
+    let mut net = Net::new();
+    net.doorman.token = Some(b"token".to_vec());
+    net.doorman.client = Some(client);
+    net
+}
+
+#[test]
+fn a_connect_response_is_sent_again_until_the_client_acknowledges_it() {
+    let (mut world, mut server, _) = moving_server(options());
+    let mut net = token_net(7);
+
+    assert!(server.process(PEER, &mut connect_request(b"token"), &mut net));
+    assert!(server.has_client(7));
+    assert_eq!(net.sent.len(), 1);
+    assert_eq!(net.sent[0].0, PEER);
+    assert_eq!(connect_response(&net.sent[0].1), Ok(7));
+
+    net.sent.clear();
+    for _ in 0..16 {
+        step(&mut server, &mut world, &mut net);
+    }
+    assert_eq!(net.sent.len(), 1);
+    assert_eq!(connect_response(&net.sent[0].1), Ok(7));
+
+    assert!(server.process(PEER, &mut connect_ack(7), &mut net));
+    net.sent.clear();
+    step(&mut server, &mut world, &mut net);
+    assert!(net.sent.is_empty());
+}
+
+#[test]
+fn a_client_with_the_wrong_token_is_rejected_with_the_reason() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = token_net(7);
+
+    assert!(server.process(100, &mut connect_request(b"no"), &mut net));
+    assert!(!server.has_client(7));
+    assert_eq!(net.sent.len(), 1);
+    assert_eq!(net.sent[0].0, 100);
+    assert_eq!(connect_response(&net.sent[0].1), Err(b"bad token".to_vec()));
+    assert_eq!(net.events, [Event::Rejected { peer: 100, reason: b"bad token".to_vec() }]);
+    assert_eq!(server.stats().rejected, 1);
+}
+
+#[test]
+fn a_second_connect_request_from_a_peer_gets_the_same_id() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = token_net(5);
+
+    assert!(server.process(77, &mut connect_request(b"token"), &mut net));
+    assert!(server.process(77, &mut connect_request(b"token"), &mut net));
+    assert_eq!(server.client_ids(), [5]);
+    assert_eq!(net.sent.len(), 2);
+    for (peer, packet) in net.sent.iter() {
+        assert_eq!(*peer, 77);
+        assert_eq!(connect_response(packet), Ok(5));
+    }
+}
+
+#[test]
+fn a_client_is_sent_updates_only_after_it_acknowledges_its_id() {
+    let (mut world, mut server, moving) = moving_server(options());
+    world.spawn(server.schema(), moving, 1, 2);
+    let mut net = token_net(7);
+    assert!(server.process(PEER, &mut connect_request(b"token"), &mut net));
+    net.sent.clear();
+
+    for _ in 0..16 {
+        step(&mut server, &mut world, &mut net);
+    }
+    assert!(net.sent.iter().all(|(_, packet)| message_of(packet) == Message::ConnectResponse));
+
+    assert!(server.process(PEER, &mut connect_ack(7), &mut net));
+    net.sent.clear();
+    step(&mut server, &mut world, &mut net);
+    let update = net.update(server.schema());
+    assert_eq!(update.records.len(), 1);
+    assert!(update.records[0].is_full());
+}
+
+#[test]
+fn connecting_and_leaving_are_events() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = token_net(9);
+
+    assert!(server.add_client(7, &mut net));
+    assert!(server.process(PEER, &mut connect_request(b"token"), &mut net));
+    assert!(server.process(PEER, &mut connect_ack(9), &mut net));
+    assert!(server.remove_client(7, &mut net));
+    assert_eq!(
+        net.events,
+        [
+            Event::Accepted { peer: 7, client: 7 },
+            Event::Ready { peer: 7, client: 7 },
+            Event::Accepted { peer: PEER, client: 9 },
+            Event::Ready { peer: PEER, client: 9 },
+            Event::Removed { peer: 7, client: 7 },
+        ]
+    );
+    let stats = server.stats();
+    assert_eq!((stats.accepted, stats.ready, stats.removed), (2, 1, 1));
+}
+
+#[test]
+fn an_acknowledgement_of_another_id_is_refused() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = token_net(7);
+    assert!(server.process(PEER, &mut connect_request(b"token"), &mut net));
+    net.events.clear();
+
+    assert!(!server.process(PEER, &mut connect_ack(8), &mut net));
+    assert_eq!(
+        net.events,
+        [Event::BadPacket { peer: PEER, message: Some(Message::ConnectAck), problem: PacketProblem::WrongClient }]
+    );
+}
+
+#[test]
+fn a_client_id_that_cannot_be_in_a_network_id_is_refused() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = token_net(NO_CLIENT);
+    assert!(!server.add_client(NO_CLIENT, &mut net));
+
+    assert!(server.process(PEER, &mut connect_request(b"token"), &mut net));
+    assert!(!server.has_client(NO_CLIENT));
+    assert_eq!(server.client_count(), 0);
+    assert_eq!(net.sent.len(), 1);
+    assert_eq!(connect_response(&net.sent[0].1), Err(b"client id out of range".to_vec()));
+}
+
+#[test]
+fn freed_client_ids_are_given_again_after_the_ids_run_out() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    for client in 1..NO_CLIENT {
+        assert!(server.add_client(client, &mut net));
+    }
+    assert!(server.remove_client(1, &mut net));
+    net.sent.clear();
+
+    assert!(server.process(1000, &mut connect_request(b"token"), &mut net));
+    assert!(server.has_client(1));
+    assert_eq!(net.sent.len(), 1);
+    assert_eq!(net.sent[0].0, 1000);
+    assert_eq!(connect_response(&net.sent[0].1), Ok(1));
+}
+
+#[test]
+fn a_client_that_is_silent_too_long_is_removed() {
+    struct Case {
+        timeout: f64,
+        ticks: &'static [f64],
+        /// Whether the client is there after each tick.
+        there: &'static [bool],
+    }
+    let cases = [
+        Case { timeout: 2.0, ticks: &[1.0, 1.0], there: &[true, false] },
+        Case { timeout: 0.25, ticks: &[0.125, 0.125], there: &[true, false] },
+        Case { timeout: 0.0, ticks: &[1.0, 1000.0], there: &[true, true] },
+    ];
+    for case in cases {
+        let (mut world, mut server, _) = moving_server(ServerOptions {
+            idle_timeout_seconds: case.timeout,
+            ..options()
+        });
+        let mut net = Net::new();
+        assert!(server.add_client(1, &mut net));
+        for (seconds, there) in case.ticks.iter().zip(case.there) {
+            assert!(server.tick(&mut world.registry, *seconds, &mut net));
+            assert_eq!(server.has_client(1), *there);
+        }
+        let timed_out = !case.there[case.there.len() - 1];
+        assert_eq!(net.events.contains(&Event::TimedOut { peer: 1, client: 1 }), timed_out);
+        assert_eq!(server.stats().timed_out, timed_out as u64);
+    }
+}
+
+#[test]
+fn a_packet_from_a_client_restarts_its_idle_time() {
+    let (mut world, mut server, _) = moving_server(ServerOptions {
+        idle_timeout_seconds: 2.0,
+        ..options()
+    });
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    assert!(server.process(1, &mut ack(&[], server.options().protocol), &mut net));
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    assert!(server.has_client(1));
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    assert!(!server.has_client(1));
+}
+
+#[test]
+fn the_local_client_is_never_idle() {
+    let (mut world, mut server, _) = moving_server(ServerOptions {
+        idle_timeout_seconds: 1.0,
+        ..options()
+    });
+    let mut net = Net::new();
+    let local = server.add_local_client().unwrap();
+
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    assert!(server.tick(&mut world.registry, 1.0, &mut net));
+    assert!(server.has_client(local));
+    assert_eq!(server.client_count(), 1);
+    assert!(net.sent.is_empty());
+}
+
+#[test]
+fn there_is_one_local_client_and_it_takes_a_free_id() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+
+    assert_eq!(server.add_local_client(), Some(2));
+    assert_eq!(server.local_client(), Some(2));
+    assert!(server.has_client(2));
+    assert_eq!(server.client_count(), 2);
+    assert_eq!(server.add_local_client(), None);
+
+    assert!(server.remove_client(2, &mut net));
+    assert_eq!(server.local_client(), None);
+    assert!(!net.events.iter().any(|event| matches!(event, Event::Removed { .. })));
+}
+
+#[test]
+fn a_client_id_is_added_once_and_gone_when_removed() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(7, &mut net));
+    assert!(!server.add_client(7, &mut net));
+    assert_eq!(server.client_count(), 1);
+    assert!(server.remove_client(7, &mut net));
+    assert!(!server.has_client(7));
+    assert!(!server.remove_client(7, &mut net));
+}
+
+#[test]
+fn a_client_connects_even_if_each_packet_of_the_handshake_is_lost_once() {
+    let (mut world, mut server, moving) = moving_server(options());
+    world.spawn(server.schema(), moving, 1, 2);
+    let mut net = token_net(7);
+    let (mut client_world, mut client_schema) = World::new(SECONDS_PER_FRAME);
+    define_moving(&client_world, &mut client_schema);
+    let options = ClientOptions::connecting(Protocol::default(), b"token");
+    let mut client = Client::new(&mut client_world.registry, client_schema, options).ok().unwrap();
+    let mut player = Player::new();
+    let mut lost: Vec<Message> = Vec::new();
+    let mut lose_first = |packet: &bit_buffer::BitBuffer| {
+        let message = message_of(packet);
+        let losable = [Message::ConnectRequest, Message::ConnectResponse, Message::ConnectAck, Message::ServerUpdate];
+        let is_lost = losable.contains(&message) && !lost.contains(&message);
+        if is_lost {
+            lost.push(message);
+        }
+        is_lost
+    };
+
+    for _ in 0..240 {
+        assert!(client.tick(&mut client_world.registry, SECONDS_PER_FRAME, &mut player));
+        for packet in player.take_sent() {
+            if !lose_first(&packet) {
+                server.receive(PEER, packet);
+            }
+        }
+        step(&mut server, &mut world, &mut net);
+        for (peer, packet) in std::mem::take(&mut net.sent) {
+            assert_eq!(peer, PEER);
+            if !lose_first(&packet) {
+                client.receive(packet);
+            }
+        }
+        if client.connection() == Connection::Ready {
+            break;
+        }
+    }
+
+    assert_eq!(lost.len(), 4);
+    assert_eq!(client.connection(), Connection::Ready);
+    assert_eq!(client.id(), 7);
+    assert!(server.has_client(7));
+}

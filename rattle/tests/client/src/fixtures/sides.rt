@@ -1,0 +1,200 @@
+//! The hosts of the server and of a client, and a client with its own world.
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Event, Mode, NewEntity, Rollback};
+use component::{ClientId, NetworkId};
+use registry::Registry;
+use server::PeerId;
+use storage::Entity;
+
+use super::*;
+
+/// The server's side of the game.
+#[derive(Drop)]
+pub struct Hosting {
+    pub rules: Rules,
+    pub sent: Vec<(PeerId, BitBuffer)>,
+    /// What the host decides for each client and entity, if not to send all of it.
+    pub decisions: Vec<(ClientId, Entity, server::Decision)>,
+}
+
+impl server::Host for Hosting {
+    #[unconfined]
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        self.sent.push((peer, packet.clone()));
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        self.rules.step(registry, frame, None);
+    }
+
+    #[unconfined]
+    fn decide(&mut self, client: ClientId, entity: Entity) -> server::Decision {
+        match self.decisions.iter().find(|(to, about, _)| *to == client && *about == entity) {
+            Some((_, _, decision)) => *decision,
+            None => server::Decision::ALWAYS,
+        }
+    }
+}
+
+/// How the client chooses the mode of a new entity.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub enum Choice {
+    Default,
+    Always(Mode),
+    /// By archetype id.
+    PerArchetype([Mode; 4]),
+    /// Predicted if the entity has the Red tag, and buffered if not.
+    PredictRed,
+    /// Buffered if its position starts right of x = 0, and snapped if not.
+    BufferRightOfZero,
+}
+
+/// A client's side of the game. It records all that the client asks of it.
+#[derive(Drop)]
+pub struct Playing {
+    pub rules: Rules,
+    pub sent: Vec<BitBuffer>,
+    pub choice: Choice,
+    pub simulated: Vec<u32>,
+    pub resimulated: Vec<(u32, Option<Vec<Entity>>)>,
+    /// The first frame, the last one and the entities of each rollback, with the positions they were rolled back to.
+    pub rollbacks: Vec<(u32, u32, Vec<(Entity, Option<Pos>)>)>,
+    pub events: Vec<Event>,
+    /// An entity whose position is noted in each frame that is simulated, and in each that is simulated again.
+    pub watched: Option<Entity>,
+    pub watched_when_simulated: Vec<(u32, Option<Pos>)>,
+    pub watched_when_resimulated: Vec<(u32, Option<Pos>)>,
+}
+
+impl client::Host for Playing {
+    #[unconfined]
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    #[unconfined]
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        self.simulated.push(frame);
+        if let Some(watched) = self.watched {
+            self.watched_when_simulated.push((frame, registry.get(&self.rules.keys.pos, watched).copied()));
+        }
+        self.rules.step(registry, frame, None);
+    }
+
+    #[unconfined]
+    fn resimulate(&mut self, registry: &mut Registry, frame: u32, entities: Option<&[Entity]>) {
+        self.resimulated.push((frame, entities.map(|entities| entities.to_vec())));
+        if let Some(watched) = self.watched {
+            self.watched_when_resimulated.push((frame, registry.get(&self.rules.keys.pos, watched).copied()));
+        }
+        self.rules.step(registry, frame, entities);
+    }
+
+    #[unconfined]
+    fn choose_mode(&mut self, entity: NewEntity<'_>) -> Option<Mode> {
+        match self.choice {
+            Choice::Default => None,
+            Choice::Always(mode) => Some(mode),
+            Choice::PerArchetype(modes) => Some(modes[entity.archetype_id.0 as usize]),
+            Choice::PredictRed => {
+                Some(if entity.has_tag(self.rules.keys.red) { Mode::Predicted } else { Mode::Buffered })
+            }
+            Choice::BufferRightOfZero => match entity.value(POS, &PosCodec) {
+                Some(pos) if pos.x > 0 => Some(Mode::Buffered),
+                _ => Some(Mode::Snap),
+            },
+        }
+    }
+
+    #[unconfined]
+    fn rolled_back(&mut self, registry: &mut Registry, rollback: Rollback<'_>) {
+        let keys = &self.rules.keys;
+        let position_of = |entity: &Entity| (*entity, registry.get(&keys.pos, *entity).copied());
+        let restored = rollback.entities.iter().map(position_of).collect();
+        self.rollbacks.push((rollback.to, rollback.until, restored));
+    }
+
+    #[unconfined]
+    fn event(&mut self, event: Event) {
+        self.events.push(event);
+    }
+}
+
+/// A client, its world, and what it has been sent.
+#[derive(Drop)]
+pub struct Player {
+    pub client: GameClient,
+    pub world: World,
+    pub side: Playing,
+    /// Packets from the server that haven't been given to the client yet.
+    pub inbox: Vec<BitBuffer>,
+}
+
+impl Player {
+    #[unconfined]
+    pub fn new(options: ClientOptions) -> Player {
+        let (mut world, schema) = new_world();
+        let client = Client::new(&mut world.registry, schema, options).ok().unwrap();
+        let rules = Rules { keys: world.keys.clone(), bang_frames: Vec::new() };
+        let side = Playing {
+            rules,
+            sent: Vec::new(),
+            choice: Choice::Default,
+            simulated: Vec::new(),
+            resimulated: Vec::new(),
+            rollbacks: Vec::new(),
+            events: Vec::new(),
+            watched: None,
+            watched_when_simulated: Vec::new(),
+            watched_when_resimulated: Vec::new(),
+        };
+        Player { client, world, side, inbox: Vec::new() }
+    }
+
+    pub fn tick(&mut self, seconds: f64) -> bool {
+        self.client.tick(&mut self.world.registry, seconds, &mut self.side)
+    }
+
+    /// Gives the client what it has been sent, and ticks it by a frame.
+    #[unconfined]
+    pub fn take_mail_and_tick(&mut self) {
+        for packet in std::mem::take(&mut self.inbox) {
+            self.client.receive(packet);
+        }
+        self.tick(SECONDS_PER_FRAME);
+    }
+
+    #[unconfined]
+    pub fn process(&mut self, packet: &BitBuffer) -> bool {
+        let mut copy = packet.clone();
+        self.client.process(&mut self.world.registry, &mut copy, &mut self.side)
+    }
+
+    pub fn set_walk(&mut self, dx: i32) {
+        self.client.set_input(&mut self.world.registry, &WalkCodec, &Walk { dx });
+    }
+
+    pub fn set_mode(&mut self, id: NetworkId, mode: Mode) -> Result<(), client::ModeError> {
+        self.client.set_mode(&mut self.world.registry, id, mode)
+    }
+
+    pub fn show(&mut self, frame: u32) {
+        self.client.show_buffered_frame(&mut self.world.registry, frame);
+    }
+
+    /// The client's entity and its position, for a server entity that the client calls `id`.
+    pub fn local(&self, id: NetworkId) -> Option<Entity> {
+        self.client.local_entity(id)
+    }
+
+    #[unconfined]
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.side.events)
+    }
+
+    pub fn display_at(&mut self, frame: f64) -> client::Display<'_> {
+        self.client.update_display_at(&self.world.registry, frame);
+        self.client.display()
+    }
+}

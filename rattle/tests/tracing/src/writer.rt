@@ -1,0 +1,26 @@
+use fixture::{ServerHost, TestServer, World, define_position_actor};
+use server::ServerOptions;
+use trace::{DirectoryWriter, EventKind, Role, WriterOptions, read_directory};
+use wire::Protocol;
+
+#[test]
+fn a_server_writes_its_events_to_the_trace_directory_that_it_is_given() {
+    let directory = std::env::temp_dir().join("uroko_sync_tests").join("owned_trace_writer");
+    let _ = std::fs::remove_dir_all(&directory);
+    let options = WriterOptions { flush_threshold_bytes: 1, ..WriterOptions::new(directory.clone()) };
+    let writer = DirectoryWriter::start(options).unwrap();
+
+    let (mut world, mut schema) = World::new();
+    define_position_actor(&world, &mut schema);
+    let options = ServerOptions::new(Protocol::default());
+    let mut server = TestServer::with_tracer(&mut world.registry, schema, options, writer);
+    assert!(server.add_client(1, &mut ServerHost::default()));
+    server.tracer().flush().unwrap();
+    drop(server);
+
+    let files = read_directory(&directory).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].header.role, Role::Server);
+    let records = files[0].records().unwrap();
+    assert!(records.iter().any(|record| record.event.kind == EventKind::ClientConnected && record.event.client == 1));
+}

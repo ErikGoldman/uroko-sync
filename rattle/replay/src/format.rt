@@ -1,0 +1,209 @@
+//! The fields of a frame's payload, apart from the components and cues themselves.
+//!
+//! First come the number of records and the records, and then the cues, each after a set flag, up to a clear one. What
+//! is read may be anything, so whatever C++ couldn't have written is an error, and never a panic.
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::NetworkId;
+use cue::MAX_CUE_BITS;
+use wire::{read_cue_frame, read_flag, read_number, write_cue_frame, write_flag, write_number};
+
+ghost { from Rattle.wire.specs use ReadsBack, append, low_bits, unread };
+
+const COUNT_BITS: usize = 16;
+const ID_BITS: usize = 32;
+const ARCHETYPE_BITS: usize = 32;
+const MASK_BITS: usize = 64;
+const SECONDS_BITS: usize = 32;
+
+/// How many records, or bits of a component, fit in their field.
+pub(crate) const MAX_COUNT: u32 = 0xffff;
+
+/// What a recording calls the entity in this slot of the server. 0 is none. It wraps as C++'s does, which no server
+/// with fewer than 2^32 - 1 slots reaches.
+pub(crate) fn id_of_slot(slot: u32) -> u32
+    ensures { result ≡ (slot + 1) % 2 ^ 32 }
+{
+    slot.wrapping_add(1)
+}
+
+/// An entity's state, up to its components.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct StateHead {
+    pub id: u32,
+    pub archetype: u32,
+    pub tags: u64,
+    /// Bit i says that the entity has the archetype's component i.
+    pub present: u64,
+    /// How many components follow.
+    pub components: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Record {
+    Destroyed { id: u32 },
+    State(StateHead),
+}
+
+/// A component's index in the archetype, and how many bits of it follow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ComponentHead {
+    pub index: u32,
+    pub bits: u32,
+}
+
+/// A cue, up to its value.
+#[derive(Clone, Copy)]
+pub(crate) struct CueHead {
+    /// The id of the entity that it is of, or 0 if that wasn't replicated.
+    pub owner: u32,
+    pub frame: u32,
+    pub kind: u32,
+    pub relevance_seconds: f32,
+    pub only_to_owner: bool,
+    pub value_bits: u32,
+}
+
+pub(crate) fn write_count(out: &mut BitBuffer, count: u32)
+    ensures { out.new ≡ append out.old (low_bits 16 count) }
+{
+    write_number(out, count, COUNT_BITS);
+}
+
+pub(crate) fn read_count(input: &mut BitBuffer) -> Result<u32, DecodeError>
+    ensures within { (count : ℕ) → result ≡ Ok count → input.new.cursor ≤ length input.new.bits }
+    ensures reads_back { ReadsBack (low_bits 16) (λ count. count < 2 ^ 16) input.old input.new result }
+{
+    read_number(input, COUNT_BITS)
+}
+
+pub(crate) fn write_destroyed(out: &mut BitBuffer, id: u32)
+    ensures { out.new ≡ append out.old (specs.record_bits (specs.Destroyed id)) }
+{
+    write_flag(out, true);
+    write_number(out, id, ID_BITS);
+}
+
+pub(crate) fn write_state(out: &mut BitBuffer, state: StateHead)
+    ensures { out.new ≡ append out.old (specs.record_bits (specs.State state)) }
+{
+    write_flag(out, false);
+    write_number(out, state.id, ID_BITS);
+    write_number(out, state.archetype, ARCHETYPE_BITS);
+    write_mask(out, state.tags);
+    write_mask(out, state.present);
+    write_count(out, state.components);
+}
+
+pub(crate) fn read_record(input: &mut BitBuffer) -> Result<Record, DecodeError>
+    ensures reads_back { ReadsBack specs.record_bits specs.RecordFits input.old input.new result }
+{
+    if read_flag(input)? {
+        Ok(Record::Destroyed { id: read_id(input)? })
+    } else {
+        Ok(Record::State(read_state(input)?))
+    }
+}
+
+fn read_state(input: &mut BitBuffer) -> Result<StateHead, DecodeError>
+    ensures reads_back { ReadsBack specs.state_bits specs.StateFits input.old input.new result }
+{
+    let id = read_id(input)?;
+    let archetype = read_number(input, ARCHETYPE_BITS)?;
+    let tags = read_mask(input)?;
+    let present = read_mask(input)?;
+    let components = read_count(input)?;
+    Ok(StateHead { id, archetype, tags, present, components })
+}
+
+fn read_id(input: &mut BitBuffer) -> Result<u32, DecodeError>
+    ensures reads_back { ReadsBack (low_bits 32) specs.IsId input.old input.new result }
+{
+    let id = read_number(input, ID_BITS)?;
+    if id == 0 || id > NetworkId::MAX_WIRE_ID {
+        return Err(DecodeError::Invalid);
+    }
+    Ok(id)
+}
+
+fn write_mask(out: &mut BitBuffer, mask: u64)
+    ensures { out.new ≡ append out.old (low_bits 64 mask) }
+{
+    out.write_unsigned_bits(mask, MASK_BITS);
+}
+
+fn read_mask(input: &mut BitBuffer) -> Result<u64, DecodeError>
+    ensures reads_back { ReadsBack (low_bits 64) (λ mask. mask < 2 ^ 64) input.old input.new result }
+{
+    Ok(input.read_unsigned_bits(MASK_BITS)?)
+}
+
+pub(crate) fn write_component(out: &mut BitBuffer, index: u32, value: &BitBuffer)
+    requires { length value.now.bits < 2 ^ 16 }
+    ensures {
+        out.new ≡ append out.old (low_bits 16 index ++ low_bits 16 (length value.now.bits) ++ value.now.bits)
+    }
+{
+    write_count(out, index);
+    write_count(out, value.bit_size() as u32);
+    out.write_buffer_bits(value);
+}
+
+/// Reads a component as `write_component` wrote it, and adds its value to the end of `value`.
+pub(crate) fn read_component(input: &mut BitBuffer, value: &mut BitBuffer) -> Result<ComponentHead, DecodeError>
+    ensures reads_back {
+        (index : ℕ) (bits rest : List Bool) → index < 2 ^ 16 → length bits < 2 ^ 16
+        → unread input.old ≡ low_bits 16 index ++ low_bits 16 (length bits) ++ bits ++ rest
+        → (head : _) × (result ≡ Ok head) × (head.index ≡ index) × (head.bits ≡ length bits)
+          × (value.new ≡ append value.old bits) × (unread input.new ≡ rest)
+    }
+{
+    let head = read_component_head(input)?;
+    input.read_buffer_bits(value, head.bits as usize)?;
+    Ok(head)
+}
+
+pub(crate) fn read_component_head(input: &mut BitBuffer) -> Result<ComponentHead, DecodeError>
+    ensures within { (head : _) → result ≡ Ok head → input.new.cursor ≤ length input.new.bits }
+    ensures reads_back { ReadsBack specs.component_head_bits specs.ComponentHeadFits input.old input.new result }
+{
+    let index = read_count(input)?;
+    let bits = read_count(input)?;
+    Ok(ComponentHead { index, bits })
+}
+
+/// Writes a cue. `cue.value_bits` is how many bits `value` has.
+pub(crate) fn write_cue(out: &mut BitBuffer, recorded_frame: u32, cue: CueHead, value: &BitBuffer) {
+    write_flag(out, true);
+    write_number(out, cue.owner, ID_BITS);
+    write_cue_frame(out, recorded_frame, cue.frame);
+    write_count(out, cue.kind);
+    write_number(out, cue.relevance_seconds.to_bits(), SECONDS_BITS);
+    write_flag(out, cue.only_to_owner);
+    write_count(out, cue.value_bits);
+    out.write_buffer_bits(value);
+}
+
+pub(crate) fn write_no_more_cues(out: &mut BitBuffer) {
+    write_flag(out, false);
+}
+
+/// Reads the next cue up to its value. None if there are no more.
+pub(crate) fn read_cue_head(input: &mut BitBuffer, recorded_frame: u32) -> Result<Option<CueHead>, DecodeError> {
+    if !read_flag(input)? {
+        return Ok(None);
+    }
+    let cue = CueHead {
+        owner: read_number(input, ID_BITS)?,
+        frame: read_cue_frame(input, recorded_frame)?,
+        kind: read_count(input)?,
+        relevance_seconds: f32::from_bits(read_number(input, SECONDS_BITS)?),
+        only_to_owner: read_flag(input)?,
+        value_bits: read_count(input)?,
+    };
+    if cue.value_bits as usize > MAX_CUE_BITS {
+        return Err(DecodeError::Invalid);
+    }
+    Ok(Some(cue))
+}

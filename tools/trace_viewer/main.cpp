@@ -1,5 +1,4 @@
-#include "ashiato/sync/tracing.hpp"
-#include "ashiato/sync/types.hpp"
+#include "ktrace/ktrace.hpp"
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -33,12 +32,12 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 #endif
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION) && !defined(_WIN32)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION) && !defined(_WIN32)
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -46,13 +45,13 @@
 #include <unistd.h>
 #endif
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION) && !defined(MSG_NOSIGNAL)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION) && !defined(MSG_NOSIGNAL)
 #define MSG_NOSIGNAL 0
 #endif
 
 namespace {
 
-using namespace ashiato::sync;
+using namespace ktrace;
 
 constexpr float label_width = 340.0f;
 constexpr float row_height = 24.0f;
@@ -69,7 +68,7 @@ constexpr ImU32 timeline_link_color = IM_COL32(194, 200, 210, 125);
 struct SelectedCell {
     int source_index = -1;
     ClientEntityNetworkId network_id = invalid_client_entity_network_id;
-    ashiato::Entity component{};
+    Entity component{};
     SyncFrame frame = 0;
     KTraceRunId run = 0;
     std::vector<std::uint32_t> event_indices;
@@ -113,7 +112,7 @@ bool operator!=(const SelectedPacketChip& lhs, const SelectedPacketChip& rhs) {
 struct EventVisualKey {
     int source_index = -1;
     ClientEntityNetworkId network_id = invalid_client_entity_network_id;
-    ashiato::Entity component{};
+    Entity component{};
     SyncFrame frame = 0;
     KTraceRunId run = 0;
 };
@@ -281,8 +280,8 @@ struct PayloadPacketInfo {
     SyncFrame frame = 0;
     ClientId client = invalid_client_id;
     ClientEntityNetworkId network_id = invalid_client_entity_network_id;
-    ashiato::Entity component{};
-    ashiato::Entity server_entity{};
+    Entity component{};
+    Entity server_entity{};
     SyncTracePayloadSource payload_source = SyncTracePayloadSource::Network;
     std::uint8_t payload_tag_bits = 0;
     std::string source;
@@ -433,7 +432,7 @@ struct EntityExpansionKeyHash {
 struct ComponentExpansionKey {
     int source_index = -1;
     ClientEntityNetworkId network_id = invalid_client_entity_network_id;
-    ashiato::Entity component{};
+    Entity component{};
 };
 
 bool operator==(const ComponentExpansionKey& lhs, const ComponentExpansionKey& rhs) {
@@ -518,7 +517,7 @@ struct ViewerState {
     std::uint64_t payload_max_us = 0;
     bool payload_dirty = true;
     bool payload_view_dirty = true;
-    std::unordered_map<ClientEntityNetworkId, ashiato::Entity> server_entities_by_network_id;
+    std::unordered_map<ClientEntityNetworkId, Entity> server_entities_by_network_id;
     int selected_packet_client = 0;
     std::array<char, 1024> picker_path{};
     std::vector<DirectoryPickerEntry> picker_entries;
@@ -526,7 +525,7 @@ struct ViewerState {
     int picker_selected = -1;
     bool directory_has_ktrace_files = false;
     bool picker_path_has_ktrace_files = false;
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
     std::string screenshot_path;
     std::string last_screenshot_path;
     std::string control_socket_path;
@@ -536,7 +535,7 @@ struct ViewerState {
     std::unordered_map<ComponentExpansionKey, RunLaneLayout, ComponentExpansionKeyHash> run_lane_layouts;
     std::unordered_map<EventVisualKey, float, EventVisualKeyHash> event_hover_alpha;
     std::unordered_map<PacketVisualKey, float, PacketVisualKeyHash> packet_hover_alpha;
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
     std::uint32_t screenshot_counter = 0;
     bool screenshot_requested = false;
     bool screenshot_failed = false;
@@ -550,7 +549,7 @@ struct ViewerState {
     TraceLoadState loader;
 };
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
 struct PendingMouseClick {
     float x = 0.0f;
     float y = 0.0f;
@@ -617,7 +616,7 @@ bool has_state(const KTraceFrameCell& cell, KTraceCellState state) {
     return (cell.state_mask & static_cast<std::uint32_t>(state)) != 0U;
 }
 
-bool is_cue_row_component(ashiato::Entity component) noexcept {
+bool is_cue_row_component(Entity component) noexcept {
     return (component.value & (std::uint64_t{1} << 63U)) != 0U;
 }
 
@@ -627,12 +626,12 @@ double elapsed_ms(Clock::time_point start, Clock::time_point end = Clock::now())
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
 std::string default_screenshot_path(ViewerState& state) {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
     std::filesystem::path path = std::filesystem::temp_directory_path();
-    path /= "ashiato_sync_trace_viewer_" + std::to_string(ms) + "_" + std::to_string(state.screenshot_counter++) + ".png";
+    path /= "uroko_sync_trace_viewer_" + std::to_string(ms) + "_" + std::to_string(state.screenshot_counter++) + ".png";
     return path.string();
 }
 
@@ -721,7 +720,7 @@ bool write_framebuffer_png(const std::string& path, int width, int height, std::
 }
 #endif
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
 int mouse_button_from_token(const std::string& token) {
     if (token.empty() || token == "left" || token == "0") {
         return 0;
@@ -1003,16 +1002,6 @@ void stop_control_server(ControlServer&) {}
 void poll_control_server(ControlServer&, ViewerState&, AutomationInput&, GLFWwindow*) {}
 #endif
 #endif
-
-SyncFrame component_end_frame(const KTraceComponentRow& component, SyncFrame fallback) {
-    SyncFrame end = fallback;
-    for (const KTraceFrameRun& run : component.runs) {
-        for (const KTraceFrameCell& cell : run.frames) {
-            end = std::max(end, cell.frame);
-        }
-    }
-    return end;
-}
 
 SyncFrame run_end_frame(const KTraceFrameRun& run) {
     SyncFrame end = run.start_frame;
@@ -1331,15 +1320,6 @@ std::size_t cue_lifecycle_slot(SyncTraceEventType type) {
     }
 }
 
-std::string mode_name(ReplicationClientMode mode) {
-    switch (mode) {
-    case ReplicationClientMode::Snap: return "snap";
-    case ReplicationClientMode::BufferedInterpolation: return "buffered interpolation";
-    case ReplicationClientMode::Predict: return "predict";
-    }
-    return "unknown";
-}
-
 std::string source_label(const KTraceSourceHistory& source) {
     if (source.role == SyncTraceRole::Server) {
         return "server";
@@ -1395,18 +1375,6 @@ PacketKeyValues parse_packet_data(const std::string& data) {
 std::string packet_value(const PacketKeyValues& values, const char* key) {
     const auto found = values.values.find(key);
     return found != values.values.end() ? found->second : std::string{};
-}
-
-std::uint64_t packet_u64(const PacketKeyValues& values, const char* key) {
-    const std::string value = packet_value(values, key);
-    if (value.empty()) {
-        return 0;
-    }
-    try {
-        return static_cast<std::uint64_t>(std::stoull(value));
-    } catch (...) {
-        return 0;
-    }
 }
 
 ClientId parse_packet_client(const PacketKeyValues& values, const KTraceSourceHistory& source, const SyncTraceEvent& event) {
@@ -1708,7 +1676,7 @@ void rebuild_packet_log_rows(ViewerState& state) {
             return client.client == event.client;
         });
         if (found == state.packet_clients.end()) {
-            state.packet_clients.push_back(PacketClientTimeline{event.client, {}, {}});
+            state.packet_clients.push_back(PacketClientTimeline{event.client, {}, {}, {}, {}});
             found = state.packet_clients.end() - 1;
         }
         found->event_indices.push_back(event_index);
@@ -1798,7 +1766,7 @@ std::string entity_label(const KTraceEntityRow& entity) {
     return out.str();
 }
 
-std::string component_label(const KTraceSourceHistory& source, ashiato::Entity component) {
+std::string component_label(const KTraceSourceHistory& source, Entity component) {
     if (!component) {
         return "entity lifetime";
     }
@@ -1810,14 +1778,6 @@ std::string component_label(const KTraceSourceHistory& source, ashiato::Entity c
         return found->second;
     }
     return "component " + std::to_string(component.value);
-}
-
-std::string cue_label(const KTraceSourceHistory& source, SyncCueTypeId cue_type) {
-    const auto found = source.cue_names.find(cue_type);
-    if (found != source.cue_names.end() && !found->second.empty()) {
-        return found->second;
-    }
-    return "cue " + std::to_string(cue_type);
 }
 
 std::string to_lower_copy(std::string value) {
@@ -1915,16 +1875,6 @@ const char* payload_direction_filter_label(PayloadDirectionFilter filter) {
     }
 }
 
-const char* payload_direction_label(std::uint8_t tag_bits) {
-    if ((tag_bits & sync_trace_payload_tag_outgoing) != 0U) {
-        return "server -> client";
-    }
-    if ((tag_bits & sync_trace_payload_tag_incoming) != 0U) {
-        return "client -> server";
-    }
-    return "unknown";
-}
-
 bool payload_direction_matches_filter(PayloadDirectionFilter filter, std::uint8_t tag_bits) {
     switch (filter) {
     case PayloadDirectionFilter::Outgoing:
@@ -1997,11 +1947,6 @@ bool payload_path_descends_from(const std::string& path, const std::string& root
 
 bool payload_path_matches_or_descends_from(const std::string& path, const std::string& root) {
     return root.empty() || path == root || payload_path_descends_from(path, root);
-}
-
-std::string payload_parent_path(const std::string& path) {
-    const std::size_t slash = path.rfind('/');
-    return slash == std::string::npos ? std::string{} : path.substr(0, slash);
 }
 
 int payload_path_depth(const std::string& path) {
@@ -2182,35 +2127,6 @@ PayloadSummary payload_filtered_summary(const ViewerState& state) {
         ++summary.packets;
     }
     return summary;
-}
-
-std::vector<PayloadClientSummary> payload_filtered_client_summaries(const ViewerState& state) {
-    std::vector<PayloadClientSummary> summaries;
-    for (int packet_index : state.payload_filtered_packets) {
-        if (packet_index < 0 || packet_index >= static_cast<int>(state.payload_packets.size())) {
-            continue;
-        }
-        const PayloadPacketInfo& packet = state.payload_packets[static_cast<std::size_t>(packet_index)];
-        auto found = std::find_if(summaries.begin(), summaries.end(), [&](const PayloadClientSummary& summary) {
-            return summary.payload_source == packet.payload_source && summary.client == packet.client;
-        });
-        if (found == summaries.end()) {
-            PayloadClientSummary summary;
-            summary.payload_source = packet.payload_source;
-            summary.client = packet.client;
-            summaries.push_back(summary);
-            found = summaries.end() - 1;
-        }
-        found->total_bits += packet.wire_bits;
-        ++found->packets;
-    }
-    std::sort(summaries.begin(), summaries.end(), [](const PayloadClientSummary& lhs, const PayloadClientSummary& rhs) {
-        if (lhs.payload_source != rhs.payload_source) {
-            return static_cast<unsigned>(lhs.payload_source) < static_cast<unsigned>(rhs.payload_source);
-        }
-        return lhs.client < rhs.client;
-    });
-    return summaries;
 }
 
 void rebuild_payload_filtered_packets(ViewerState& state) {
@@ -2832,7 +2748,7 @@ int find_payload_packet_for_packet_event(ViewerState& state, const PacketEventIn
     return best_index;
 }
 
-bool select_frame_cell(ViewerState& state, int source_index, SyncFrame frame, ClientEntityNetworkId network_id, ashiato::Entity component) {
+bool select_frame_cell(ViewerState& state, int source_index, SyncFrame frame, ClientEntityNetworkId network_id, Entity component) {
     if (source_index < 0 || source_index >= static_cast<int>(state.history.sources.size())) {
         return false;
     }
@@ -2922,7 +2838,7 @@ void jump_selected_frame_to_payload(ViewerState& state) {
 void jump_selected_packet_to_frame(ViewerState& state) {
     const PacketEventInfo* event = packet_navigation_event(state);
     if (event == nullptr ||
-        !select_frame_cell(state, event->source_index, packet_event_primary_payload_frame(*event), invalid_client_entity_network_id, ashiato::Entity{})) {
+        !select_frame_cell(state, event->source_index, packet_event_primary_payload_frame(*event), invalid_client_entity_network_id, Entity{})) {
         state.status = "no frame row matched the selected packet event";
         state.status_is_error = false;
     }
@@ -3403,7 +3319,7 @@ void draw_cell(
     SyncFrame min_frame,
     int row,
     const KTraceEntityRow& entity,
-    ashiato::Entity component,
+    Entity component,
     KTraceRunId run,
     int source_index,
     ViewerState& state,
@@ -3483,16 +3399,16 @@ void draw_cell(
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::SetTooltip("%s frame %u", visual.label, cell.frame);
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            SelectedCell selected{source_index, entity.client_network_id, component, cell.frame, run, cell.event_indices};
-            if (state.selected != selected) {
-                state.selected = selected;
+            SelectedCell clicked{source_index, entity.client_network_id, component, cell.frame, run, cell.event_indices};
+            if (state.selected != clicked) {
+                state.selected = clicked;
                 state.details_dirty = true;
             }
         }
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-            SelectedCell selected{source_index, entity.client_network_id, component, cell.frame, run, cell.event_indices};
-            if (state.selected != selected) {
-                state.selected = selected;
+            SelectedCell clicked{source_index, entity.client_network_id, component, cell.frame, run, cell.event_indices};
+            if (state.selected != clicked) {
+                state.selected = clicked;
                 state.details_dirty = true;
             }
             ImGui::OpenPopup(popup_id.c_str());
@@ -3517,7 +3433,7 @@ bool component_expanded(
     const ViewerState& state,
     int source_index,
     const KTraceEntityRow& entity,
-    ashiato::Entity component) {
+    Entity component) {
     return state.expanded_components.count(ComponentExpansionKey{source_index, entity.client_network_id, component}) != 0U;
 }
 
@@ -3574,7 +3490,7 @@ void toggle_component_expanded(
     ViewerState& state,
     int source_index,
     const KTraceEntityRow& entity,
-    ashiato::Entity component) {
+    Entity component) {
     const ComponentExpansionKey key{source_index, entity.client_network_id, component};
     if (state.expanded_components.count(key) != 0U) {
         state.expanded_components.erase(key);
@@ -3608,7 +3524,7 @@ void draw_component_toggle(
     ViewerState& state,
     int source_index,
     const KTraceEntityRow& entity,
-    ashiato::Entity component,
+    Entity component,
     const ImVec2& pos) {
     const auto found = std::find_if(entity.components.begin(), entity.components.end(), [component](const KTraceComponentRow& row) {
         return row.component == component;
@@ -3688,7 +3604,7 @@ void append_entity_frame_event_indices(
     const KTraceEntityRow& entity,
     SyncFrame frame,
     std::vector<std::uint32_t>& out) {
-    for_each_entity_cell(entity, [&](ashiato::Entity, KTraceRunId, const KTraceFrameCell& cell) {
+    for_each_entity_cell(entity, [&](Entity, KTraceRunId, const KTraceFrameCell& cell) {
         if (cell.frame == frame) {
             out.insert(out.end(), cell.event_indices.begin(), cell.event_indices.end());
         }
@@ -3697,7 +3613,7 @@ void append_entity_frame_event_indices(
 
 void append_component_frame_event_indices(
     const KTraceEntityRow& entity,
-    ashiato::Entity component_id,
+    Entity component_id,
     SyncFrame frame,
     std::vector<std::uint32_t>& out) {
     for (const KTraceComponentRow& component : entity.components) {
@@ -3753,7 +3669,7 @@ int draw_entity_summary_cells(
     int drawn = 0;
     for (SyncFrame frame = first_visible_frame; frame <= last_visible_frame; ++frame) {
         SummaryState summary = SummaryState::None;
-        for_each_entity_cell(entity, [&](ashiato::Entity, KTraceRunId, const KTraceFrameCell& cell) {
+        for_each_entity_cell(entity, [&](Entity, KTraceRunId, const KTraceFrameCell& cell) {
             if (cell.frame == frame) {
                 aggregate_entity_cell(summary, cell);
             }
@@ -3761,7 +3677,7 @@ int draw_entity_summary_cells(
         if (summary != SummaryState::None) {
             KTraceFrameCell cell = summary_cell(frame, summary);
             append_entity_frame_event_indices(entity, frame, cell.event_indices);
-            draw_cell(draw, source, cell, origin, scroll_x, scroll_y, min_frame, row, entity, ashiato::Entity{}, 0, source_index, state, proximity);
+            draw_cell(draw, source, cell, origin, scroll_x, scroll_y, min_frame, row, entity, Entity{}, 0, source_index, state, proximity);
             ++drawn;
         }
     }
@@ -3803,7 +3719,7 @@ int draw_component_summary_cells(
 
 SummaryState entity_summary_at_frame(const KTraceEntityRow& entity, SyncFrame frame) {
     SummaryState summary = SummaryState::None;
-    for_each_entity_cell(entity, [&](ashiato::Entity, KTraceRunId, const KTraceFrameCell& cell) {
+    for_each_entity_cell(entity, [&](Entity, KTraceRunId, const KTraceFrameCell& cell) {
         if (cell.frame == frame) {
             aggregate_entity_cell(summary, cell);
         }
@@ -3827,7 +3743,7 @@ SummaryState component_summary_at_frame(
 
 std::vector<SyncFrame> entity_summary_frames(const KTraceEntityRow& entity) {
     std::vector<SyncFrame> frames;
-    for_each_entity_cell(entity, [&](ashiato::Entity, KTraceRunId, const KTraceFrameCell& cell) {
+    for_each_entity_cell(entity, [&](Entity, KTraceRunId, const KTraceFrameCell& cell) {
         frames.push_back(cell.frame);
     });
     std::sort(frames.begin(), frames.end());
@@ -3835,7 +3751,7 @@ std::vector<SyncFrame> entity_summary_frames(const KTraceEntityRow& entity) {
     return frames;
 }
 
-std::vector<SyncFrame> component_summary_frames(const KTraceEntityRow& entity, ashiato::Entity component_id) {
+std::vector<SyncFrame> component_summary_frames(const KTraceEntityRow& entity, Entity component_id) {
     std::vector<SyncFrame> frames;
     for (const KTraceComponentRow& component : entity.components) {
         if (component.component != component_id) {
@@ -3854,7 +3770,7 @@ void append_nav_cell(
     std::vector<TimelineNavCell>& out,
     int source_index,
     const KTraceEntityRow& entity,
-    ashiato::Entity component,
+    Entity component,
     const KTraceFrameCell& cell,
     KTraceRunId run,
     int row) {
@@ -3878,7 +3794,7 @@ std::vector<TimelineNavCell> collect_timeline_nav_cells(
                 }
                 KTraceFrameCell cell = summary_cell(frame, summary);
                 append_entity_frame_event_indices(entity, frame, cell.event_indices);
-                append_nav_cell(cells, source_index, entity, ashiato::Entity{}, cell, 0, row);
+                append_nav_cell(cells, source_index, entity, Entity{}, cell, 0, row);
             }
             ++row;
             continue;
@@ -3938,37 +3854,6 @@ std::vector<TimelineNavCell> collect_timeline_nav_cells(
 SourceMetrics compute_source_metrics(const KTraceSourceHistory& source, ViewerState& state, int source_index);
 void rebuild_source_metrics(ViewerState& state);
 void update_source_metrics(ViewerState& state, int source_index);
-
-void apply_server_entity_links(SyncTraceHistory& history) {
-    std::unordered_map<ClientEntityNetworkId, ashiato::Entity> server_entities_by_network_id;
-    for (const KTraceSourceHistory& source : history.sources) {
-        if (source.role != SyncTraceRole::Server) {
-            continue;
-        }
-        for (const KTraceRecord& record : source.records) {
-            const SyncTraceEvent& event = record.event;
-            if (event.type == SyncTraceEventType::EntityStartedSyncing &&
-                event.client_network_id != invalid_client_entity_network_id &&
-                event.server_entity) {
-                server_entities_by_network_id[event.client_network_id] = event.server_entity;
-            }
-        }
-    }
-    if (server_entities_by_network_id.empty()) {
-        return;
-    }
-    for (KTraceSourceHistory& source : history.sources) {
-        if (source.role != SyncTraceRole::Client) {
-            continue;
-        }
-        for (KTraceEntityRow& entity : source.entities) {
-            const auto found = server_entities_by_network_id.find(entity.client_network_id);
-            if (found != server_entities_by_network_id.end()) {
-                entity.server_entity = found->second;
-            }
-        }
-    }
-}
 
 void link_client_source_to_server_entities(ViewerState& state, int source_index) {
     if (source_index < 0 || source_index >= static_cast<int>(state.history.sources.size()) ||
@@ -4223,7 +4108,7 @@ std::vector<SelectedCell> collect_benchmark_candidates(const KTraceSourceHistory
             for (KTraceRunId run_id = 0; run_id < component.runs.size(); ++run_id) {
                 for (const KTraceFrameCell& cell : component.runs[run_id].frames) {
                     candidates.push_back(
-                        SelectedCell{source_index, entity.client_network_id, component.component, cell.frame, run_id});
+                        SelectedCell{source_index, entity.client_network_id, component.component, cell.frame, run_id, {}});
                 }
             }
         }
@@ -4310,7 +4195,7 @@ void stream_trace_directory(
                 }
             }
             if (!cancel->load()) {
-                KTraceSourceHistory history = KTraceReader::build_source_history(std::move(file));
+                KTraceSourceHistory history = build_source_history(std::move(file));
                 SourceMetrics metrics = compute_collapsed_source_metrics(history);
                 std::vector<SelectedCell> benchmark_candidates = collect_benchmark_candidates(history, source_index);
                 push_loader_message(loader, TraceLoadMessage{
@@ -4669,7 +4554,7 @@ void rebuild_source_metrics(ViewerState& state) {
                 for (KTraceRunId run_id = 0; run_id < component.runs.size(); ++run_id) {
                     for (const KTraceFrameCell& cell : component.runs[run_id].frames) {
                         state.benchmark_candidates.push_back(
-                            SelectedCell{source_index, entity.client_network_id, component.component, cell.frame, run_id});
+                            SelectedCell{source_index, entity.client_network_id, component.component, cell.frame, run_id, {}});
                     }
                 }
             }
@@ -4701,7 +4586,7 @@ void update_source_metrics(ViewerState& state, int source_index) {
             for (KTraceRunId run_id = 0; run_id < component.runs.size(); ++run_id) {
                 for (const KTraceFrameCell& cell : component.runs[run_id].frames) {
                     state.benchmark_candidates.push_back(
-                        SelectedCell{source_index, entity.client_network_id, component.component, cell.frame, run_id});
+                        SelectedCell{source_index, entity.client_network_id, component.component, cell.frame, run_id, {}});
                 }
             }
         }
@@ -4739,12 +4624,6 @@ float packet_event_x(float column_x, const PacketEventInfo& event) {
 
 bool packet_event_matches_selection(const PacketEventInfo& event, const SelectedPacketChip& selected) {
     return selected.source_index == event.source_index && selected.event_index == event.record_index;
-}
-
-bool packet_event_hit(const ImVec2& center, const ImVec2& mouse) {
-    const ImVec2 min(center.x - packet_marker_size * 0.5f, center.y - packet_marker_size * 0.5f);
-    const ImVec2 max(center.x + packet_marker_size * 0.5f, center.y + packet_marker_size * 0.5f);
-    return mouse.x >= min.x && mouse.x <= max.x && mouse.y >= min.y && mouse.y <= max.y;
 }
 
 ImVec2 packet_marker_size_for_event(const PacketEventInfo& event) {
@@ -5909,35 +5788,6 @@ std::string cue_display_status(const CueDisplaySummary& summary) {
     return "from server";
 }
 
-void render_merged_cue_details(const std::vector<SelectedRecordDetail>& details) {
-    std::vector<std::string> order;
-    std::unordered_map<std::string, CueDisplaySummary> summaries;
-    for (const SelectedRecordDetail& detail : details) {
-        if (detail.record == nullptr || !is_cue_event(detail.record->event.type)) {
-            continue;
-        }
-        const std::string key = cue_instance_key(detail.record->event);
-        if (summaries.find(key) == summaries.end()) {
-            order.push_back(key);
-        }
-        merge_cue_display_event(summaries[key], detail);
-    }
-    for (const std::string& key : order) {
-        const auto found = summaries.find(key);
-        if (found == summaries.end() || found->second.event == nullptr) {
-            continue;
-        }
-        const CueDisplaySummary& summary = found->second;
-        const std::string label = "cue played: " +
-            cue_type_label(*summary.event, summary.source) +
-            " (" + cue_display_status(summary) + ")";
-        ImGui::TextColored(ImVec4(0.72f, 0.78f, 0.86f, 1.0f), "%s", label.c_str());
-        if (!summary.data.empty()) {
-            ImGui::TextWrapped("  data: %s", summary.data.c_str());
-        }
-    }
-}
-
 std::string trace_data_field(const std::string& data, const std::string& key) {
     const std::string prefix = key + "=";
     std::size_t begin = 0;
@@ -6080,56 +5930,6 @@ void render_selectable_detail_text(const char* id, const std::string& text) {
         ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_NoUndoRedo);
 }
 
-void render_record_detail(
-    const SelectedRecordDetail& detail,
-    const std::vector<SelectedRecordDetail>* selection_details = nullptr) {
-    if (detail.record == nullptr) {
-        return;
-    }
-    const KTraceRecord& record = *detail.record;
-    const SyncTraceEvent& event = record.event;
-    if (is_cue_event(event.type)) {
-        (void)selection_details;
-        return;
-    }
-    if (is_rollback_conflict_detail(event)) {
-        ImGui::TextColored(
-            ImVec4(0.72f, 0.78f, 0.86f, 1.0f),
-            "conflict triggered rollback");
-        return;
-    }
-    if (is_rollback_reason_detail(event)) {
-        if (!event.data.empty()) {
-            ImGui::TextWrapped("  reason: %s", event.data.c_str());
-        }
-        return;
-    }
-    if (detail.source_history != nullptr &&
-        is_received_component_detail(event)) {
-        const std::string label = detail_received_component_label(event, *detail.source_history);
-        ImGui::TextColored(ImVec4(0.72f, 0.78f, 0.86f, 1.0f), "%s", label.c_str());
-        if (!event.data.empty()) {
-            ImGui::TextWrapped("  data: %s", event.data.c_str());
-        }
-        return;
-    }
-    if (detail.source_history != nullptr &&
-        is_frame_component_detail(event)) {
-        const std::string label = detail_frame_component_label(record, *detail.source_history);
-        ImGui::TextColored(ImVec4(0.72f, 0.78f, 0.86f, 1.0f), "%s", label.c_str());
-        if (!event.data.empty()) {
-            ImGui::TextWrapped("  data: %s", event.data.c_str());
-        }
-        return;
-    }
-    ImGui::TextColored(ImVec4(0.72f, 0.78f, 0.86f, 1.0f), "%s", detail_source_label(record, detail.source.c_str()));
-    ImGui::SameLine();
-    ImGui::TextUnformatted(event_name(event.type).c_str());
-    if (!event.data.empty()) {
-        ImGui::TextWrapped("  data: %s", event.data.c_str());
-    }
-}
-
 void rebuild_detail_cache(ViewerState& state) {
     if (!state.details_dirty && state.cached_detail_selection == state.selected) {
         return;
@@ -6208,12 +6008,6 @@ ImU32 payload_scope_color(const std::string& name) {
     float b = 0.0f;
     ImGui::ColorConvertHSVtoRGB(hue, saturation, value, r, g, b);
     return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, 1.0f));
-}
-
-void set_payload_name_filter(ViewerState& state, const std::string& text) {
-    state.payload_filter_enabled = true;
-    std::snprintf(state.payload_filter.data(), state.payload_filter.size(), "%s", text.c_str());
-    state.payload_view_dirty = true;
 }
 
 void render_payload_bandwidth_chart(ViewerState& state) {
@@ -6594,12 +6388,6 @@ void render_payload_filter_controls(ViewerState& state) {
             state.payload_view_dirty = true;
         }
         ImGui::EndCombo();
-    }
-}
-
-void keep_selected_payload_packet_visible(ViewerState& state, const std::vector<int>& packets) {
-    if (!packets.empty() && std::find(packets.begin(), packets.end(), state.selected_payload_packet) == packets.end()) {
-        state.selected_payload_packet = packets.front();
     }
 }
 
@@ -6989,14 +6777,14 @@ void render_details(ViewerState& state) {
 void render_app(ViewerState& state) {
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize, ImGuiCond_Always);
-    ImGui::Begin("Ashiato Sync Trace Viewer", nullptr,
+    ImGui::Begin("Uroko Sync Trace Viewer", nullptr,
         ImGuiWindowFlags_NoDecoration |
             ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoResize |
             ImGuiWindowFlags_NoScrollbar |
             ImGuiWindowFlags_NoScrollWithMouse);
 
-    ImGui::TextColored(ImVec4(0.86f, 0.91f, 0.98f, 1.0f), "Ashiato Sync Trace Viewer");
+    ImGui::TextColored(ImVec4(0.86f, 0.91f, 0.98f, 1.0f), "Uroko Sync Trace Viewer");
     ImGui::SameLine();
     ImGui::TextColored(ImVec4(0.48f, 0.55f, 0.65f, 1.0f), "%zu sources", state.history.sources.size());
 
@@ -7190,7 +6978,7 @@ void write_metric_block(std::ofstream& out, const char* name, const std::vector<
 
 void write_benchmark_report(const ViewerState& state) {
     const std::string path = state.benchmark.options.report_path.empty()
-        ? std::string("/tmp/ashiato_sync_trace_viewer_benchmark.json")
+        ? std::string("/tmp/uroko_sync_trace_viewer_benchmark.json")
         : state.benchmark.options.report_path;
     std::ofstream out(path);
     if (!out) {
@@ -7273,7 +7061,7 @@ bool parse_args(int argc, char** argv, ViewerState& state) {
                 if (!parse_int_arg(require_value(), "--benchmark-frames", state.benchmark.options.frames)) {
                     return false;
                 }
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
             } else if (arg == "--control-socket") {
                 state.control_socket_path = require_value();
 #endif
@@ -7317,7 +7105,7 @@ int main(int argc, char** argv) {
 #if __APPLE__
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
-    GLFWwindow* window = glfwCreateWindow(1400, 900, "Ashiato Sync Trace Viewer", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1400, 900, "Uroko Sync Trace Viewer", nullptr, nullptr);
     if (window == nullptr) {
         std::fprintf(stderr, "failed to create trace viewer window\n");
         glfwTerminate();
@@ -7338,7 +7126,7 @@ int main(int argc, char** argv) {
         load_directory(state);
     }
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
     ControlServer control_server;
     std::string control_error;
     if (!start_control_server(control_server, state.control_socket_path, control_error)) {
@@ -7372,15 +7160,15 @@ int main(int argc, char** argv) {
         glfwPollEvents();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
         poll_control_server(control_server, state, automation_input, window);
 #endif
         process_loader_messages(state);
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
         apply_automation_input(automation_input);
 #endif
         ImGui::NewFrame();
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
         if (!state.benchmark.options.enabled && ImGui::IsKeyPressed(ImGuiKey_F12, false)) {
             request_screenshot(state);
         }
@@ -7397,7 +7185,7 @@ int main(int argc, char** argv) {
         glClearColor(0.08f, 0.08f, 0.09f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
         if (state.screenshot_requested) {
             const std::string path = screenshot_output_path(state);
             std::string error;
@@ -7432,7 +7220,7 @@ int main(int argc, char** argv) {
         write_benchmark_report(state);
     }
 
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
     stop_control_server(control_server);
 #endif
     stop_loading_directory(state);
@@ -7441,7 +7229,7 @@ int main(int argc, char** argv) {
     ImGui::DestroyContext();
     glfwDestroyWindow(window);
     glfwTerminate();
-#if defined(ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
+#if defined(UROKO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION)
     return state.screenshot_failed ? 1 : 0;
 #else
     return 0;

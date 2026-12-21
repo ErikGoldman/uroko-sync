@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub mod Changes
+pub mod Arrivals
+pub mod Counting
+pub mod Lists
+pub mod Slots
+pub mod Subscribers
+pub mod Takes
+pub from Changes use changes-impl-ChangedSlots-contains-returns
+
+from Rattle.server.crate.needs use inputs-impl-Inputs-C-component-returns-clause-within-goal
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+
+pub inputs-impl-Inputs-C-component-returns-clause-within {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → inputs-impl-Inputs-C-component-returns-clause-within-goal {𝓁}
+inputs-impl-Inputs-C-component-returns-clause-within generics known =
+    at_bound _ known.args.self.now.component known.ranges.self-invariant.is_input

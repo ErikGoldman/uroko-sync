@@ -1,0 +1,283 @@
+use storage::Entity;
+
+ghost { from std.List use map };
+
+/// A value that is stored as a fixed number of words.
+pub trait Words: Copy {
+    /// How many words that is. No type of so many words that a `usize` can't count them has a value in memory, but one
+    /// can be written, and then `count` gives the most that there is.
+    ghost size: { ℕ };
+    ghost stored: { Self → List ℕ };
+    ghost loaded: { List ℕ → Self };
+    /// Which values there are. Clauses see a `u32` as any natural number, so what its size allows is said here.
+    ghost Fits: { Self → Type 0 };
+    ghost has_size: { (value : Self) → Fits value → length (stored value) ≡ size };
+    ghost loads_back: { (value : Self) → Fits value → loaded (stored value) ≡ value };
+
+    fn count() -> usize
+        ensures { result ≡ specs.counted size };
+
+    fn store(self, out: &mut [u32])
+        requires { length out.old ≡ size }
+        ensures { out.new ≡ stored self }
+        ensures fits { Fits self };
+
+    fn load(words: &[u32]) -> Self
+        requires { length words.now ≡ size }
+        ensures { result ≡ loaded words.now };
+}
+
+impl Words for () {
+    ghost size = { 0 };
+    ghost stored = { λ _. [] };
+    ghost loaded = { λ _. tt };
+    ghost Fits = { λ _. ⊤ };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ _ _. refl };
+
+    #[inline(always)]
+    fn count() -> usize {
+        0
+    }
+
+    fn store(self, out: &mut [u32]) {
+        let _ = out;
+    }
+
+    fn load(words: &[u32]) {
+        let _ = words;
+    }
+}
+
+impl Words for u32 {
+    ghost size = { 1 };
+    ghost stored = { λ value. [ value ] };
+    ghost loaded = { specs.first };
+    ghost Fits = { λ value. value < 2 ^ 32 };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ _ _. refl };
+
+    #[inline(always)]
+    fn count() -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = self;
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> u32 {
+        words[0]
+    }
+}
+
+impl Words for i32 {
+    ghost size = { 1 };
+    ghost stored = { λ value. [ specs.unsigned 32 value ] };
+    ghost loaded = { λ words. specs.signed 32 (specs.first words) };
+    ghost Fits = { specs.Fits 32 };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ value fits. specs.i32_back value fits };
+
+    #[inline(always)]
+    fn count() -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = self.cast_unsigned();
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> i32 {
+        words[0].cast_signed()
+    }
+}
+
+impl Words for f32 {
+    ghost size = { 1 };
+    ghost stored = { λ value. [ specs.f32_to_bits value ] };
+    ghost loaded = { λ words. specs.f32_of_bits (specs.first words) };
+    ghost Fits = { specs.IsF32 };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ value fits. specs.f32_back value fits };
+
+    #[inline(always)]
+    fn count() -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = self.to_bits();
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> f32 {
+        f32::from_bits(words[0])
+    }
+}
+
+impl Words for u8 {
+    ghost size = { 1 };
+    ghost stored = { λ value. [ value ] };
+    ghost loaded = { λ words. specs.first words % 256 };
+    ghost Fits = { λ value. value < 2 ^ 8 };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ value fits. specs.small_back value fits };
+
+    #[inline(always)]
+    fn count() -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = self as u32;
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> u8 {
+        (words[0] % 256) as u8
+    }
+}
+
+impl Words for bool {
+    ghost size = { 1 };
+    ghost stored = { λ value. [ cond value 1 0 ] };
+    ghost loaded = { λ words. not (eqb (specs.first words) 0) };
+    ghost Fits = { λ _. ⊤ };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ value _. specs.bool_back value };
+
+    #[inline(always)]
+    fn count() -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = self as u32;
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> bool {
+        words[0] != 0
+    }
+}
+
+impl Words for u64 {
+    ghost size = { 2 };
+    ghost stored = { specs.halves };
+    ghost loaded = { specs.whole };
+    ghost Fits = { λ value. value < 2 ^ 64 };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { λ value _. specs.whole_back value };
+
+    #[inline(always)]
+    fn count() -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = (self % (1 << 32)) as u32;
+        out[1] = (self / (1 << 32)) as u32;
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> u64 {
+        words[0] as u64 + words[1] as u64 * (1 << 32)
+    }
+}
+
+impl Words for Entity {
+    ghost size = { 2 };
+    ghost stored = { specs.entity_words };
+    ghost loaded = { specs.entity_of };
+    ghost Fits = { specs.EntityFits };
+    ghost has_size = { λ _ _. refl };
+    ghost loads_back = { specs.entity_back };
+
+    #[inline(always)]
+    fn count() -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        out[0] = self.index();
+        out[1] = self.version();
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> Entity {
+        Entity::from_bits(u64::load(words))
+    }
+}
+
+impl<A: Words, B: Words> Words for (A, B) {
+    ghost size = { A-Words.size + B-Words.size };
+    ghost stored = { λ pair. A-Words.stored pair.0 ++ B-Words.stored pair.1 };
+    ghost loaded = { specs.both_loaded A-Words.size A-Words.loaded B-Words.loaded };
+    ghost Fits = { λ pair. A-Words.Fits pair.0 × B-Words.Fits pair.1 };
+    ghost has_size = {
+        λ pair fits. specs.both_sizes (A-Words.stored pair.0) (B-Words.stored pair.1)
+          (A-Words.has_size pair.0 fits.0) (B-Words.has_size pair.1 fits.1)
+    };
+    ghost loads_back = {
+        λ pair fits. specs.both_back A-Words.size A-Words.loaded B-Words.loaded (A-Words.stored pair.0) (B-Words.stored pair.1)
+          pair.0 pair.1 (A-Words.has_size pair.0 fits.0) (A-Words.loads_back pair.0 fits.0) (B-Words.loads_back pair.1 fits.1)
+    };
+
+    #[inline(always)]
+    fn count() -> usize {
+        A::count().saturating_add(B::count())
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        let (first, second) = out.split_at_mut(A::count());
+        self.0.store(first);
+        self.1.store(second);
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> (A, B) {
+        let (first, second) = words.split_at(A::count());
+        (A::load(first), B::load(second))
+    }
+}
+
+impl<const N: usize> Words for [i32; N] {
+    ghost size = { N };
+    ghost stored = { map (specs.unsigned 32) };
+    ghost loaded = { map (specs.signed 32) };
+    ghost Fits = { specs.AreI32s N };
+    ghost has_size = { λ values fits. specs.i32s_size N values fits };
+    ghost loads_back = { λ values fits. specs.i32s_back values fits.1 };
+
+    #[inline(always)]
+    fn count() -> usize {
+        N
+    }
+
+    #[inline(always)]
+    fn store(self, out: &mut [u32]) {
+        for i in 0..N {
+            out[i] = self[i].cast_unsigned();
+        }
+    }
+
+    #[inline(always)]
+    fn load(words: &[u32]) -> [i32; N] {
+        let mut values = [0; N];
+        for i in 0..N {
+            values[i] = words[i].cast_signed();
+        }
+        values
+    }
+}

@@ -1,0 +1,62 @@
+use clock::{ClockConfigError, OffsetConfigError};
+use client::{Client, ClientError, ClientOptions};
+use wire::{NetworkIdWidth, Protocol};
+
+use crate::fixtures::{connected_options, new_world};
+
+fn error_of(options: ClientOptions) -> Option<ClientError> {
+    let (mut world, schema) = new_world();
+    Client::new(&mut world.registry, schema, options).err()
+}
+
+fn connected_with<F: FnOnce(&mut ClientOptions) + Drop>(change: F) -> ClientOptions {
+    let mut options = connected_options(1);
+    change(&mut options);
+    options
+}
+
+#[test]
+fn options_that_cant_work_are_refused() {
+    let wide_ids = Protocol::new(NetworkIdWidth::standard(), 1 << 20).unwrap();
+    assert_eq!(wide_ids.packet_id_bits(), 21);
+    let long_token = ClientOptions::connecting(Protocol::default(), b"a token that is too long");
+    let bad = Some(ClientError::BadOptions);
+    let cases: [(&str, ClientOptions, Option<ClientError>); 14] = [
+        ("good", connected_options(1), None),
+        ("no mtu", connected_with(|options| options.mtu_bytes = 0), bad),
+        (
+            "mtu without room for an acknowledgement",
+            connected_with(|options| *options = ClientOptions { mtu_bytes: 3, protocol: wide_ids, ..options.clone() }),
+            bad,
+        ),
+        (
+            "mtu with room for one acknowledgement",
+            connected_with(|options| *options = ClientOptions { mtu_bytes: 4, protocol: wide_ids, ..options.clone() }),
+            None,
+        ),
+        ("mtu without room for the token", ClientOptions { mtu_bytes: 8, ..long_token }, bad),
+        ("predicted capacity that isn't a power of two", connected_with(|options| options.predicted_capacity = 3), bad),
+        ("no connect resend interval", connected_with(|options| options.connect_resend_seconds = 0.0), bad),
+        ("endless ping interval", connected_with(|options| options.ping_seconds = f64::INFINITY), bad),
+        ("NaN fast ping interval", connected_with(|options| options.fast_ping_seconds = f64::NAN), bad),
+        ("no settled ping samples", connected_with(|options| options.settled_ping_samples = 0), bad),
+        ("negative settled ping frames", connected_with(|options| options.settled_ping_frames = -1.0), bad),
+        ("NaN ping jump", connected_with(|options| options.ping_jump_frames = f32::NAN), bad),
+        (
+            "prediction lead as long as its capacity",
+            connected_with(|options| {
+                options.clock.prediction_lead.capacity = 8;
+                options.clock.prediction_lead.frames = 8;
+            }),
+            Some(ClientError::Clock(ClockConfigError::InvalidPredictionLead(OffsetConfigError::FramesExceedCapacity))),
+        ),
+        (
+            "NaN jitter multiplier",
+            connected_with(|options| options.clock.buffered_lag.auto_jitter_multiplier = f32::NAN.into()),
+            Some(ClientError::Clock(ClockConfigError::InvalidBufferedLag(OffsetConfigError::InvalidJitterMultiplier))),
+        ),
+    ];
+    for (name, options, expected) in cases {
+        assert_eq!(error_of(options), expected, "{name}");
+    }
+}

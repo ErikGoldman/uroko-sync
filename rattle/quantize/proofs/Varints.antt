@@ -1,0 +1,39 @@
+-- The integers of two and three ranges. Their bits are shut elsewhere, so that no other proof splits on the ranges.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Varints ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.quantize.crate.needs as needs
+from Rattle.quantize.specs use varint2, varint3
+from std.List use append_assoc
+
+ruleset fields = (auto, append_assoc)
+
+pub varint-impl-VarInt2-write-returns {𝓁} : needs.varint-impl-VarInt2-write-returns-goal {𝓁}
+unfolding varint2
+varint-impl-VarInt2-write-returns known = grind fields
+
+pub varint-impl-VarInt2-read-returns-in_err-read_flag-clause-reads_back {𝓁} :
+    needs.varint-impl-VarInt2-read-returns-in_err-read_flag-clause-reads_back-goal {𝓁}
+unfolding varint2
+varint-impl-VarInt2-read-returns-in_err-read_flag-clause-reads_back known value rest is = grind fields
+
+pub varint-impl-VarInt2-read-returns-clause-reads_back {𝓁} :
+    needs.varint-impl-VarInt2-read-returns-clause-reads_back-goal {𝓁}
+unfolding varint2
+varint-impl-VarInt2-read-returns-clause-reads_back known value rest is = grind fields
+
+pub varint-impl-VarInt3-write-returns {𝓁} : needs.varint-impl-VarInt3-write-returns-goal {𝓁}
+unfolding varint3
+varint-impl-VarInt3-write-returns known = grind fields
+
+pub varint-impl-VarInt3-read-returns-in_err-read_flag-clause-reads_back {𝓁} :
+    needs.varint-impl-VarInt3-read-returns-in_err-read_flag-clause-reads_back-goal {𝓁}
+unfolding varint3
+varint-impl-VarInt3-read-returns-in_err-read_flag-clause-reads_back known value rest is = grind fields
+
+pub varint-impl-VarInt3-read-returns-clause-reads_back {𝓁} :
+    needs.varint-impl-VarInt3-read-returns-clause-reads_back-goal {𝓁}
+unfolding varint3
+varint-impl-VarInt3-read-returns-clause-reads_back known value rest is = grind fields

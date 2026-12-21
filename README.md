@@ -1,643 +1,444 @@
-# Ashiato Sync
+# Uroko Sync
 
-[![Tests](https://img.shields.io/endpoint?url=https%3A%2F%2Ferikgoldman.github.io%2Fashiato-sync%2Fci.json)](https://github.com/ErikGoldman/ashiato-sync/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ferikgoldman.github.io%2Fashiato-sync%2Fcoverage.json)](https://github.com/ErikGoldman/ashiato-sync/actions/workflows/ci.yml)
-[![Benchmarks](https://img.shields.io/badge/benchmarks-results-blue)](https://erikgoldman.github.io/ashiato-sync/benchmarks/)
+A library for fixed-tick, predictive networking for online games, written in
+[Rattle](https://github.com/anthropics/rattle) on top of the [Uroko](https://github.com/ErikGoldman/Uroko) ECS, and
+formally verified. It is a rewrite of the C++ library Ashiato Sync, whose last whole version is commit `5bddfeb` of this
+repository; the differential tests and benchmark comparisons build it from there.
 
-Ashiato Sync is a C++17 library for fixed-tick, predictive networking on top of the
-Ashiato ECS. The project is separate from the ECS implementation; sync code,
-tests, and benchmarks live here.
+A server runs the game in fixed frames and sends each client what has changed of the entities that are replicated to
+it, within a bandwidth budget. A client follows each entity in one of three modes:
 
-The current implementation provides the v0 replication foundation:
+- **Snap:** it shows each state as soon as it comes.
+- **Buffered:** it keeps a few frames and shows the entity a little in the past, interpolated between them, so that
+  there is a state for every frame even when packets are late or lost.
+- **Predicted:** it simulates the entity ahead of the server from the player's inputs. When the server's state for a
+  frame differs from what was predicted, it rolls back to the server's state and simulates the frames since then again.
 
-- sync component registration for `SyncSettings`, `Replicated`, and
-  `NetworkOwner`
-- server/client registry configuration helpers
-- named sync archetypes with per-component replication audience metadata
-- replicated entity and network owner markers
-- a bandwidth-limited `ReplicationServer` that rotates sends by per-client
-  priority
-- serialized server update packets with full, delta, and destroy records
-- a `ReplicationClient` with snap mode, client-side buffered interpolation, and
-  predicted mode with rollback/resimulation
-- client ACK packets packed up to a configured MTU
-- transport callbacks for serialized server-to-client and client-to-server
-  packets
+Besides state, entities emit **cues**: one-off effects such as a sound or a muzzle flash, which are sent beside the
+state, played once on each client, and predicted and taken back like state.
 
-## Requirements
+What sets it apart:
 
-- CMake 3.16 or newer
-- A C++17 compiler
-- Git, for CMake to fetch the pinned Ashiato ECS revision
+- **Proved, not just tested.** Every library crate builds only if its proofs check. Each is proved memory safe, free
+  of overflow and out-of-bounds access, and total: every function ends and never panics, unless it is marked
+  `#[partial]`. Decoding what a peer sends returns a `Result` and is proved never to panic, and each field that is
+  written is proved to read back. [What is formally proved](#what-is-formally-proved) says exactly what is and isn't.
+- **Codecs with laws.** A component's codec states which bits it writes, with a baseline or without, and proves that
+  reading them gives the value back. The library relies on that law rather than on tests of each codec.
+- **Wire compatible with the C++ library, bit for bit.** Packets, `.ktrace` trace files and replay recordings are the
+  same, so a C++ client can play against a Rattle server. Differential tests
+  run both libraries on thousands of seeded sessions and compare every packet.
+- **Bandwidth-aware.** Each client has a byte budget, which can adapt to loss and latency. Changed entities are sent by
+  priority, as deltas against the last state that the client acknowledged, and a host can decide for each client and
+  entity whether to send it, how much weight it gets, and which of its components go.
+- **Tracing and replay.** A server or a client can write every event to `.ktrace` files for the trace viewer in
+  `tools/trace_viewer`. A recorder keeps what the server's entities did, and a second server can play it back to its
+  clients, as a kill cam does.
 
-Tests fetch Catch2 with CMake `FetchContent`. Benchmarks fetch Google Benchmark
-when enabled.
+## Usage
 
-## Build
+[`rattle/example/src/main.rt`](rattle/example/src/main.rt) is a complete program, proved like the library: a server
+and one client in one process, over a simulated link with 30 ms of latency, some jitter and 2% loss. The client
+predicts its own player and shows a ball, buffered and interpolated. Run it with `cd rattle && bazel run //example`.
+These are its main steps.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-```
+Each component has a codec. This one rounds positions to centimetres and, when the receiver has a baseline, sends each
+coordinate as its change from the baseline's. The ghost `encoded` says which bits it writes, and `portable` which
+values read back as they were written. The build proves that the code keeps to both:
 
-The library target is `ashiato_sync`, with the alias target `ashiato::sync`.
-Pass `-DASHIATO_SYNC_BUILD_STATIC_LIBRARY=ON` to force `ashiato_sync` to build
-as a static library even when `BUILD_SHARED_LIBS` is enabled.
-CMake fetches Ashiato from GitHub at the pinned `ASHIATO_SYNC_ASHIATO_GIT_TAG`.
-For local ECS development, pass
-`-DASHIATO_SYNC_ASHIATO_SOURCE_DIR=/path/to/Ashiato` to use a checkout instead.
+```rust
+impl SyncCodec for PositionCodec {
+    type Value = Position;
+    type Quantized = (u32, u32);
+    type Error = ();
 
-`scripts/lint.sh` also uses the pinned dependencies by default. Set
-`ASHIATO_SYNC_ASHIATO_SOURCE_DIR` and `FETCHCONTENT_SOURCE_DIR_SPDLOG` explicitly
-when linting against local or plugin-bundled checkouts.
+    ghost encoded = { λ _ _ baseline position. specs.position_bits baseline position };
+    ghost portable = { λ _ position. ltb position.0 (2 ^ 14) && ltb position.1 (2 ^ 14) };
 
-## Examples
+    const INTERPOLATES: bool = true;
+    const ROLLS_BACK: bool = true;
 
-The optional examples target fetches raylib and is disabled by default:
-
-```sh
-cmake -S . -B build-examples \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DBUILD_TESTING=OFF \
-  -DASHIATO_SYNC_BUILD_EXAMPLES=ON
-cmake --build build-examples --target ashiato_sync_balls_example
-./build-examples/ashiato_sync_balls_example
-```
-
-`ashiato_sync_balls_example` runs a UDP localhost server and client in one process
-and renders replicated moving balls with raylib. Use `--client-mode snap`,
-`--client-mode buffered-interpolation`, or `--client-mode predict` to choose the
-client application mode.
-Buffered interpolation auto-sizes its buffer from measured receive latency and
-jitter by default; pass
-`--auto-interpolation-buffer off` to keep the configured buffer fixed. Use
-`--latency-ms N`, `--jitter-ms N` to start the local link simulator with fixed
-latency and uniform `+/-N ms` jitter, and `--loss-percent N` to start with packet
-loss. Use `--entities N` to set the initial ball target. In the example,
-Up/Down adjust the target by 8, Shift+Up/Down by 1, PageUp/PageDown by 32, and
-Home/End jump to the maximum/minimum target.
-Use `--time-dilation-min`, `--time-dilation-max`, and
-`--time-dilation-gain` to control how quickly the client buffered accumulator
-converges when the desired buffer changes.
-
-The FPS example uses the same examples option and runs as separate UDP server
-and client processes:
-
-```sh
-cmake --build build-examples --target ashiato_sync_fps_example
-./build-examples/ashiato_sync_fps_example --server --port 37043 --bots 4
-./build-examples/ashiato_sync_fps_example --client --host 127.0.0.1 --port 37043
-```
-
-For a quick local multi-client run, launch one headless server plus several
-client windows from one command:
-
-```sh
-./build-examples/ashiato_sync_fps_example --clients 2 --port 37043 --bots 4
-```
-
-`ashiato_sync_fps_example` renders replicated capsule characters inside a box
-arena. The local character is predicted, other characters are buffered and
-interpolated, and shooting uses replicated cues for muzzle flashes and hit
-feedback. Controls are WASD, mouse look, Space to jump, left click to shoot,
-and R to reload.
-
-## Tests
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-## Trace Viewer
-
-Build the Dear ImGui trace viewer with tracing enabled:
-
-```sh
-cmake -S . -B build-viewer \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DASHIATO_SYNC_BUILD_TRACE_VIEWER=ON \
-  -DASHIATO_SYNC_ENABLE_TRACING=ON \
-  -DASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION=ON
-cmake --build build-viewer --target ashiato_sync_trace_viewer
-```
-
-For live automation, build with `ASHIATO_SYNC_TRACE_VIEWER_ENABLE_AUTOMATION=ON`
-and start the viewer with a local control socket:
-
-```sh
-./build-viewer/ashiato_sync_trace_viewer \
-  --trace-dir /tmp/ashiato-balls-trace \
-  --control-socket /tmp/ashiato_sync_trace_viewer.sock
-```
-
-The socket accepts newline-delimited commands and returns `OK` or `ERR`:
-
-```sh
-printf 'click 120 240\nscreenshot /tmp/ashiato_sync_trace_viewer.png\nclose\n' | nc -U /tmp/ashiato_sync_trace_viewer.sock
-```
-
-Supported commands are `load path`, `move x y`, `click x y [left|right|middle]`,
-`mouse_down x y [button]`, `mouse_up x y [button]`, `scroll x y`,
-`screenshot [path]`, `status`, and `close`.
-Screenshot paths are forced to a `.png` extension, and missing parent
-directories are created before writing.
-
-## Basic Usage
-
-```cpp
-#include "ashiato/sync/sync.hpp"
-
-struct Position {
-    float x = 0.0f;
-    float y = 0.0f;
-};
-
-namespace ashiato::sync {
-template <>
-struct SyncComponentTraits<Position> {
-    using Quantized = Position;
-    static constexpr serialization::QuantizedFloatConfig coordinate{-1000.0f, 1000.0f, 0.01f};
-
-    static void quantize(const Position& value, Quantized& out) {
-        out = value;
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(u32, u32)>,
+        current: (u32, u32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        match baseline {
+            Some(baseline) => {
+                write_change(out, baseline.0, current.0);
+                write_change(out, baseline.1, current.1);
+            }
+            None => {
+                write_number(out, current.0, COORDINATE_BITS);
+                write_number(out, current.1, COORDINATE_BITS);
+            }
+        }
     }
 
-    static Position dequantize(const Quantized& value) {
-        return value;
-    }
-
-    static void serialize(
-        const Quantized*,
-        const Quantized& current,
-        ashiato::BitBuffer& out,
-        ashiato::ComponentSerializationContext&) {
-        serialization::serialize_quantized_float(out, current.x, coordinate);
-        serialization::serialize_quantized_float(out, current.y, coordinate);
-    }
-
-    static bool deserialize(
-        ashiato::BitBuffer& in,
-        const Quantized*,
-        Quantized& out,
-        ashiato::ComponentSerializationContext&) {
-        return serialization::read_quantized_float(in, coordinate, out.x) &&
-            serialization::read_quantized_float(in, coordinate, out.y);
-    }
-};
-}  // namespace ashiato::sync
-
-int main() {
-    ashiato::Registry registry;
-
-    const ashiato::Entity position_component =
-        ashiato::sync::register_sync_component<Position>(registry, "Position");
-
-    const ashiato::sync::SyncArchetypeId actor =
-        ashiato::sync::define_archetype(
-            registry,
-            "Actor",
-            {{position_component, ashiato::sync::ReplicationAudience::All}});
-
-    ashiato::Entity entity = registry.create();
-
-    ashiato::sync::ReplicationServerOptions server_options;
-    server_options.bandwidth.enabled = true;
-    server_options.bandwidth.min_bytes_per_second = 8 * 1024;
-    server_options.bandwidth.initial_bytes_per_second = 32 * 1024;
-    server_options.bandwidth.max_bytes_per_second = 512 * 1024;
-    server_options.bandwidth.max_burst_bytes = server_options.mtu_bytes * 4;
-    server_options.logging.level = ashiato::sync::LogLevel::Warning;
-    server_options.logging.format = ashiato::sync::LogFormat::Json;
-    server_options.transport =
-        [](ashiato::sync::ClientId client, const ashiato::BitBuffer& packet) {
-            // Enqueue `packet` for `client` on your UDP/socket transport here.
-        };
-    ashiato::sync::ReplicationServer server(registry, server_options);
-
-    server.add_client(1);
-    registry.add<ashiato::sync::Replicated>(entity, {actor});
-
-    server.tick(registry, server.options().fixed_dt_seconds);
+    // ... quantize, dequantize, deserialize, interpolate, should_roll_back, error_between
 }
 ```
 
-`ReplicationServer::tick` advances every tracked client by one scheduling epoch,
-serializes due entity updates into server update packets, and sends those packets
-through `ReplicationServerOptions::transport`. Entities sent in the current tick
-are moved behind unsent entities for that client, so bandwidth-limited clients
-naturally receive older unsent state first.
-Set `ReplicationServerOptions::max_fixed_steps_per_tick` to cap continuous
-fixed-step catch-up work; `0` keeps the default unlimited behavior.
+A cue's codec also says how a cue is stored between the job that emits it and the frame that sends it: `Stored` is a
+type of words, `stored` and `restored` say how a cue becomes those words and back, and `restores` is the law that
+this gives the cue back. `play` shows a cue on a client:
 
-## Replication Filters and Priorities
+```rust
+impl CueCodec for BounceCodec {
+    type Value = Bounce;
+    type Stored = bool;
 
-By default, the server replicates every component of every changed entity to
-every client with priority `1.0`. Set
-`ReplicationServerOptions::entity_replication_decider` to make that decision
-for each client and entity:
+    ghost encoded = { λ _ bounce. [ bounce.east ] };
+    ghost portable = { λ _ _. true };
+    ghost stored = { λ bounce. bounce.east };
+    ghost restored = { λ east. record { east = east } };
+    ghost restores = { λ _ _. refl };
 
-```cpp
-server_options.entity_replication_decider =
-    [&registry](ashiato::sync::ClientId client,
-                ashiato::sync::EntityReplicationDecisionContext context) {
-        ashiato::sync::EntityReplicationDecision decision;
-        const Position* position = registry.try_get<Position>(context.entity);
-
-        if (position == nullptr || !is_relevant(client, *position)) {
-            decision.priority = 0.0f;
-            return decision;
-        }
-
-        decision.priority = priority_for(client, *position);
-        decision.component_mask = components_for(client, context.entity);
-        return decision;
-    };
+    // ... serialize, deserialize, store, restore, play, roll_back, same
+}
 ```
 
-Return zero or a negative priority to filter an entity from a client. Positive
-values give an entity a larger share of sends when bandwidth is constrained.
-They are relative weights, so a priority of `10.0` receives about ten times the
-scheduling weight of `1.0`, rather than selecting a fixed update rate.
+Both sides build the same schema: the components as nested pairs of a key and a codec, the cues, and the archetypes,
+which say what an entity sends and to whom. Component types are registered before the first tick:
 
-`component_mask` selects which archetype components are sent to that client.
-Bit 0 corresponds to the first component passed to `define_archetype`, bit 1 to
-the second, and so on. Clearing a bit leaves the client's last received value
-for that component unchanged.
+```rust
+let mut registry = Registry::new();
+let Ok(position) = registry.register::<Position>("Position") else { panic!("Position is taken") };
+let Ok(walk) = registry.register::<Walk>("Walk") else { panic!("Walk is taken") };
+let Ok(owner) = registry.register::<NetworkOwner>("NetworkOwner") else { panic!("NetworkOwner is taken") };
+// ... and `heard`, a singleton in which the cue's `play` notes what it played ...
 
-The server calls the decider only for entities with unacknowledged changes and
-caches each decision. `entity_replication_decision_interval_frames` controls
-how often a cached decision is refreshed while changes remain unsent; set it to
-`0` to recheck every tick. Filtered entities are rechecked every tick so they
-can become relevant without another component change. Once a client
-acknowledges the latest state, changing external relevance or mask state does
-not invoke the decider until the entity changes again.
+let components = (
+    Entry { key: position.clone(), codec: PositionCodec },
+    (Entry { key: walk.clone(), codec: WalkCodec }, (Entry { key: owner.clone(), codec: OwnerCodec }, ())),
+);
+let cues = (BounceCodec { heard: heard.clone() }, ());
+let Ok(mut schema) = Schema::new(&mut registry, owner, components, cues, SECONDS_PER_FRAME) else {
+    panic!("the schema's own components are taken");
+};
+// A player's position is shown between frames. Its walk is the input, and its owner says whose player it is.
+let shown = Replicate::to_all(POSITION).interpolated().displayed();
+let players = [shown, Replicate::to_all(WALK), Replicate::to_all(OWNER)];
+let Ok(player) = schema.define(&registry, "Player", &[], &players) else { panic!("Player is refused") };
+// A ball's walk stays on the server, so clients don't simulate balls.
+let Ok(ball) = schema.define(&registry, "Ball", &[], &[shown]) else { panic!("Ball is refused") };
+schema.set_input(WALK);
+```
 
-## API Notes
+The game runs in hosts, one for each side. `simulate` runs one frame. On the client it moves only what the client
+predicts, and `resimulate` runs a frame again after a rollback. The game's code emits cues into the schema's queue:
 
-- Every replicated component must explicitly specialize `SyncComponentTraits<T>`
-  with quantization and wire serialization. The library never selects a native
-  object-layout wire format implicitly. Tests or homogeneous deployments can
-  deliberately inherit `UnsafeNativeLayoutSyncComponentTraits<T>`, whose name
-  reflects that it is not portable across architectures, ABIs, or layouts.
-- Constructing `ReplicationServer` or `ReplicationClient` registers the sync
-  components and configures the registry role. Call
-  `ashiato::sync::register_components` only when you need direct component access
-  before constructing a replication endpoint.
-- Define archetypes with registered ECS component ids. Unregistered component ids
-  throw `std::invalid_argument`.
-- Add `ashiato::sync::Replicated` directly to an ECS entity to start server
-  replication, and remove that component to stop replication. The server
-  monitors `Replicated` component additions, replacements, removals, and entity
-  destruction at the start of each tick. Call `ReplicationServer::refresh_replicated`
-  before querying `is_replicated` or `replicated_count` if marker changes happened
-  since the last tick.
-- Use `set_owner` or add `NetworkOwner` directly when assigning owner-only
-  replicated state.
-- `ReplicationServerOptions::logging` configures server logs. Malformed or
-  malicious client packets are warnings; server-side callback/configuration
-  failures are errors. Set `logging.logger` to use an existing `spdlog` logger,
-  including async or application-specific JSON loggers. Built-in JSON logs emit
-  stable top-level fields such as `event`, `peer`, `client`, `frame`, and
-  `reason`. Client packet warnings are capped per peer by
-  `logging.max_warning_logs_per_peer`; `observability_stats()` exposes warning,
-  suppression, server error, and connection lifecycle counters.
-- `ReplicationClientOptions::default_entity_mode` selects the fallback client
-  mode for newly received entities. Set `entity_mode_selector` to choose snap,
-  buffered interpolation, or prediction on the first upsert for each entity from
-  a decoded `ReplicatedEntityUpdateView`. The view exposes
-  `client_entity_network_id`, `local_entity`, `archetype`, `frame`, and typed
-  `try_get<T>` accessors for the received component data.
-- Treat replicated components on snap and buffered entities as server-owned. 
-  Client-side writes are not prediction and may persist until that component 
-  changes on the server; use prediction mode for locally simulated replicated
-  state, or a separate non-replicated component for presentation-only state.
-- Components can serialize entity references by storing
-  `ashiato::sync::EntityReference` and defining context-aware
-  `SyncComponentTraits<T>::serialize(..., EntityReferenceContext&)` and
-  `deserialize(..., EntityReferenceContext&)` overloads. Use
-  `write_entity_reference` on the server and `read_entity_reference` on the
-  client; references are encoded as the receiving client's compact network id.
-  If a referenced entity arrives later, the decoded reference keeps
-  `client_entity_network_id` stable and `ReplicationClient::local_entity(id)`
-  can resolve it after the entity is created.
-- A component can expose compile-time serializer profiles by nesting default
-  settings, fixed quantized state, and a serializer template inside
-  `SyncComponentTraits<T>`. The default `register_sync_component<T>` path uses
-  `Serializer<Settings>`, while projects can register another serializer
-  instantiation for the same ECS component id and choose it per archetype:
+```rust
+let bounce = CueValue::First(Bounce { east: at_east_wall });
+let _ = registry.write_singleton(&keys.emitted).emit::<Cues>(frame, entity, bounce, 0.5, false);
+```
 
-  ```cpp
-  struct Transform {
-      float x = 0.0f;
-      float y = 0.0f;
-      float yaw = 0.0f;
-  };
+The client's host also chooses how to follow each new entity:
 
-  namespace ashiato::sync {
-  template <>
-  struct SyncComponentTraits<Transform> {
-      struct Settings {
-          static constexpr bool yaw_only = false;
-          static constexpr float position_resolution = 0.01f;
-      };
+```rust
+fn choose_mode(&mut self, entity: NewEntity<'_>) -> Option<Mode> {
+    Some(if entity.archetype_id == self.keys.player { Mode::Predicted } else { Mode::Buffered })
+}
+```
 
-      struct Quantized {
-          std::int32_t x = 0;
-          std::int32_t y = 0;
-          std::int32_t yaw = 0;
-      };
+The server replicates an entity when it is given an archetype, and an owner says whose inputs move it:
 
-      template <typename SettingsT = Settings>
-      struct Serializer {
-          static Quantized quantize(const Transform& value);
-          static Transform dequantize(const Quantized& value);
+```rust
+let mut server = Server::new(&mut server_world, server_schema, ServerOptions::new(Protocol::default()));
+let mut serving = Side::new(server_keys.clone(), 1);
+// This client needs no handshake: the server adds it, and it knows its id.
+if !server.add_client(CLIENT, &mut serving) {
+    panic!("the client is there already");
+}
+let options = ClientOptions::connected(Protocol::default(), CLIENT);
+let Ok(mut client) = Client::new(&mut client_world, client_schema, options) else { panic!("bad options") };
+// ... the server's player and ball get their positions and walks ...
+let schema = server.schema();
+if !(schema.replicate(&mut server_world, player, server_keys.player)
+    && schema.set_owner(&mut server_world, player, CLIENT)
+    && schema.replicate(&mut server_world, ball, server_keys.ball))
+{
+    panic!("the entities are alive");
+}
+```
 
-          static void serialize(
-              const Quantized* previous,
-              const Quantized& current,
-              ashiato::BitBuffer& out,
-              ashiato::ComponentSerializationContext& context);
+Each frame ticks both sides, hands each the packets that its link has delivered, and gives the client the player's
+input:
 
-          static bool deserialize(
-              ashiato::BitBuffer& in,
-              const Quantized* previous,
-              Quantized& out,
-              ashiato::ComponentSerializationContext& context);
-      };
-  };
-  }  // namespace ashiato::sync
+```rust
+server.tick(&mut server_world, SECONDS_PER_FRAME, &mut serving);
+while let Some(packet) = serving.link.receive(now) {
+    client.receive(packet);
+}
+client.set_input(&mut client_world, &WalkCodec, &input_at(frame));
+client.tick(&mut client_world, SECONDS_PER_FRAME, &mut playing);
+while let Some(packet) = playing.link.receive(now) {
+    server.receive(CLIENT as PeerId, packet);
+}
+```
 
-  struct ProjectileTransformSettings {
-      static constexpr bool yaw_only = true;
-      static constexpr float position_resolution = 0.05f;
-  };
+To draw, `update_display` samples every entity for the moment to show, and `display().value` reads a component of a
+sample. The example prints where the server has each entity and where the client shows it. The predicted player is
+ahead of the server, and the buffered ball is behind it:
 
-  ashiato::Registry registry;
-  const ashiato::Entity transform =
-      ashiato::sync::register_sync_component<Transform>(registry, "Transform");
+```
+frame 60: the server has the player at (0, 285) cm and the ball at (300, 200) cm
+    the client shows the player at (3, 315) cm (Predicted)
+    the client shows the ball at (283, 200) cm (Buffered)
+...
+client: 214 frames predicted, 0 mispredicted, 0 rollbacks
+client played a bounce off the east wall, emitted in frame 60
+client played a bounce off the west wall, emitted in frame 180
+bytes sent: 4720 by the server, 1891 by the client
+```
 
-  using TransformSync = ashiato::sync::SyncComponentTraits<Transform>;
-  using ProjectileTransformSerializer =
-      TransformSync::Serializer<ProjectileTransformSettings>;
+Treat the replicated components of snap and buffered entities as the server's. A client's writes to them aren't
+predictions, and stay until the server changes the component. Use predicted mode for state that the client
+simulates, and a component that isn't replicated for what only the client shows.
 
-  const ashiato::sync::SyncComponentSerializerId projectile_serializer =
-      ashiato::sync::register_sync_component_serializer<
-          Transform,
-          ProjectileTransformSerializer>(
-              registry,
-              "Transform.Projectile");
+Entities have other ids on the server and on each client. To send a reference to another entity, store an
+`EntityReference` and write it with `write_reference`, which sends what the receiving client calls the entity.
 
-  const ashiato::sync::SyncArchetypeId player =
-      ashiato::sync::define_archetype(
-          registry,
-          "Player",
-          {ashiato::sync::replicate<Transform>(registry)});
+### Proving your own code
 
-  const ashiato::sync::SyncArchetypeId projectile =
-      ashiato::sync::define_archetype(
-          registry,
-          "Projectile",
-          {ashiato::sync::replicate<Transform>(registry, projectile_serializer)});
-  ```
+The example is proved the same way the library is, and it shows what that takes:
 
-  Use `if constexpr` inside the nested serializer to compile out branches for a
-  settings profile. Profile settings may change precision and wire fields, but
-  all profiles for a component share the same `Quantized` and optional `Error`
-  layout.
-- Call `ReplicationClient::set_entity_mode(registry, client_entity_network_id, mode)`
-  to switch an already-known replicated entity immediately. It returns `false`
-  for unknown replicated entities and does not create future overrides.
-- Set `ReplicationClientOptions::fixed_dt_seconds`, call
-  `ReplicationClient::tick(registry, dt_seconds)` once per app frame, and pass
-  server packets to the normal `receive(registry, packet)` overload. The client
-  owns receive/buffered frame counters, records continuous receive delay from
-  server update frames, applies fixed buffered frames, runs prediction
-  rollback/resimulation and ECS jobs for predicted entities, and adjusts
-  buffered timeline with `timing_stats().time_dilation`. Set
-  `ReplicationClientOptions::max_fixed_steps_per_tick` to cap and drop
-  excessive receive/buffered/predicted catch-up work; `0` leaves it unlimited.
-  Disable
-  `auto_interpolation_buffer_frames` for a fixed manual buffer. Fast auto timing
-  recovery is enabled by default; tune it with
-  `auto_timing_fast_recovery_min_frame_gap` or disable it with
-  `auto_timing_fast_recovery`. Gaps at or above that threshold snap prediction
-  and interpolation to the measured targets; smaller changes keep using time
-  dilation to nudge toward the target. Adaptive ping sampling is also enabled by
-  default, using `adaptive_ping_interval_seconds` until latency stabilizes and
-  again after latency jumps. Explicit-frame `receive` and `apply_frame`
-  overloads remain available for tests and advanced integrations.
-- Predicted replicated components must define
-  `SyncComponentTraits<T>::should_roll_back(const Quantized&, const Quantized&)`.
-  The client throws if a predicted archetype includes a replicated component
-  without this hook.
-- Mark client-side `ComponentReplication::interpolation` as `Interpolate` for
-  components that should be filled between received frames. The corresponding
-  `SyncComponentTraits<T>` must provide `static Quantized interpolate(...)`;
-  otherwise buffered receive rejects the update without ACKing it. Components
-  left as `Step` hold the previous value until the received frame.
-- Mark component entities with `set_fractional_tick_sampled` when render code
-  should sample them at fractional buffered frames without mutating the ECS, then
-  render `client.fractional_tick_frame(registry).entities`. The fractional tick
-  frame contains snap and buffered entities in one list. Predicted entities lag
-  sampled components one fixed tick behind simulation and sample between
-  predicted history frames. Typed `try_get_sampled_value<T>` reads sampled values
-  for marked components; read all other entity data directly from ECS. If
-  auto-buffering changes depth or target data is missing, the client keeps
-  returning the previous valid fractional tick frame instead of rewinding or
-  exposing partial live transform state.
-- `ReplicationAudience::All` and `ReplicationAudience::Owner` are applied by
-  server packet serialization. Full and delta records include only the
-  components visible to the receiving client.
-- Destroyed entities and entities externally unmarked as `Replicated` are
-  removed from the server's schedule on the next tick.
+- **A codec proves its laws.** `PositionCodec` states what it writes in `specs/Lib.antt`: each coordinate in 14 bits,
+  or, against a baseline, one bit for the direction of the change and then its size, in 6 bits if it is under 64 cm
+  and in 14 if not. The tactic proves `serialize` and `write_change` from the contracts of the `wire` functions once
+  `append_twice` is in its rule set (`proofs/Lib.antt`), and it proves `read_change` by itself. `deserialize` takes
+  `proofs/Codec.antt`, about 100 lines: a lemma that two fields written one after the other read back one after the
+  other, and for each `?` that returns early, that its read can't fail when a position was written. Reading `y`
+  before `x`, or adding a change that should be taken away, is each refused by the build.
+- **Small codecs prove themselves.** `WalkCodec` and `BounceCodec` write a fixed number of bits with `write_number`
+  and `write_flag`, and the tactic proves their laws without help.
+- **No loop needed an invariant.** `walk_all` copies the walkers out of a `Read` view, which doesn't change during
+  that loop, and then moves them one at a time with a function that checks what it needs.
+- **What the contracts don't promise is checked at run time.** A host is handed `&mut Registry`, but nothing says that
+  it is the registry that the host's keys came from, so `walk_one` and the cue's `play` check `owns` before they use a
+  key. `main` checks again after the server has run, since a host may have unregistered a component.
+- **Floats go through `MaybeNan`.** An operator on a plain `f32` must be proved not to give a NaN, which the tactic
+  can't do for an argument that comes from outside. `between` interpolates in `MaybeNan<f32>`, whose operators allow
+  a NaN, and goes back to an integer with `FloatCast`, which saturates.
+- **The tactic does the rest.** The hosts, the schema, the quantizing arithmetic and `main` need no written proofs.
 
-## Benchmarks
+## What is formally proved
 
-Build benchmark binaries only when needed:
+These library crates are proved when they build: `quantize`, `wire`, `component`, `cue`, `schema`, `record`,
+`bandwidth`, `clock`, `trace`, `server`, `client`, `replay` and `link`. Each is `#![total]`, and none is built with
+`proved = False`, `unproved` or `axioms`, or has a module in Rattle's unchecked Rust dialect.
+
+- **Safety and termination.** No undefined behaviour, overflow or out-of-bounds access. Every function ends and
+  doesn't panic, except those marked `#[partial]`.
+- **Peers' bytes.** The decoders of packets, trace records and replay frames return a `Result` for bits that they
+  can't read, and are total: no input makes them panic. The server's `process`, which handles a client's packet, is
+  total, so no packet can make the server panic. The client's `process` and `tick` and replay's playback are
+  `#[partial]` for the run-time checks listed below, which are about the registry and the host, not the bytes.
+  Reading a trace file from disk is `#[partial]` because the file system calls are.
+- **Round trips.** Each field of `wire`, `quantize` and `record` says which bits it writes, and reading those bits
+  gives the value back, whatever comes after them. For a quantized float, that is the float of its step. The same
+  holds of `trace`'s records and headers. For components and cues, the library proves it from each codec's laws, and
+  each codec proves its own.
+- **Other contracts.** For example: an archetype that a schema defines names only the schema's components, at their
+  sizes; the clock keeps its lags below its buffers' capacities and its time dilation within its limits, whatever
+  times it is given; the link's queue stays in the order of delivery. The server and the client have few contracts
+  about what they send and show; that is checked by the tests and the differential tests.
+
+Only checked at run time, by panics in `#[partial]` functions:
+
+- **That the registry is the schema's.** A server, a client and a schema are handed a registry on each call. They
+  assert that it has the components that the schema was made with.
+- **Misuse of the API.** For example: an input when the schema has no input component, a host that asks to predict an
+  entity with a component that can't roll back, a priority that is NaN, a time between frames that isn't positive.
+- **Some bookkeeping.** A few of the server's internal tables, such as which baselines are kept and the order of the
+  pending destroys, are checked with `expect` where they are used rather than proved to agree.
+
+What the proofs rely on, and what they leave out:
+
+- **The trusted base:** the Rattle compiler's front end, its standard library's foreign calls and the operating
+  system. A proved program can still abort when it runs out of stack or heap.
+- **Code generation.** The proofs are about the program's semantics, not about the machine code that the backend
+  makes of it. An `-O3` miscompile was found during the port: the high word of a `u64` product came out as 0. See
+  "Toolchain issues" in [`rattle/README.md`](rattle/README.md).
+- **Not proved, only tested:** the benchmarks, the differential test drivers, the test crates under `rattle/tests`,
+  the components of `sample`, and the C++ trace viewer.
+- **Correct contracts:** a proof shows that the code meets its contract, not that the contract is what you wanted.
+  Read the contracts that you rely on.
+
+## Wire compatibility with C++
+
+Packets and `.ktrace` files are bit for bit those of the C++ library, so either end of a connection can be either
+library. Replay recordings are byte for byte the C++ writer's. The C++ player fails on some recordings, its own
+included, because of bugs listed in [`rattle/README.md`](rattle/README.md); the Rattle player reads them all.
+
+`rattle/difftest` checks this. For each seed, a Rattle driver and a C++ driver run the same session over the same lossy
+link and print every packet and what each side does, and `run.py` compares what they print. The differences in
+behaviour that are deliberate, mostly bugs of the C++ library that the port doesn't have, are listed under
+"Differences from C++" in [`rattle/README.md`](rattle/README.md), which also says how to run the checks.
+
+## Architecture
+
+The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, and on Uroko's `bit_buffer`, `codec`,
+`registry` and `storage` where it needs them.
+
+| Crate | What it holds | Depends on |
+|---|---|---|
+| `quantize` | Numbers in fewer bits: ranged integers and floats, deltas, numbers of two or three widths | `wire` |
+| `wire` | The fields of packets: numbers, flags, messages, headers, network ids, frames | — |
+| `component` | The `SyncCodec` trait, quantized values as words, an entity's frames, archetypes, entity references, `NetworkOwner` | `wire` |
+| `cue` | The `CueCodec` trait, the kinds of cue as nested pairs, and the `CueQueue` that the game emits into | `component`, `wire` |
+| `schema` | `Schema`: the components, cues, archetypes and input that both sides agree on | `component`, `cue` |
+| `record` | What an update says of one entity: that it is gone, or its state, whole or as a delta, and its cues | `component`, `cue`, `wire` |
+| `bandwidth` | `Budget`: the bytes that may be sent to a client each tick, and how several senders share them | — |
+| `clock` | `ClientClock`: which frames a client shows and predicts, and how fast it runs to stay there | — |
+| `trace` | The events of a server or a client, the `.ktrace` format, `DirectoryWriter`, and histories for the viewer | — |
+| `server` | `Server`: fixed frames, connections, inputs, what changed, priorities, and the packets for each client | `bandwidth`, `component`, `cue`, `record`, `schema`, `trace`, `wire` |
+| `client` | `Client`: updates, the three modes, inputs, prediction and rollback, cues, and the display | `clock`, `component`, `cue`, `record`, `schema`, `trace`, `wire` |
+| `replay` | `Recorder`, `Recording` and `Playback`: a server's frames, kept and played back through another server | `component`, `cue`, `schema`, `server`, `trace`, `wire` |
+| `link` | `SimulatedLink`: latency, jitter and loss by a seed, as the C++ link has them | — |
+| `sample` | The components of the C++ benchmarks, for `bench` and `difftest`. Unproved. | `component`, `cue`, `schema` |
+| `example` | The usage example above. Proved. | `client`, `link`, `server`, and those below them |
+| `bench` | The C++ benchmarks and stress programs, ported. Unproved. | most of the above |
+| `difftest` | Seeded drivers of a client, a server and replay, their C++ counterparts, and `run.py` | most of the above |
+| `tests` | Tests that drive whole servers and clients, the fuzzer, and stress runs. Unproved. | most of the above |
+
+Some design choices, most of them shared with Uroko:
+
+- **Codecs are nested pairs, not trait objects.** `(a, (b, ()))` keeps each codec's type, and with it its laws. An
+  archetype names components by index, and two entries may share a key, which gives one component two encodings.
+- **The program is a host.** The server and the client take a `Host` on each call, whose methods send packets, run
+  frames, choose modes and get events, instead of keeping callbacks.
+- **Values are words.** Quantized values are stored as `u32` words in one buffer for each frame, so frames are compared
+  and copied without knowing what is in them.
+- **Tracing costs nothing when it is off.** The server and the client are generic over a `Tracer`. With `NoTrace`, the
+  default, no tracing code is compiled.
+
+## Tools
+
+The trace viewer is a Dear ImGui program in C++, a CMake project of its own in `tools/trace_viewer`. It reads `.ktrace`
+files with its own reader and doesn't link either library. A Rattle server or client writes those files when it is
+made by `with_tracer` with a `trace::DirectoryWriter`.
 
 ```sh
-cmake -S . -B build-bench \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
-  -DBUILD_TESTING=OFF
-cmake --build build-bench --target ashiato_sync_benchmark
+cmake -S tools/trace_viewer -B build-viewer -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-viewer --target uroko_sync_trace_viewer
+./build-viewer/uroko_sync_trace_viewer --trace-dir /path/to/traces
 ```
 
-Run focused benchmark filters serially when collecting numbers:
+`--trace-dir` loads the `.ktrace` files directly inside that directory, and not those of its subdirectories. With
+`--control-socket PATH.sock` it takes commands, one per line, for automation: `load path`, `move x y`,
+`click x y [left|right|middle]`, `mouse_down x y [button]`, `mouse_up x y [button]`, `scroll x y`,
+`screenshot [path]`, `status` and `close`.
+
+## Testing
+
+Proofs cover what the contracts state, and tests check the rest. From `rattle/`, this proves every crate and runs
+every test:
 
 ```sh
-./build-bench/ashiato_sync_benchmark --benchmark_filter=BM_ServerTick
+bazel test //...
 ```
 
-The dedicated memory benchmark reports requested heap bytes retained at steady
-state, peak live bytes during setup, and total allocation churn. Its input
-packets and the benchmark framework itself are outside the tracked region. Save
-JSON output as a versioned artifact to compare results over time:
+- **Unit tests** in each crate, ported from the C++ tests under the same names. They are proved too.
+- **`tests/client`, `tests/server`, `tests/tracing` and `tests/record`:** tests that drive whole servers and clients
+  through the public API, with the components and hosts of `tests/fixture`.
+- **`tests/fuzz`:** random and damaged packets into a server and a client. Another seed or more iterations look
+  further: `bazel test //tests/fuzz:all --test_env=UROKO_SYNC_FUZZ_SEED=7 --test_env=UROKO_SYNC_FUZZ_ITERATIONS=200000`.
+- **`tests/stress`:** long runs of a server and clients behind faulty links. More seeds with
+  `--test_env=UROKO_SYNC_STRESS_SEED_COUNT=256`.
+- **`difftest`:** the differential tests against the C++ library: server packets, client packets, display and cues,
+  traced events, trace files and replay files, over as many seeds as you like. `rattle/difftest/cpp/build.sh` builds
+  the C++ side from this repository's history; [`rattle/README.md`](rattle/README.md#checking-parity-with-c) has
+  the commands.
+
+## Performance
+
+Rattle against the C++ library, both built optimized, on an AMD Ryzen 9 9950X under WSL2. The times are the best of
+three runs of each case, in microseconds; below 1 is faster in Rattle. All 128 cases are faster in Rattle, with a
+geometric mean of 0.25; the largest size of each kind is shown here. `BM_ServerTickMutatingAckedDelta` is one
+iteration of over a second, most of it page faults, and moved with the machine's state by as much as 2× on both sides,
+so its numbers are the medians of runs that alternated with C++'s; so are those of `BM_BitBufferAppendBits/131072`,
+whose C++ time ranged from 73 to 106 ns.
+
+| Case | Rattle µs | C++ µs | Rattle / C++ |
+|---|---:|---:|---:|
+| `BM_ServerTickPackedFullBudget/65536/8` | 70,632 | 306,922 | 0.23 |
+| `BM_ServerTickPackedAckedDeltaShared/65536/8` | 57,776 | 191,611 | 0.30 |
+| `BM_ServerTickMutatingAckedDelta/65536/8` | 1,168,374 | 1,211,000 | 0.96 |
+| `BM_ServerTickArchetypeDiversity/65536/8` | 168,485 | 713,015 | 0.24 |
+| `BM_ServerTickOwnerAudienceMixed/65536/8` | 78,404 | 353,251 | 0.22 |
+| `BM_ServerTickDestroyBurst/4096` | 144 | 1,721 | 0.08 |
+| `BM_ServerProcessAckPacket/4096` | 75 | 739 | 0.10 |
+| `BM_ServerProcessInputPacket/64` | 0.37 | 2.75 | 0.14 |
+| `BM_ServerTickInputUpsert/16384` | 112 | 402 | 0.28 |
+| `BM_ClientReceiveSnap/4096/16` | 2,972 | 11,683 | 0.25 |
+| `BM_ClientReceiveBufferedInterpolation/4096/16` | 2,707 | 12,254 | 0.22 |
+| `BM_ClientReceivePredict/4096/16` | 3,861 | 12,368 | 0.31 |
+| `BM_ClientTickBufferedAutoInterpolation/4096/16` | 7,884 | 45,707 | 0.17 |
+| `BM_ClientPredictTickQuantize/4096/16` | 843 | 3,178 | 0.27 |
+| `BM_ClientReceiveSpawnDestroyChurn/4096` | 513 | 2,614 | 0.20 |
+| `BM_ClientDrainAckPackets/4096/16` | 27 | 1,076 | 0.03 |
+| `BM_ClientSampleFractionalTickSteadyStateOverflow/4096/16` | 142 | 200 | 0.71 |
+| `BM_ClientEntityNetworkIdForLocalEntity/16384` | 9.13 | 12 | 0.77 |
+| `BM_ClientInputRecordAndDrain/64` | 2.19 | 8.20 | 0.27 |
+| `BM_BitBufferUnalignedBytes/16384` | 63 | 159 | 0.39 |
+| `BM_BitBufferUnalignedReadUnsigned/16384` | 18 | 40 | 0.44 |
+| `BM_BitBufferAppendBits/131072` | 0.08 | 0.10 | 0.78 |
+
+- **Allocations** (`memory_benchmark`): the server makes 15% fewer allocations and allocates 22% fewer bytes; clients
+  make 88–94% fewer allocations and allocate 30–45% fewer bytes.
+- **Stress programs**, which play a whole game of server and clients: every packet, byte, misprediction and cue is
+  the same as in C++. `prediction_stress` (2048 predicted entities, 1800 ticks) takes 2.3 s against 9.4 s, and
+  `ball_stress` 0.36 s against 1.36 s, with a peak resident size of 45 MB against 64 MB.
+- The bit buffer's numbers take proved word loads and aligned copies in Uroko's `BitBuffer`. `rattle/MODULE.bazel`
+  applies them to the pinned Uroko as `rattle/patches/uroko-bit-buffer-word-access.patch`, until Uroko has them.
+  Without them, `BM_BitBufferAppendBits` is up to 490× and `BM_BitBufferUnalignedReadUnsigned` 3× slower than C++.
+
+`rattle/bench` has the C++ benchmarks and stress programs, ported case for case, and scripts that run each next to
+its C++ counterpart, built by `rattle/difftest/cpp/build.sh` with `RelWithDebInfo`. Run them one at a time on an idle
+machine:
 
 ```sh
-cmake --build build-bench --target ashiato_sync_memory_benchmark
-./build-bench/benchmarks/ashiato_sync_memory_benchmark \
-  --benchmark_out=build-bench/memory-benchmark.json \
-  --benchmark_out_format=json
+cd rattle
+difftest/cpp/build.sh ../build-cpp
+bazel build //bench:sync_benchmark
+python3 bench/compare.py "$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark)" \
+    ../build-cpp/build/benchmarks/ashiato_sync_benchmark 3 > compare.txt
 ```
 
-Run the memory benchmark serially. The allocation tracker is intentionally
-linked only into this executable so its per-allocation metadata cannot perturb
-the timing benchmarks. `retained_bytes/entity` includes the registry, schema,
-and replication state and is useful for comparing scale points; it is not the
-replication layer's memory in isolation. The tracked configurations are a
-16,384-entity server with eight clients and Snap, Buffered, and Predict clients
-with 4,096 entities over 16 received frames.
+`bench/compare_memory.py` and `bench/compare_stress.py` do the same for `//bench:memory_benchmark`,
+`//bench:prediction_stress` and `//bench:ball_stress`.
 
-Current benchmark coverage includes full-budget server ticks, budget-limited
-server ticks, replicated component refresh churn, adding clients after entities
-are already configured for replication, and client receive/apply paths for snap
-and buffered interpolation.
+## Building
 
-### Ball Stress Harness
+You need x86-64 Linux with AVX2, Bazelisk installed as `bazel`, and a checkout of Rattle at commit
+`3237c1496bb7566637d2bacf51c67d8c984d4e56` with its compiler at `rattle/build/rattle`. Bootstrapping that compiler
+takes hours. The result is reproducible, and its SHA-256 is
+`f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`; a community build with that hash is the asset
+`rattle-3237c1496-x86_64-linux.tar.zst` of the release `rattle-3237c1496` of `CS21B043/rattle-bench`, whose archive's
+SHA-256 is `05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d`. Check both hashes before using it.
 
-`ashiato_sync_ball_stress` is a deterministic headless stress scenario with
-server-side 3D balls, poison-on-bounce, health drain, despawns, simulated
-clients, in-memory latency/jitter/loss, timing counters, memory counters, and
-bandwidth breakdowns.
+Rattle isn't in a registry, so name the checkout's `rattle` folder in `rattle/user.bazelrc`, which Git ignores:
+
+```
+common --override_module=rattle=/path/to/checkout/rattle
+```
+
+If the checkout is under `/tmp`, also add `build --sandbox_add_mount_pair=/path/to/checkout`, since Bazel's sandbox
+has its own `/tmp`. Uroko is fetched at a pinned commit. To build against a local checkout of it instead, pass
+`--override_module=uroko=/path/to/Uroko/rattle`.
+
+Then prove and test everything from `rattle/`. The first build also proves Rattle's standard library and Uroko, which
+takes a while.
 
 ```sh
-cmake -S . -B build-bench \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
-  -DBUILD_TESTING=OFF
-cmake --build build-bench --target ashiato_sync_ball_stress
-./build-bench/ashiato_sync_ball_stress \
-  --duration-seconds 10 \
-  --clients 4 \
-  --max-balls 4096 \
-  --spawn-interval-ms 5 \
-  --poison-min 1 \
-  --poison-max 8 \
-  --health-min 20 \
-  --health-max 80 \
-  --latency-ms 50 \
-  --jitter-ms 25 \
-  --loss-percent 1 \
-  --client-mode buffered-interpolation \
-  --interpolation-buffer-frames 2 \
-  --time-dilation-min 0.95 \
-  --time-dilation-max 1.05 \
-  --time-dilation-gain 0.05 \
-  --report json
+cd rattle
+bazel test //...
 ```
 
-Use `--server-to-client-latency-ms`, `--client-to-server-latency-ms`,
-`--server-to-client-jitter-ms`, `--client-to-server-jitter-ms`,
-`--server-to-client-loss-percent`, and `--client-to-server-loss-percent` to
-override the shared bidirectional link settings. The report includes total bytes
-and packets split by direction, packet type, update record kind, dropped
-traffic, client timing samples, and selected/auto-sized interpolation buffer
-settings.
+## License
 
-### Prediction Stress Harness
-
-`ashiato_sync_prediction_stress` is a deterministic headless prediction scenario
-with multiple replicated components, predicted client ECS jobs, configurable
-server-to-client frame latency, and configurable authoritative mispredictions.
-The default latency is 10 frames.
-
-```sh
-cmake --build build-bench --target ashiato_sync_prediction_stress
-./build-bench/ashiato_sync_prediction_stress \
-  --entities 2048 \
-  --ticks 1800 \
-  --latency-frames 10 \
-  --misprediction-percent 5 \
-  --rollback-policy all \
-  --report json
-```
-
-Use `--rollback-policy only-affected` to measure targeted resimulation. The
-report includes server/client packet counts and bytes, client receive and tick
-timings, server simulation and replication timings, delivered update packets,
-and the number of injected misprediction events. The
-`run_ashiato_sync_prediction_stress` target uses
-`ASHIATO_SYNC_PREDICTION_STRESS_RUN_ARGS`.
-
-You can also configure the `run_ashiato_sync_ball_stress` target to run the same
-scenario normally, through gprof, or through Valgrind memory tools:
-
-```sh
-cmake -S . -B build-bench \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
-  -DBUILD_TESTING=OFF \
-  -DASHIATO_SYNC_BALL_STRESS_RUN_MODE=none \
-  -DASHIATO_SYNC_BALL_STRESS_RUN_ARGS="--duration-seconds 10 --clients 4 --max-balls 4096 --report text"
-cmake --build build-bench --target run_ashiato_sync_ball_stress
-```
-
-Set `ASHIATO_SYNC_BALL_STRESS_RUN_MODE` to `none`, `gprof`, `memcheck`, or
-`massif`. `memcheck` runs `valgrind --leak-check=full --track-origins=yes`, and
-`massif` runs `valgrind --tool=massif`.
-
-For gprof, enable instrumentation and select the gprof run mode:
-
-```sh
-cmake -S . -B build-bench-gprof \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
-  -DASHIATO_SYNC_ENABLE_GPROF=ON \
-  -DBUILD_TESTING=OFF \
-  -DASHIATO_SYNC_BALL_STRESS_RUN_MODE=gprof \
-  -DASHIATO_SYNC_BALL_STRESS_RUN_ARGS="--duration-seconds 30 --report text" \
-  -DASHIATO_SYNC_BALL_STRESS_GPROF_OUT=/tmp/ashiato_sync_ball_stress_gprof.txt
-cmake --build build-bench-gprof --target run_ashiato_sync_ball_stress
-```
-
-For memory checking:
-
-```sh
-cmake -S . -B build-bench-memcheck \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
-  -DBUILD_TESTING=OFF \
-  -DASHIATO_SYNC_BALL_STRESS_RUN_MODE=memcheck \
-  -DASHIATO_SYNC_BALL_STRESS_RUN_ARGS="--duration-seconds 5 --report text"
-cmake --build build-bench-memcheck --target run_ashiato_sync_ball_stress
-```
-
-For sanitizer smoke checks:
-
-```sh
-cmake -S . -B build-asan \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
-  -DBUILD_TESTING=OFF \
-  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-cmake --build build-asan --target ashiato_sync_ball_stress
-./build-asan/ashiato_sync_ball_stress --duration-seconds 5
-```
-
-When reporting benchmark results, include the exact command, build type, and
-artifact path. Debug timings are useful smoke tests, but use `RelWithDebInfo`
-numbers for performance decisions. Use gprof or a comparable profiler to confirm
-hot spots before making broad scheduler changes.
-
-## Repository Layout
-
-```text
-include/ashiato/sync/sync.hpp   Public API
-src/sync.cpp                 Implementation
-tests/sync.test.cpp          Catch2 tests
-benchmarks/server_benchmark.cpp
-                             Google Benchmark server-side benchmarks
-benchmarks/client_benchmark.cpp
-                             Google Benchmark client-side benchmarks
-benchmarks/memory_benchmark.cpp
-                             Retained and peak heap-memory benchmarks
-benchmarks/prediction_stress.cpp
-                             Prediction rollback/resimulation stress harness
-benchmarks/benchmark_helpers.hpp
-                             Shared benchmark fixtures and packet helpers
-CMakeLists.txt               Library, test, and benchmark targets
-```
+See [LICENSE.md](LICENSE.md).

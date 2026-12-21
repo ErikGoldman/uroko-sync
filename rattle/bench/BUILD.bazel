@@ -1,0 +1,70 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Unproved, so that it needs no proofs/; it links the crates below at O3, as one program.
+rattle_binary(
+    name = "sync_benchmark",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = [
+        "//client",
+        "//component",
+        "//sample",
+        "//schema",
+        "//server",
+        "//trace",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+# The C++ programs beside the benchmarks: each has its own root in src/, and shares that folder's modules.
+PROGRAM_DEPS = [
+    "//client",
+    "//clock",
+    "//component",
+    "//cue",
+    "//link",
+    "//sample",
+    "//schema",
+    "//server",
+    "//trace",
+    "//wire",
+    "@rattle//library/std",
+    "@uroko//bit_buffer",
+    "@uroko//codec",
+    "@uroko//registry",
+    "@uroko//storage",
+]
+
+# `ashiato_sync_memory_benchmark`, with an allocator that counts. Its statics need `const_eval`.
+rattle_binary(
+    name = "memory_benchmark",
+    const_eval = True,
+    o3 = True,
+    proved = False,
+    root = "src/memory_benchmark.rt",
+    whole_program = True,
+    deps = PROGRAM_DEPS,
+)
+
+rattle_binary(
+    name = "prediction_stress",
+    o3 = True,
+    proved = False,
+    root = "src/prediction_stress.rt",
+    whole_program = True,
+    deps = PROGRAM_DEPS,
+)
+
+rattle_binary(
+    name = "ball_stress",
+    o3 = True,
+    proved = False,
+    root = "src/ball_stress.rt",
+    whole_program = True,
+    deps = PROGRAM_DEPS,
+)

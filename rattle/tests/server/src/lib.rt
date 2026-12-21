@@ -1,0 +1,28 @@
+//! Tests of a whole server, through its API and its packets.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod acks;
+#[cfg(test)]
+mod bad_packets;
+#[cfg(test)]
+mod budgets;
+#[cfg(test)]
+mod connection;
+#[cfg(test)]
+mod display;
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod inputs;
+#[cfg(test)]
+mod lifecycle;
+#[cfg(test)]
+mod options;
+#[cfg(test)]
+mod packets;
+#[cfg(test)]
+mod priorities;
+#[cfg(test)]
+mod updates;

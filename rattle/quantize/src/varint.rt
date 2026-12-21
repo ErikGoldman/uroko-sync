@@ -1,0 +1,117 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use wire::{read_flag, write_flag};
+
+use crate::QuantizedInt;
+
+/// Integers that are mostly in a short range, with one bit to say whether they are.
+#[derive(Clone, Copy)]
+pub struct VarInt2 {
+    short: QuantizedInt,
+    full: QuantizedInt,
+    ghost nested: { specs.IsWithin short full },
+}
+
+impl VarInt2 {
+    /// `None` if the short range isn't within the full one.
+    pub fn new(short: QuantizedInt, full: QuantizedInt) -> Option<VarInt2>
+        ensures { (ranges : _) → result ≡ Some ranges → (ranges.short ≡ short) × (ranges.full ≡ full) }
+    {
+        if short.is_within(&full) { Some(VarInt2 { short, full }) } else { None }
+    }
+
+    pub fn write(&self, out: &mut BitBuffer, value: i64)
+        ensures { out.new ≡ specs.append out.old (specs.varint2 self.now value) }
+    {
+        let is_short = self.short.contains(value);
+        write_flag(out, !is_short);
+        if is_short { self.short.write(out, value) } else { self.full.write(out, value) }
+    }
+
+    pub fn read(&self, input: &mut BitBuffer) -> Result<i64, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.varint2 self.now) (specs.clamped self.now.full) input.old input.new result
+        }
+    {
+        if read_flag(input)? { self.full.read(input) } else { self.short.read(input) }
+    }
+
+    /// Writes a 0 as one bit, and any other value after a bit that says so. A 0 needn't be in the ranges.
+    pub fn write_or_zero(&self, out: &mut BitBuffer, value: i64)
+        ensures { out.new ≡ specs.append out.old (specs.or_zero (specs.varint2 self.now) value) }
+    {
+        write_flag(out, value != 0);
+        if value != 0 {
+            self.write(out, value);
+        }
+    }
+
+    pub fn read_or_zero(&self, input: &mut BitBuffer) -> Result<i64, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.or_zero (specs.varint2 self.now)) (specs.clamped_or_zero self.now.full)
+              input.old input.new result
+        }
+    {
+        if read_flag(input)? { self.read(input) } else { Ok(0) }
+    }
+}
+
+/// Integers in one of three ranges. The short one takes one bit to name, and the others two.
+#[derive(Clone, Copy)]
+pub struct VarInt3 {
+    short: QuantizedInt,
+    wide: VarInt2,
+    ghost nested: { specs.IsWithin short wide.short },
+}
+
+impl VarInt3 {
+    /// `None` if a range isn't within the next.
+    pub fn new(short: QuantizedInt, medium: QuantizedInt, full: QuantizedInt) -> Option<VarInt3>
+        ensures {
+            (ranges : _) → result ≡ Some ranges
+            → (ranges.short ≡ short) × (ranges.wide.short ≡ medium) × (ranges.wide.full ≡ full)
+        }
+    {
+        let wide = VarInt2::new(medium, full)?;
+        if short.is_within(&medium) { Some(VarInt3 { short, wide }) } else { None }
+    }
+
+    pub fn write(&self, out: &mut BitBuffer, value: i64)
+        ensures { out.new ≡ specs.append out.old (specs.varint3 self.now value) }
+    {
+        let is_short = self.short.contains(value);
+        write_flag(out, !is_short);
+        if is_short { self.short.write(out, value) } else { self.wide.write(out, value) }
+    }
+
+    pub fn read(&self, input: &mut BitBuffer) -> Result<i64, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.varint3 self.now) (specs.clamped self.now.wide.full) input.old input.new result
+        }
+    {
+        if read_flag(input)? { self.wide.read(input) } else { self.short.read(input) }
+    }
+
+    /// Writes a 0 as one bit, and any other value after a bit that says so. A 0 needn't be in the ranges.
+    pub fn write_or_zero(&self, out: &mut BitBuffer, value: i64)
+        ensures { out.new ≡ specs.append out.old (specs.or_zero (specs.varint3 self.now) value) }
+    {
+        write_flag(out, value != 0);
+        if value != 0 {
+            self.write(out, value);
+        }
+    }
+
+    pub fn read_or_zero(&self, input: &mut BitBuffer) -> Result<i64, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.or_zero (specs.varint3 self.now)) (specs.clamped_or_zero self.now.wide.full)
+              input.old input.new result
+        }
+    {
+        if read_flag(input)? { self.read(input) } else { Ok(0) }
+    }
+}

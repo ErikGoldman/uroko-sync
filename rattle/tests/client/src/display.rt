@@ -1,0 +1,186 @@
+use client::{Mode, SampleSource};
+
+use crate::fixtures::{Choice, HP, Match, POS, Pos, PosCodec, ROCK, POINTER, SECONDS_PER_FRAME, WALK, WalkCodec};
+
+/// The source, frame, alpha and position of each sample, by local entity.
+fn shown(game: &mut Match, frame: f64) -> Vec<(SampleSource, u32, f32, Option<Pos>)> {
+    let display = game.player(1).display_at(frame);
+    display
+        .samples()
+        .iter()
+        .map(|sample| (sample.source, sample.frame, sample.alpha, display.value(sample, POS, &PosCodec)))
+        .collect()
+}
+
+fn buffered_rock(game: &mut Match) -> (storage::Entity, u32) {
+    let rock = game.spawn(ROCK, 0);
+    let first = game.send_frame(1);
+    game.world.set_pos(rock, 10, 4);
+    game.send_frame(1);
+    game.player(1).show(first);
+    (rock, first)
+}
+
+#[test]
+fn a_buffered_entity_is_sampled_between_its_frames_without_changing_the_registry() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let (rock, first) = buffered_rock(&mut game);
+    let samples = shown(&mut game, first as f64 + 0.5);
+    assert_eq!(samples, vec![(SampleSource::Buffered, first, 0.5, Some(Pos { x: 5, y: 2 }))]);
+    let sample = game.player(1).client.display().samples()[0];
+    assert_eq!(
+        (sample.id, sample.entity, sample.mode, sample.has_next),
+        (game.id_on(1, rock), game.on(1, rock), Mode::Buffered, true)
+    );
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 0, y: 0 }));
+}
+
+#[test]
+fn without_a_next_frame_the_last_frame_is_sampled_as_it_is() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let (_, first) = buffered_rock(&mut game);
+    let samples = shown(&mut game, first as f64 + 1.75);
+    assert_eq!(samples, vec![(SampleSource::Buffered, first + 1, 0.0, Some(Pos { x: 10, y: 4 }))]);
+    assert!(!game.player(1).client.display().samples()[0].has_next);
+}
+
+#[test]
+fn only_displayed_components_are_sampled_and_entities_without_any_are_left_out() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let walker = game.spawn_walking(0, 0);
+    game.spawn(POINTER, 0);
+    let rock = game.spawn(ROCK, 0);
+    let frame = game.send_frame(1);
+    game.player(1).show(frame);
+    let walker_id = game.id_on(1, walker);
+    let rock_id = game.id_on(1, rock);
+    let display = game.player(1).display_at(frame as f64);
+    assert_eq!(display.samples().len(), 2);
+    for sample in display.samples() {
+        assert!(sample.id == walker_id || sample.id == rock_id);
+        assert_eq!(display.value(sample, POS, &PosCodec), Some(Pos { x: 0, y: 0 }));
+        assert_eq!(display.value(sample, WALK, &WalkCodec), None);
+        let hp = display.value(sample, HP, &crate::fixtures::HpCodec).map(|hp| hp.value);
+        assert_eq!(hp, if sample.id == rock_id { Some(100) } else { None });
+    }
+}
+
+#[test]
+fn a_destroyed_buffered_entity_is_sampled_until_the_frame_of_its_destroy() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let rock = game.spawn(ROCK, 0);
+    let first = game.send_frame(1);
+    assert!(game.world.registry.destroy(rock));
+    game.send_frame(1);
+    game.player(1).show(first);
+    assert_eq!(shown(&mut game, first as f64 + 0.5).len(), 1);
+    assert_eq!(shown(&mut game, first as f64 + 1.0), vec![]);
+}
+
+#[test]
+fn without_a_state_for_the_moment_the_last_sample_or_else_the_latest_state_is_shown() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let (_, first) = buffered_rock(&mut game);
+    let latest = (SampleSource::LatestBuffered, first + 1, 0.0, Some(Pos { x: 10, y: 4 }));
+    assert_eq!(shown(&mut game, first as f64 + 9.0), vec![latest]);
+    let sampled = shown(&mut game, first as f64 + 0.5);
+    assert_eq!(shown(&mut game, first as f64 + 9.0), vec![(SampleSource::Previous, sampled[0].1, 0.5, sampled[0].3)]);
+}
+
+#[test]
+fn snapped_and_buffered_entities_are_sampled_together() {
+    let mut game = Match::new(1);
+    game.player(1).side.choice = Choice::BufferRightOfZero;
+    let snapped = game.spawn(ROCK, -10);
+    let buffered = game.spawn(ROCK, 20);
+    let frame = game.send_frame(1);
+    game.player(1).show(frame);
+    let ids = [game.id_on(1, snapped), game.id_on(1, buffered)];
+    let display = game.player(1).display_at(frame as f64);
+    let seen_as = |sample: &client::Sample| (sample.id, sample.source, display.value(sample, POS, &PosCodec));
+    let mut seen: Vec<_> = display.samples().iter().map(seen_as).collect();
+    seen.sort_by_key(|(id, _, _)| *id);
+    let mut expected = vec![
+        (ids[0], SampleSource::Live, Some(Pos { x: -10, y: 0 })),
+        (ids[1], SampleSource::Buffered, Some(Pos { x: 20, y: 0 })),
+    ];
+    expected.sort_by_key(|(id, _, _)| *id);
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_snapped_jump_is_shown_from_where_it_was_and_fades_with_the_time_that_passes() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 0);
+    game.frames(2);
+    game.world.set_pos(rock, 10, 0);
+    game.frame();
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 10, y: 0 }));
+    let x_shown = |game: &mut Match| {
+        let player = game.player(1);
+        player.client.update_display(&player.world.registry);
+        let display = player.client.display();
+        display.value(&display.samples()[0], POS, &PosCodec).unwrap().x
+    };
+    let first = x_shown(&mut game);
+    assert_eq!(x_shown(&mut game), first);
+    assert!((0..10).contains(&first), "{first}");
+    game.player(1).tick(SECONDS_PER_FRAME * 3.0);
+    assert_eq!(x_shown(&mut game), first + 3);
+    game.player(1).tick(1.0);
+    assert_eq!(x_shown(&mut game), 10);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 10, y: 0 }));
+}
+
+#[test]
+fn a_predicted_entity_is_sampled_between_its_last_two_predicted_frames() {
+    let mut game = Match::new(1);
+    game.player(1).side.choice = Choice::PerArchetype([Mode::Predicted, Mode::Snap, Mode::Snap, Mode::Snap]);
+    let walker = game.spawn_walking(0, 10);
+    game.frames(3);
+    game.player(1).tick(SECONDS_PER_FRAME * 0.5);
+    let last = game.player(1).client.predicted_frame().unwrap();
+    let samples = shown(&mut game, 0.0);
+    assert_eq!(samples.len(), 1);
+    let (source, frame, alpha, pos) = samples[0];
+    assert_eq!((source, frame), (SampleSource::Predicted, last - 1));
+    assert!(alpha > 0.0 && alpha < 1.0, "{alpha}");
+    let x = pos.unwrap().x;
+    assert!(x > 10 * (last as i32 - 1) && x < 10 * last as i32, "{x}");
+    assert_eq!(game.pos_on(1, walker), Some(Pos { x: 10 * last as i32, y: 0 }));
+}
+
+#[test]
+fn a_corrected_prediction_is_shown_moving_on_from_where_it_was_shown() {
+    let mut game = Match::new(1);
+    game.player(1).side.choice = Choice::PerArchetype([Mode::Predicted, Mode::Snap, Mode::Snap, Mode::Snap]);
+    let walker = game.spawn_walking(0, 1);
+    game.frames(3);
+    game.player(1).tick(SECONDS_PER_FRAME * 0.5);
+    let before = shown(&mut game, 0.0)[0].3.unwrap().x;
+    game.world.set_pos(walker, 200, 0);
+    game.frame();
+    assert_eq!(game.player(1).client.stats().rollbacks, 1);
+    let corrected = game.pos_on(1, walker).unwrap().x;
+    let after = shown(&mut game, 0.0)[0].3.unwrap().x;
+    assert!(corrected > 200, "{corrected}");
+    assert!(after > before && after < corrected, "{before} {after} {corrected}");
+}
+
+#[test]
+fn a_new_prediction_is_shown_at_its_one_frame_and_then_a_frame_behind_at_whole_frames() {
+    let mut game = Match::new(1);
+    game.player(1).side.choice = Choice::PerArchetype([Mode::Predicted, Mode::Snap, Mode::Snap, Mode::Snap]);
+    game.spawn_walking(0, 10);
+    let x_at = |frame: u32| Some(Pos { x: 10 * frame as i32, y: 0 });
+    let received = game.send_frame(1);
+    assert_eq!(shown(&mut game, 0.0), vec![(SampleSource::Live, received, 0.0, x_at(received))]);
+
+    game.player(1).tick(SECONDS_PER_FRAME);
+    let first = game.player(1).client.predicted_frame().unwrap();
+    assert_eq!(shown(&mut game, 0.0), vec![(SampleSource::Predicted, first, 0.0, x_at(first))]);
+
+    game.player(1).tick(SECONDS_PER_FRAME);
+    assert_eq!(game.player(1).client.predicted_frame(), Some(first + 1));
+    assert_eq!(shown(&mut game, 0.0), vec![(SampleSource::Predicted, first, 0.0, x_at(first))]);
+}

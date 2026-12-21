@@ -1,0 +1,65 @@
+use std::time::{Duration, Instant};
+
+const MIN_TIME: Duration = Duration::from_millis(200);
+
+/// Times what is between its `resume` and its `pause`.
+#[derive(Drop)]
+pub struct Timer {
+    passed: Duration,
+    since: Instant,
+}
+
+impl Timer {
+    pub fn pause(&mut self) {
+        self.passed += self.since.elapsed();
+    }
+
+    pub fn resume(&mut self) {
+        self.since = Instant::now();
+    }
+}
+
+/// The names of the cases to run, or none for all.
+#[derive(Drop)]
+pub struct Filter {
+    pub parts: Vec<String>,
+}
+
+impl Filter {
+    #[unconfined]
+    fn lets_through(&self, name: &str) -> bool {
+        self.parts.is_empty() || self.parts.iter().any(|part| name.contains(part.as_str()))
+    }
+
+    /// Runs a case as Google Benchmark would, and prints its time per iteration and per item. `prepare` makes what
+    /// all iterations share.
+    #[unconfined]
+    pub fn measure<T: Drop, P: FnOnce() -> T + Drop, F: FnMut(&mut T, &mut Timer) + Drop>(
+        &self,
+        name: &str,
+        items: usize,
+        prepare: P,
+        mut body: F,
+    ) {
+        if !self.lets_through(name) {
+            return;
+        }
+        let mut state = prepare();
+        let mut iterations: u64 = 1;
+        loop {
+            let mut timer = Timer { passed: Duration::ZERO, since: Instant::now() };
+            for _ in 0..iterations {
+                body(&mut state, &mut timer);
+            }
+            timer.pause();
+            if timer.passed >= MIN_TIME || iterations >= 1_000_000_000 {
+                let nanoseconds = timer.passed.as_nanos() as f64 / iterations as f64;
+                println!("{name} {nanoseconds:.1} ns {:.3} ns/item {iterations}", nanoseconds / items as f64);
+                return;
+            }
+            let passed = (timer.passed.as_nanos() as f64).max(1.0);
+            let wanted = MIN_TIME.as_nanos() as f64 * 1.4 / passed;
+            iterations = ((iterations as f64 * wanted.min(10.0)) as u64).max(iterations + 1);
+        }
+    }
+}

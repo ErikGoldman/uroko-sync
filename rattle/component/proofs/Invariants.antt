@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use [], cond, length, ltb, take, true, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.crate.given use
+    archetype-impl-Archetype-add_component-given, archetype-impl-Archetype-add_tag-given, archetype-impl-Archetype-is_predictable-given,
+    archetype-impl-Archetype-new-given, frame-changed_components-given,
+    words-impl-Words-for-i32-N-load-given,
+    words-impl-Words-for-i32-N-store-given
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+from native.List use get_elem?
+from RattleGenerated.Prelude use Some, ℕ, ◌<◌, ◌-◌
+from Rattle.component.specs use AreOf, AreTags, FilledTo, all_roll_back, has_changed, signed, test_bit, unsigned
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+abbrev pub words-impl-Words-for-i32-N-store {𝓁} : (g : _) → words-impl-Words-for-i32-N-store-given {𝓁, _} g
+words-impl-Words-for-i32-N-store _ = record {
+  loop-i = λ now. FilledTo (unsigned 32) now.self now.out.old now.i;
+}
+
+abbrev pub words-impl-Words-for-i32-N-load {𝓁} : (g : _) → words-impl-Words-for-i32-N-load-given {𝓁, _} g
+words-impl-Words-for-i32-N-load _ = record {
+  loop-i = λ now. FilledTo (signed 32) now.words.now now.values now.i;
+}
+
+abbrev pub archetype-impl-Archetype-new {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (g : _) → archetype-impl-Archetype-new-given {𝓁, _} g
+archetype-impl-Archetype-new g = record {
+  loop-i = λ now. (length now.archetype.tags ≤ now.i) × (now.archetype.components ≡ [])
+      × AreTags now.registry.now now.archetype.tags;
+  loop-i-2 = λ now.
+      (length now.archetype.components ≤ now.i)
+      × AreOf (g.C-Components.ids now.available.now) g.C-Components.sizes g.C-Components.error_sizes
+          now.archetype.components
+      × AreTags now.registry.now now.archetype.tags;
+}
+
+abbrev pub archetype-impl-Archetype-is_predictable {𝓁} : archetype-impl-Archetype-is_predictable-given {𝓁, _}
+archetype-impl-Archetype-is_predictable = record {
+  loop-i = λ now. all_roll_back (take now.i now.self.now.components) ≡ true;
+}
+
+abbrev pub frame-changed_components {𝓁} : frame-changed_components-given {𝓁, _}
+frame-changed_components = record {
+  loop-i = λ now. (k : _) → test_bit now.changed k
+      ≡ cond (ltb k now.i) (has_changed now.archetype.now.components now.current now.next k) (test_bit now.next.present k);
+}
+
+-- None of the components before `i` keeps its values where the one asked for does.
+abbrev pub archetype-impl-Archetype-add_component {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (g : _) → archetype-impl-Archetype-add_component-given {𝓁, _} g
+archetype-impl-Archetype-add_component g = record {
+  loop-i = λ now. (j : ℕ) (one : ArchetypeComponent) → j < now.i → get_elem? now.self.old.components j ≡ Some one
+      → one.id.index ≡ now.id.index → ⊥;
+  loop-i-2 = λ now. (j : ℕ) (tag : ReplicateTag) → j < now.i → get_elem? now.self.old.tags j ≡ Some tag
+      → tag.tag.index ≡ now.id.index → ⊥;
+  loop-i-2-measure = λ now. length now.self.tags - now.i;
+}
+
+-- None of the tags before `i` keeps its values where the one asked for does.
+abbrev pub archetype-impl-Archetype-add_tag {𝓁} : archetype-impl-Archetype-add_tag-given {𝓁, _}
+archetype-impl-Archetype-add_tag = record {
+  loop-i = λ now. (j : ℕ) (one : ReplicateTag) → j < now.i → get_elem? now.self.old.tags j ≡ Some one
+      → one.tag.index ≡ now.tag.tag.index → ⊥;
+}

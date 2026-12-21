@@ -1,0 +1,277 @@
+#![dialect(Rust)]
+
+use client::{Client, ClientOptions};
+use component::{ArchetypeId, Audience, Frames, Replicate, ReplicateTag};
+use sample::Health;
+use server::{Server, ServerOptions};
+use storage::Entity;
+use wire::Protocol;
+
+use crate::fixtures::{
+    DELTA, GameServer, HEALTH, Net, Player, SECONDS_PER_FRAME, World, define_moving, moving_server, options, step,
+};
+
+#[test]
+fn a_value_is_sent_whole_and_then_as_a_step_from_the_frame_that_was_acknowledged() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let (mut client_world, mut client_schema) = World::new(SECONDS_PER_FRAME);
+    define_moving(&client_world, &mut client_schema);
+    let mut client =
+        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(protocol, 1)).ok().unwrap();
+    let mut player = Player::new();
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 10, 20);
+
+    step(&mut server, &mut world, &mut net);
+    let (_, whole) = net.sent.pop().unwrap();
+    let read = net.decoder.read(server.schema(), 1, &whole);
+    assert!(read.records[0].is_full());
+    assert_eq!(read.records[0].delta(server.schema()), (10, 20));
+    client.receive(whole);
+    assert!(client.tick(&mut client_world.registry, 0.0, &mut player));
+    assert!(server.process(1, &mut read.ack(protocol), &mut net));
+
+    world.move_to(entity, 20, 30);
+    step(&mut server, &mut world, &mut net);
+    let (_, delta) = net.sent.pop().unwrap();
+    let read_delta = net.decoder.read(server.schema(), 1, &delta);
+    assert_eq!(read_delta.records[0].baseline(), Some(read.frame));
+    assert_eq!(read_delta.records[0].delta(server.schema()), (20, 30));
+    client.receive(delta);
+    assert!(client.tick(&mut client_world.registry, 0.0, &mut player));
+
+    let expected = [
+        (Frames { current: read.frame, baseline: 0 }, false),
+        (Frames { current: read_delta.frame, baseline: read.frame }, true),
+    ];
+    assert_eq!(world.log.borrow().serialized, expected);
+    assert_eq!(client_world.log.borrow().deserialized, expected);
+    let shown = client.local_entity(client.network_id_of_wire(1)).unwrap();
+    assert_eq!(client_world.place(shown), sample::DeltaPosition { x: 20, y: 30 });
+}
+
+/// A server whose archetype has a `DeltaPosition` for all and a `Health` for this audience, and its entity, owned by
+/// client 2.
+fn server_with_health_for(audience: Audience) -> (World, GameServer, Entity) {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let components = [Replicate::to_all(DELTA), Replicate::to_all(HEALTH).to(audience)];
+    let archetype = schema.define(&world.registry, "Actor", &[], &components).unwrap();
+    let mut server = Server::new(&mut world.registry, schema, options());
+    let entity = world.spawn(server.schema(), archetype, 1, 2);
+    world.registry.add(&world.keys.health, entity, Health { value: 25 }).ok().unwrap();
+    assert!(server.schema().set_owner(&mut world.registry, entity, 2));
+    (world, server, entity)
+}
+
+#[test]
+fn a_component_for_its_owner_is_sent_only_to_the_owner() {
+    let (mut world, mut server, _) = server_with_health_for(Audience::Owner);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    let updates = net.updates(server.schema());
+    let other = &Net::update_to(&updates, 1).records[0];
+    let owner = &Net::update_to(&updates, 2).records[0];
+    assert_eq!(other.sent_components(server.schema()), [DELTA]);
+    assert_eq!(owner.sent_components(server.schema()), [DELTA, HEALTH]);
+    assert_eq!(owner.value::<i32>(server.schema(), HEALTH), Some(25));
+    assert_eq!(Net::update_to(&updates, 2).bytes - Net::update_to(&updates, 1).bytes, 4);
+}
+
+#[test]
+fn a_component_for_everyone_but_its_owner_is_not_sent_to_the_owner() {
+    let (mut world, mut server, _) = server_with_health_for(Audience::EveryoneExceptOwner);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    let updates = net.updates(server.schema());
+    assert_eq!(Net::update_to(&updates, 1).records[0].sent_components(server.schema()), [DELTA, HEALTH]);
+    assert_eq!(Net::update_to(&updates, 2).records[0].sent_components(server.schema()), [DELTA]);
+}
+
+#[test]
+fn each_client_is_sent_the_tags_that_it_may_see() {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let visible = world.registry.register_tag("Visible").ok().unwrap();
+    let secret = world.registry.register_tag("Secret").ok().unwrap();
+    let tags = [
+        ReplicateTag { tag: visible, audience: Audience::All },
+        ReplicateTag { tag: secret, audience: Audience::Owner },
+    ];
+    let archetype = schema.define(&world.registry, "Tagged", &tags, &[Replicate::to_all(DELTA)]).unwrap();
+    let mut server = Server::new(&mut world.registry, schema, options());
+    let protocol = server.options().protocol;
+    let entity = world.spawn(server.schema(), archetype, 1, 2);
+    assert!(world.registry.add_tag(visible, entity));
+    assert!(world.registry.add_tag(secret, entity));
+    assert!(server.schema().set_owner(&mut world.registry, entity, 1));
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+
+    step(&mut server, &mut world, &mut net);
+    let mut seen = Vec::new();
+    for (client, update) in net.updates(server.schema()) {
+        let record = &update.records[0];
+        seen.push((client, record.is_full(), record.slots, record.state.tags, record.delta(server.schema())));
+        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+    }
+    assert_eq!(seen, [(1, true, 0b11, 0b11, (1, 2)), (2, true, 0b11, 0b01, (1, 2))]);
+
+    assert!(world.registry.remove_by_id(visible, entity));
+    step(&mut server, &mut world, &mut net);
+    let mut seen = Vec::new();
+    for (client, update) in net.updates(server.schema()) {
+        let record = &update.records[0];
+        seen.push((client, record.is_full(), record.slots, record.state.tags));
+    }
+    assert_eq!(seen, [(1, false, 0b01, 0b10), (2, false, 0b01, 0b00)]);
+}
+
+#[test]
+fn an_entity_that_loses_a_component_is_sent_whole_and_older_baselines_are_given_up() {
+    let (mut world, mut server, entity) = server_with_health_for(Audience::All);
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+    let first = net.update(server.schema());
+    assert!(first.records[0].is_full());
+    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+
+    world.move_to(entity, 2, 2);
+    step(&mut server, &mut world, &mut net);
+    let delayed = net.update(server.schema());
+    assert_eq!(delayed.records[0].baseline(), Some(first.frame));
+
+    assert!(world.registry.remove(&world.keys.health, entity).is_some());
+    step(&mut server, &mut world, &mut net);
+    let without_health = net.update(server.schema());
+    assert!(without_health.records[0].is_full());
+    assert_eq!(without_health.records[0].sent_components(server.schema()), [DELTA]);
+
+    assert!(server.process(1, &mut delayed.ack(protocol), &mut net));
+    world.move_to(entity, 3, 2);
+    step(&mut server, &mut world, &mut net);
+    let recovery = net.update(server.schema());
+    assert!(recovery.records[0].is_full());
+    assert!(server.process(1, &mut recovery.ack(protocol), &mut net));
+
+    world.move_to(entity, 4, 2);
+    step(&mut server, &mut world, &mut net);
+    let after = net.update(server.schema());
+    assert_eq!(after.records[0].baseline(), Some(recovery.frame));
+    assert_eq!(after.records[0].delta(server.schema()), (4, 2));
+}
+
+#[test]
+#[should_panic]
+fn an_entity_may_not_change_its_archetype_while_it_is_replicated() {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let moving = define_moving(&world, &mut schema);
+    let both = [Replicate::to_all(DELTA), Replicate::to_all(HEALTH)];
+    let actor: ArchetypeId = schema.define(&world.registry, "Actor", &[], &both).unwrap();
+    let mut server = Server::new(&mut world.registry, schema, options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+
+    assert!(server.schema().replicate(&mut world.registry, entity, actor));
+    step(&mut server, &mut world, &mut net);
+}
+
+#[test]
+fn entities_that_are_gone_or_unmarked_before_the_first_tick_are_never_sent() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let destroyed = world.spawn(server.schema(), moving, 1, 1);
+    let unmarked = world.spawn(server.schema(), moving, 2, 2);
+    let live = world.spawn(server.schema(), moving, 3, 3);
+    assert!(world.registry.destroy(destroyed));
+    assert!(world.registry.remove(&server.schema().replicated, unmarked).is_some());
+    step(&mut server, &mut world, &mut net);
+
+    let update = net.update(server.schema());
+    assert_eq!(update.records.len(), 1);
+    assert!(update.records[0].is_full());
+    assert_eq!(update.records[0].delta(server.schema()), (3, 3));
+    let replicated: Vec<bool> =
+        [destroyed, unmarked, live].iter().map(|entity| server.is_replicated(*entity)).collect();
+    assert_eq!(replicated, [false, false, true]);
+    assert_eq!(server.replicated_count(), 1);
+}
+
+#[test]
+fn a_value_is_quantized_once_for_clients_that_see_it_alike() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    for client in 1..=3 {
+        assert!(server.add_client(client, &mut net));
+    }
+    world.spawn(server.schema(), moving, 1, 1);
+    step(&mut server, &mut world, &mut net);
+
+    assert_eq!(net.updates(server.schema()).len(), 3);
+    assert_eq!(world.quantized(), 1);
+    assert_eq!(server.retained_frames(), 1);
+}
+
+#[test]
+fn a_server_and_client_with_a_narrow_network_id_width_understand_each_other() {
+    let protocol = Protocol::new(wire::NetworkIdWidth::new(4).unwrap(), 15).unwrap();
+    let (mut world, mut server, moving) = moving_server(ServerOptions::new(protocol));
+    let (mut client_world, mut client_schema) = World::new(SECONDS_PER_FRAME);
+    define_moving(&client_world, &mut client_schema);
+    let mut client =
+        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(protocol, 1)).ok().unwrap();
+    let mut net = Net::with_protocol(protocol);
+    assert!(server.add_client(1, &mut net));
+    for i in 1..=20 {
+        world.spawn(server.schema(), moving, i, i);
+    }
+    step(&mut server, &mut world, &mut net);
+
+    let (_, packet) = net.sent[0].clone();
+    let update = net.update(server.schema());
+    assert_eq!(update.network_ids(), (1..=20).collect::<Vec<u32>>());
+    client.receive(packet);
+    assert!(client.tick(&mut client_world.registry, 0.0, &mut Player::new()));
+    for wire_id in [1, 15, 16, 20] {
+        let shown = client.local_entity(client.network_id_of_wire(wire_id)).unwrap();
+        let place = client_world.place(shown);
+        assert_eq!((place.x, place.y), (wire_id as i32, wire_id as i32));
+    }
+}
+
+#[test]
+fn a_cue_goes_with_its_entitys_update_to_those_that_may_hear_it_after_the_entity_it_refers_to() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    let shooter = world.spawn(server.schema(), moving, 1, 1);
+    let target = world.spawn(server.schema(), moving, 2, 2);
+    assert!(server.schema().set_owner(&mut world.registry, shooter, 2));
+
+    world.shoot(server.schema(), 1, shooter, 5, target, false);
+    world.shoot(server.schema(), 1, shooter, 6, target, true);
+    step(&mut server, &mut world, &mut net);
+
+    let updates = net.updates(server.schema());
+    let shots_to = |client: u64| -> Vec<Vec<(u32, u32, u32)>> {
+        Net::update_to(&updates, client).records.iter().map(|record| record.shots()).collect()
+    };
+    let target_first = Net::update_to(&updates, 1).records[0].delta(server.schema());
+    assert_eq!(target_first, (2, 2));
+    let target_id = Net::update_to(&updates, 1).records[0].network_id;
+    assert_eq!(shots_to(1), [vec![], vec![(1, 5, target_id)]]);
+    assert_eq!(shots_to(2), [vec![], vec![(1, 5, target_id), (1, 6, target_id)]]);
+}

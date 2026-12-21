@@ -1,0 +1,167 @@
+use clock::ClockConfig;
+use component::{ClientId, NO_CLIENT};
+use wire::{MAX_ACK_COUNT, Protocol};
+
+use crate::ring::MAX_CAPACITY;
+use crate::session::ACK_HEADER_BITS;
+
+/// How a client follows an entity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Shows each state as soon as it comes.
+    Snap,
+    /// Shows the states a little later than they come, so that there is one for every frame.
+    Buffered,
+    /// Simulates it ahead of the server, and corrects it when the server disagrees.
+    Predicted,
+}
+
+/// Which predicted entities are simulated again after one was predicted wrongly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RollbackScope {
+    All,
+    /// Only those that were wrong. For games where predicted entities don't depend on each other.
+    Affected,
+}
+
+/// How a client receives. The time between frames is the schema's.
+#[derive(Clone, Drop)]
+pub struct ClientOptions {
+    pub mtu_bytes: usize,
+    pub protocol: Protocol,
+    /// The mode of entities for which the host chooses none.
+    pub default_mode: Mode,
+    /// The time between frames in it is overwritten. The capacity of its prediction lead is also how many frames of
+    /// input are kept, and the capacity of its buffered lag how many frames of buffered entities.
+    pub clock: ClockConfig,
+    /// For how many frames predictions are kept, to compare them with what comes from the server. A power of two.
+    pub predicted_capacity: usize,
+    pub rollback_scope: RollbackScope,
+    /// What the server is asked with to accept this client. Without it, the client counts as connected from the start,
+    /// as `client`.
+    pub connect_token: Option<Vec<u8>>,
+    pub client: ClientId,
+    pub connect_resend_seconds: f64,
+    pub ping_seconds: f64,
+    /// Pings are sent as often as this until the latency is known, and again when it jumps.
+    pub fast_ping_seconds: f64,
+    /// After so many round trips in a row that are off by `settled_ping_frames` at most, the latency counts as known.
+    pub settled_ping_samples: u32,
+    pub settled_ping_frames: f32,
+    pub ping_jump_frames: f32,
+    /// How many warnings about one kind of packet are reported. 0 is no limit.
+    pub max_warnings_per_message: u32,
+}
+
+impl ClientOptions {
+    /// Asks the server to be accepted.
+    pub fn connecting(protocol: Protocol, token: &[u8]) -> ClientOptions {
+        ClientOptions { connect_token: Some(token.to_vec()), ..ClientOptions::connected(protocol, NO_CLIENT) }
+    }
+
+    /// For a client that the server has added by itself.
+    pub fn connected(protocol: Protocol, client: ClientId) -> ClientOptions {
+        ClientOptions {
+            mtu_bytes: 1200,
+            protocol,
+            default_mode: Mode::Snap,
+            clock: ClockConfig::default(),
+            predicted_capacity: 64,
+            rollback_scope: RollbackScope::All,
+            connect_token: None,
+            client,
+            connect_resend_seconds: 0.25,
+            ping_seconds: 3.0,
+            fast_ping_seconds: 0.25,
+            settled_ping_samples: 4,
+            settled_ping_frames: 0.5,
+            ping_jump_frames: 3.0,
+            max_warnings_per_message: 8,
+        }
+    }
+
+    /// The clock's own options are checked when it is made, but for how many frames it keeps.
+    pub(crate) fn is_valid(&self) -> bool
+        ensures { result ≡ true → specs.AreValid self.now }
+    {
+        self.has_room_for_requests()
+            && is_capacity(self.predicted_capacity)
+            && is_capacity(self.clock.buffered_lag.capacity)
+            && is_capacity(self.clock.prediction_lead.capacity)
+            && is_interval(self.connect_resend_seconds)
+            && is_interval(self.ping_seconds)
+            && is_interval(self.fast_ping_seconds)
+            && self.settled_ping_samples > 0
+            && self.settled_ping_frames >= 0.0
+            && self.ping_jump_frames >= 0.0
+    }
+
+    /// Whether a packet can have the connection token, and an acknowledgement.
+    fn has_room_for_requests(&self) -> bool
+        ensures { result ≡ true → specs.HasRoomForAcks self.now }
+    {
+        let token_bytes = match &self.connect_token {
+            Some(token) => token.len(),
+            None => 0,
+        };
+        self.mtu_bytes >= token_bytes + TOKEN_HEADER_BYTES
+            && mtu_bits(self.mtu_bytes) >= ACK_HEADER_BITS + self.protocol.packet_id_bits()
+    }
+}
+
+/// What the options say of how much the client keeps, and of how many acknowledgements a packet has room for, once
+/// they are checked.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub buffered_capacity: usize,
+    pub predicted_capacity: usize,
+    pub input_capacity: usize,
+    pub acks_per_packet: usize,
+    ghost buffered: { specs.IsCapacity buffered_capacity },
+    ghost predicted: { specs.IsCapacity predicted_capacity },
+    ghost inputs: { specs.IsCapacity input_capacity },
+    ghost acks: { 0 < acks_per_packet },
+}
+
+impl Limits {
+    /// None if the options aren't valid.
+    pub(crate) fn of(options: &ClientOptions) -> Option<Limits> {
+        if !options.is_valid() {
+            return None;
+        }
+        Some(Limits {
+            buffered_capacity: options.clock.buffered_lag.capacity,
+            predicted_capacity: options.predicted_capacity,
+            input_capacity: options.clock.prediction_lead.capacity,
+            acks_per_packet: acks_per_packet(options.mtu_bytes, options.protocol.packet_id_bits()),
+        })
+    }
+}
+
+fn acks_per_packet(mtu_bytes: usize, id_bits: usize) -> usize
+    requires room { 8 + id_bits ≤ specs.mtu_bits mtu_bytes }
+    requires some { 0 < id_bits }
+    ensures { 0 < result }
+{
+    ((mtu_bits(mtu_bytes) - ACK_HEADER_BITS) / id_bits).min(MAX_ACK_COUNT)
+}
+
+/// So many bits fit in a packet. An MTU of 2^61 bytes or more counts as unlimited.
+pub(crate) fn mtu_bits(mtu_bytes: usize) -> usize
+    ensures { result ≡ specs.mtu_bits mtu_bytes }
+{
+    mtu_bytes.saturating_mul(8)
+}
+
+fn is_capacity(frames: usize) -> bool
+    ensures { result ≡ true → specs.IsCapacity frames }
+{
+    frames.is_power_of_two() && frames <= MAX_CAPACITY
+}
+
+/// The message and the length before a token.
+const TOKEN_HEADER_BYTES: usize = 3;
+
+fn is_interval(seconds: f64) -> bool {
+    seconds > 0.0 && seconds < f64::INFINITY
+}

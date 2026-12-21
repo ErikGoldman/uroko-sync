@@ -1,0 +1,23 @@
+//! Which frame a client is at: how far behind the server it shows buffered entities, how far ahead of it it predicts,
+//! and how fast it has to run to stay there.
+//!
+//! Times and frame counts that are measured are `MaybeNan`, since nothing bounds what a caller passes in. Whatever
+//! they are, the lags stay below their buffers' capacities and the time dilations within their limits.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod client;
+mod config;
+mod float;
+mod packet_loss;
+mod position;
+mod stats;
+#[cfg(test)]
+mod tests;
+
+pub use client::{AdvancedFrames, ClientClock, ServerUpdate, TimeSyncSample};
+pub use config::{ClockConfig, ClockConfigError, DilationConfig, OffsetConfig, OffsetConfigError};
+pub use packet_loss::{PacketLoss, PacketLossStats};
+pub use position::FrameRange;
+pub use stats::{ClockStats, OffsetStats};

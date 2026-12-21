@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Start ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use [], false, inl, inr, true, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.record.crate.needs use start-write_destroy-returns-goal, start-write_update_start-returns-goal
+from Rattle.record.specs use append, earlier_frame, low_bits, network_id, state_kind
+from Rattle.record.types use start-StateKind as StateKind, DeltaFrom, Full
+from Rattle.wire.specs.Lemmas.Stream use append_then
+from std.Path use subst, sym
+
+pub start-write_destroy-returns {𝓁} : start-write_destroy-returns-goal {𝓁}
+start-write_destroy-returns known =
+    append_then known.args.out.old [ true ] _ known.write_flag.ensures.value known.write_network_id.ensures.value
+
+pub start-write_update_start-returns {𝓁} : start-write_update_start-returns-goal {𝓁}
+start-write_update_start-returns known =
+    let old = known.args.out.old in
+    let id = network_id known.args.width.bits known.args.network_id in
+    let started = append_then old [ false ] id known.write_flag.ensures.value known.write_network_id.ensures.value in
+    let after_kind : StateKind → Type 0 = λ kind. known.args.out.new ≡ append old ((false ∷ id) ++ state_kind known.args.frame kind) in
+    elim known.match-kind.branch [
+    | inl way ↦ subst after_kind {x = Full way.in-Full.field-0} {y = known.args.kind} (sym way.in-Full.is)
+        (append_then old (false ∷ id) _ started
+          (append_then known.borrow-write_network_id.new [ true ] (low_bits 32 way.in-Full.field-0.field-0)
+            way.write_flag-in-Full.ensures.value way.write_number.ensures.value))
+    | inr way ↦ subst after_kind {x = DeltaFrom way.in-DeltaFrom.field-0} {y = known.args.kind} (sym way.in-DeltaFrom.is)
+        (append_then old (false ∷ id) _ started
+          (append_then known.borrow-write_network_id.new [ false ]
+            (earlier_frame 5 known.args.frame way.in-DeltaFrom.field-0)
+            way.write_flag-in-DeltaFrom.ensures.value way.write_baseline_frame.ensures.value))
+    ]

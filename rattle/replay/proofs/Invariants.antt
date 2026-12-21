@@ -1,0 +1,79 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, drop, length, ℕ, ◌++◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.given use
+    recorder-impl-Recorder-T-write_entity-given, recorder-impl-Recorder-T-write_records-given,
+    replayed-impl-ReplayedEntities-2-apply_components-given, replayed-remove_absent-given, replayed-apply_tags-given,
+    recording-impl-Recording-first_after-given, recording-impl-Recording-last_full-given
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.component.specs use test_bit
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+from native.List use get_elem?
+from RattleGenerated.Prelude use Option, Some, ◌<◌, true, false
+from Rattle.replay.specs use AppliedUpTo, Entry, KeptOutside, PlacesApart, Readable, entries_bits
+from Rattle.wire.specs use unread
+from Rattle.registry.specs use alive, contains
+
+abbrev pub recording-impl-Recording-first_after {𝓁} : recording-impl-Recording-first_after-given {𝓁, _}
+recording-impl-Recording-first_after = record {
+  loop-place = λ now. now.place ≤ length now.self.now.frames;
+  loop-place-measure = λ now. now.place;
+}
+
+abbrev pub recording-impl-Recording-last_full {𝓁} : recording-impl-Recording-last_full-given {𝓁, _}
+recording-impl-Recording-last_full = record {
+  loop-place = λ now. now.place ≤ length now.self.now.frames;
+  loop-place-measure = λ now. now.place;
+}
+
+abbrev pub recorder-impl-Recorder-T-write_records {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → recorder-impl-Recorder-T-write_records-given {𝓁, _} generics
+recorder-impl-Recorder-T-write_records generics = record {
+  loop-slot = λ now. now.records ≤ 65535;
+  loop-i = λ now. (now.records ≤ 65535) × (now.self.old.changes ≡ now.self-initial.old.changes);
+}
+
+abbrev pub recorder-impl-Recorder-T-write_entity {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → recorder-impl-Recorder-T-write_entity-given {𝓁, _} generics
+recorder-impl-Recorder-T-write_entity generics = record {
+  loop-i = λ now. now.self.old.changes ≡ now.self-initial.old.changes;
+}
+
+abbrev pub replayed-impl-ReplayedEntities-2-apply_components {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-impl-ReplayedEntities-2-apply_components-given {𝓁, _} generics
+replayed-impl-ReplayedEntities-2-apply_components generics = record {
+  loop-_done = λ now.
+    let codecs = now.schema.now.components in
+    let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index now.frames None in
+    ((entries : List Entry) (rest : List Bool) → length entries ≡ now.count
+    → Readable encoded (generics.C-Components.portable codecs) now.archetype.now.components entries
+    → PlacesApart entries → unread now.args.input.old ≡ entries_bits encoded entries ++ rest
+    → (unread now.input.old ≡ entries_bits encoded (drop now._done entries) ++ rest)
+      × AppliedUpTo (λ index. generics.C-Components.words_in codecs now.this-call.ends now.registry.old index now.entity)
+          (generics.C-Components.requantized codecs) entries now._done)
+    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old;
+}
+
+abbrev pub replayed-remove_absent {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-remove_absent-given {𝓁, _} generics
+replayed-remove_absent generics = record {
+  loop-i = λ now.
+    let codecs = now.schema.now.components in
+    let words_now : ℕ → Option (List ℕ) = λ index. generics.C-Components.words_in codecs now.this-call.ends now.registry.old index now.entity in
+    let words_before : ℕ → Option (List ℕ) = λ index. generics.C-Components.words_in codecs now.this-call.ends now.args.registry.old index now.entity in
+    (((place : ℕ) (component : ArchetypeComponent) → get_elem? now.archetype.now.components place ≡ Some component
+      → place < now.i → test_bit now.present place ≡ false → words_now component.index ≡ None)
+    × ((place : ℕ) (component : ArchetypeComponent) → get_elem? now.archetype.now.components place ≡ Some component
+      → test_bit now.present place ≡ true → words_now component.index ≡ words_before component.index))
+    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old;
+}
+
+-- The tags before `i` are set as their bits say; nothing else that the archetype doesn't tag has changed.
+abbrev pub replayed-apply_tags {𝓁} : replayed-apply_tags-given {𝓁, _}
+replayed-apply_tags = record {
+  loop-i = λ now.
+    ((place : ℕ) (tag : ReplicateTag) → place < now.i → get_elem? now.archetype.now.tags place ≡ Some tag
+      → alive now.args.registry.old now.entity ≡ true → contains now.registry.old tag.tag now.entity ≡ test_bit now.tags place)
+    × ((at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? now.archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
+      → now.registry.old.components at ≡ now.args.registry.old.components at)
+    × (now.registry.old.entities ≡ now.args.registry.old.entities);
+}

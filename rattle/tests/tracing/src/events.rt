@@ -1,0 +1,123 @@
+use std::collections::HashMap;
+
+use bit_buffer::BitBuffer;
+use component::NetworkId;
+use fixture::{NetworkedPosition, Position, UpdateRecord, read_update, define_networked_actor, define_position_actor, define_visible_networked_actor};
+use server::ServerOptions;
+use trace::EventKind;
+use wire::Protocol;
+
+use crate::pair::{ClientSide, FRAME_DATA, NOTHING_MORE, ServerSide, has, of_kind, text, tracer};
+
+#[test]
+fn a_server_traces_what_it_sends_and_a_client_what_it_receives() {
+    let mut server = ServerSide::with_client(define_networked_actor, tracer(FRAME_DATA));
+    let entity = server.spawn();
+    server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
+    let packets = server.tick();
+    assert_eq!(packets.len(), 1);
+    let trace = server.trace();
+    for kind in [EventKind::ClientConnected, EventKind::EntityStartedSyncing, EventKind::FrameComponent] {
+        assert!(has(trace, kind), "{kind:?}");
+    }
+    let sent = of_kind(trace, EventKind::ComponentSent);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].event.subject.server_entity, entity);
+    assert!(text(&sent[0]).starts_with("x=10,y=20,payload_kind=component"));
+
+    let mut client = ClientSide::connected(define_networked_actor, tracer(FRAME_DATA));
+    assert!(client.process(&packets[0]));
+    let trace = client.trace();
+    assert!(has(trace, EventKind::EntityReceived));
+    let received = of_kind(trace, EventKind::ComponentReceived);
+    assert_eq!(received.len(), 1);
+    assert_eq!(text(&received[0]), "x=10,y=20");
+    assert!(!has(trace, EventKind::ComponentApplied));
+}
+
+/// Each tick has room for one entity's record, and leaves the others for later.
+#[test]
+fn sent_events_are_traced_only_for_records_that_went_into_a_packet() {
+    let options = ServerOptions { bytes_per_tick: 40, mtu_bytes: 40, ..ServerOptions::new(Protocol::default()) };
+    let mut server = ServerSide::new(define_visible_networked_actor, None, options, tracer(NOTHING_MORE));
+    assert!(server.server.add_client(1, &mut server.host));
+    let mut entities = Vec::new();
+    for i in 0..4 {
+        let entity = server.spawn();
+        server.world.set_networked(entity, NetworkedPosition { x: i as f32, y: 0.0 });
+        server.world.registry.add_tag(server.world.keys.visible, entity);
+        server.world.emit(server.server.schema(), 1, entity, i);
+        entities.push(entity);
+    }
+    let mut client = ClientSide::connected(define_visible_networked_actor, tracer(NOTHING_MORE));
+
+    for tick in 0..5 {
+        for entity in entities.iter() {
+            server.world.registry.write(&server.world.keys.networked, *entity).unwrap().y = (tick + 1) as f32;
+            if tick == 4 {
+                server.world.registry.remove_by_id(server.world.keys.visible, *entity);
+            }
+        }
+        let packets = server.tick();
+        assert_eq!(packets.len(), 1, "tick {tick}");
+        assert!(client.process(&packets[0]));
+    }
+
+    let counts = |trace: &trace::MemoryTrace, kinds: [EventKind; 3]| kinds.map(|kind| of_kind(trace, kind).len());
+    let sent = counts(server.trace(), [EventKind::ComponentSent, EventKind::TagSent, EventKind::CueSent]);
+    let received = counts(client.trace(), [EventKind::ComponentReceived, EventKind::TagReceived, EventKind::CueReceived]);
+    assert_eq!(received, [5, 5, 5]);
+    assert_eq!(sent, received);
+}
+
+/// How many components the records of an update have.
+fn components_in(server: &ServerSide, packet: &BitBuffer) -> usize {
+    let update = read_update(packet, server.server.schema());
+    assert_eq!(update.records.len(), update.record_count as usize);
+    let mut count = 0;
+    for record in update.records {
+        let UpdateRecord::Full { slots, .. } = record else {
+            panic!("nothing was acknowledged, so every state is whole");
+        };
+        count += (slots >> 1).count_ones() as usize;
+    }
+    count
+}
+
+#[test]
+fn traced_components_match_the_records_on_the_wire_for_every_width_of_client_id() {
+    let clients = [1, 9, 48, 49, 57, 127, 128, 254];
+    let options = ServerOptions { bytes_per_tick: 40, mtu_bytes: 40, ..ServerOptions::new(Protocol::default()) };
+    let mut server = ServerSide::new(define_position_actor, None, options, tracer(NOTHING_MORE));
+    let mut entities = Vec::new();
+    for i in 0..6 {
+        let entity = server.spawn();
+        server.world.set_position(entity, Position { x: i as f32, y: i as f32 });
+        entities.push(entity);
+    }
+    for client in clients {
+        assert!(server.server.add_client(client, &mut server.host));
+    }
+
+    for tick in 0..12 {
+        for entity in entities.iter() {
+            server.world.registry.write(&server.world.keys.position, *entity).unwrap().x += 1.0;
+        }
+        server.trace().clear();
+        assert!(server.server.tick(&mut server.world.registry, fixture::SECONDS_PER_FRAME, &mut server.host));
+        let mut on_wire: HashMap<u8, usize> = HashMap::new();
+        for (peer, packet) in std::mem::take(&mut server.host.sent) {
+            *on_wire.entry(peer as u8).or_default() += components_in(&server, &packet);
+        }
+        let mut traced: HashMap<u8, usize> = HashMap::new();
+        for record in of_kind(server.trace(), EventKind::ComponentSent) {
+            let event = record.event;
+            assert_eq!(NetworkId::from_bits(event.subject.client_network_id).client(), event.client);
+            *traced.entry(event.client).or_default() += 1;
+        }
+        for client in clients {
+            assert_eq!(traced.get(&client), on_wire.get(&client), "client {client} in tick {tick}");
+        }
+        assert!(on_wire.values().sum::<usize>() > 0);
+    }
+}

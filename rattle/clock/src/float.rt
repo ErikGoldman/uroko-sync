@@ -1,0 +1,51 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use crate::DilationConfig;
+
+pub(crate) fn is_finite(value: MaybeNan<f64>) -> bool {
+    value.abs() < MaybeNan::<f64>::new(f64::INFINITY)
+}
+
+pub(crate) fn as_double(frames: u32) -> MaybeNan<f64> {
+    frames.cast()
+}
+
+pub(crate) fn as_single(frames: u32) -> MaybeNan<f32> {
+    frames.cast()
+}
+
+/// The value, or the limit that it is beyond. A NaN gives the lower limit.
+pub(crate) fn clamped(value: MaybeNan<f32>, low: MaybeNan<f32>, high: MaybeNan<f32>) -> MaybeNan<f32>
+    requires { specs.IsAtMost low high }
+    ensures { specs.IsWithin low high result }
+{
+    if low < value {
+        if value < high { value } else { high }
+    } else {
+        low
+    }
+}
+
+/// How fast a clock runs that is this many frames away from where it should be. It doesn't react to less than a
+/// quarter of a frame, which is mostly noise.
+pub(crate) fn dilation_for_error(error_frames: MaybeNan<f32>, config: DilationConfig) -> MaybeNan<f32>
+    requires { specs.IsWithin config.min config.max specs.one }
+    ensures { specs.IsWithin config.min config.max result }
+{
+    if error_frames.abs() <= 0.25 {
+        1.0
+    } else {
+        clamped(error_frames * config.gain + 1.0, config.min, config.max)
+    }
+}
+
+/// The nearest whole number of frames that a `u32` holds. A NaN gives 0.
+pub(crate) fn rounded_frames(frames: MaybeNan<f64>) -> u32 {
+    frames.round().cast()
+}
+
+/// The least whole number of frames that is no less, if a `u32` holds it. A NaN gives 0.
+pub(crate) fn frames_to_cover(frames: MaybeNan<f32>) -> u32 {
+    frames.ceil().cast()
+}

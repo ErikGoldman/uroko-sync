@@ -1,0 +1,122 @@
+use storage::Entity;
+
+use crate::{EventKind, Mode, PayloadSource, Role};
+
+/// The id of no client, and in a file of the server.
+pub const NO_CLIENT: u8 = u8::MAX;
+pub const NO_NETWORK_ID: u64 = 0;
+pub const NO_ARCHETYPE: u32 = u32::MAX;
+/// The parent of a scope that isn't inside another.
+pub const NO_PARENT: u32 = u32::MAX;
+
+/// The bits of `Payload::tags`.
+pub const OUTGOING: u8 = 1;
+pub const INCOMING: u8 = 2;
+
+/// What a server or a client reports to its `Tracer`. Its texts and scopes are borrowed, so making one allocates
+/// nothing. A decoded one has its scopes in a `Vec` instead of a slice.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Event<'a, Scopes = &'a [Scope<'a>]> {
+    pub kind: EventKind,
+    /// Who reports it.
+    pub role: Role,
+    /// The client that it is about, or that reports it.
+    pub client: u8,
+    pub frame: u32,
+    pub subject: Subject,
+    pub component: Entity,
+    pub tag: Entity,
+    pub cue_type: u16,
+    pub previous_mode: Mode,
+    pub mode: Mode,
+    pub remove: bool,
+    /// Details for a reader, such as `x=1,y=2`.
+    pub text: &'a [u8],
+    /// The name of the component, or of the cue if the event is about one.
+    pub name: &'a [u8],
+    pub payload: Payload<Scopes>,
+}
+
+/// The entity that an event is about, under each of its names.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Subject {
+    pub server_entity: Entity,
+    pub local_entity: Entity,
+    /// What the client calls the entity, with the client and the version, or `NO_NETWORK_ID`.
+    pub client_network_id: u64,
+    pub wire_network_id: u32,
+    pub network_version: u32,
+    pub archetype: u32,
+}
+
+/// What went into the bits of a packet or a replay.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Payload<Scopes> {
+    pub source: PayloadSource,
+    pub wire_bits: u64,
+    pub payload_bits: u64,
+    pub tags: u8,
+    pub scopes: Scopes,
+}
+
+/// A named range of a payload's bits.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Scope<'a> {
+    pub id: u32,
+    pub parent: u32,
+    pub name: &'a [u8],
+    pub begin_bits: u64,
+    pub end_bits: u64,
+    pub payload_bits: u64,
+}
+
+impl<'a> Event<'a> {
+    /// An event with nothing else set, to be completed with `Event { .., ..Event::new(..) }`.
+    pub fn new(kind: EventKind, role: Role, client: u8, frame: u32) -> Event<'a> {
+        Event {
+            kind,
+            role,
+            client,
+            frame,
+            subject: Subject::none(),
+            component: Entity::default(),
+            tag: Entity::default(),
+            cue_type: 0,
+            previous_mode: Mode::Snap,
+            mode: Mode::Snap,
+            remove: false,
+            text: &[],
+            name: &[],
+            payload: Payload::none(),
+        }
+    }
+}
+
+impl Subject {
+    pub fn none() -> Subject {
+        Subject {
+            server_entity: Entity::default(),
+            local_entity: Entity::default(),
+            client_network_id: NO_NETWORK_ID,
+            wire_network_id: 0,
+            network_version: 0,
+            archetype: NO_ARCHETYPE,
+        }
+    }
+}
+
+impl<'a> Payload<&'a [Scope<'a>]> {
+    pub fn none() -> Payload<&'a [Scope<'a>]> {
+        Payload { source: PayloadSource::Network, wire_bits: 0, payload_bits: 0, tags: 0, scopes: &[] }
+    }
+}
+
+/// Whether the entity is an actual one, and not the default.
+pub fn is_some(entity: Entity) -> bool {
+    entity.to_bits() != 0
+}
+
+/// A place or an id as traces have them. Nothing has so many that this changes one.
+pub(crate) fn to_u32(place: usize) -> u32 {
+    u32::try_from(place).unwrap_or(u32::MAX)
+}

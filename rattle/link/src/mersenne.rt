@@ -1,0 +1,58 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+const WORDS: usize = 624;
+const FAR: usize = 397;
+
+/// The 32-bit Mersenne Twister, with the numbers of C++'s `std::mt19937`.
+#[derive(Clone, Drop)]
+pub struct Mt19937 {
+    words: [u32; WORDS],
+    /// The word to replace next. C++ replaces them all at once, which gives the same numbers.
+    next: usize,
+    ghost next_is_word: { next < 624 },
+}
+
+impl Mt19937 {
+    pub fn new(seed: u32) -> Mt19937 {
+        let mut words = [seed; WORDS];
+        for i in 1..WORDS {
+            let last = words[i - 1];
+            words[i] = (last ^ (last >> 30)).wrapping_mul(1_812_433_253).wrapping_add(i as u32);
+        }
+        Mt19937 { words, next: 0 }
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        let current = self.next;
+        let following = if current + 1 == WORDS { 0 } else { current + 1 };
+        let far = if current < WORDS - FAR { current + FAR } else { current - (WORDS - FAR) };
+        let joined = (self.words[current] & 0x8000_0000) | (self.words[following] & 0x7fff_ffff);
+        let word = self.words[far] ^ (joined >> 1) ^ if joined & 1 == 0 { 0 } else { 0x9908_b0df };
+        self.words[current] = word;
+        self.next = following;
+        tempered(word)
+    }
+
+    /// A number from `low` up to `high`, as libstdc++'s `std::uniform_real_distribution` draws it.
+    pub fn uniform(&mut self, low: MaybeNan<f64>, high: MaybeNan<f64>) -> MaybeNan<f64> {
+        self.next_fraction() * (high - low) + low
+    }
+
+    /// A number that is at least 0 and less than 1.
+    fn next_fraction(&mut self) -> MaybeNan<f64> {
+        const TWO_TO_THE_32: MaybeNan<f64> = 4_294_967_296.0;
+        const JUST_BELOW_ONE: MaybeNan<f64> = 0.999_999_999_999_999_9;
+        let low: MaybeNan<f64> = self.next_u32().cast();
+        let high: MaybeNan<f64> = self.next_u32().cast();
+        let fraction = (low + high * TWO_TO_THE_32) / (TWO_TO_THE_32 * TWO_TO_THE_32);
+        if fraction >= 1.0 { JUST_BELOW_ONE } else { fraction }
+    }
+}
+
+fn tempered(word: u32) -> u32 {
+    let word = word ^ (word >> 11);
+    let word = word ^ ((word << 7) & 0x9d2c_5680);
+    let word = word ^ ((word << 15) & 0xefc6_0000);
+    word ^ (word >> 18)
+}

@@ -1,0 +1,462 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{Archetype, ArchetypeId, Components, EntityReference, Frames, NetworkId, References, Replicated};
+use cue::Cues;
+use registry::Registry;
+use schema::Schema;
+use storage::Entity;
+use wire::NetworkIdWidth;
+
+ghost { from Rattle.component.specs use AreOf, AreSized, Holds, mapped_some, test_bit, network_id, no_reference };
+ghost { from Rattle.wire.specs use low_bits, unread };
+ghost { from Rattle.registry.specs use alive, contains };
+ghost { from native.List use get_elem? };
+ghost { from Rattle.component.types use archetype-ReplicateTag as ReplicateTag, archetype-ArchetypeComponent as ArchetypeComponent, archetype-Archetype as ArchetypeModel };
+ghost { from Rattle.replay.types use replayed-Replayed as ReplayedModel };
+ghost { from Rattle.storage.types use entity-Entity as EntityModel };
+
+use crate::format::{Record, StateHead, read_component, read_component_head, read_count, read_cue_head, read_record};
+use crate::recording::{FrameKind, RecordedFrame};
+
+#[derive(Clone, Copy, Default)]
+struct Replayed {
+    /// `Entity::default()` if there is none with this id.
+    entity: Entity,
+    /// Whether the frame that is being read has its state.
+    has_state: bool,
+}
+
+/// The entities that stand for those of a recording, in the registry that is given with each call. The registry's schema
+/// must have the archetypes and cues of the server that was recorded, and `network_ids` must be the width that it used.
+#[derive(Drop)]
+pub struct ReplayedEntities {
+    /// By id, which is one more than the slot that the entity had when recorded.
+    entities: Vec<Replayed>,
+    value: BitBuffer,
+    words: Vec<u32>,
+}
+
+impl ReplayedEntities {
+    pub fn new() -> ReplayedEntities {
+        ReplayedEntities { entities: Vec::new(), value: BitBuffer::new(), words: Vec::new() }
+    }
+
+    /// Gives the entities the state that they had in this frame, and leaves out its cues. If it is a delta, the frame
+    /// before it must have been shown already. After an error, some of the entities may have changed.
+    #[partial]
+    pub fn show<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        frame: &RecordedFrame,
+    ) -> Result<(), DecodeError> {
+        self.read_state(registry, schema, network_ids, frame)?;
+        Ok(())
+    }
+
+    /// Shows the frame, and emits its cues for the registry's server to send.
+    #[partial]
+    pub fn play<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        frame: &RecordedFrame,
+    ) -> Result<(), DecodeError> {
+        let mut input = self.read_state(registry, schema, network_ids, frame)?;
+        self.emit_cues(registry, schema, network_ids, frame.frame, &mut input)
+    }
+
+    /// Returns what comes after the records.
+    #[partial]
+    fn read_state<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        frame: &RecordedFrame,
+    ) -> Result<BitBuffer, DecodeError> {
+        if frame.frame == 0 {
+            return Err(DecodeError::Invalid);
+        }
+        let mut input = frame.payload.clone();
+        self.match_entities(registry, schema, frame.kind, &mut input)?;
+        input.reset_read();
+        for _ in 0..read_count(&mut input)? {
+            if let Record::State(state) = read_record(&mut input)? {
+                let frames = Frames { current: frame.frame, baseline: 0 };
+                self.apply_state(registry, schema, network_ids, frames, state, &mut input)?;
+            }
+        }
+        Ok(input)
+    }
+
+    /// Creates and destroys entities until there are those that the frame has. This comes before any values are read,
+    /// since they may refer to entities that come later in the frame.
+    #[partial]
+    fn match_entities<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        kind: FrameKind,
+        input: &mut BitBuffer,
+    ) -> Result<(), DecodeError> {
+        for replayed in &mut self.entities {
+            replayed.has_state = false;
+        }
+        for _ in 0..read_count(input)? {
+            match read_record(input)? {
+                Record::Destroyed { id } => {
+                    if let Some(replayed) = self.entities.get_mut(id as usize) {
+                        replayed.destroy(registry);
+                    }
+                }
+                Record::State(state) => {
+                    if schema.archetype(ArchetypeId(state.archetype)).is_none() {
+                        return Err(DecodeError::Invalid);
+                    }
+                    self.ensure_entity(registry, schema, state.id, ArchetypeId(state.archetype));
+                    skip_components(input, state.components)?;
+                }
+            }
+        }
+        if kind == FrameKind::Full {
+            for replayed in &mut self.entities {
+                if !replayed.has_state {
+                    replayed.destroy(registry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An entity can't change its archetype. If it differs, then another entity got the slot, and a full frame doesn't
+    /// say that the first one was destroyed.
+    #[partial]
+    fn ensure_entity<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        id: u32,
+        archetype: ArchetypeId,
+    ) {
+        let place = id as usize;
+        if place >= self.entities.len() {
+            self.entities.resize(place + 1, Replayed::default());
+        }
+        let replayed = &mut self.entities[place];
+        replayed.has_state = true;
+        assert!(registry.owns(&schema.replicated));
+        if registry.get(&schema.replicated, replayed.entity).copied() != Some(Replicated { archetype }) {
+            replayed.destroy(registry);
+            replayed.entity = registry.create();
+            schema.replicate(registry, replayed.entity, archetype);
+        }
+    }
+
+    /// The entity that stands for the one with this id. None if it isn't replicated in the frame that was shown last.
+    pub fn entity(&self, id: u32) -> Option<Entity>
+        ensures found {
+            (replayed : ReplayedModel) → get_elem? self.now.entities id ≡ Some replayed
+              → (replayed.entity ≡ specs.default_entity → ⊥) → result ≡ Some replayed.entity
+        }
+    {
+        match self.entities.get(id as usize) {
+            Some(replayed) if replayed.entity != Entity::default() => Some(replayed.entity),
+            _ => None,
+        }
+    }
+
+    #[partial]
+    fn apply_state<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        frames: Frames,
+        state: StateHead,
+        input: &mut BitBuffer,
+    ) -> Result<(), DecodeError>
+        ensures reads_back {
+            (archetype : ArchetypeModel) (replayed : ReplayedModel) (entries : List specs.Entry) (rest : List Bool)
+            → get_elem? schema.now.archetypes state.archetype ≡ Some archetype
+            → get_elem? self.old.entities state.id ≡ Some replayed → (replayed.entity ≡ specs.default_entity → ⊥)
+            → alive registry.old replayed.entity ≡ true
+            → length entries ≡ state.components
+            → specs.Readable (λ index. C-Components.encoded schema.now.components index frames None)
+                (C-Components.portable schema.now.components) archetype.components entries
+            → specs.PlacesApart entries → specs.CoversPresent archetype.components state.present entries
+            → unread input.old ≡ specs.entries_bits (λ index. C-Components.encoded schema.now.components index frames None) entries ++ rest
+            → (result ≡ Ok tt) × (unread input.new ≡ rest)
+              × ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags place ≡ Some tag
+                  → contains registry.new tag.tag replayed.entity ≡ test_bit state.tags place)
+              × ((place : ℕ) (component : ArchetypeComponent) → get_elem? archetype.components place ≡ Some component
+                  → C-Components.words_in schema.now.components this-call.ends registry.new component.index replayed.entity
+                    ≡ mapped_some (C-Components.requantized schema.now.components component.index)
+                        (specs.words_at entries place))
+        }
+    {
+        let Some(archetype) = schema.archetype(ArchetypeId(state.archetype)) else {
+            return Err(DecodeError::Invalid);
+        };
+        let Some(entity) = self.entity(state.id) else {
+            return Err(DecodeError::Invalid);
+        };
+        apply_tags(registry, archetype, entity, state.tags);
+        self.apply_components(registry, schema, network_ids, archetype, entity, frames, state.components, input)?;
+        remove_absent(registry, schema, archetype, entity, state.present);
+        Ok(())
+    }
+
+    #[partial]
+    fn emit_cues<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        frame: u32,
+        input: &mut BitBuffer,
+    ) -> Result<(), DecodeError> {
+        while let Some(cue) = read_cue_head(input, frame)? {
+            self.value.clear();
+            input.read_buffer_bits(&mut self.value, cue.value_bits as usize)?;
+            let Some(owner) = self.entity(cue.owner) else {
+                continue;
+            };
+            let references = RecordedReferences { entities: &self.entities, network_ids };
+            let value = schema.cues.deserialize(cue.kind as usize, &references, &mut self.value)?;
+            assert!(registry.owns_singleton(&schema.emitted));
+            let queue = registry.write_singleton(&schema.emitted);
+            if queue.emit::<Q>(cue.frame, owner, value, cue.relevance_seconds, cue.only_to_owner).is_err() {
+                return Err(DecodeError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Replayed {
+    #[partial]
+    fn destroy(&mut self, registry: &mut Registry) {
+        if self.entity != Entity::default() {
+            assert!(!registry.is_component(self.entity), "the registry isn't the one that the entities were made in");
+            registry.destroy(self.entity);
+            self.entity = Entity::default();
+        }
+    }
+}
+
+fn skip_components(input: &mut BitBuffer, count: u32) -> Result<(), DecodeError> {
+    for _ in 0..count {
+        let head = read_component_head(input)?;
+        input.skip_bits(head.bits as usize)?;
+    }
+    Ok(())
+}
+
+impl ReplayedEntities {
+    /// Reads the components of the entity's state, `count` of them, and gives the entity their values.
+    #[partial]
+    fn apply_components<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        archetype: &Archetype,
+        entity: Entity,
+        frames: Frames,
+        count: u32,
+        input: &mut BitBuffer,
+    ) -> Result<(), DecodeError>
+        requires { AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        requires are_of {
+            AreOf (C-Components.ids schema.now.components) C-Components.sizes C-Components.error_sizes archetype.now.components
+        }
+        ensures reads_back {
+            (entries : List specs.Entry) (rest : List Bool) → length entries ≡ count
+            → specs.Readable (λ index. C-Components.encoded schema.now.components index frames None)
+                (C-Components.portable schema.now.components) archetype.now.components entries
+            → specs.PlacesApart entries
+            → unread input.old
+                ≡ specs.entries_bits (λ index. C-Components.encoded schema.now.components index frames None) entries ++ rest
+            → (result ≡ Ok tt) × (unread input.new ≡ rest)
+              × specs.AppliedUpTo (λ index. C-Components.words_in schema.now.components this-call.ends registry.new index entity)
+                  (C-Components.requantized schema.now.components) entries (length entries)
+        }
+        ensures storage {
+            (at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? archetype.now.components place ≡ Some one
+              → at ≡ one.id.index → ⊥)
+              → registry.new.components at ≡ registry.old.components at
+        }
+        ensures entities { registry.new.entities ≡ registry.old.entities }
+    {
+        for _done in 0..count {
+            self.apply_component(registry, schema, network_ids, archetype, entity, frames, input)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the next component of the entity's state, and gives the entity its value.
+    #[partial]
+    fn apply_component<C: Components, Q: Cues>(
+        &mut self,
+        registry: &mut Registry,
+        schema: &Schema<C, Q>,
+        network_ids: NetworkIdWidth,
+        archetype: &Archetype,
+        entity: Entity,
+        frames: Frames,
+        input: &mut BitBuffer,
+    ) -> Result<(), DecodeError>
+        requires { AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        requires are_of {
+            AreOf (C-Components.ids schema.now.components) C-Components.sizes C-Components.error_sizes archetype.now.components
+        }
+        ensures reads_back {
+            (place : ℕ) (component : _) (words : List ℕ) (rest : List Bool)
+            → get_elem? archetype.now.components place ≡ Some component
+            → Holds (C-Components.portable schema.now.components component.index) words
+            → place < 2 ^ 16
+            → length (C-Components.encoded schema.now.components component.index frames None words) < 2 ^ 16
+            → unread input.old ≡ low_bits 16 place
+                ++ low_bits 16 (length (C-Components.encoded schema.now.components component.index frames None words))
+                ++ C-Components.encoded schema.now.components component.index frames None words ++ rest
+            → (result ≡ Ok tt) × (unread input.new ≡ rest)
+              × (C-Components.words_in schema.now.components this-call.ends registry.new component.index entity
+                 ≡ Some (C-Components.requantized schema.now.components component.index words))
+              × ((other_place : ℕ) (other : _) → get_elem? archetype.now.components other_place ≡ Some other
+                 → (other_place ≡ place → ⊥)
+                 → C-Components.words_in schema.now.components this-call.ends registry.new other.index entity
+                   ≡ C-Components.words_in schema.now.components this-call.ends registry.old other.index entity)
+        }
+        ensures storage {
+            (at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? archetype.now.components place ≡ Some one
+              → at ≡ one.id.index → ⊥)
+              → registry.new.components at ≡ registry.old.components at
+        }
+        ensures entities { registry.new.entities ≡ registry.old.entities }
+    {
+        self.value.clear();
+        let head = read_component(input, &mut self.value)?;
+        let Some(component) = archetype.components().get(head.index as usize) else {
+            return Err(DecodeError::Invalid);
+        };
+        self.words.clear();
+        self.words.resize(component.words, 0);
+        let references = RecordedReferences { entities: &self.entities, network_ids };
+        schema.components.deserialize(component.index, frames, None, &references, &mut self.value, &mut self.words)?;
+        let applied = schema.components.apply(component.index, registry, entity, &self.words);
+        assert!(applied, "a replayed entity is alive while its frame is read");
+        Ok(())
+    }
+}
+
+/// Takes away each of the archetype's components that `present` doesn't have the bit of.
+#[partial]
+fn remove_absent<C: Components, Q: Cues>(
+    registry: &mut Registry,
+    schema: &Schema<C, Q>,
+    archetype: &Archetype,
+    entity: Entity,
+    present: u64,
+)
+    requires { AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires are_of {
+        AreOf (C-Components.ids schema.now.components) C-Components.sizes C-Components.error_sizes archetype.now.components
+    }
+    ensures absent {
+        (place : ℕ) (component : _) → get_elem? archetype.now.components place ≡ Some component → test_bit present place ≡ false
+        → C-Components.words_in schema.now.components this-call.ends registry.new component.index entity ≡ None
+    }
+    ensures kept {
+        (place : ℕ) (component : _) → get_elem? archetype.now.components place ≡ Some component → test_bit present place ≡ true
+        → C-Components.words_in schema.now.components this-call.ends registry.new component.index entity
+          ≡ C-Components.words_in schema.now.components this-call.ends registry.old component.index entity
+    }
+    ensures storage {
+        (at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? archetype.now.components place ≡ Some one
+          → at ≡ one.id.index → ⊥)
+          → registry.new.components at ≡ registry.old.components at
+    }
+    ensures entities { registry.new.entities ≡ registry.old.entities }
+{
+    let components = archetype.components();
+    for i in 0..components.len() {
+        if present >> i & 1 == 0 {
+            schema.components.remove(components[i].index, registry, entity);
+        }
+    }
+}
+
+#[partial]
+fn apply_tags(registry: &mut Registry, archetype: &Archetype, entity: Entity, tags: u64)
+    ensures sets {
+        (place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag → alive registry.old entity ≡ true
+          → contains registry.new tag.tag entity ≡ test_bit tags place
+    }
+    ensures others {
+        (at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
+          → registry.new.components at ≡ registry.old.components at
+    }
+    ensures entities { registry.new.entities ≡ registry.old.entities }
+{
+    let replicated = archetype.tags();
+    for i in 0..replicated.len() {
+        set_tag(registry, replicated[i].tag, entity, tags >> i & 1 != 0);
+    }
+}
+
+#[partial]
+fn set_tag(registry: &mut Registry, tag: Entity, entity: Entity, on: bool)
+    ensures others { (at : ℕ) → (at ≡ tag.index → ⊥) → registry.new.components at ≡ registry.old.components at }
+    ensures entities { registry.new.entities ≡ registry.old.entities }
+    ensures sets { alive registry.old entity ≡ true → contains registry.new tag entity ≡ on }
+    ensures other_entities {
+        (other : EntityModel) → (other.index ≡ entity.index → ⊥) → contains registry.new tag other ≡ contains registry.old tag other
+    }
+{
+    assert!(registry.is_tag(tag), "the registry isn't the one that the schema was made for");
+    if on {
+        registry.add_tag(tag, entity);
+    } else {
+        registry.remove_by_id(tag, entity);
+    }
+}
+
+/// Finds the entities that a recording's ids stand for.
+#[derive(Clone, Copy)]
+struct RecordedReferences<'a> {
+    entities: &'a [Replayed],
+    network_ids: NetworkIdWidth,
+}
+
+impl<'a> References for RecordedReferences<'a> {
+    ghost short_bits = { λ it. it.network_ids.bits };
+    ghost resolved = {
+        λ it id. cond (eqb id 0 || ltb (2 ^ 20 - 1) id) no_reference
+          (record { entity = specs.entity_at it.entities.now id; network_id = network_id 0 id 1 })
+    };
+
+    fn width(&self) -> NetworkIdWidth {
+        self.network_ids
+    }
+
+    fn wire_id(&mut self, _: Entity) -> u32 {
+        0
+    }
+
+    fn resolve(&self, id: u32) -> EntityReference {
+        if id == 0 || id > NetworkId::MAX_WIRE_ID {
+            return EntityReference::default();
+        }
+        EntityReference { entity: entity_at(self.entities, id), network_id: NetworkId::new(0, id, 1) }
+    }
+}
+
+fn entity_at(entities: &[Replayed], id: u32) -> Entity
+    ensures { result ≡ specs.entity_at entities.now id }
+{
+    let place = id as usize;
+    if place < entities.len() { entities[place].entity } else { Entity::default() }
+}

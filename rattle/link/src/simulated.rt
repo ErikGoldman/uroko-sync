@@ -1,0 +1,140 @@
+use std::collections::VecDeque;
+use std::num::MaybeNan;
+
+use crate::Mt19937;
+
+/// How bad the link is. Limits aren't needed: a negative latency or jitter counts as 0, and a loss of 100 or more
+/// percent loses everything.
+#[derive(Clone, Copy)]
+pub struct LinkSettings {
+    pub latency_ms: MaybeNan<f64>,
+    /// How far each packet's latency may be from `latency_ms`, either way. This is what reorders packets.
+    pub jitter_ms: MaybeNan<f64>,
+    pub loss_percent: MaybeNan<f64>,
+}
+
+impl Default for LinkSettings {
+    fn default() -> LinkSettings {
+        LinkSettings { latency_ms: 0.0, jitter_ms: 0.0, loss_percent: 0.0 }
+    }
+}
+
+#[derive(Drop)]
+pub struct QueuedPacket<P> {
+    pub packet: P,
+    pub deliver_at_seconds: MaybeNan<f64>,
+}
+
+/// One direction of a connection. A packet is whatever the caller sends, such as an address and its bytes.
+#[derive(Drop)]
+pub struct SimulatedLink<P> {
+    /// These may be changed at any time, and count for the packets that are sent from then on.
+    pub settings: LinkSettings,
+    /// In the order of delivery. Packets that are due at the same time stay in the order in which they were sent.
+    queued: VecDeque<QueuedPacket<P>>,
+    random: Mt19937,
+
+    ghost ordered: { specs.IsOrdered queued },
+}
+
+impl<P> SimulatedLink<P> {
+    pub fn new(settings: LinkSettings, seed: u32) -> SimulatedLink<P>
+        ensures { (result.settings ≡ settings) × (result.queued ≡ []) }
+    {
+        SimulatedLink { settings, queued: VecDeque::new(), random: Mt19937::new(seed) }
+    }
+
+    /// Starts the random numbers over. What is queued stays.
+    pub fn reseed(&mut self, seed: u32)
+        ensures { (self.new.settings ≡ self.old.settings) × (self.new.queued ≡ self.old.queued) }
+    {
+        self.random = Mt19937::new(seed);
+    }
+
+    /// Sends a packet, unless the link loses it. Returns whether it will arrive.
+    pub fn send(&mut self, packet: P, now_seconds: MaybeNan<f64>) -> bool
+    where
+        P: Drop,
+        ensures lost { result ≡ false → self.new.queued ≡ self.old.queued }
+        ensures queued { result ≡ true → specs.Gains packet now_seconds self.old.queued self.new.queued }
+        ensures settings { self.new.settings ≡ self.old.settings }
+    {
+        if self.loses_packet() {
+            return false;
+        }
+        let deliver_at_seconds = now_seconds + self.next_delay_seconds();
+        let place = self.place_for(deliver_at_seconds);
+        self.queued.insert(place, QueuedPacket { packet, deliver_at_seconds });
+        true
+    }
+
+    /// Takes the next packet out, if it has arrived by now.
+    pub fn receive(&mut self, now_seconds: MaybeNan<f64>) -> Option<P>
+        ensures {
+            elim result [
+              | None ↦ self.new.queued ≡ self.old.queued
+              | Some packet ↦
+                (at : _) × (self.old.queued ≡ record { packet = packet; deliver_at_seconds = at } ∷ self.new.queued)
+                  × specs.IsAtMost at now_seconds
+            ]
+        }
+        ensures settings { self.new.settings ≡ self.old.settings }
+    {
+        if self.has_arrived(now_seconds) {
+            match self.queued.pop_front() {
+                Some(QueuedPacket { packet, deliver_at_seconds: _ }) => Some(packet),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The packets that are under way, the next one first.
+    pub fn queued(&self) -> &VecDeque<QueuedPacket<P>>
+        ensures value { result.now ≡ self.now.queued }
+        ensures ordered { specs.IsOrdered result.now }
+    {
+        &self.queued
+    }
+
+    fn has_arrived(&self, now_seconds: MaybeNan<f64>) -> bool
+        ensures { result ≡ true → specs.StartsBy now_seconds self.now.queued }
+    {
+        match self.queued.front() {
+            Some(next) => next.deliver_at_seconds <= now_seconds,
+            None => false,
+        }
+    }
+
+    fn loses_packet(&mut self) -> bool
+        ensures { (self.new.settings ≡ self.old.settings) × (self.new.queued ≡ self.old.queued) }
+    {
+        self.settings.loss_percent > 0.0 && self.random.uniform(0.0, 100.0) < self.settings.loss_percent
+    }
+
+    fn next_delay_seconds(&mut self) -> MaybeNan<f64>
+        ensures delay { specs.IsAtMost specs.zero result }
+        ensures kept { (self.new.settings ≡ self.old.settings) × (self.new.queued ≡ self.old.queued) }
+    {
+        let LinkSettings { latency_ms, jitter_ms, .. } = self.settings;
+        let jitter_ms: MaybeNan<f64> = if jitter_ms > 0.0 { self.random.uniform(-jitter_ms, jitter_ms) } else { 0.0 };
+        ((latency_ms.max(0.0) + jitter_ms) / 1000.0).max(0.0)
+    }
+
+    /// The place after all packets that are due by then.
+    fn place_for(&self, deliver_at_seconds: MaybeNan<f64>) -> usize
+        ensures { specs.IsPlaceFor deliver_at_seconds self.now.queued result }
+    {
+        let (mut low, mut high) = (0, self.queued.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if deliver_at_seconds < self.queued[middle].deliver_at_seconds {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+}

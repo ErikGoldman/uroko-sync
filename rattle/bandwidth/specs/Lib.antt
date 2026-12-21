@@ -1,0 +1,84 @@
+-- Bytes as floats, and sums over samples and turns.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.bandwidth.types use sharing-Flushed, sharing-Turn, window-Sample
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleIeee.Compare use le
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, fin
+from RattleIntegers.Integer use pos
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift
+from std.Path use ◌≡◌
+
+abbrev pub zero : Float
+zero = fin false 0 (pos 0)
+
+-- This also says that neither is a NaN.
+abbrev pub IsAtMost : Float → Float → Type 0
+IsAtMost x y = le x y ≡ true
+
+abbrev pub IsWithin : (low high x : Float) → Type 0
+IsWithin low high x = IsAtMost low x × IsAtMost x high
+
+abbrev pub as_float : ℕ → Float
+as_float bytes = of_int binary64 (pos bytes)
+
+abbrev pub whole_bytes : Float → ℕ
+whole_bytes bytes = float_as_unsigned 64 bytes
+
+abbrev pub sum_of : {A : Type 0} → (A → ℕ) → List A → ℕ
+sum_of _ [] = 0
+sum_of part (x ∷ rest) = part x + sum_of part rest
+
+abbrev pub bytes_in : window-Sample → ℕ
+bytes_in sample = sample.bytes
+
+abbrev pub delivered_in : window-Sample → ℕ
+delivered_in sample = cond sample.lost 0 1
+
+abbrev pub lost_in : window-Sample → ℕ
+lost_in sample = cond sample.lost 1 0
+
+abbrev pub weight_of : sharing-Turn → ℕ
+weight_of turn = turn.share.weight
+
+abbrev pub allowance_of : sharing-Turn → ℕ
+allowance_of turn = turn.allowance
+
+-- One call of the closure that sends for a sender.
+pub record Loan : Type 0 where
+  pub sender : ℕ
+  pub allowance : ℕ
+  pub flushed : sharing-Flushed
+
+abbrev pub lent_in : Loan → ℕ
+lent_in loan = loan.allowance
+
+-- A sender counts as having used no more than it was lent.
+abbrev pub used_in : Loan → ℕ
+used_in loan = min loan.flushed.charged_bytes loan.allowance
+
+-- Each loan is no more than those before it have left.
+abbrev pub FitsWithin : ℕ → List Loan → Type 0
+FitsWithin _ [] = Unit
+FitsWithin bytes (loan ∷ rest) = lent_in loan ≤ bytes × FitsWithin (bytes - used_in loan) rest
+
+mod _ {𝓁} {State : Type 0} (flushes : State → ℕ × ℕ → sharing-Flushed → State → Type 𝓁) where
+  -- The closure is called for these loans, one after another, and for nothing else.
+  abbrev pub Runs : (before : State) → List Loan → (after : State) → Type 𝓁
+  Runs before [] after = Lift {0, 𝓁} (before ≡ after)
+  Runs before (loan ∷ rest) after =
+      (next : State) × flushes before (loan.sender, loan.allowance) loan.flushed next × Runs next rest after
+
+  -- These are all the loans until the closure is dropped, and all that is charged. The first ones together are no more
+  -- than there is, and each later one is no more than is left of it.
+  abbrev pub IsSplit : (dropped : State → Type 𝓁) (before : State) (total_bytes charged_bytes : ℕ) → Type 𝓁
+  IsSplit dropped before total_bytes charged_bytes =
+      (first second : List Loan) × (last : State)
+      × Runs before (first ++ second) last
+      × dropped last
+      × (charged_bytes ≡ sum_of used_in (first ++ second))
+      × sum_of lent_in first ≤ total_bytes
+      × FitsWithin (total_bytes - sum_of used_in first) second

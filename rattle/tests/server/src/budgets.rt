@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+
+use bandwidth::{BandwidthOptions, Flushed, Share, Sharing};
+use component::Replicate;
+use sample::{LargePayload, TinyFlags};
+use server::{Decision, Event, Server, ServerOptions};
+use storage::Entity;
+
+use crate::fixtures::{GameServer, LARGE, Net, SECONDS_PER_FRAME, TINY, World, moving_server, options, step};
+use crate::packets::{full_moving_bits, full_record_bits, one_moving_bytes, update_bytes};
+
+fn records_per_tick(records: usize) -> ServerOptions {
+    let bits = (0..records).map(|i| full_moving_bits(i as u32 + 1)).sum();
+    ServerOptions { bytes_per_tick: update_bytes(options().protocol, bits), ..options() }
+}
+
+/// What each update to a client says of its entities' places. The client acknowledges them all.
+fn places_sent(net: &mut Net, server: &mut GameServer) -> Vec<(u64, Vec<(i32, i32)>)> {
+    let protocol = server.options().protocol;
+    let mut sent = Vec::new();
+    for (client, update) in net.updates(server.schema()) {
+        sent.push((client, update.records.iter().map(|record| record.delta(server.schema())).collect()));
+        assert!(server.process(client, &mut update.ack(protocol), net));
+    }
+    sent
+}
+
+#[test]
+fn each_client_gets_as_many_records_as_its_own_budget_allows() {
+    struct Case {
+        options: ServerOptions,
+        /// The number of records that each client gets in each of three ticks.
+        records: [usize; 3],
+    }
+    let cases = [
+        Case { options: records_per_tick(1), records: [1, 1, 1] },
+        Case { options: records_per_tick(3), records: [3, 0, 0] },
+    ];
+    for case in cases {
+        let (mut world, mut server, moving) = moving_server(case.options);
+        let mut net = Net::new();
+        assert!(server.add_client(1, &mut net));
+        for i in 1..=3 {
+            world.spawn(server.schema(), moving, i, i);
+        }
+        assert!(server.add_client(2, &mut net));
+
+        let mut seen = [Vec::new(), Vec::new()];
+        for tick in 0..3 {
+            step(&mut server, &mut world, &mut net);
+            let sent = places_sent(&mut net, &mut server);
+            assert_eq!(sent.len(), if case.records[tick] == 0 { 0 } else { 2 });
+            for (client, places) in sent.iter() {
+                assert_eq!(places.len(), case.records[tick]);
+                seen[*client as usize - 1].extend(places.iter().copied());
+            }
+        }
+        for places in seen.iter_mut() {
+            places.sort();
+            assert_eq!(*places, [(1, 1), (2, 2), (3, 3)]);
+        }
+    }
+}
+
+#[test]
+fn an_entity_that_changed_while_it_waited_is_sent_with_its_newest_value() {
+    let (mut world, mut server, moving) = moving_server(records_per_tick(1));
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    world.spawn(server.schema(), moving, 1, 1);
+    let second = world.spawn(server.schema(), moving, 2, 2);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(places_sent(&mut net, &mut server), [(1, vec![(1, 1)])]);
+
+    world.move_to(second, 7, 8);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(places_sent(&mut net, &mut server), [(1, vec![(7, 8)])]);
+}
+
+#[test]
+fn nothing_is_sent_or_kept_when_the_budget_has_no_room_for_one_record() {
+    let options = ServerOptions { bytes_per_tick: one_moving_bytes() - 1, ..options() };
+    let (mut world, mut server, moving) = moving_server(options);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    world.spawn(server.schema(), moving, 1, 1);
+    step(&mut server, &mut world, &mut net);
+
+    assert!(net.sent.is_empty());
+    assert_eq!(server.retained_frames(), 0);
+    assert_eq!(server.retained_frame_bytes(), 0);
+}
+
+#[test]
+fn records_are_packed_into_packets_up_to_the_mtu() {
+    let two_records = update_bytes(options().protocol, full_moving_bits(1) * 2);
+    for (mtu_bytes, packets) in [(two_records, vec![two_records]), (one_moving_bytes(), vec![one_moving_bytes(); 2])] {
+        let (mut world, mut server, moving) = moving_server(ServerOptions { mtu_bytes, ..options() });
+        let mut net = Net::new();
+        assert!(server.add_client(1, &mut net));
+        world.spawn(server.schema(), moving, 1, 1);
+        world.spawn(server.schema(), moving, 2, 2);
+        step(&mut server, &mut world, &mut net);
+
+        let sizes: Vec<usize> = net.updates(server.schema()).iter().map(|(_, update)| update.bytes).collect();
+        assert_eq!(sizes, packets);
+    }
+}
+
+fn bandwidth(bytes_per_second: usize, max_burst_bytes: usize) -> BandwidthOptions {
+    BandwidthOptions {
+        min_bytes_per_second: bytes_per_second,
+        initial_bytes_per_second: bytes_per_second,
+        max_bytes_per_second: bytes_per_second,
+        max_burst_bytes,
+        transport_overhead_bytes_per_packet: 28,
+        ..BandwidthOptions::default()
+    }
+}
+
+#[test]
+fn a_packet_is_charged_its_transport_overhead() {
+    let charged = one_moving_bytes() + 28;
+    for (burst, sent) in [(charged - 1, 0), (charged, 1)] {
+        let options = ServerOptions { bandwidth: Some(bandwidth(1, burst)), ..options() };
+        let (mut world, mut server, moving) = moving_server(options);
+        let mut net = Net::new();
+        assert!(server.add_client(1, &mut net));
+        world.spawn(server.schema(), moving, 1, 1);
+        step(&mut server, &mut world, &mut net);
+        assert_eq!(net.sent.len(), sent);
+    }
+}
+
+/// Two servers whose client 1 shares one budget, as a replay does with the live game.
+struct Shared {
+    replay: (World, GameServer, Net),
+    live: (World, GameServer, Net),
+    sharing: Sharing,
+}
+
+impl Shared {
+    fn new(burst: usize, replayed_entities: i32) -> Shared {
+        let options = ServerOptions { bandwidth: Some(bandwidth(1, burst)), ..options() };
+        let (mut replay_world, mut replay, moving) = moving_server(options.clone());
+        let (mut live_world, mut live, live_moving) = moving_server(options);
+        let mut replay_net = Net::new();
+        let mut live_net = Net::new();
+        assert!(replay.add_client(1, &mut replay_net));
+        assert!(live.add_client(1, &mut live_net));
+        let budget = live.budget(1).unwrap();
+        assert!(live.share_budget(1, budget.clone()));
+        assert!(replay.share_budget(1, budget));
+        for i in 0..replayed_entities {
+            replay_world.spawn(replay.schema(), moving, i, i);
+        }
+        live_world.spawn(live.schema(), live_moving, 9, 9);
+        Shared {
+            replay: (replay_world, replay, replay_net),
+            live: (live_world, live, live_net),
+            sharing: Sharing::new(),
+        }
+    }
+
+    fn tick(&mut self) -> Flushed {
+        step(&mut self.replay.1, &mut self.replay.0, &mut self.replay.2);
+        step(&mut self.live.1, &mut self.live.0, &mut self.live.2);
+        assert!(self.live.2.sent.is_empty() && self.replay.2.sent.is_empty());
+        let total = self.live.1.begin_bandwidth_tick(1);
+        let shares = [Share::default(), Share::default()];
+        let (replay, live) = (&mut self.replay, &mut self.live);
+        self.sharing.run(total, &shares, |sender, allowance| {
+            let (world, server, net) = if sender == 0 { &mut *replay } else { &mut *live };
+            server.flush(&world.registry, 1, allowance, net)
+        })
+    }
+}
+
+#[test]
+fn servers_that_share_a_budget_split_it_and_count_what_either_has_delivered() {
+    let charged = one_moving_bytes() + 28;
+    let mut shared = Shared::new(2 * charged, 1);
+    let flushed = shared.tick();
+    assert_eq!(flushed.charged_bytes, 2 * charged);
+    assert_eq!(shared.replay.2.sent.len(), 1);
+    assert_eq!(shared.live.2.sent.len(), 1);
+
+    let replay = &mut shared.replay;
+    let update = replay.2.update(replay.1.schema());
+    assert!(replay.1.process(1, &mut update.ack(replay.1.options().protocol), &mut replay.2));
+    assert_eq!(shared.live.1.bandwidth_stats(1).delivered_bytes, charged as u64);
+}
+
+#[test]
+fn a_server_may_use_the_whole_shared_budget_when_the_other_has_nothing_to_send() {
+    let charged = one_moving_bytes() + 28;
+    let mut shared = Shared::new(charged, 0);
+    shared.tick();
+    assert!(shared.replay.2.sent.is_empty());
+    assert_eq!(shared.live.2.sent.len(), 1);
+}
+
+const LARGE_ENTITIES: usize = 64;
+
+/// Many large entities that are all more urgent than one tiny one, and what the server sent of them in one tick.
+struct Starved {
+    records: usize,
+    quantized: usize,
+    too_big: usize,
+}
+
+fn send_large_before_tiny(bytes_per_tick: usize, max_budget_refusals: usize, mtu_bytes: usize) -> Starved {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let large = schema.define(&world.registry, "Large", &[], &[Replicate::to_all(LARGE)]).unwrap();
+    let tiny = schema.define(&world.registry, "Tiny", &[], &[Replicate::to_all(TINY)]).unwrap();
+    let options =
+        ServerOptions { bytes_per_tick, mtu_bytes, max_budget_refusals, decision_interval_frames: 0, ..options() };
+    let mut server = Server::new(&mut world.registry, schema, options);
+    let mut net = Net::new();
+    net.decider.usual.priority = 100.0;
+    for i in 0..LARGE_ENTITIES {
+        let entity: Entity = world.registry.create();
+        world.registry.add(&world.keys.large, entity, LargePayload { values: [i as i32 + 1; 24] }).ok().unwrap();
+        assert!(server.schema().replicate(&mut world.registry, entity, large));
+    }
+    let last = world.registry.create();
+    world.registry.add(&world.keys.tiny, last, TinyFlags { bits: 1 }).ok().unwrap();
+    assert!(server.schema().replicate(&mut world.registry, last, tiny));
+    net.decider.chosen.push((None, last, Decision { priority: 1.0, ..Decision::ALWAYS }));
+    assert!(server.add_client(1, &mut net));
+
+    step(&mut server, &mut world, &mut net);
+    let records = net.updates(server.schema()).iter().map(|(_, update)| update.records.len()).sum();
+    let too_big = net.events.iter().filter(|event| matches!(event, Event::UpdateExceedsMtu { .. })).count();
+    Starved { records, quantized: world.quantized(), too_big }
+}
+
+fn large_bits() -> usize {
+    full_record_bits(LARGE_ENTITIES as u32, 2, 24 * 32)
+}
+
+fn tiny_bits() -> usize {
+    full_record_bits(LARGE_ENTITIES as u32 + 1, 2, 4)
+}
+
+#[test]
+fn a_starved_client_stops_looking_for_records_that_fit_after_so_many_refusals() {
+    let protocol = options().protocol;
+    let starved = update_bytes(protocol, large_bits() + tiny_bits());
+    let tiny_only_mtu = update_bytes(protocol, tiny_bits());
+    let plenty = 64 * 1024;
+    // (name, bytes per tick, refusals, mtu) → (records, quantized, too big)
+    let cases = [
+        ("unbounded", starved, usize::MAX, 4096, (2, 65, 0)),
+        ("bounded", starved, 4, 4096, (1, 5, 0)),
+        ("too big for the mtu is no refusal", plenty, 1, tiny_only_mtu, (1, 65, 64)),
+        ("not starved", plenty, 1, 4096, (65, 65, 0)),
+    ];
+    for (name, bytes_per_tick, refusals, mtu_bytes, expected) in cases {
+        let sent = send_large_before_tiny(bytes_per_tick, refusals, mtu_bytes);
+        assert_eq!((sent.records, sent.quantized, sent.too_big), expected, "{}", name);
+    }
+}

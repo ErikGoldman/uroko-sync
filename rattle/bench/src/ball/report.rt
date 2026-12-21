@@ -1,0 +1,409 @@
+//! The C++ program's report, line for line in text and field for field in JSON. Like C++'s streams, numbers before the
+//! timing line of the text are in the default form, and those after it and all of the JSON's in a fixed one.
+
+use client::Client;
+
+use crate::ball::codecs::{Components, Cues, SLOT_NAMES};
+use crate::ball::config::{Config, mode_name};
+use crate::ball::traffic::{DirectionStats, PACKET_TYPES, PacketType, SLOTS, WireStats};
+use crate::ball::world::Happenings;
+use crate::numbers::{fixed, general, plain_single};
+
+/// Seconds spent in each part of a tick, summed over the run.
+#[derive(Clone, Copy, Default)]
+pub struct Timing {
+    pub server_simulation: f64,
+    pub server_replication: f64,
+    pub client_receive: f64,
+    pub ack_processing: f64,
+    pub wall: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Memory {
+    pub rss_start_bytes: usize,
+    pub rss_peak_bytes: usize,
+    pub rss_end_bytes: usize,
+    pub server_retained_frames: usize,
+    pub server_retained_frame_bytes: usize,
+    pub server_replicated_count: usize,
+    pub client_local_entities: usize,
+}
+
+/// The clients' clocks: sums, averages and maxima over all clients.
+#[derive(Clone, Copy, Default)]
+pub struct ClientTiming {
+    pub sample_count: u64,
+    pub average_latency_frames: f64,
+    pub average_jitter_frames: f64,
+    pub average_measured_buffered_frame_lag: f64,
+    pub average_buffered_time_dilation: f64,
+    pub max_desired_buffered_frame_lag: u32,
+    pub max_target_buffered_frame_lag: u32,
+    pub max_current_buffered_frame_lag: u32,
+    pub server_update_packets_received: u64,
+    pub server_update_packets_missing: u64,
+    pub server_update_packets_reordered_or_duplicate: u64,
+    pub server_update_packet_loss: f64,
+}
+
+impl ClientTiming {
+    pub fn of(clients: &[&Client<Components, Cues>]) -> ClientTiming {
+        let mut summary = ClientTiming::default();
+        for client in clients.iter() {
+            let clock = client.clock_stats();
+            let lag = clock.buffered_lag;
+            let loss = client.packet_loss();
+            summary.sample_count += clock.sample_count;
+            summary.average_latency_frames += plain_single(clock.latency_frames) as f64;
+            summary.average_jitter_frames += plain_single(clock.jitter_frames) as f64;
+            summary.average_measured_buffered_frame_lag += plain_single(lag.measured) as f64;
+            summary.average_buffered_time_dilation += plain_single(lag.time_dilation) as f64;
+            summary.max_desired_buffered_frame_lag = summary.max_desired_buffered_frame_lag.max(lag.desired);
+            summary.max_target_buffered_frame_lag = summary.max_target_buffered_frame_lag.max(lag.target);
+            summary.max_current_buffered_frame_lag = summary.max_current_buffered_frame_lag.max(lag.current);
+            summary.server_update_packets_received += loss.received;
+            summary.server_update_packets_missing += loss.missing;
+            summary.server_update_packets_reordered_or_duplicate += loss.reordered_or_duplicate;
+        }
+        if !clients.is_empty() {
+            let count = clients.len() as f64;
+            summary.average_latency_frames /= count;
+            summary.average_jitter_frames /= count;
+            summary.average_measured_buffered_frame_lag /= count;
+            summary.average_buffered_time_dilation /= count;
+        }
+        let total = summary.server_update_packets_received + summary.server_update_packets_missing;
+        if total != 0 {
+            summary.server_update_packet_loss = summary.server_update_packets_missing as f64 / total as f64;
+        }
+        summary
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Report {
+    pub config: Config,
+    pub ticks: u64,
+    pub timing: Timing,
+    pub memory: Memory,
+    pub client_timing: ClientTiming,
+    pub server_to_clients: DirectionStats,
+    pub clients_to_server: DirectionStats,
+    pub happenings: Happenings,
+    pub live_balls: u32,
+}
+
+/// The C++ program's note on its memory figures.
+const MEMORY_NOTE: &str = "combined_process_rss_cannot_be_exactly_split_by_server_and_client";
+/// Rattle's client doesn't tell how many acknowledgements wait. The run ends by sending them all, so there are none.
+const PENDING_ACKS: usize = 0;
+
+fn average_mtu_fill(stats: &DirectionStats, mtu: usize) -> f64 {
+    if stats.sent.packets == 0 || mtu == 0 { 0.0 } else { stats.sent.bytes as f64 / (stats.sent.packets * mtu as u64) as f64 }
+}
+
+/// The wire statistics that come after the average MTU fill, as `(name, value)` in the C++ program's order.
+fn wire_fields(wire: &WireStats) -> [(&'static str, u64); 21] {
+    [
+        ("server_update_header_bits", wire.server_update_header_bits),
+        ("server_update_entities", wire.server_update_entities),
+        ("max_server_update_entities_per_packet", wire.max_server_update_entities_per_packet),
+        ("destroy_record_bits", wire.destroy_record_bits),
+        ("full_upsert_bits", wire.full_upsert_bits),
+        ("full_upsert_payload_bits", wire.full_upsert_payload_bits),
+        ("full_upsert_slot_list_records", wire.full_upsert_slot_list_records),
+        ("full_upsert_presence_mask_records", wire.full_upsert_presence_mask_records),
+        ("full_upsert_presence_mask_bits", wire.full_upsert_presence_mask_bits),
+        ("delta_upsert_bits", wire.delta_upsert_bits),
+        ("delta_upsert_payload_bits", wire.delta_upsert_payload_bits),
+        ("delta_baseline_bits", wire.delta_baseline_bits),
+        ("delta_baseline_relative", wire.delta_baseline_relative),
+        ("delta_baseline_absolute", wire.delta_baseline_absolute),
+        ("delta_change_mask_bits", wire.delta_change_mask_bits),
+        ("cue_records", wire.cue_records),
+        ("cue_record_bits", wire.cue_record_bits),
+        ("cue_payload_bits", wire.cue_payload_bits),
+        ("ack_header_bits", wire.ack_header_bits),
+        ("ack_records", wire.ack_records),
+        ("ack_record_bits", wire.ack_record_bits),
+    ]
+}
+
+impl Report {
+    pub fn text(&self) -> String {
+        let (config, client, happened) = (&self.config, &self.client_timing, &self.happenings);
+        let (down, up) = (config.server_to_client, config.client_to_server);
+        let mut out = String::new();
+        out.push_str("ashiato-sync ball stress\n");
+        out.push_str(&format!(
+            "ticks={} clients={} live_balls={} spawned={} despawned={}\n",
+            self.ticks, config.clients, self.live_balls, happened.spawned, happened.despawned
+        ));
+        out.push_str(&format!(
+            "client_mode={} buffered_frame_lag={} ping_interval_seconds={} wire_diagnostics={}\n",
+            mode_name(config.client_mode),
+            config.buffered_frame_lag,
+            general(config.ping_interval_seconds),
+            config.wire_diagnostics
+        ));
+        out.push_str(&format!(
+            "network latency_ms={} jitter_ms={} server_to_client_latency_ms={} server_to_client_jitter_ms={} \
+             client_to_server_latency_ms={} client_to_server_jitter_ms={}\n",
+            general(config.network.latency_ms),
+            general(config.network.jitter_ms),
+            general(down.latency_ms),
+            general(down.jitter_ms),
+            general(up.latency_ms),
+            general(up.jitter_ms)
+        ));
+        out.push_str(&format!(
+            "client_timing samples={} average_latency_frames={} average_jitter_frames={} \
+             average_measured_buffered_frame_lag={} average_buffered_time_dilation={} desired_buffered_frame_lag={} \
+             target_buffered_frame_lag={} current_buffered_frame_lag={} server_update_packets_received={} \
+             server_update_packets_missing={} server_update_packets_reordered_or_duplicate={} \
+             server_update_packet_loss={}\n",
+            client.sample_count,
+            general(client.average_latency_frames),
+            general(client.average_jitter_frames),
+            general(client.average_measured_buffered_frame_lag),
+            general(client.average_buffered_time_dilation),
+            client.max_desired_buffered_frame_lag,
+            client.max_target_buffered_frame_lag,
+            client.max_current_buffered_frame_lag,
+            client.server_update_packets_received,
+            client.server_update_packets_missing,
+            client.server_update_packets_reordered_or_duplicate,
+            general(client.server_update_packet_loss)
+        ));
+        out.push_str(&format!(
+            "poison added_components={} removed_components={} ticks={}\n",
+            happened.poison_components_added, happened.poison_components_removed, happened.poison_ticks
+        ));
+        out.push_str(&format!(
+            "tags spawn_added={} bounce_added={}\n",
+            happened.spawn_tags_added, happened.bounce_tags_added
+        ));
+        out.push_str(&format!("cues bounce_emitted={}\n", happened.bounce_cues_emitted));
+        let timing = &self.timing;
+        out.push_str(&format!(
+            "timing wall={} server_sim={} server_replication={} client_receive={} ack_processing={}\n",
+            fixed(timing.wall, 6),
+            fixed(timing.server_simulation, 6),
+            fixed(timing.server_replication, 6),
+            fixed(timing.client_receive, 6),
+            fixed(timing.ack_processing, 6)
+        ));
+        direction_text(&mut out, "server_to_clients", &self.server_to_clients);
+        direction_text(&mut out, "clients_to_server", &self.clients_to_server);
+        if config.wire_diagnostics {
+            wire_text(&mut out, "server_to_clients", &self.server_to_clients, config.mtu);
+            wire_text(&mut out, "clients_to_server", &self.clients_to_server, config.mtu);
+        }
+        let memory = &self.memory;
+        out.push_str(&format!(
+            "memory rss_start_bytes={} rss_peak_bytes={} rss_end_bytes={} server_retained_quantized_frame_count={} \
+             server_retained_quantized_frame_bytes={} server_replicated_count={} client_local_entities={} \
+             client_pending_acks={}\n",
+            memory.rss_start_bytes,
+            memory.rss_peak_bytes,
+            memory.rss_end_bytes,
+            memory.server_retained_frames,
+            memory.server_retained_frame_bytes,
+            memory.server_replicated_count,
+            memory.client_local_entities,
+            PENDING_ACKS
+        ));
+        out.push_str(&format!("memory_note={MEMORY_NOTE}\n"));
+        out
+    }
+
+    pub fn json(&self) -> String {
+        let (config, client, happened) = (&self.config, &self.client_timing, &self.happenings);
+        let (down, up) = (config.server_to_client, config.client_to_server);
+        let number = |value: f64| fixed(value, 9);
+        let mut out = String::from("{");
+        out.push_str(&format!(
+            "\"ticks\":{},\"clients\":{},\"client_mode\":\"{}\",\"buffered_frame_lag\":{},\
+             \"ping_interval_seconds\":{},\"wire_diagnostics\":{},",
+            self.ticks,
+            config.clients,
+            mode_name(config.client_mode),
+            config.buffered_frame_lag,
+            number(config.ping_interval_seconds),
+            config.wire_diagnostics
+        ));
+        out.push_str(&format!(
+            "\"network\":{{\"latency_ms\":{},\"jitter_ms\":{},\"server_to_client_latency_ms\":{},\
+             \"server_to_client_jitter_ms\":{},\"client_to_server_latency_ms\":{},\"client_to_server_jitter_ms\":{}}},",
+            number(config.network.latency_ms),
+            number(config.network.jitter_ms),
+            number(down.latency_ms),
+            number(down.jitter_ms),
+            number(up.latency_ms),
+            number(up.jitter_ms)
+        ));
+        out.push_str(&format!(
+            "\"client_timing\":{{\"sample_count\":{},\"average_latency_frames\":{},\"average_jitter_frames\":{},\
+             \"average_measured_buffered_frame_lag\":{},\"average_buffered_time_dilation\":{},\
+             \"desired_buffered_frame_lag\":{},\"target_buffered_frame_lag\":{},\"current_buffered_frame_lag\":{},\
+             \"server_update_packets_received\":{},\"server_update_packets_missing\":{},\
+             \"server_update_packets_reordered_or_duplicate\":{},\"server_update_packet_loss\":{}}},",
+            client.sample_count,
+            number(client.average_latency_frames),
+            number(client.average_jitter_frames),
+            number(client.average_measured_buffered_frame_lag),
+            number(client.average_buffered_time_dilation),
+            client.max_desired_buffered_frame_lag,
+            client.max_target_buffered_frame_lag,
+            client.max_current_buffered_frame_lag,
+            client.server_update_packets_received,
+            client.server_update_packets_missing,
+            client.server_update_packets_reordered_or_duplicate,
+            number(client.server_update_packet_loss)
+        ));
+        out.push_str(&format!(
+            "\"live_balls\":{},\"spawned\":{},\"despawned\":{},\
+             \"poison\":{{\"added_components\":{},\"removed_components\":{},\"ticks\":{}}},\
+             \"tags\":{{\"spawn_added\":{},\"bounce_added\":{}}},\"cues\":{{\"bounce_emitted\":{}}},",
+            self.live_balls,
+            happened.spawned,
+            happened.despawned,
+            happened.poison_components_added,
+            happened.poison_components_removed,
+            happened.poison_ticks,
+            happened.spawn_tags_added,
+            happened.bounce_tags_added,
+            happened.bounce_cues_emitted
+        ));
+        let timing = &self.timing;
+        out.push_str(&format!(
+            "\"timing\":{{\"wall_seconds\":{},\"server_simulation_seconds\":{},\"server_replication_seconds\":{},\
+             \"client_receive_seconds\":{},\"ack_processing_seconds\":{}}},",
+            number(timing.wall),
+            number(timing.server_simulation),
+            number(timing.server_replication),
+            number(timing.client_receive),
+            number(timing.ack_processing)
+        ));
+        out.push_str(&format!(
+            "\"bandwidth\":{{\"server_to_clients\":{},\"clients_to_server\":{}}},",
+            direction_json(&self.server_to_clients),
+            direction_json(&self.clients_to_server)
+        ));
+        if config.wire_diagnostics {
+            out.push_str(&format!(
+                "\"wire_format\":{{\"server_to_clients\":{},\"clients_to_server\":{}}},",
+                wire_json(&self.server_to_clients, config.mtu),
+                wire_json(&self.clients_to_server, config.mtu)
+            ));
+        }
+        let memory = &self.memory;
+        out.push_str(&format!(
+            "\"memory\":{{\"rss_start_bytes\":{},\"rss_peak_bytes\":{},\"rss_end_bytes\":{},\
+             \"server_retained_quantized_frame_count\":{},\"server_retained_quantized_frame_bytes\":{},\
+             \"server_replicated_count\":{},\"client_local_entities\":{},\"client_pending_acks\":{},\"note\":\"{}\"}}",
+            memory.rss_start_bytes,
+            memory.rss_peak_bytes,
+            memory.rss_end_bytes,
+            memory.server_retained_frames,
+            memory.server_retained_frame_bytes,
+            memory.server_replicated_count,
+            memory.client_local_entities,
+            PENDING_ACKS,
+            MEMORY_NOTE
+        ));
+        out.push_str("}\n");
+        out
+    }
+}
+
+fn direction_text(out: &mut String, name: &str, stats: &DirectionStats) {
+    out.push_str(&format!(
+        "{name} packets={} bytes={} delivered_packets={} delivered_bytes={} dropped_packets={} dropped_bytes={}\n",
+        stats.sent.packets, stats.sent.bytes, stats.delivered.packets, stats.delivered.bytes, stats.dropped.packets,
+        stats.dropped.bytes
+    ));
+    for kind in PACKET_TYPES {
+        let sizes = stats.of_type(kind);
+        out.push_str(&format!("  {} packets={} bytes={}", kind.name(), sizes.packets, sizes.bytes));
+        if kind == PacketType::ServerUpdate {
+            out.push_str(&format!(
+                " full_upserts={} delta_upserts={} destroys={}",
+                stats.full_upserts, stats.delta_upserts, stats.destroys
+            ));
+        }
+        out.push('\n');
+    }
+}
+
+fn wire_text(out: &mut String, name: &str, stats: &DirectionStats, mtu: usize) {
+    let wire = &stats.wire;
+    out.push_str(&format!(
+        "wire_format {name} packet_bits={} padding_bits={} max_packet_bytes={} average_mtu_fill={}",
+        wire.packet_bits,
+        wire.padding_bits,
+        wire.max_packet_bytes,
+        fixed(average_mtu_fill(stats, mtu), 6)
+    ));
+    for (field, value) in wire_fields(wire).iter() {
+        out.push_str(&format!(" {field}={value}"));
+    }
+    out.push('\n');
+    for slot in 0..SLOTS {
+        let slot_stats = stats.wire.slots[slot];
+        out.push_str(&format!(
+            "  slot name={} records={} index_bits={} payload_bits={}\n",
+            SLOT_NAMES[slot], slot_stats.records, slot_stats.index_bits, slot_stats.payload_bits
+        ));
+    }
+}
+
+fn direction_json(stats: &DirectionStats) -> String {
+    let mut out = format!(
+        "{{\"packets\":{},\"bytes\":{},\"delivered_packets\":{},\"delivered_bytes\":{},\"dropped_packets\":{},\
+         \"dropped_bytes\":{},",
+        stats.sent.packets, stats.sent.bytes, stats.delivered.packets, stats.delivered.bytes, stats.dropped.packets,
+        stats.dropped.bytes
+    );
+    let mut kinds = Vec::new();
+    for kind in PACKET_TYPES {
+        let sizes = stats.of_type(kind);
+        let mut fields = format!("\"packets\":{},\"bytes\":{}", sizes.packets, sizes.bytes);
+        if kind == PacketType::ServerUpdate {
+            fields.push_str(&format!(
+                ",\"full_upserts\":{},\"delta_upserts\":{},\"destroys\":{}",
+                stats.full_upserts, stats.delta_upserts, stats.destroys
+            ));
+        }
+        kinds.push(format!("\"{}\":{{{fields}}}", kind.name()));
+    }
+    out.push_str(&kinds.join(","));
+    out.push('}');
+    out
+}
+
+fn wire_json(stats: &DirectionStats, mtu: usize) -> String {
+    let wire = &stats.wire;
+    let mut out = format!(
+        "{{\"packet_bits\":{},\"padding_bits\":{},\"max_packet_bytes\":{},\"average_mtu_fill\":{},",
+        wire.packet_bits,
+        wire.padding_bits,
+        wire.max_packet_bytes,
+        fixed(average_mtu_fill(stats, mtu), 9)
+    );
+    for (field, value) in wire_fields(wire).iter() {
+        out.push_str(&format!("\"{field}\":{value},"));
+    }
+    let slots: Vec<String> = (0..SLOTS)
+        .map(|slot| {
+            let slot_stats = stats.wire.slots[slot];
+            format!(
+                "\"{}\":{{\"records\":{},\"index_bits\":{},\"payload_bits\":{}}}",
+                SLOT_NAMES[slot], slot_stats.records, slot_stats.index_bits, slot_stats.payload_bits
+            )
+        })
+        .collect();
+    out.push_str(&format!("\"slots\":{{{}}}}}", slots.join(",")));
+    out
+}

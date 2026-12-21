@@ -1,0 +1,80 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use wire::{read_number, write_number};
+
+use crate::{ArchetypeId, ClientId, Frames, References, SyncCodec};
+
+ghost { from Rattle.bit_buffer.specs use low_bits };
+
+const CLIENT_BITS: usize = 8;
+
+/// Says that an entity is replicated, and what of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Replicated {
+    pub archetype: ArchetypeId,
+}
+
+/// The client that an entity belongs to, for what is only sent to that client or to all others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct NetworkOwner {
+    pub client: ClientId,
+}
+
+/// Sends owners whole, so that clients can know who owns an entity.
+#[derive(Clone, Copy, Drop)]
+pub struct OwnerCodec;
+
+impl SyncCodec for OwnerCodec {
+    type Value = NetworkOwner;
+    type Quantized = ClientId;
+    type Error = ();
+
+    ghost quantized = { λ _ owner. owner.client };
+    ghost restored = { λ _ client. record { client = client } };
+    ghost Fits = { λ _ client. client < 2 ^ 8 };
+    ghost rounds_once = { λ _ _ _. refl };
+    ghost encoded = { λ _ _ _ client. low_bits 8 client };
+    ghost portable = { λ _ client. ltb client (2 ^ 8) };
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &NetworkOwner) -> ClientId {
+        value.client
+    }
+
+    fn dequantize(&self, quantized: ClientId) -> NetworkOwner {
+        NetworkOwner { client: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<ClientId>,
+        current: ClientId,
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        write_number(out, current as u32, CLIENT_BITS);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<ClientId>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<ClientId, DecodeError> {
+        Ok(read_number(input, CLIENT_BITS)? as u8)
+    }
+
+    fn should_roll_back(&self, predicted: ClientId, authoritative: ClientId) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: ClientId, _: ClientId) {}
+
+    fn describe(&self, quantized: ClientId, out: &mut String) {
+        out.push_str("client=");
+        out.push_str(&quantized.to_string());
+    }
+}

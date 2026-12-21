@@ -1,0 +1,69 @@
+-- Where an archetype's components are.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Layout ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, Some, ℕ, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.crate.needs use
+    inputs-impl-Inputs-C-component-returns-clause-within-goal, layout-component_at-returns-clause-within-goal,
+    layout-place_of-returns-clause-indexed-goal, layout-place_of-returns-clause-is_place-goal,
+    layout-stride_of-returns-clause-few-goal
+from Rattle.client.specs use AreSized, IsPlace, IsWithin
+from Rattle.component.specs use Laid
+from Rattle.component.specs.Lemmas.Laid use laid_grows, laid_within
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from native.List use get_elem?
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from std.Logic use inl, inr
+
+pub place_within : (archetype : Archetype) → Laid 0 0 archetype.components archetype.words archetype.error_words
+    → (i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ Some place → IsWithin archetype place
+place_within archetype laid i place found =
+    let within = laid_within 0 0 archetype.components archetype.words archetype.error_words laid i place found in
+    (within.1, within.3)
+
+pub layout-component_at-returns-clause-within {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → layout-component_at-returns-clause-within-goal {𝓁}
+layout-component_at-returns-clause-within known place found =
+    let archetype = known.args.archetype.now in
+    elim known.if-i-len.branch [
+    | inl way ↦
+        let at : get_elem? archetype.components known.args.i ≡ Some place.now =
+            grind (found, way.value-is, way.element-components.is, known.components-components.ensures.value) in
+        place_within archetype known.ranges.archetype-invariant.laid known.args.i place.now at
+    | inr way ↦ absurd (grind only (found, way.value-is))
+    ]
+
+pub layout-place_of-returns-clause-is_place {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → layout-place_of-returns-clause-is_place-goal {𝓁}
+layout-place_of-returns-clause-is_place generics known place found =
+    let at = known.component_at.ensures.at place found in
+    let size = known.requires known.args.i place.now at in
+    (known.component_at.ensures.within place found, size.0, size.1)
+
+-- Up to 63 components of up to 300 words each.
+pub layout-stride_of-returns-clause-few {𝓁} : layout-stride_of-returns-clause-few-goal {𝓁}
+layout-stride_of-returns-clause-few known =
+    let archetype = known.args.archetype.now in
+    let grows = laid_grows 0 0 archetype.components archetype.words archetype.error_words
+      known.ranges.archetype-invariant.laid in
+    omega only (known.words.ensures.value, grows.1, known.ranges.archetype-invariant.few_components)
+
+pub layout-place_of-returns-clause-indexed {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → layout-place_of-returns-clause-indexed-goal {𝓁}
+layout-place_of-returns-clause-indexed generics known place found =
+    let at = known.component_at.ensures.at place found in
+    at_bound _ place.now.index (known.requires known.args.i place.now at).0
+
+-- An input's component is one of the schema's.
+pub inputs-impl-Inputs-C-component-returns-clause-within {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → inputs-impl-Inputs-C-component-returns-clause-within-goal {𝓁}
+inputs-impl-Inputs-C-component-returns-clause-within generics known =
+    at_bound _ known.args.self.now.component known.ranges.self-invariant.is_input

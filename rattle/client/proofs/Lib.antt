@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Entities
+pub mod Errors
+pub mod Layout
+
+pub from Entities use entities-impl-Entities-V-get-returns-then-index-len, entities-impl-Entities-V-wire-returns
+pub from Errors use errors-impl-Errors-get-overflow_add-result
+pub from Layout use
+    inputs-impl-Inputs-C-component-returns-clause-within, layout-component_at-returns-clause-within,
+    layout-place_of-returns-clause-indexed, layout-place_of-returns-clause-is_place, layout-stride_of-returns-clause-few
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

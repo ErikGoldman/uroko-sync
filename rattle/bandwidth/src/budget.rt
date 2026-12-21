@@ -1,0 +1,174 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use crate::BandwidthOptions;
+use crate::float::{as_double, clamped};
+use crate::window::{DeliveryWindow, Sample};
+
+#[derive(Clone, Copy)]
+struct RoundTrip {
+    shortest_frames: MaybeNan<f64>,
+    average_frames: MaybeNan<f64>,
+}
+
+/// The bytes that may be sent now, and the rate at which more are earned.
+///
+/// Each method that takes options is meant to get the same ones, which should be valid.
+#[derive(Drop)]
+pub struct Budget {
+    target_bytes_per_second: MaybeNan<f64>,
+    available_bytes: MaybeNan<f64>,
+    in_flight_bytes: usize,
+    round_trip: Option<RoundTrip>,
+    window: DeliveryWindow,
+
+    ghost no_debt: { specs.IsAtMost specs.zero available_bytes },
+}
+
+impl Budget {
+    /// Starts with a full burst.
+    pub fn new(options: &BandwidthOptions) -> Budget {
+        Budget {
+            target_bytes_per_second: as_double(options.initial_bytes_per_second),
+            available_bytes: as_double(options.burst_bytes()),
+            in_flight_bytes: 0,
+            round_trip: None,
+            window: DeliveryWindow::new(),
+        }
+    }
+
+    /// Adds what a frame earns, and then moves the rate. Returns the whole bytes that are available.
+    pub fn begin_tick(&mut self, options: &BandwidthOptions, seconds_per_frame: f64) -> usize
+        ensures value { result ≡ specs.whole_bytes self.new.available_bytes }
+        ensures rate {
+            options.now.min_bytes_per_second ≤ options.now.max_bytes_per_second
+            → specs.IsWithin (specs.as_float options.now.min_bytes_per_second)
+              (specs.as_float options.now.max_bytes_per_second) self.new.target_bytes_per_second
+        }
+    {
+        let seconds_per_frame = MaybeNan::<f64>::new(seconds_per_frame);
+        self.set_target(self.target_bytes_per_second, options);
+        let earned = self.target_bytes_per_second * seconds_per_frame;
+        self.available_bytes = clamped(self.available_bytes + earned, 0.0, as_double(options.burst_bytes()));
+
+        if self.is_congested(options) {
+            let factor: MaybeNan<f64> = MaybeNan::<f32>::new(options.multiplicative_decrease).into();
+            self.set_target(self.target_bytes_per_second * factor, options);
+        } else if self.window.has_deliveries() && self.in_flight_bytes == 0 {
+            let per_second: MaybeNan<f64> = MaybeNan::<f32>::new(options.additive_increase_bytes_per_second).into();
+            self.set_target(self.target_bytes_per_second + per_second * seconds_per_frame, options);
+        }
+        self.sendable_bytes()
+    }
+
+    /// Makes exactly so many bytes available, whatever was left, for a server that doesn't follow the connection.
+    pub fn begin_fixed_tick(&mut self, bytes: usize) -> usize
+        ensures value { result ≡ bytes }
+        ensures available { self.new.available_bytes ≡ specs.as_float bytes }
+    {
+        self.available_bytes = as_double(bytes);
+        bytes
+    }
+
+    pub fn sendable_bytes(&self) -> usize
+        ensures { result ≡ specs.whole_bytes self.now.available_bytes }
+    {
+        self.available_bytes.cast()
+    }
+
+    /// Takes away bytes that were sent. Spending more than there is leaves nothing, and no debt.
+    pub fn spend(&mut self, bytes: usize)
+        ensures { specs.IsAtMost self.new.available_bytes self.old.available_bytes }
+    {
+        self.available_bytes = clamped(self.available_bytes - as_double(bytes), 0.0, self.available_bytes);
+    }
+
+    /// Says that a packet is under way, which `packet_acked` or `packet_lost` ends.
+    pub fn packet_sent(&mut self, bytes: usize)
+        ensures { self.new.in_flight_bytes ≡ (self.old.in_flight_bytes + bytes) % 2 ^ 64 }
+    {
+        self.in_flight_bytes = self.in_flight_bytes.wrapping_add(bytes);
+    }
+
+    pub fn packet_acked(&mut self, options: &BandwidthOptions, sent_frame: u32, ack_frame: u32, bytes: usize)
+        ensures { self.new.in_flight_bytes ≡ self.old.in_flight_bytes - bytes }
+    {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+        self.window.push(Sample { frame: ack_frame, bytes, lost: false }, options.sample_window_frames);
+        self.record_round_trip(ack_frame.saturating_sub(sent_frame).cast());
+    }
+
+    pub fn packet_lost(&mut self, options: &BandwidthOptions, frame: u32, bytes: usize)
+        ensures { self.new.in_flight_bytes ≡ self.old.in_flight_bytes - bytes }
+    {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+        self.window.push(Sample { frame, bytes: 0, lost: true }, options.sample_window_frames);
+    }
+
+    pub fn target_bytes_per_second(&self) -> MaybeNan<f64>
+        ensures { result ≡ self.now.target_bytes_per_second }
+    {
+        self.target_bytes_per_second
+    }
+
+    pub fn available_bytes(&self) -> MaybeNan<f64>
+        ensures value { result ≡ self.now.available_bytes }
+        ensures no_debt { specs.IsAtMost specs.zero result }
+    {
+        self.available_bytes
+    }
+
+    pub fn in_flight_bytes(&self) -> usize
+        ensures { result ≡ self.now.in_flight_bytes }
+    {
+        self.in_flight_bytes
+    }
+
+    /// The bytes that were acked within the window.
+    pub fn delivered_bytes(&self) -> u64 {
+        self.window.delivered_bytes()
+    }
+
+    /// The share of the packets within the window that were lost.
+    pub fn loss_rate(&self) -> MaybeNan<f32> {
+        self.window.loss_rate()
+    }
+
+    fn set_target(&mut self, bytes_per_second: MaybeNan<f64>, options: &BandwidthOptions)
+        ensures rate {
+            options.now.min_bytes_per_second ≤ options.now.max_bytes_per_second
+            → specs.IsWithin (specs.as_float options.now.min_bytes_per_second)
+              (specs.as_float options.now.max_bytes_per_second) self.new.target_bytes_per_second
+        }
+        ensures kept { self.new.available_bytes ≡ self.old.available_bytes }
+    {
+        self.target_bytes_per_second = clamped(
+            bytes_per_second,
+            as_double(options.min_bytes_per_second),
+            as_double(options.max_bytes_per_second),
+        );
+    }
+
+    fn is_congested(&self, options: &BandwidthOptions) -> bool {
+        if self.window.loss_rate() > MaybeNan::<f32>::new(options.loss_decrease_threshold) {
+            return true;
+        }
+        let Some(RoundTrip { shortest_frames, average_frames }) = self.round_trip else { return false };
+        let threshold: MaybeNan<f64> = MaybeNan::<f32>::new(options.rtt_inflation_decrease_threshold).into();
+        shortest_frames > 0.0 && average_frames > shortest_frames * threshold
+    }
+
+    fn record_round_trip(&mut self, frames: MaybeNan<f64>)
+        ensures {
+            (self.new.in_flight_bytes ≡ self.old.in_flight_bytes) × (self.new.available_bytes ≡ self.old.available_bytes)
+        }
+    {
+        self.round_trip = Some(match self.round_trip {
+            Some(so_far) => RoundTrip {
+                shortest_frames: frames.min(so_far.shortest_frames),
+                average_frames: so_far.average_frames * 0.875 + frames * 0.125,
+            },
+            None => RoundTrip { shortest_frames: frames, average_frames: frames },
+        });
+    }
+}

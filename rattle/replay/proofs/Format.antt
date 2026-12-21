@@ -1,0 +1,94 @@
+-- The fields of a record, one after another.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Format ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Ok, Result, List, Bool, length, refl, ℕ, ◌++◌, ◌<◌, ◌≤◌, ◌^◌
+from std.List use append_assoc
+from Rattle.wire.specs use Buffer, ReadsBack, append, unread
+from Rattle.replay.specs use ComponentHeadFits, component_head_bits
+from Rattle.replay.types use format-ComponentHead as ComponentHead
+from Rattle.codec.types use error-DecodeError as DecodeError
+from Rattle.wire.specs use low_bits
+from std.Path use ◌≡◌
+from Rattle.codec.specs.Lemmas.Reading use same_ok
+use Rattle.replay.crate.needs as needs
+from Rattle.wire.specs.Lemmas.Stream use append_then, read_number_unread, read_unread_within
+from std.Path use ap, sym, ◌∙◌
+
+
+pub format-write_destroyed-returns {𝓁} : needs.format-write_destroyed-returns-goal {𝓁}
+format-write_destroyed-returns known =
+    append_then known.args.out.old _ _ known.write_flag.ensures.value known.write_number.ensures.value
+
+pub format-write_state-returns {𝓁} : needs.format-write_state-returns-goal {𝓁}
+format-write_state-returns known =
+    append_then known.args.out.old _ _ known.write_flag.ensures.value
+      (append_then known.borrow-write_flag.new _ _ known.write_number.ensures.value
+        (append_then known.borrow-write_number.new _ _ known.write_number-2.ensures.value
+          (append_then known.borrow-write_number-2.new _ _ known.write_mask.ensures.value
+            (append_then known.borrow-write_mask.new _ _ known.write_mask-2.ensures.value known.write_count.ensures.value))))
+
+pub format-write_component-returns {𝓁} : needs.format-write_component-returns-goal {𝓁}
+format-write_component-returns known =
+    let width : length known.args.value.now.bits ≡ known.bit_size.result =
+      grind (known.bit_size.ensures.value) in
+    append_then known.args.out.old _ _ known.write_count.ensures.value
+      (append_then known.borrow-write_count.new (low_bits 16 (length known.args.value.now.bits)) _
+        (grind (known.write_count-2.ensures.value, known.at-cast-bit_size, width, known.requires))
+        known.write_buffer_bits.ensures.value)
+
+pub format-read_mask-returns-clause-reads_back {𝓁} : needs.format-read_mask-returns-clause-reads_back-goal {𝓁}
+format-read_mask-returns-clause-reads_back known mask rest small is =
+    let (is_ok, left) = read_number_unread 64 mask rest known.args.input.old known.args.input.new
+          known.read_unsigned_bits.result small omega is known.read_unsigned_bits.ensures.reads in
+    (ap Ok (same_ok known.in_ok-read_unsigned_bits.field-0 mask known.in_ok-read_unsigned_bits.is is_ok), left)
+
+-- A component head read off the front of what `write_component` wrote leaves its value and the rest unread.
+head_read : (old new : Buffer) (result : Result ComponentHead DecodeError)
+    → ReadsBack component_head_bits ComponentHeadFits old new result
+    → ((head : ComponentHead) → result ≡ Ok head → new.cursor ≤ length new.bits)
+    → (index : ℕ) (bits rest : List Bool) → index < 2 ^ 16 → length bits < 2 ^ 16
+    → unread old ≡ low_bits 16 index ++ low_bits 16 (length bits) ++ bits ++ rest
+    → (head : ComponentHead) × (result ≡ Ok head) × (head.index ≡ index) × (head.bits ≡ length bits)
+      × (unread new ≡ bits ++ rest) × (new.cursor ≤ length new.bits)
+head_read old new result reads_back within index bits rest small short is =
+    let head : ComponentHead = record { index = index; bits = length bits } in
+    let (ok, left) = reads_back head (bits ++ rest) (small, short)
+          (is ∙ sym (append_assoc (low_bits 16 index) (low_bits 16 (length bits)) (bits ++ rest))) in
+    (head, ok, refl, refl, left, within head ok)
+
+pub format-read_component-returns-clause-reads_back {𝓁} : needs.format-read_component-returns-clause-reads_back-goal {𝓁}
+format-read_component-returns-clause-reads_back known index bits rest small short is =
+    let (head, ok, at_index, at_bits, left, within) = head_read known.args.input.old known.borrow-read_component_head.new
+          known.read_component_head-head.result known.read_component_head-head.ensures.reads_back
+          known.read_component_head-head.ensures.within index bits rest small short is in
+    let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+    let count : length bits ≡ known.in_ok-head.field-0.bits = grind (same, at_bits) in
+    let (_, read_ok, gives, left_after) =
+      read_unread_within (λ _ got. known.args.value.new ≡ append known.args.value.old got) bits rest
+        known.in_ok-head.field-0.bits known.borrow-read_component_head.new known.args.input.new
+        known.read_buffer_bits.result left count within known.read_buffer_bits.ensures.value in
+    (known.in_ok-head.field-0, refl, grind (same, at_index), grind (same, at_bits), gives, left_after)
+
+pub format-read_component-returns-in_err-head-clause-reads_back {𝓁}
+    : needs.format-read_component-returns-in_err-head-clause-reads_back-goal {𝓁}
+format-read_component-returns-in_err-head-clause-reads_back known index bits rest small short is =
+    let (_, ok, _, _, _, _) = head_read known.args.input.old known.borrow-read_component_head.new
+          known.read_component_head-head.result known.read_component_head-head.ensures.reads_back
+          known.read_component_head-head.ensures.within index bits rest small short is in
+    absurd (cc (sym known.in_err-head.is ∙ ok))
+
+pub format-read_component-returns-in_err-read_buffer_bits-clause-reads_back {𝓁}
+    : needs.format-read_component-returns-in_err-read_buffer_bits-clause-reads_back-goal {𝓁}
+format-read_component-returns-in_err-read_buffer_bits-clause-reads_back known index bits rest small short is =
+    let (head, ok, _, at_bits, left, within) = head_read known.args.input.old known.borrow-read_component_head.new
+          known.read_component_head-head.result known.read_component_head-head.ensures.reads_back
+          known.read_component_head-head.ensures.within index bits rest small short is in
+    let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+    let count : length bits ≡ known.in_ok-head.field-0.bits = grind (same, at_bits) in
+    let (_, read_ok, _, _) =
+      read_unread_within (λ _ got. known.args.value.new ≡ append known.args.value.old got) bits rest
+        known.in_ok-head.field-0.bits known.borrow-read_component_head.new known.args.input.new
+        known.read_buffer_bits.result left count within known.read_buffer_bits.ensures.value in
+    absurd (cc (sym known.in_err-read_buffer_bits.is ∙ read_ok))

@@ -1,0 +1,129 @@
+use component::{ArchetypeId, FrameData, FrameView};
+
+/// Names a frame of the pool for as long as someone has a reference to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FrameId(u32);
+
+/// An entity's quantized values in one frame, as some clients may see them.
+#[derive(Drop)]
+pub(crate) struct PooledFrame {
+    pub slot: u32,
+    pub frame: u32,
+    pub archetype: ArchetypeId,
+    pub data: FrameData,
+    /// How often each sync slot had changed when this was made. The slots that the clients may not see are 0.
+    pub generations: Vec<u64>,
+    references: u32,
+}
+
+/// The frames that clients may still name as a baseline, each once however many clients got it.
+#[derive(Drop)]
+pub(crate) struct FramePool {
+    frames: Vec<PooledFrame>,
+    free: Vec<u32>,
+}
+
+impl PooledFrame {
+    /// Takes over the data, and gives back what it had, as `FramePool::add` says.
+    fn refill(
+        &mut self,
+        slot: u32,
+        frame: u32,
+        archetype: ArchetypeId,
+        data: &mut FrameData,
+        generations: &mut Vec<u64>,
+    ) {
+        self.slot = slot;
+        self.frame = frame;
+        self.archetype = archetype;
+        self.references = 1;
+        std::mem::swap(&mut self.data, data);
+        std::mem::swap(&mut self.generations, generations);
+    }
+}
+
+impl FramePool {
+    pub fn new() -> FramePool {
+        FramePool { frames: Vec::new(), free: Vec::new() }
+    }
+
+    /// Adds a frame with one reference. Its data is swapped out of `data` and `generations`, which get the memory of
+    /// a frame that is no longer used. Panics if 2^32 - 1 frames are in use.
+    #[partial]
+    pub fn add(
+        &mut self,
+        slot: u32,
+        frame: u32,
+        archetype: ArchetypeId,
+        data: &mut FrameData,
+        generations: &mut Vec<u64>,
+    ) -> FrameId {
+        if let Some(index) = self.free.pop() {
+            if let Some(pooled) = self.frames.get_mut(index as usize) {
+                pooled.refill(slot, frame, archetype, data, generations);
+                return FrameId(index);
+            }
+        }
+        let index = self.frames.len();
+        assert!(index < u32::MAX as usize, "frame ids have 32 bits");
+        let mut pooled =
+            PooledFrame { slot, frame, archetype, data: FrameData::new(), generations: Vec::new(), references: 0 };
+        pooled.refill(slot, frame, archetype, data, generations);
+        self.frames.push(pooled);
+        FrameId(index as u32)
+    }
+
+    /// None if the id names no frame, which a caller that keeps its references never sees.
+    pub fn get(&self, id: FrameId) -> Option<&PooledFrame> {
+        self.frames.get(id.0 as usize)
+    }
+
+    pub fn view(&self, id: FrameId) -> Option<FrameView<'_>> {
+        match self.get(id) {
+            Some(pooled) => Some(pooled.data.view()),
+            None => None,
+        }
+    }
+
+    /// Whether the id still names a frame of this entity at this time, rather than one that took its place.
+    pub fn is_of(&self, id: FrameId, slot: u32, frame: u32) -> bool {
+        match self.get(id) {
+            Some(pooled) => pooled.references != 0 && pooled.slot == slot && pooled.frame == frame,
+            None => false,
+        }
+    }
+
+    pub fn retain(&mut self, id: FrameId) {
+        if let Some(pooled) = self.frames.get_mut(id.0 as usize) {
+            pooled.references = pooled.references.saturating_add(1);
+        }
+    }
+
+    /// Does nothing to a frame that has no references, which a caller that keeps its references never sees.
+    pub fn release(&mut self, id: FrameId) {
+        let Some(pooled) = self.frames.get_mut(id.0 as usize) else {
+            return;
+        };
+        if pooled.references == 0 {
+            return;
+        }
+        pooled.references -= 1;
+        if pooled.references == 0 {
+            self.free.push(id.0);
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.frames.len().saturating_sub(self.free.len())
+    }
+
+    pub fn used_words(&self) -> usize {
+        let mut words: usize = 0;
+        for i in 0..self.frames.len() {
+            if self.frames[i].references != 0 {
+                words = words.saturating_add(self.frames[i].data.words.len());
+            }
+        }
+        words
+    }
+}

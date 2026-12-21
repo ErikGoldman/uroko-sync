@@ -1,0 +1,29 @@
+-- The recorder writes each component that an entity has as the player reads it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Write ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from RattleGenerated.Prelude use Some, ◌≡◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.component.specs use AreSized, IfSome
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+pub recorder-impl-Recorder-T-write_entity-write_component_of-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.recorder-impl-Recorder-T-write_entity-write_component_of-requires-goal {𝓁}
+recorder-impl-Recorder-T-write_entity-write_component_of-requires generics known =
+    let sizes = generics.C-Components.sizes in
+    let error_sizes = generics.C-Components.error_sizes in
+    let sized : AreSized sizes error_sizes known.in-Some-archetype.field-0.now.components =
+          subst (IfSome (λ archetype. AreSized sizes error_sizes archetype.now.components)) known.in-Some-archetype.is
+            known.archetype-archetype.ensures.sized in
+    let found : get_elem? known.in-Some-archetype.field-0.now.components known.loop-i.i ≡ Some known.element-components.value =
+          ap (λ it. get_elem? it known.loop-i.i) (sym known.components-components.ensures.value)
+          ∙ known.element-components.is in
+    (sized known.loop-i.i known.element-components.value found).0

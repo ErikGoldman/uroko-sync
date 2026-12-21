@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# How the difftest drivers print a traced event, as cpp/trace_lines.hpp does for the C++ drivers.
+rattle_library(
+    name = "lines",
+    proved = False,
+    visibility = ["//difftest:__subpackages__"],
+    deps = [
+        "//trace",
+        "@rattle//library/std",
+    ],
+)

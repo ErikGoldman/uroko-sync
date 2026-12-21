@@ -1,0 +1,13 @@
+//! A small game that a server and its clients share, and a match that connects them without loss.
+
+mod codecs;
+mod game;
+mod packets;
+mod sides;
+mod world;
+
+pub use codecs::*;
+pub use game::*;
+pub use packets::*;
+pub use sides::*;
+pub use world::*;

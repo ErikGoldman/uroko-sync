@@ -1,0 +1,414 @@
+//! What a trace viewer shows of a trace: a row for each component of each entity, with a cell for each frame.
+
+use std::marker::Unconditional;
+use std::collections::{HashMap, HashSet};
+
+use storage::Entity;
+
+use crate::{
+    DecodeError, Event, EventKind, Header, Mode, NO_ARCHETYPE, NO_CLIENT, NO_NETWORK_ID, Record, Role, Scope, Subject,
+    TraceFile, is_some, to_u32,
+};
+
+/// What `FrameCell::states` has a bit for.
+pub mod state {
+    pub const SENT_TO_CLIENT: u32 = 1 << 0;
+    pub const RECEIVED_FROM_SERVER: u32 = 1 << 1;
+    pub const APPLIED: u32 = 1 << 2;
+    pub const LOCAL_INTERPOLATED: u32 = 1 << 3;
+    pub const LOCAL_PREDICTED: u32 = 1 << 4;
+    pub const PREDICTED_CORRECT: u32 = 1 << 5;
+    pub const MISPREDICTED: u32 = 1 << 6;
+    pub const STARVED: u32 = 1 << 7;
+    pub const REMOVED: u32 = 1 << 8;
+    pub const ENTITY_DESTROYED: u32 = 1 << 9;
+    pub const RESIMULATED: u32 = 1 << 10;
+    pub const INPUT_RECEIVED: u32 = 1 << 11;
+    pub const CUE_EMITTED: u32 = 1 << 12;
+    pub const CUE_SENT: u32 = 1 << 13;
+    pub const CUE_RECEIVED: u32 = 1 << 14;
+    pub const CUE_PLAYED: u32 = 1 << 15;
+    pub const CUE_CONFIRMED: u32 = 1 << 16;
+    pub const CUE_ROLLED_BACK: u32 = 1 << 17;
+}
+
+/// The events of one server or client.
+#[derive(Drop)]
+pub struct Source<'a> {
+    pub header: Header,
+    pub records: Vec<Record<'a>>,
+}
+
+#[derive(Drop)]
+pub struct SourceHistory<'a> {
+    pub source: &'a Source<'a>,
+    pub entities: Vec<EntityRow>,
+    /// By the bits of the component's entity.
+    pub component_names: HashMap<u64, &'a [u8]>,
+    pub cue_names: HashMap<u16, &'a [u8]>,
+    /// The place of a name is that of its bit in `Payload::tags`.
+    pub payload_tag_names: [&'a [u8]; 8],
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct EntityRow {
+    /// Its `client_network_id` is what tells the rows of a source apart. In the server's it is the server's entity.
+    pub subject: Subject,
+    pub components: Vec<ComponentRow>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct ComponentRow {
+    /// No entity in the row for what happens to the entity itself, and `CUE_ROW` in the one for its cues.
+    pub component: Entity,
+    /// The first is what was simulated at first, and each later one a rollback's. Only the last still gets cells.
+    pub runs: Vec<FrameRun>,
+    /// Where the next run starts, if there was a conflict since the last.
+    split_at: Option<u32>,
+
+    ghost has_run: { 0 < length runs },
+}
+
+#[derive(Clone, Default, Debug, Drop)]
+pub struct FrameRun {
+    pub start_frame: u32,
+    /// In the order of their frames.
+    pub cells: Vec<FrameCell>,
+    /// The run that this one's rollback replaced.
+    pub previous: Option<u32>,
+    pub next: Vec<u32>,
+}
+
+#[derive(Clone, Default, Debug, Drop)]
+pub struct FrameCell {
+    pub frame: u32,
+    pub states: u32,
+    /// Places in the source's records.
+    pub events: Vec<u32>,
+}
+
+/// What stands for the component in the row of an entity's cues.
+pub const CUE_ROW_BITS: u64 = 1 << 63;
+
+impl TraceFile {
+    pub fn source(&self) -> Result<Source<'_>, DecodeError> {
+        Ok(Source { header: self.header, records: self.records()? })
+    }
+}
+
+/// The histories of a directory's sources. The clients' entities get the server's names for them.
+pub fn histories<'a>(sources: &'a [Source<'a>]) -> Vec<SourceHistory<'a>> {
+    let server_entities = server_entities(sources);
+    let mut histories = Vec::new();
+    for source in sources {
+        let mut history = SourceHistory::new(source);
+        if source.header.role == Role::Client {
+            for entity in history.entities.iter_mut() {
+                if let Some(server_entity) = server_entities.get(&entity.subject.client_network_id) {
+                    entity.subject.server_entity = *server_entity;
+                }
+            }
+        }
+        histories.push(history);
+    }
+    histories
+}
+
+/// The server's entities by their network ids.
+fn server_entities(sources: &[Source<'_>]) -> HashMap<u64, Entity> {
+    let mut entities = HashMap::new();
+    for source in sources {
+        if source.header.role == Role::Server {
+            for Record { event, .. } in source.records.iter() {
+                let Subject { client_network_id, server_entity, .. } = event.subject;
+                let is_mapping = event.kind == EventKind::EntityStartedSyncing;
+                if is_mapping && client_network_id != NO_NETWORK_ID && is_some(server_entity) {
+                    entities.insert(client_network_id, server_entity);
+                }
+            }
+        }
+    }
+    entities
+}
+
+/// What is known only while a history is made.
+#[derive(Default, Drop)]
+struct Progress {
+    /// The last mode that each entity changed to.
+    modes: HashMap<u64, Mode>,
+    /// The entity, the component and the frame of each prediction that was wrong.
+    conflicts: HashSet<(u64, u64, u32)>,
+}
+
+impl<'a> SourceHistory<'a> {
+    pub fn new(source: &'a Source<'a>) -> SourceHistory<'a> {
+        let mut history = SourceHistory {
+            source,
+            entities: Vec::new(),
+            component_names: HashMap::new(),
+            cue_names: HashMap::new(),
+            payload_tag_names: [&[]; 8],
+        };
+        let mut progress = Progress::default();
+        for (place, record) in source.records.iter().enumerate() {
+            history.add(&record.event, to_u32(place), &mut progress);
+        }
+        history.mark_correct_predictions(&progress);
+        history
+    }
+
+    fn add(&mut self, event: &'a Event<'a, Vec<Scope<'a>>>, place: u32, progress: &mut Progress) {
+        match event.kind {
+            EventKind::ComponentName => {
+                if is_some(event.component) && !event.text.is_empty() {
+                    self.component_names.insert(event.component.to_bits(), event.text);
+                }
+            }
+            EventKind::CueName => {
+                if !event.text.is_empty() {
+                    self.cue_names.insert(event.cue_type, event.text);
+                }
+            }
+            EventKind::SerializationPayloadTagName => {
+                if !event.text.is_empty() && event.payload.tags.is_power_of_two() {
+                    self.payload_tag_names[event.payload.tags.trailing_zeros() as usize] = event.text;
+                }
+            }
+            _ => {
+                if names_entity(event.subject) {
+                    self.add_to_entity(event, place, progress);
+                }
+            }
+        }
+    }
+
+    fn add_to_entity(&mut self, event: &'a Event<'a, Vec<Scope<'a>>>, place: u32, progress: &mut Progress) {
+        let key = network_key(event.role, event.client, event.subject);
+        let entity = entity_row(&mut self.entities, key, event.subject);
+        if event.kind == EventKind::ModeChanged {
+            progress.modes.insert(key, event.mode);
+        }
+        let Some(component) = row_component(event.kind, event.component) else { return };
+        let row = entity.component_row(component);
+        if event.kind == EventKind::ResimulatedFrameComponent {
+            row.start_pending_run(event.frame, &self.source.records);
+        }
+        let mode = match progress.modes.get(&key) {
+            Some(mode) => *mode,
+            None => event.mode,
+        };
+        if let Some(states) = cell_states(event.kind, self.source.header.role, event.client, mode) {
+            row.last_run().add(event.frame, states, Some(place));
+        }
+        if event.kind == EventKind::PredictionRollbackConflict {
+            row.split_at = Some(event.frame);
+            progress.conflicts.insert((key, component.to_bits(), event.frame));
+        }
+    }
+
+    /// Marks the frames where the client got a component from the server and had predicted it right.
+    fn mark_correct_predictions(&mut self, progress: &Progress) {
+        for (place, Record { event, .. }) in self.source.records.iter().enumerate() {
+            if event.kind != EventKind::ComponentReceived || !is_some(event.component) {
+                continue;
+            }
+            let key = network_key(event.role, event.client, event.subject);
+            if progress.conflicts.contains(&(key, event.component.to_bits(), event.frame)) {
+                continue;
+            }
+            if let Some(entity) = self.entities.iter_mut().find(|it| it.subject.client_network_id == key) {
+                let row = entity.component_row(event.component);
+                if let Some(run) = row.runs.iter_mut().rev().find(|run| run.has_event(event.frame, to_u32(place))) {
+                    run.add(event.frame, state::PREDICTED_CORRECT, None);
+                }
+            }
+        }
+    }
+}
+
+fn names_entity(subject: Subject) -> bool {
+    subject.client_network_id != NO_NETWORK_ID
+        || is_some(subject.server_entity)
+        || is_some(subject.local_entity)
+        || subject.wire_network_id != 0
+}
+
+/// What tells apart the entities of a source.
+fn network_key(role: Role, client: u8, subject: Subject) -> u64 {
+    if role == Role::Server && is_some(subject.server_entity) {
+        subject.server_entity.to_bits()
+    } else if subject.client_network_id != NO_NETWORK_ID {
+        subject.client_network_id
+    } else if client != NO_CLIENT && subject.wire_network_id != 0 {
+        client_network_id(client, subject.wire_network_id, subject.network_version)
+    } else {
+        subject.server_entity.to_bits()
+    }
+}
+
+/// How a client's network ids are made: 8 bits of the client, 20 of the id on the wire, and 32 of the version.
+fn client_network_id(client: u8, wire_network_id: u32, network_version: u32) -> u64 {
+    ((client as u64) << 52) | (((wire_network_id & 0xf_ffff) as u64) << 32) | network_version as u64
+}
+
+/// The row with this key, with whatever the event adds to its names. There is one from now on.
+fn entity_row(rows: &mut Vec<EntityRow>, key: u64, subject: Subject) -> &mut EntityRow {
+    let row = find_or_push(rows, |row| row.subject.client_network_id == key, || {
+        EntityRow { subject: Subject { client_network_id: key, ..subject }, components: Vec::new() }
+    });
+    row.subject.update(subject);
+    row
+}
+
+impl Subject {
+    /// Takes the other's names where it has some, except for the client's.
+    fn update(&mut self, newer: Subject) {
+        if is_some(newer.server_entity) {
+            self.server_entity = newer.server_entity;
+        }
+        if is_some(newer.local_entity) {
+            self.local_entity = newer.local_entity;
+        }
+        if newer.archetype != NO_ARCHETYPE {
+            self.archetype = newer.archetype;
+        }
+        if newer.wire_network_id != 0 {
+            self.wire_network_id = newer.wire_network_id;
+        }
+        if newer.network_version != 0 {
+            self.network_version = newer.network_version;
+        }
+    }
+}
+
+fn find_or_push<T>(
+    items: &mut Vec<T>,
+    is_it: impl Fn(&T) -> bool + Unconditional + Drop,
+    make: impl FnOnce() -> T + Unconditional + Drop,
+) -> &mut T {
+    let place = match items.iter().position(is_it) {
+        Some(place) => place,
+        None => {
+            items.push(make());
+            items.len() - 1
+        }
+    };
+    &mut items[place]
+}
+
+/// The component of the row that such an event goes to, if any.
+fn row_component(kind: EventKind, component: Entity) -> Option<Entity> {
+    match kind {
+        EventKind::EntityDestroyed => Some(Entity::default()),
+        EventKind::BufferedStarved | EventKind::InputStarved | EventKind::ClockSkew => Some(component),
+        EventKind::ComponentSent
+        | EventKind::ComponentReceived
+        | EventKind::ComponentApplied
+        | EventKind::ComponentRemoved
+        | EventKind::PredictionRollbackConflict
+        | EventKind::RollbackReason
+        | EventKind::ResimulatedFrameComponent
+        | EventKind::FrameComponent => if is_some(component) { Some(component) } else { None },
+        _ => if kind.is_about_cue() { Some(Entity::from_bits(CUE_ROW_BITS)) } else { None },
+    }
+}
+
+/// The states that the event gives its cell, or `None` if it gets no cell.
+fn cell_states(kind: EventKind, source: Role, client: u8, mode: Mode) -> Option<u32> {
+    Some(match kind {
+        EventKind::EntityDestroyed => state::ENTITY_DESTROYED,
+        EventKind::ComponentSent => state::SENT_TO_CLIENT,
+        EventKind::ComponentReceived => state::RECEIVED_FROM_SERVER,
+        EventKind::ComponentApplied => state::APPLIED,
+        EventKind::ComponentRemoved => state::REMOVED,
+        EventKind::BufferedStarved | EventKind::InputStarved => state::STARVED,
+        EventKind::PredictionRollbackConflict => state::MISPREDICTED,
+        EventKind::RollbackReason | EventKind::ClockSkew => 0,
+        EventKind::ResimulatedFrameComponent => state::RESIMULATED,
+        EventKind::CueEmitted => state::CUE_EMITTED,
+        EventKind::CueSent => state::CUE_SENT,
+        EventKind::CueReceived => state::CUE_RECEIVED,
+        EventKind::CuePlayed => state::CUE_PLAYED,
+        EventKind::CueConfirmed => state::CUE_CONFIRMED,
+        EventKind::CueRolledBack => state::CUE_ROLLED_BACK,
+        EventKind::FrameComponent => match (source, mode) {
+            (Role::Server, _) => if client != NO_CLIENT { state::INPUT_RECEIVED } else { return None },
+            (Role::Client, Mode::BufferedInterpolation) => state::LOCAL_INTERPOLATED,
+            (Role::Client, Mode::Predict) => state::LOCAL_PREDICTED,
+            (Role::Client, Mode::Snap) => return None,
+        },
+        _ => return None,
+    })
+}
+
+impl EntityRow {
+    pub fn find(&self, component: Entity) -> Option<&ComponentRow> {
+        self.components.iter().find(|row| row.component == component)
+    }
+
+    fn component_row(&mut self, component: Entity) -> &mut ComponentRow {
+        find_or_push(&mut self.components, |row| row.component == component, || {
+            ComponentRow { component, runs: vec![FrameRun::default()], split_at: None }
+        })
+    }
+}
+
+impl ComponentRow {
+    fn last_run(&mut self) -> &mut FrameRun {
+        let last = self.runs.len() - 1;
+        &mut self.runs[last]
+    }
+
+    /// After a conflict, a frame that is simulated again starts a new run. What the server sent for the conflict's
+    /// frame and for this one goes there too.
+    fn start_pending_run(&mut self, frame: u32, records: &[Record<'_>]) {
+        let Some(start_frame) = self.split_at.take() else { return };
+        let (parent, child) = (to_u32(self.runs.len() - 1), to_u32(self.runs.len()));
+        let replaced = self.last_run();
+        replaced.next.push(child);
+        let mut run = FrameRun { start_frame, cells: Vec::new(), previous: Some(parent), next: Vec::new() };
+        run.copy_received(replaced, start_frame, records);
+        run.copy_received(replaced, frame, records);
+        run.add(start_frame, state::RESIMULATED, None);
+        self.runs.push(run);
+    }
+}
+
+impl FrameRun {
+    pub fn cell(&self, frame: u32) -> Option<&FrameCell> {
+        self.cells.iter().find(|cell| cell.frame == frame)
+    }
+
+    fn has_event(&self, frame: u32, event: u32) -> bool {
+        self.cell(frame).is_some_and(|cell| cell.events.contains(&event))
+    }
+
+    fn add(&mut self, frame: u32, states: u32, event: Option<u32>) {
+        let place = self.cells.partition_point(|cell| cell.frame < frame);
+        if !self.cells.get(place).is_some_and(|cell| cell.frame == frame) {
+            self.cells.insert(place, FrameCell { frame, states: 0, events: Vec::new() });
+        }
+        let cell = &mut self.cells[place];
+        cell.states |= states;
+        if let Some(event) = event {
+            if !cell.events.contains(&event) {
+                cell.events.push(event);
+            }
+        }
+    }
+
+    fn copy_received(&mut self, from: &FrameRun, frame: u32, records: &[Record<'_>]) {
+        let Some(cell) = from.cell(frame) else { return };
+        for place in cell.events.iter() {
+            if records.get(*place as usize).is_some_and(|it| it.event.kind == EventKind::ComponentReceived) {
+                self.add(frame, state::RECEIVED_FROM_SERVER, Some(*place));
+            }
+        }
+    }
+}
+
+impl FrameCell {
+    pub fn has(&self, state: u32) -> bool {
+        self.states & state != 0
+    }
+}

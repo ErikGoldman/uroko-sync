@@ -1,0 +1,324 @@
+//! A client that takes in every update while the server hears none, few, or late acknowledgements of them.
+
+use bit_buffer::BitBuffer;
+use client::ClientOptions;
+use component::{ArchetypeId, NetworkId};
+use fixture::{
+    ClientHost, Health, NetworkedPosition, PlainClient, PlainServer, SECONDS_PER_FRAME, ServerHost, TestSchema, Update,
+    UpdateRecord, World, define_networked_actor, define_networked_with_health, message_of, read_update,
+};
+use server::ServerOptions;
+use storage::Entity;
+use wire::{BASELINE_RETENTION, Message, Protocol};
+
+const CLIENT: u8 = 1;
+
+#[derive(Clone, Copy, Drop)]
+struct Tracked {
+    server: Entity,
+    id: NetworkId,
+}
+
+#[derive(Drop)]
+struct Harness {
+    server_world: World,
+    server: PlainServer,
+    server_host: ServerHost,
+    archetype: ArchetypeId,
+    client_world: World,
+    client: PlainClient,
+    client_host: ClientHost,
+}
+
+impl Harness {
+    fn new(define: fn(&World, &mut TestSchema) -> ArchetypeId) -> Harness {
+        let (mut server_world, mut schema) = World::new();
+        let archetype = define(&server_world, &mut schema);
+        let options = ServerOptions { bytes_per_tick: 64 * 1024, ..ServerOptions::new(Protocol::default()) };
+        let mut server = PlainServer::new(&mut server_world.registry, schema, options);
+        let mut server_host = ServerHost::default();
+        assert!(server.add_client(CLIENT, &mut server_host));
+
+        let (mut client_world, mut schema) = World::new();
+        define(&client_world, &mut schema);
+        let options = ClientOptions::connected(Protocol::default(), CLIENT);
+        let client = PlainClient::new(&mut client_world.registry, schema, options).ok().unwrap();
+        Harness { server_world, server, server_host, archetype, client_world, client, client_host: ClientHost::default() }
+    }
+
+    fn add_entity(&mut self) -> Entity {
+        let entity = self.server_world.spawn(self.server.schema(), self.archetype);
+        self.server_world.set_networked(entity, NetworkedPosition { x: 0.0, y: 0.0 });
+        entity
+    }
+
+    /// Sends every entity whole, has the client acknowledge it, and returns the update.
+    fn establish_initial_baseline(&mut self, entities: &[Entity]) -> (Update, Vec<Tracked>) {
+        let packet = self.tick();
+        let update = self.read(&packet);
+        assert_eq!(update.records.len(), entities.len());
+        assert!(update.records.iter().all(|record| matches!(record, UpdateRecord::Full { .. })));
+        assert!(self.receive(&packet));
+        self.forward_all_acks();
+        let mut tracked = Vec::new();
+        for server in entities.iter() {
+            let id = self.server.network_id_of(CLIENT, *server);
+            assert!(self.client.local_entity(id).is_some());
+            tracked.push(Tracked { server: *server, id });
+        }
+        (update, tracked)
+    }
+
+    fn establish_one(&mut self) -> (Update, Tracked) {
+        let entity = self.add_entity();
+        let (update, tracked) = self.establish_initial_baseline(&[entity]);
+        (update, tracked[0])
+    }
+
+    /// One server frame, which must send one packet.
+    fn tick(&mut self) -> BitBuffer {
+        assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, &mut self.server_host));
+        let mut sent = self.server_host.take_sent();
+        assert_eq!(sent.len(), 1);
+        sent.remove(0)
+    }
+
+    fn tick_without_packet(&mut self) {
+        assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, &mut self.server_host));
+        assert!(self.server_host.sent.is_empty());
+    }
+
+    fn read(&self, packet: &BitBuffer) -> Update {
+        read_update(packet, self.server.schema())
+    }
+
+    /// The baseline of the only record of an update.
+    fn delta_baseline(&self, packet: &BitBuffer) -> u32 {
+        let update = self.read(packet);
+        assert_eq!(update.record_count, 1);
+        let UpdateRecord::Delta { baseline_frame, .. } = update.records[0] else {
+            panic!("expected a delta, found {:?}", update.records[0]);
+        };
+        baseline_frame
+    }
+
+    fn is_full(&self, packet: &BitBuffer) -> bool {
+        let update = self.read(packet);
+        assert_eq!(update.record_count, 1);
+        matches!(update.records[0], UpdateRecord::Full { .. })
+    }
+
+    fn receive(&mut self, packet: &BitBuffer) -> bool {
+        self.client.process(&mut self.client_world.registry, &mut packet.clone(), &mut self.client_host)
+    }
+
+    /// The acknowledgements of what the client took in since it last sent them.
+    fn take_acks(&mut self) -> Vec<BitBuffer> {
+        assert!(self.client.tick(&mut self.client_world.registry, 0.0, &mut self.client_host));
+        let sent = std::mem::take(&mut self.client_host.sent);
+        sent.into_iter().filter(|packet| message_of(packet) == Some(Message::ClientAck)).collect()
+    }
+
+    fn forward_ack(&mut self, packet: &BitBuffer) -> bool {
+        self.server.process(CLIENT as u64, &mut packet.clone(), &mut self.server_host)
+    }
+
+    fn forward_all_acks(&mut self) {
+        for ack in self.take_acks() {
+            assert!(self.forward_ack(&ack));
+        }
+    }
+
+    fn set_position(&mut self, entity: Entity, x: f32) {
+        *self.server_world.registry.write(&self.server_world.keys.networked, entity).unwrap() = NetworkedPosition { x, y: x };
+    }
+
+    fn client_position(&self, entity: Tracked) -> NetworkedPosition {
+        let local = self.client.local_entity(entity.id).unwrap();
+        self.client_world.networked(local).unwrap()
+    }
+}
+
+fn alternating_position(update: usize, entity: usize) -> f32 {
+    if (update + entity) % 2 == 0 { 1.0 } else { 2.0 }
+}
+
+#[test]
+fn queued_updates_stay_readable_at_the_edges_of_the_baseline_history() {
+    for count in [63, 64, 65, 127, 128, 129] {
+        let mut harness = Harness::new(define_networked_actor);
+        let (initial, entity) = harness.establish_one();
+        let mut queued = Vec::new();
+        for update in 1..=count {
+            harness.set_position(entity.server, alternating_position(update, 0));
+            let packet = harness.tick();
+            assert_eq!(harness.delta_baseline(&packet), initial.frame);
+            queued.push(packet);
+        }
+        let mut refused = 0;
+        for packet in queued.iter() {
+            if !harness.receive(packet) {
+                refused += 1;
+            }
+            harness.take_acks();
+        }
+        assert_eq!(refused, 0, "{count} queued updates");
+        assert_eq!(harness.client_position(entity), NetworkedPosition { x: alternating_position(count, 0), y: alternating_position(count, 0) });
+    }
+}
+
+#[test]
+fn after_an_ack_blackout_the_newest_ack_alone_lets_the_client_converge() {
+    let mut harness = Harness::new(define_networked_actor);
+    let (initial, entity) = harness.establish_one();
+    let mut delayed = Vec::new();
+    let mut refused = 0;
+    for update in 1..=129 {
+        harness.set_position(entity.server, alternating_position(update, 0));
+        let packet = harness.tick();
+        assert_eq!(harness.delta_baseline(&packet), initial.frame);
+        if !harness.receive(&packet) {
+            refused += 1;
+        }
+        delayed.extend(harness.take_acks());
+    }
+    assert_eq!(refused, 0);
+
+    assert!(harness.forward_ack(delayed.last().unwrap()));
+    for recovery in 1..=3 {
+        let expected = 3.0 + recovery as f32;
+        harness.set_position(entity.server, expected);
+        let packet = harness.tick();
+        assert!(harness.receive(&packet));
+        harness.forward_all_acks();
+        assert_eq!(harness.client_position(entity), NetworkedPosition { x: expected, y: expected });
+    }
+}
+
+#[test]
+fn acks_out_of_order_do_not_take_the_server_back_to_an_older_baseline() {
+    let mut harness = Harness::new(define_networked_actor);
+    let (_, entity) = harness.establish_one();
+    let mut delayed = Vec::new();
+    let mut sent_frames = Vec::new();
+    for update in 0..2 {
+        harness.set_position(entity.server, (update + 1) as f32);
+        let packet = harness.tick();
+        sent_frames.push(harness.read(&packet).frame);
+        assert!(harness.receive(&packet));
+        delayed.extend(harness.take_acks());
+    }
+    assert_eq!(delayed.len(), 2);
+
+    assert!(harness.forward_ack(&delayed[1]));
+    assert!(!harness.forward_ack(&delayed[0]));
+
+    harness.set_position(entity.server, 3.0);
+    let packet = harness.tick();
+    assert_eq!(harness.delta_baseline(&packet), sent_frames[1]);
+    assert!(harness.receive(&packet));
+    harness.forward_all_acks();
+    assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
+}
+
+#[test]
+fn an_ack_that_comes_after_the_server_forgot_its_frame_changes_nothing() {
+    let mut harness = Harness::new(define_networked_actor);
+    let (initial, entity) = harness.establish_one();
+    let mut delayed = Vec::new();
+    for update in 1..=BASELINE_RETENTION + 1 {
+        harness.set_position(entity.server, alternating_position(update, 0));
+        let packet = harness.tick();
+        assert!(harness.receive(&packet));
+        delayed.extend(harness.take_acks());
+    }
+    assert_eq!(delayed.len(), BASELINE_RETENTION + 1);
+
+    assert!(!harness.forward_ack(&delayed[0]));
+    harness.set_position(entity.server, 3.0);
+    let packet = harness.tick();
+    assert_eq!(harness.delta_baseline(&packet), initial.frame);
+    assert!(harness.receive(&packet));
+    harness.forward_all_acks();
+    assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
+}
+
+#[test]
+fn entities_that_change_at_different_rates_all_recover_from_a_shared_ack_blackout() {
+    let cadences = [1, 2, 3, 7, 16, 31];
+    let mut harness = Harness::new(define_networked_actor);
+    let entities: Vec<Entity> = cadences.iter().map(|_| harness.add_entity()).collect();
+    let (_, tracked) = harness.establish_initial_baseline(&entities);
+
+    let mut delayed = Vec::new();
+    let mut refused = 0;
+    for tick in 1..=129 {
+        for (index, cadence) in cadences.iter().enumerate() {
+            if tick % cadence == 0 {
+                harness.set_position(entities[index], alternating_position(tick, index));
+            }
+        }
+        let packet = harness.tick();
+        if !harness.receive(&packet) {
+            refused += 1;
+        }
+        delayed.extend(harness.take_acks());
+    }
+    assert_eq!(refused, 0);
+
+    for ack in delayed.iter().rev() {
+        harness.forward_ack(ack);
+    }
+    for (index, entity) in entities.iter().enumerate() {
+        harness.set_position(*entity, 10.0 + index as f32);
+    }
+    let packet = harness.tick();
+    assert!(harness.receive(&packet));
+    harness.forward_all_acks();
+    for (index, entity) in tracked.iter().enumerate() {
+        let expected = 10.0 + index as f32;
+        assert_eq!(harness.client_position(*entity), NetworkedPosition { x: expected, y: expected }, "entity {index}");
+    }
+}
+
+/// The whole state goes out exactly a history's length of frames after the first baseline, where a history that kept
+/// frames by their number modulo its length would take one for the other.
+#[test]
+fn a_whole_state_that_was_sent_bars_deltas_from_older_baselines() {
+    let mut harness = Harness::new(define_networked_with_health);
+    let entity = harness.add_entity();
+    harness.server_world.set_health(entity, Health { value: 100 });
+    let (initial, tracked) = harness.establish_initial_baseline(&[entity]);
+    let tracked = tracked[0];
+
+    while harness.server.frame() < initial.frame + BASELINE_RETENTION as u32 - 1 {
+        harness.tick_without_packet();
+    }
+    assert!(harness.server_world.registry.remove(&harness.server_world.keys.health, entity).is_some());
+    let without_health = harness.tick();
+    assert_eq!(harness.read(&without_health).frame, initial.frame + BASELINE_RETENTION as u32);
+    assert!(harness.is_full(&without_health));
+    assert!(harness.receive(&without_health));
+    let late_ack = harness.take_acks();
+    assert_eq!(late_ack.len(), 1);
+
+    harness.server_world.set_health(entity, Health { value: 75 });
+    harness.set_position(entity, 1.0);
+    let restored = harness.tick();
+    assert!(harness.is_full(&restored));
+    let restored_frame = harness.read(&restored).frame;
+    assert!(harness.receive(&restored));
+    let restored_ack = harness.take_acks();
+    assert_eq!(restored_ack.len(), 1);
+
+    harness.forward_ack(&late_ack[0]);
+    assert!(harness.forward_ack(&restored_ack[0]));
+    harness.set_position(entity, 2.0);
+    let resumed = harness.tick();
+    assert_eq!(harness.delta_baseline(&resumed), restored_frame);
+    assert!(harness.receive(&resumed));
+    harness.forward_all_acks();
+    assert_eq!(harness.client_position(tracked), NetworkedPosition { x: 2.0, y: 2.0 });
+    let local = harness.client.local_entity(tracked.id).unwrap();
+    assert_eq!(harness.client_world.health(local), Some(Health { value: 75 }));
+}

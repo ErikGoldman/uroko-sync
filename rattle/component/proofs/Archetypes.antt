@@ -1,0 +1,233 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Archetypes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], false, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌^◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.crate.needs use
+    archetype-impl-Archetype-add_component-invariant_of-self-goal,
+    archetype-impl-Archetype-add_component-overflow_add-error_words-goal,
+    archetype-impl-Archetype-add_component-overflow_add-words-goal,
+    archetype-impl-Archetype-add_component-returns-clause-are_of-goal,
+    archetype-impl-Archetype-add_tag-returns-clause-are_tags-goal,
+    archetype-impl-Archetype-add_tag-invariant_of-self-goal,
+    archetype-impl-Archetype-is_predictable-loop-i-preserved-goal,
+    archetype-impl-Archetype-is_predictable-returns-goal,
+    archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back-goal
+from Rattle.component.specs use AreOf, AreTags, Apart, Laid, TagsApart, TagsNotComponents, all_roll_back, counted
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.component.specs.Lemmas.Laid use each_push, laid_grows, laid_push
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+from RattleLanguage.Target use address_space
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.registry.specs use IsTag
+from Rattle.std.contracts use string-String-read-Hidden
+from native.List use get_elem?, length-append, take, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Up to 63 components of up to 300 words come nowhere near the end of memory.
+few_words : (components : List ArchetypeComponent) (words error_words : ℕ)
+    → length components < 63 → Laid 0 0 components words error_words → (words ≤ 18900) × (error_words ≤ 18900)
+few_words components words error_words few laid =
+    let grows = laid_grows 0 0 components words error_words laid in
+    (omega only (few, grows.1), omega only (few, grows.3))
+
+pub archetype-impl-Archetype-add_component-overflow_add-words {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-add_component-overflow_add-words-goal {𝓁}
+archetype-impl-Archetype-add_component-overflow_add-words g known =
+    let old = known.args.self.old in
+    let few = few_words old.components old.words old.error_words known.requires.few known.ranges.self-invariant.laid in
+    omega only (few.0, known.if-words-gt300.is, known.wide_words.address_space)
+
+pub archetype-impl-Archetype-add_component-overflow_add-error_words {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-add_component-overflow_add-error_words-goal {𝓁}
+archetype-impl-Archetype-add_component-overflow_add-error_words g known =
+    let old = known.args.self.old in
+    let few = few_words old.components old.words old.error_words known.requires.few known.ranges.self-invariant.laid in
+    omega only (few.1, known.if-error_words-gt300.is, known.wide_words.address_space)
+
+-- A place that has something is in the list.
+below : {A : Type 0} (list : List A) (j : ℕ) (one : A) → get_elem? list j ≡ Some one → j < length list
+below [] j one found = absurd (grind only found)
+below (_ ∷ _) zero _ _ = omega
+below (_ ∷ rest) (suc j) one found = omega only (below rest j one found)
+
+-- What is at a place of a list with one more at its end was in the list, or is the one added, at the end.
+in_push : {A : Type 0} (list : List A) (added : A) (j : ℕ) (one : A)
+    → get_elem? (list ++ [ added ]) j ≡ Some one → (get_elem? list j ≡ Some one) ⊎ ((one ≡ added) × (j ≡ length list))
+in_push [] added zero one found = inr (grind only found, refl)
+in_push [] added (suc _) one found = absurd (grind only found)
+in_push (_ ∷ _) added zero one found = inl found
+in_push (_ ∷ rest) added (suc j) one found = elim (in_push rest added j one found) [
+  | inl was ↦ inl was
+  | inr last ↦ inr (last.0, ap suc last.1)
+  ]
+
+-- No two at places of the list share a storage index.
+abbrev ApartBy : {A : Type 0} (index : A → ℕ) → List A → Type 0
+ApartBy {A} index list =
+    (i j : ℕ) (one other : A) → get_elem? list i ≡ Some one → get_elem? list j ≡ Some other → index one ≡ index other → i ≡ j
+
+-- Adding one whose storage none of the others have keeps them apart.
+apart_push : {A : Type 0} (index : A → ℕ) (list : List A) (added : A) → ApartBy index list
+    → ((j : ℕ) (one : A) → get_elem? list j ≡ Some one → index one ≡ index added → ⊥)
+    → ApartBy index (list ++ [ added ])
+apart_push index list added apart fresh i j one other at_i at_j same =
+    elim (in_push list added i one at_i) [
+      | inl old_i ↦ elim (in_push list added j other at_j) [
+          | inl old_j ↦ apart i j one other old_i old_j same
+          | inr is_added ↦ absurd (fresh i one old_i (grind only (same, is_added.0)))
+          ]
+      | inr is_added ↦ elim (in_push list added j other at_j) [
+          | inl old_j ↦ absurd (fresh j other old_j (grind only (same, is_added.0)))
+          | inr also ↦ is_added.1 ∙ sym also.1
+          ]
+    ]
+
+-- A component whose storage no tag has keeps the tags apart from the components.
+not_tags_push : (tags : List ReplicateTag) (list : List ArchetypeComponent) (added : ArchetypeComponent)
+    → TagsNotComponents tags list
+    → ((j : ℕ) (tag : ReplicateTag) → get_elem? tags j ≡ Some tag → tag.tag.index ≡ added.id.index → ⊥)
+    → TagsNotComponents tags (list ++ [ added ])
+not_tags_push tags list added apart fresh i j tag component at_tag at_component same =
+    elim (in_push list added j component at_component) [
+      | inl old ↦ apart i j tag component at_tag old same
+      | inr is_added ↦ fresh i tag at_tag (grind only (same, is_added.0))
+    ]
+
+pub archetype-impl-Archetype-add_component-invariant_of-self {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-add_component-invariant_of-self-goal {𝓁}
+archetype-impl-Archetype-add_component-invariant_of-self g known =
+    let old = known.args.self.old in
+    let asked = known.args.asked in
+    let traits = known.traits-traits.result in
+    let added : ArchetypeComponent = record {
+      index = asked.component; id = known.id-id.result; audience = asked.audience; interpolation = asked.interpolation;
+      offset = old.words; words = traits.words; error_offset = old.error_words; traits = traits;
+    } in
+    let is = known.push.ensures.value in
+    record {
+      few_tags = known.ranges.self-invariant.few_tags;
+      few_components = omega only (known.requires.few, ap length is, length-append old.components [ added ]);
+      laid = subst
+        (λ it. Laid 0 0 it (old.words + traits.words) (old.error_words + traits.error_words))
+        {x = old.components ++ [ added ]} {y = known.borrow-push.new} (sym is)
+        (laid_push 0 0 old.components old.words old.error_words added known.ranges.self-invariant.laid
+          refl refl refl (omega only known.if-words-eq0.is) known.if-words-gt300.is known.if-error_words-gt300.is);
+      apart = subst Apart {x = old.components ++ [ added ]} {y = known.borrow-push.new} (sym is)
+        (apart_push (λ one. one.id.index) old.components added known.ranges.self-invariant.apart
+          (λ j one found. known.loop-i.invariant j one (omega (below old.components j one found, known.loop-i-test.is, known.len.ensures.value)) found));
+      tags_apart = known.ranges.self-invariant.tags_apart;
+      tags_not_components = subst (TagsNotComponents old.tags) {x = old.components ++ [ added ]} {y = known.borrow-push.new}
+        (sym is) (not_tags_push old.tags old.components added known.ranges.self-invariant.tags_not_components
+          (λ j tag found. known.loop-i-2.invariant j tag
+            (omega (below old.tags j tag found, known.loop-i-2-test.is, known.len-2.ensures.value)) found));
+    }
+
+-- A count that isn't the most that a `usize` holds is what it counts.
+exact : (size : ℕ) {count : ℕ} → count ≡ counted size → count ≤ 300 → size ≡ count
+exact size is small = omega
+
+pub archetype-impl-Archetype-add_component-returns-clause-are_of {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-add_component-returns-clause-are_of-goal {𝓁}
+archetype-impl-Archetype-add_component-returns-clause-are_of g known =
+    let old = known.args.self.old in
+    let asked = known.args.asked in
+    let traits = known.traits-traits.result in
+    let added : ArchetypeComponent = record {
+      index = asked.component; id = known.id-id.result; audience = asked.audience; interpolation = asked.interpolation;
+      offset = old.words; words = traits.words; error_offset = old.error_words; traits = traits;
+    } in
+    let (size, size_is, words_is) = known.traits-traits.ensures.words in
+    let (error_size, error_size_is, error_words_is) = known.traits-traits.ensures.error_words in
+    let ids = g.C-Components.ids known.args.available.now in
+    subst (AreOf ids g.C-Components.sizes g.C-Components.error_sizes)
+      {x = old.components ++ [ added ]} {y = known.args.self.new.components}
+      (sym known.push.ensures.value ∙ sym (ap (λ it. it.components) known.end-self))
+      (each_push (λ (one : ArchetypeComponent).
+          (get_elem? ids one.index ≡ Some one.id) × (get_elem? g.C-Components.sizes one.index ≡ Some one.words)
+          × (get_elem? g.C-Components.error_sizes one.index ≡ Some one.traits.error_words))
+        old.components added known.requires.are_of
+        (known.id-id.ensures.value, size_is ∙ ap Some (exact size words_is known.if-words-gt300.is),
+          error_size_is ∙ ap Some (exact error_size error_words_is known.if-error_words-gt300.is)))
+
+pub archetype-impl-Archetype-add_tag-returns-clause-are_tags {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-add_tag-returns-clause-are_tags-goal {𝓁}
+archetype-impl-Archetype-add_tag-returns-clause-are_tags known =
+    let old = known.args.self.old.tags in
+    let tag = known.args.tag in
+    subst (AreTags known.args.registry.now) {x = old ++ [ tag ]} {y = known.args.self.new.tags}
+      (sym known.push.ensures.value ∙ sym (ap (λ it. it.tags) known.end-self))
+      (each_push (λ (one : ReplicateTag). IsTag known.args.registry.now one.tag) old tag known.requires.are_tags
+        (grind only (known.is_tag, known.if-not-is_tag.is)))
+
+next_rolls_back : (components : List ArchetypeComponent) (i : ℕ) (one : ArchetypeComponent)
+    → get_elem? components i ≡ Some one → one.traits.rolls_back ≡ true
+    → all_roll_back (take i components) ≡ true → all_roll_back (take (i + 1) components) ≡ true
+next_rolls_back [] _ _ found _ _ = absurd (grind only found)
+next_rolls_back (_ ∷ _) zero _ found rolls _ = grind only (found, rolls)
+next_rolls_back (_ ∷ rest) (suc i) one found rolls before =
+    grind only (before, next_rolls_back rest i one found rolls (grind only before))
+
+one_does_not : (components : List ArchetypeComponent) (i : ℕ) (one : ArchetypeComponent)
+    → get_elem? components i ≡ Some one → one.traits.rolls_back ≡ false → all_roll_back components ≡ false
+one_does_not [] _ _ found _ = absurd (grind only found)
+one_does_not (_ ∷ _) zero _ found not = grind only (found, not)
+one_does_not (_ ∷ rest) (suc i) one found not = grind only (one_does_not rest i one found not)
+
+pub archetype-impl-Archetype-is_predictable-loop-i-preserved {𝓁} :
+    archetype-impl-Archetype-is_predictable-loop-i-preserved-goal {𝓁}
+archetype-impl-Archetype-is_predictable-loop-i-preserved known =
+    let components = known.args.self.now.components in
+    let i = known.loop-i.i in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+      mod-eq_of_lt (omega only (known.loop-i-test.is, known.len.range)) in
+    ap (λ it. all_roll_back (take it components)) next
+    ∙ next_rolls_back components i known.element-value.value
+        (ap (λ it. get_elem? it i) (sym known.deref.ensures.value) ∙ known.element-value.is) known.if-not-rolls_back.is
+        known.loop-i.invariant
+
+pub archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back {𝓁} :
+    archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back-goal {𝓁}
+archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back known =
+    sym (one_does_not known.args.self.now.components known.loop-i.i known.element-value.value
+      (ap (λ it. get_elem? it known.loop-i.i) (sym known.deref.ensures.value) ∙ known.element-value.is)
+      known.if-not-rolls_back.is)
+
+pub archetype-impl-Archetype-is_predictable-returns {𝓁} : archetype-impl-Archetype-is_predictable-returns-goal {𝓁}
+archetype-impl-Archetype-is_predictable-returns known =
+    let components = known.args.self.now.components in
+    sym known.loop-i.invariant
+    ∙ ap all_roll_back
+        (take_of_length-le components {i = known.loop-i.i} (omega only (known.loop-i-test.is, known.len.ensures.value)))
+
+pub archetype-impl-Archetype-add_tag-invariant_of-self {𝓁} : archetype-impl-Archetype-add_tag-invariant_of-self-goal {𝓁}
+archetype-impl-Archetype-add_tag-invariant_of-self known =
+    let old = known.args.self.old in
+    let tag = known.args.tag in
+    let is = known.push.ensures.value in
+    let none : old.components ≡ [] = known.requires.no_components in
+    record {
+      few_tags = omega only (known.requires.few, ap length is, length-append old.tags [ tag ]);
+      few_components = known.ranges.self-invariant.few_components;
+      laid = known.ranges.self-invariant.laid;
+      apart = known.ranges.self-invariant.apart;
+      tags_apart = subst TagsApart {x = old.tags ++ [ tag ]} {y = known.borrow-push.new} (sym is)
+        (apart_push (λ one. one.tag.index) old.tags tag known.ranges.self-invariant.tags_apart
+          (λ j one found. known.loop-i.invariant j one
+            (omega (below old.tags j one found, known.loop-i-test.is, known.len.ensures.value)) found));
+      tags_not_components = λ i j one component at_tag at_component same.
+        absurd (grind only (at_component, none));
+    }

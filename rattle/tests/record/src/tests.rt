@@ -1,0 +1,214 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    Archetype, Audience, Entry, FrameData, NetworkOwner, NoReferences, OwnerCodec, References, Replicate,
+    ReplicateTag,
+};
+use cue::{CueCodec, CueValue, Cues, NoCue, Played};
+use registry::Registry;
+use storage::Entity;
+use wire::{read_number, write_flag, write_number};
+
+use record::{
+    Sent, read_cue, read_delta, read_full, write_cue, write_delta, write_full, write_no_more_cues,
+};
+
+ghost { from Rattle.wire.specs use low_bits };
+
+const FRAME: u32 = 100;
+const ALL: u64 = u64::MAX;
+
+type Owners = (Entry<OwnerCodec>, (Entry<OwnerCodec>, ()));
+
+#[partial]
+fn owners(registry: &mut Registry) -> Owners {
+    let first = registry.register::<NetworkOwner>("First").ok().unwrap();
+    let second = registry.register::<NetworkOwner>("Second").ok().unwrap();
+    (Entry { key: first, codec: OwnerCodec }, (Entry { key: second, codec: OwnerCodec }, ()))
+}
+
+/// Both components and a tag, or both components and no tags.
+#[partial]
+fn actor(registry: &mut Registry, owners: &Owners, tagged: bool) -> Archetype {
+    let flag = registry.register_tag("Flag").ok().unwrap();
+    let tags = [ReplicateTag { tag: flag, audience: Audience::All }];
+    let asked = [Replicate::to_all(0), Replicate::to_all(1)];
+    let tags: &[ReplicateTag] = if tagged { &tags } else { &[] };
+    Archetype::new(registry, owners, "Actor", tags, &asked).unwrap()
+}
+
+#[partial]
+fn frame(archetype: &Archetype, tags: u64, first: Option<u32>, second: Option<u32>) -> FrameData {
+    let mut data = FrameData::new();
+    data.reset(archetype);
+    data.tags = tags;
+    if let Some(value) = first {
+        data.component_mut(archetype, 0)[0] = value;
+    }
+    if let Some(value) = second {
+        data.component_mut(archetype, 1)[0] = value;
+    }
+    data
+}
+
+#[partial]
+fn same(one: &FrameData, other: &FrameData) -> bool {
+    one.tags == other.tags && one.present == other.present && one.words == other.words
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+struct Sound(u8);
+
+#[derive(Drop)]
+struct SoundCodec;
+
+impl CueCodec for SoundCodec {
+    type Value = Sound;
+    type Stored = u8;
+
+    ghost stored = { λ sound. sound.field-0 };
+    ghost restored = { λ number. record { field-0 = number } };
+    ghost restores = { λ _ _. refl };
+
+    ghost encoded = { λ _ sound. low_bits 8 sound.field-0 };
+    ghost portable = { λ _ sound. ltb sound.field-0 (2 ^ 8) };
+
+    const NAME: &'static str = "Sound";
+
+    fn serialize<R: References>(&self, value: &Sound, _: &mut R, out: &mut BitBuffer) {
+        write_number(out, value.0 as u32, 8);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Sound, DecodeError> {
+        Ok(Sound(read_number(input, 8)? as u8))
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, _: &Sound, _: Played) -> bool {
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Sound) {}
+
+    fn same(&self, one: &Sound, other: &Sound) -> bool {
+        one == other
+    }
+
+    fn store(value: &Sound) -> u8 {
+        value.0
+    }
+
+    fn restore(number: u8) -> Sound {
+        Sound(number)
+    }
+}
+
+type Sounds = (SoundCodec, ());
+
+#[partial]
+fn write_sound(out: &mut BitBuffer, codecs: &Sounds, cue_frame: u32, sound: u8) {
+    let value: CueValue<Sound, NoCue> = CueValue::First(Sound(sound));
+    let mut serialized = BitBuffer::new();
+    codecs.serialize(&value, &mut NoReferences, &mut serialized);
+    write_cue(out, FRAME, cue_frame, Sounds::kind(&value), &serialized);
+}
+
+#[partial]
+fn is_sound(cue: &CueValue<Sound, NoCue>, sound: u8) -> bool {
+    match cue {
+        CueValue::First(it) => it.0 == sound,
+        CueValue::Rest(_) => false,
+    }
+}
+
+#[test]
+#[partial]
+fn cues_read_back_until_their_end() {
+    let codecs: Sounds = (SoundCodec, ());
+    let mut bits = BitBuffer::new();
+    write_sound(&mut bits, &codecs, FRAME, 9);
+    write_sound(&mut bits, &codecs, FRAME - 1000, 10);
+    write_no_more_cues(&mut bits);
+
+    let first = read_cue(&mut bits, &codecs, FRAME, &NoReferences).unwrap().unwrap();
+    assert!(first.frame == FRAME && is_sound(&first.value, 9));
+    let second = read_cue(&mut bits, &codecs, FRAME, &NoReferences).unwrap().unwrap();
+    assert!(second.frame == FRAME - 1000 && is_sound(&second.value, 10));
+    assert!(read_cue(&mut bits, &codecs, FRAME, &NoReferences).unwrap().is_none());
+}
+
+#[test]
+#[partial]
+fn a_cue_of_an_unknown_kind_is_refused() {
+    let codecs: Sounds = (SoundCodec, ());
+    let mut serialized = BitBuffer::new();
+    write_number(&mut serialized, 1, 8);
+    let mut bits = BitBuffer::new();
+    write_cue(&mut bits, FRAME, FRAME, 1, &serialized);
+    assert!(read_cue(&mut bits, &codecs, FRAME, &NoReferences).unwrap_err() == DecodeError::Invalid);
+}
+
+#[test]
+#[partial]
+fn full_states_read_back_as_a_mask_or_a_list() {
+    let mut registry = Registry::new();
+    let owners = owners(&mut registry);
+    let actor = actor(&mut registry, &owners, true);
+    let both = frame(&actor, 1, Some(3), Some(250));
+    let second_only = frame(&actor, 1, None, Some(4));
+    let mut read = FrameData::new();
+    for current in [&both, &second_only] {
+        for mask in [ALL, 0b10] {
+            let mut bits = BitBuffer::new();
+            write_full(&mut bits, &owners, &actor, Sent { frame: FRAME, data: current.view() }, mask, &mut NoReferences);
+            let slots = read_full(&mut bits, &owners, &actor, FRAME, &NoReferences, &mut read).unwrap();
+            assert!(slots == (current.present & mask) << 1 | 1);
+            assert!(read.tags == current.tags && read.present == current.present & mask);
+            if mask == ALL {
+                assert!(same(&read, current));
+            }
+            assert!(bits.remaining_bits() == 0);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn deltas_send_only_what_changed() {
+    let mut registry = Registry::new();
+    let owners = owners(&mut registry);
+    let actor = actor(&mut registry, &owners, false);
+    let baseline = frame(&actor, 0, Some(3), Some(4));
+    let current = frame(&actor, 0, Some(3), Some(5));
+    let mut bits = BitBuffer::new();
+    let sent = Sent { frame: FRAME, data: current.view() };
+    write_delta(&mut bits, &owners, &actor, sent, Sent { frame: FRAME - 1, data: baseline.view() }, ALL, &mut NoReferences);
+    assert!(bits.bit_size() == actor.slots() + 8);
+
+    let mut read = FrameData::new();
+    let frames = component::Frames { current: FRAME, baseline: FRAME - 1 };
+    let changed = read_delta(&mut bits, &owners, &actor, frames, baseline.view(), &NoReferences, &mut read).unwrap();
+    assert!(changed == 0b100);
+    assert!(same(&read, &current));
+}
+
+#[test]
+#[partial]
+fn a_slot_that_the_archetype_lacks_is_refused() {
+    let mut registry = Registry::new();
+    let owners = owners(&mut registry);
+    let untagged = actor(&mut registry, &owners, false);
+    let mut read = FrameData::new();
+
+    let mut tags_slot = BitBuffer::new();
+    write_flag(&mut tags_slot, true);
+    write_number(&mut tags_slot, 0b001, 3);
+    let result = read_full(&mut tags_slot, &owners, &untagged, FRAME, &NoReferences, &mut read);
+    assert!(result == Err(DecodeError::Invalid));
+
+    let mut beyond = BitBuffer::new();
+    write_flag(&mut beyond, false);
+    write_number(&mut beyond, 1, 16);
+    write_number(&mut beyond, 3, 2);
+    let result = read_full(&mut beyond, &owners, &untagged, FRAME, &NoReferences, &mut read);
+    assert!(result == Err(DecodeError::Invalid));
+}

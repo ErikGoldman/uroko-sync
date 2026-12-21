@@ -1,0 +1,24 @@
+//! Records what a server's entities do, and plays it back from another server, as a kill cam does.
+//!
+//! A `Recorder` makes a frame of a recording out of each frame that the server hands to `Host::simulated`. A
+//! `Recording` keeps the latest of them, and a `Playback` shows them in another registry, whose server then sends them
+//! to its clients as if the game were played there. If a client gets both at once, let it share its bandwidth with
+//! `Server::share_budget`.
+//!
+//! Each library can play the other's recordings. What a frame holds is bit for bit what C++ writes, but for how long a
+//! cue is relevant: that may be another number of seconds, which ends in the same frame.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod format;
+mod playback;
+mod recorder;
+mod recording;
+mod replayed;
+mod tracing;
+
+pub use playback::{BeginError, Playback, PlaybackOptions};
+pub use recorder::{Recorder, RecorderOptions};
+pub use recording::{FrameKind, RecordedFrame, Recording};
+pub use replayed::ReplayedEntities;

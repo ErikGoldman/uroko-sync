@@ -1,0 +1,149 @@
+use component::FrameView;
+
+/// The most frames that a ring keeps. Options with larger capacities are refused.
+pub(crate) const MAX_CAPACITY: usize = 1 << 16;
+
+/// The states of one entity in the last frames, each at its number modulo the capacity. `M` is what else is to be known
+/// of a frame. Frame 0 is before the first one, so it is never kept.
+#[derive(Drop)]
+pub(crate) struct Ring<M: Copy> {
+    entries: Vec<Entry<M>>,
+    /// The words of all entries, `stride` for each.
+    words: Vec<u32>,
+    stride: usize,
+    ghost some: { 0 < length entries },
+    ghost few: { length entries ≤ 65536 },
+    ghost sized: { length words ≡ length entries * stride },
+}
+
+#[derive(Clone, Copy)]
+struct Entry<M> {
+    /// 0 if there is none.
+    frame: u32,
+    exists: bool,
+    tags: u64,
+    present: u64,
+    extra: M,
+}
+
+/// A state that a ring has.
+#[derive(Clone, Copy)]
+pub(crate) struct Kept<'a, M> {
+    /// Whether there is an entity in that frame. If not, its state means nothing.
+    pub exists: bool,
+    pub state: FrameView<'a>,
+    pub extra: M,
+}
+
+/// A state that is being written. It starts out with nothing in it.
+#[derive_where(Drop)]
+pub(crate) struct Written<'a, M> {
+    pub tags: &'a mut u64,
+    pub present: &'a mut u64,
+    pub words: &'a mut [u32],
+    pub extra: &'a mut M,
+}
+
+impl<M: Copy + Default> Ring<M> {
+    /// `capacity` is a power of two, and `stride` how many words a state has.
+    pub fn new(capacity: usize, stride: usize) -> Ring<M>
+        requires some { 0 < capacity }
+        requires few { capacity ≤ 65536 }
+        requires narrow { stride < 2 ^ 32 }
+    {
+        let empty = Entry { frame: 0, exists: false, tags: 0, present: 0, extra: M::default() };
+        Ring { entries: vec![empty; capacity], words: vec![0; capacity * stride], stride }
+    }
+
+    fn place(&self, frame: u32) -> usize
+        ensures { result < length self.now.entries }
+    {
+        frame as usize & (self.entries.len() - 1)
+    }
+
+    /// Where the words of the state at a place start.
+    fn start(&self, place: usize) -> usize
+        requires { place < length self.now.entries }
+        ensures { result + self.now.stride ≤ length self.now.words }
+    {
+        place * self.stride
+    }
+
+    pub fn capacity(&self) -> u32
+        ensures { 0 < result }
+    {
+        self.entries.len() as u32
+    }
+
+    pub fn get(&self, frame: u32) -> Option<Kept<'_, M>> {
+        let place = self.place(frame);
+        if frame == 0 || self.entries[place].frame != frame {
+            return None;
+        }
+        Some(self.at(place))
+    }
+
+    fn at(&self, place: usize) -> Kept<'_, M>
+        requires { place < length self.now.entries }
+    {
+        let entry = &self.entries[place];
+        let start = self.start(place);
+        let words = &self.words[start..start + self.stride];
+        Kept {
+            exists: entry.exists,
+            state: FrameView { tags: entry.tags, present: entry.present, words },
+            extra: entry.extra,
+        }
+    }
+
+    /// The frame that is where this one would go, or 0.
+    pub fn frame_in_place_of(&self, frame: u32) -> u32 {
+        self.entries[self.place(frame)].frame
+    }
+
+    /// The last frame in which there is an entity.
+    pub fn latest(&self) -> Option<u32> {
+        let mut latest = 0;
+        for i in 0..self.entries.len() {
+            if self.entries[i].exists && self.entries[i].frame > latest {
+                latest = self.entries[i].frame;
+            }
+        }
+        if latest == 0 { None } else { Some(latest) }
+    }
+
+    /// Notes that there is no entity in this frame.
+    pub fn put_nothing(&mut self, frame: u32, extra: M) {
+        let place = self.place(frame);
+        self.entries[place] = Entry { frame, exists: false, tags: 0, present: 0, extra };
+    }
+
+    /// Does nothing with a state of another size.
+    pub fn put(&mut self, frame: u32, state: FrameView<'_>, extra: M) {
+        if state.words.len() != self.stride {
+            return;
+        }
+        let place = self.place(frame);
+        let start = self.start(place);
+        self.entries[place] = Entry { frame, exists: true, tags: state.tags, present: state.present, extra };
+        self.words[start..start + self.stride].copy_from_slice(state.words);
+    }
+
+    /// Lends the place of a frame in which there is an entity, to write its state there.
+    pub fn write(&mut self, frame: u32) -> Written<'_, M> {
+        let place = self.place(frame);
+        let start = self.start(place);
+        self.entries[place] = Entry { frame, exists: true, tags: 0, present: 0, extra: M::default() };
+        self.words[start..start + self.stride].fill(0);
+        self.rewrite(frame)
+    }
+
+    /// Lends a state that was just put, to change it.
+    pub fn rewrite(&mut self, frame: u32) -> Written<'_, M> {
+        let place = self.place(frame);
+        let start = self.start(place);
+        let entry = &mut self.entries[place];
+        let words = &mut self.words[start..start + self.stride];
+        Written { tags: &mut entry.tags, present: &mut entry.present, words, extra: &mut entry.extra }
+    }
+}

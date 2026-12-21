@@ -1,0 +1,247 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::{NetworkIdWidth, read_number, write_number};
+
+
+const MESSAGE_BITS: usize = 3;
+const FRAME_BITS: usize = 32;
+const COUNT_BITS: usize = 16;
+const SUBFRAME_BITS: usize = 16;
+
+/// How far into a frame a pong was sent is told in this many parts of a frame.
+pub const SUBFRAMES: u32 = 1 << SUBFRAME_BITS;
+
+/// The kinds of packets, by the number that a packet starts with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Message {
+    ServerUpdate,
+    ClientAck,
+    ConnectRequest,
+    ConnectResponse,
+    ConnectAck,
+    Ping,
+    Pong,
+    Input,
+}
+
+pub fn write_message(out: &mut BitBuffer, message: Message)
+    ensures { out.new ≡ specs.append out.old (specs.message message) }
+{
+    let number = match message {
+        Message::ServerUpdate => 0,
+        Message::ClientAck => 1,
+        Message::ConnectRequest => 2,
+        Message::ConnectResponse => 3,
+        Message::ConnectAck => 4,
+        Message::Ping => 5,
+        Message::Pong => 6,
+        Message::Input => 7,
+    };
+    write_number(out, number, MESSAGE_BITS);
+}
+
+pub fn read_message(input: &mut BitBuffer) -> Result<Message, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack specs.message specs.Any input.old input.new result }
+{
+    match read_number(input, MESSAGE_BITS)? {
+        0 => Ok(Message::ServerUpdate),
+        1 => Ok(Message::ClientAck),
+        2 => Ok(Message::ConnectRequest),
+        3 => Ok(Message::ConnectResponse),
+        4 => Ok(Message::ConnectAck),
+        5 => Ok(Message::Ping),
+        6 => Ok(Message::Pong),
+        7 => Ok(Message::Input),
+        _ => Err(DecodeError::Invalid),
+    }
+}
+
+/// The widths that both sides have to agree on before they connect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Protocol {
+    network_ids: NetworkIdWidth,
+    max_pending_acks: u32,
+    packet_id_bits: usize,
+    ghost some: { 0 < packet_id_bits },
+    ghost fits: { packet_id_bits ≤ 32 },
+}
+
+impl Protocol {
+    /// `max_pending_acks` is how many packets the server remembers per client until they are acknowledged. None if
+    /// it is 0.
+    pub fn new(network_ids: NetworkIdWidth, max_pending_acks: u32) -> Option<Protocol>
+        ensures {
+            (protocol : _) → result ≡ Some protocol
+            → (protocol.network_ids ≡ network_ids) × (protocol.max_pending_acks ≡ max_pending_acks)
+              × (max_pending_acks < 2 ^ protocol.packet_id_bits)
+        }
+        ensures refuses { result ≡ None → max_pending_acks ≡ 0 }
+    {
+        if max_pending_acks == 0 {
+            return None;
+        }
+        Some(Protocol { network_ids, max_pending_acks, packet_id_bits: bits_for(max_pending_acks) })
+    }
+
+    pub fn network_ids(self) -> NetworkIdWidth
+        ensures { result ≡ self.network_ids }
+    {
+        self.network_ids
+    }
+
+    pub fn max_pending_acks(self) -> u32
+        ensures { result ≡ self.max_pending_acks }
+    {
+        self.max_pending_acks
+    }
+
+    pub fn packet_id_bits(self) -> usize
+        ensures { (result ≡ self.packet_id_bits) × (0 < result) × (result ≤ 32) }
+    {
+        self.packet_id_bits
+    }
+
+    /// The largest packet id. After it comes 1, since no packet has id 0.
+    pub fn max_packet_id(self) -> u32
+        ensures { result + 1 ≡ 2 ^ self.packet_id_bits }
+    {
+        u32::MAX >> (32 - self.packet_id_bits) as u32
+    }
+
+    /// How many bits come before the records of an update.
+    pub fn update_header_bits(self) -> usize
+        ensures {
+            (message : _) (header : _)
+            → result ≡ length (specs.message message ++ specs.update_header self.packet_id_bits header)
+        }
+    {
+        MESSAGE_BITS + FRAME_BITS + self.packet_id_bits + FRAME_BITS + COUNT_BITS
+    }
+}
+
+const DEFAULT_PENDING_ACKS: u32 = 255;
+
+impl Default for Protocol {
+    fn default() -> Protocol {
+        Protocol {
+            network_ids: NetworkIdWidth::standard(),
+            max_pending_acks: DEFAULT_PENDING_ACKS,
+            packet_id_bits: bits_for(DEFAULT_PENDING_ACKS),
+        }
+    }
+}
+
+/// How many bits it takes to tell the numbers up to this one apart, which is at least 1.
+pub fn bits_for(max: u32) -> usize
+    ensures width { (0 < result) × (result ≤ 32) }
+    ensures holds { max < 2 ^ result }
+{
+    if max == 0 { 1 } else { (32 - max.leading_zeros()) as usize }
+}
+
+/// What an update starts with, after its message number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UpdateHeader {
+    pub frame: u32,
+    pub packet_id: u32,
+    /// The latest frame whose input the server has from this client.
+    pub input_ack: u32,
+    pub records: u16,
+}
+
+pub fn write_update_header(out: &mut BitBuffer, protocol: Protocol, header: UpdateHeader)
+    ensures { out.new ≡ specs.append out.old (specs.update_header protocol.packet_id_bits header) }
+{
+    write_number(out, header.frame, FRAME_BITS);
+    write_number(out, header.packet_id, protocol.packet_id_bits);
+    write_number(out, header.input_ack, FRAME_BITS);
+    write_number(out, header.records as u32, COUNT_BITS);
+}
+
+pub fn read_update_header(input: &mut BitBuffer, protocol: Protocol) -> Result<UpdateHeader, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.update_header protocol.packet_id_bits) (specs.HeaderFits protocol.packet_id_bits)
+          input.old input.new result
+    }
+{
+    let frame = read_number(input, FRAME_BITS)?;
+    let packet_id = read_number(input, protocol.packet_id_bits)?;
+    let input_ack = read_number(input, FRAME_BITS)?;
+    let records = read_number(input, COUNT_BITS)? as u16;
+    Ok(UpdateHeader { frame, packet_id, input_ack, records })
+}
+
+/// The server's answer to a ping: when it got it and when it answered, by its own clock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pong {
+    pub sequence: u32,
+    pub received: Moment,
+    pub sent: Moment,
+}
+
+/// A point in time as the server counts it. There are `SUBFRAMES` parts in a frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Moment {
+    pub frame: u32,
+    pub subframe: u16,
+}
+
+pub fn write_pong(out: &mut BitBuffer, pong: Pong)
+    ensures { out.new ≡ specs.append out.old (specs.pong pong) }
+{
+    write_number(out, pong.sequence, 32);
+    write_moment(out, pong.received);
+    write_moment(out, pong.sent);
+}
+
+pub fn read_pong(input: &mut BitBuffer) -> Result<Pong, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack specs.pong specs.PongFits input.old input.new result }
+{
+    let sequence = read_number(input, 32)?;
+    let received = read_moment(input)?;
+    let sent = read_moment(input)?;
+    Ok(Pong { sequence, received, sent })
+}
+
+fn write_moment(out: &mut BitBuffer, moment: Moment)
+    ensures { out.new ≡ specs.append out.old (specs.moment moment) }
+{
+    write_number(out, moment.frame, FRAME_BITS);
+    write_number(out, moment.subframe as u32, SUBFRAME_BITS);
+}
+
+fn read_moment(input: &mut BitBuffer) -> Result<Moment, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack specs.moment specs.MomentFits input.old input.new result }
+{
+    let frame = read_number(input, FRAME_BITS)?;
+    let subframe = read_number(input, SUBFRAME_BITS)? as u16;
+    Ok(Moment { frame, subframe })
+}
+
+/// Writes bytes after how many there are. What doesn't fit in 16 bits is cut off.
+pub fn write_text(out: &mut BitBuffer, text: &[u8])
+    ensures { out.new ≡ specs.append out.old (specs.text (take 65535 text.now)) }
+{
+    let count = if text.len() > 0xffff { 0xffff } else { text.len() };
+    write_number(out, count as u32, COUNT_BITS);
+    out.write_bytes(&text[..count]);
+}
+
+pub fn read_text(input: &mut BitBuffer) -> Result<Vec<u8>, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack specs.text specs.TextFits input.old input.new result }
+{
+    let count = read_number(input, COUNT_BITS)? as usize;
+    if input.remaining_bits() / 8 < count {
+        return Err(DecodeError::Truncated);
+    }
+    let mut text = Vec::new();
+    text.extend_with_copies(0, count);
+    input.read_bytes(&mut text)?;
+    Ok(text)
+}

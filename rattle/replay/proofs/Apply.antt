@@ -1,0 +1,85 @@
+-- A component read off a frame as the recorder wrote it gives the entity the words that were recorded.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Apply ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.codec.specs.Lemmas.Reading use same_ok
+from RattleGenerated.Prelude use None, Some, refl, length, ◌≤◌, ◌<◌, ◌++◌, ◌≡◌, []
+from std.Path use ap, sym, ◌∙◌
+from std.List use append-nil
+from native.List use get_elem?, get_elem?-eq-none
+from Rattle.wire.specs use unread
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+pub replayed-impl-ReplayedEntities-2-apply_component-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-impl-ReplayedEntities-2-apply_component-returns-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-2-apply_component-returns-clause-reads_back generics known
+    place component words rest found portable small short is =
+  let (head, ok, at_place, _, value_after, left) =
+        known.read_component-head.ensures.reads_back place _ rest small short is in
+  let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+  let picked : known.in-Some.field-0.now ≡ component = grind (known.in-Some.is, known.get-component.ensures.value,
+        known.components.ensures.value, known.at-cast-component, same, at_place, found) in
+  let index : known.in-Some.field-0.now.index ≡ component.index = ap (λ it. it.index) picked in
+  let codecs = known.args.schema.now.components in
+  let bits = generics.C-Components.encoded codecs component.index known.args.frames None words in
+  let unread_value : unread known.borrow-read_component.new ≡ bits ++ [] =
+        grind (value_after, known.clear.ensures.value, append-nil bits) in
+  let (decoded, stored, _) = known.deserialize.ensures.reads_back (record {}) words [] (grind (portable, index))
+        (grind (unread_value, index)) in
+  let applied = known.apply-applied.ensures.applies (grind (known.assert!if-applied)) in
+  (refl, grind (left, known.end-self),
+   grind (applied, index, stored, known.deref-2.ensures.value, known.end-self),
+   λ other_place other at_other apart_place.
+     let are = known.requires.are_of in
+     let own_id : get_elem? (generics.C-Components.ids codecs) known.in-Some.field-0.now.index ≡ Some component.id =
+           grind ((are place component found).0, index) in
+     others_kept (generics.C-Components.ids codecs) (generics.C-Components.words_in codecs)
+       (generics.C-Components.words_in_local codecs) known.args.archetype.now.components
+       known.ranges.archetype-invariant.apart (λ p one at. (are p one at).0) place component found known.this-call.ends
+       known.args.registry.old known.args.registry.new (known.apply-applied.ensures.others component.id own_id)
+       known.apply-applied.ensures.entities known.args.entity other_place other at_other apart_place)
+
+pub replayed-impl-ReplayedEntities-2-apply_component-returns-else-get-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-impl-ReplayedEntities-2-apply_component-returns-else-get-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-2-apply_component-returns-else-get-clause-reads_back generics known
+    place component words rest found portable small short is =
+  let (head, ok, at_place, _, _, _) = known.read_component-head.ensures.reads_back place _ rest small short is in
+  let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+  let past : length known.components.result.now ≤ known.in_ok-head.field-0.index =
+        grind (known.in-None.is, known.get-component.ensures.value) in
+  let none : get_elem? known.components.result.now known.in_ok-head.field-0.index ≡ None =
+        get_elem?-eq-none known.components.result.now past in
+  let at_index : known.in_ok-head.field-0.index ≡ place = grind (same, at_place) in
+  let both : None ≡ Some component = grind (none, known.components.ensures.value, at_index, found) in
+  absurd (cc both)
+
+pub replayed-impl-ReplayedEntities-2-apply_component-returns-in_err-deserialize-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-impl-ReplayedEntities-2-apply_component-returns-in_err-deserialize-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-2-apply_component-returns-in_err-deserialize-clause-reads_back generics known
+    place component words rest found portable small short is =
+  let (head, ok, at_place, _, value_after, _) =
+        known.read_component-head.ensures.reads_back place _ rest small short is in
+  let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+  let picked : known.in-Some.field-0.now ≡ component = grind (known.in-Some.is, known.get-component.ensures.value,
+        known.components.ensures.value, known.at-cast-component, same, at_place, found) in
+  let index : known.in-Some.field-0.now.index ≡ component.index = ap (λ it. it.index) picked in
+  let bits = generics.C-Components.encoded known.args.schema.now.components component.index known.args.frames None words in
+  let unread_value : unread known.borrow-read_component.new ≡ bits ++ [] =
+        grind (value_after, known.clear.ensures.value, append-nil bits) in
+  let (decoded, _, _) = known.deserialize.ensures.reads_back (record {}) words [] (grind (portable, index))
+        (grind (unread_value, index)) in
+  absurd (cc (sym known.in_err-deserialize.is ∙ decoded))

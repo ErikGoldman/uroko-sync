@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Components for benchmarks and differential tests. They are the ones of the C++ benchmarks, bit for bit.
+rattle_library(
+    name = "sample",
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//component",
+        "//cue",
+        "//schema",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

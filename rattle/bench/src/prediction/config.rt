@@ -1,0 +1,86 @@
+//! The C++ program's options, with its defaults and its checks.
+
+use client::RollbackScope;
+
+use crate::args::{Args, ArgsError, invalid};
+
+pub const USAGE: &str = "usage: prediction_stress [options]
+  --entities N
+  --ticks N | --duration-frames N
+  --latency-frames N       default: 10
+  --misprediction-percent P
+  --rollback-policy all|only-affected
+  --seed N
+  --report text|json
+";
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub entities: u32,
+    pub ticks: u32,
+    pub latency_frames: u32,
+    pub misprediction_percent: f64,
+    pub seed: u32,
+    pub rollback_scope: RollbackScope,
+    pub json: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            entities: 2048,
+            ticks: 1800,
+            latency_frames: 10,
+            misprediction_percent: 5.0,
+            seed: 0xC0FFEE,
+            rollback_scope: RollbackScope::All,
+            json: false,
+        }
+    }
+}
+
+const SCOPES: [&str; 2] = ["all", "only-affected"];
+
+/// The name that `--rollback-policy` gives the scope.
+pub fn scope_name(scope: RollbackScope) -> &'static str {
+    match scope {
+        RollbackScope::All => SCOPES[0],
+        RollbackScope::Affected => SCOPES[1],
+    }
+}
+
+pub fn parse(args: &mut Args) -> Result<Config, ArgsError> {
+    let mut config = Config::default();
+    while let Some(flag) = args.next_flag() {
+        match flag.as_str() {
+            "--help" | "-h" => return Err(ArgsError::Help),
+            "--entities" => config.entities = args.parsed(&flag)?,
+            "--ticks" | "--duration-frames" => config.ticks = args.parsed(&flag)?,
+            "--latency-frames" => config.latency_frames = args.parsed(&flag)?,
+            "--misprediction-percent" => {
+                config.misprediction_percent = args.parsed(&flag)?;
+                if !config.misprediction_percent.is_finite() {
+                    return Err(ArgsError::Invalid(format!("{flag} must be finite")));
+                }
+            }
+            "--seed" => config.seed = args.parsed(&flag)?,
+            "--rollback-policy" => {
+                let refusal = "--rollback-policy must be all or only-affected";
+                let all = args.choice(&flag, &SCOPES, refusal)? == 0;
+                config.rollback_scope = if all { RollbackScope::All } else { RollbackScope::Affected };
+            }
+            "--report" => config.json = args.choice(&flag, &["text", "json"], "--report must be text or json")? == 1,
+            _ => return Err(ArgsError::Invalid(format!("unknown argument: {flag}"))),
+        }
+    }
+    if config.entities == 0 {
+        return invalid("--entities must be greater than zero");
+    }
+    if config.ticks == 0 {
+        return invalid("--ticks must be greater than zero");
+    }
+    if !(config.misprediction_percent >= 0.0 && config.misprediction_percent <= 100.0) {
+        return invalid("--misprediction-percent must be in [0, 100]");
+    }
+    Ok(config)
+}

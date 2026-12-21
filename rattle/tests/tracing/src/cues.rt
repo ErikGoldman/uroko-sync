@@ -1,0 +1,63 @@
+use fixture::{AllCues, Cue, Position, TestCue, define_position_actor};
+use trace::{EventKind, MemoryTrace};
+
+use crate::pair::{ClientSide, FRAME_DATA, NOTHING_MORE, ServerSide, Wants, of_kind, text, tracer};
+
+/// A server and a client trace a cue that the server emits in frame 1.
+fn trace_a_cue(wants: Wants) -> (ServerSide, ClientSide) {
+    let mut server = ServerSide::with_client(define_position_actor, tracer(wants));
+    let entity = server.spawn();
+    server.world.set_position(entity, Position { x: 1.0, y: 2.0 });
+    server.world.emit(server.server.schema(), 1, entity, 7);
+    let packets = server.tick();
+    assert_eq!(packets.len(), 1);
+    let mut client = ClientSide::connected(define_position_actor, tracer(wants));
+    assert!(client.process(&packets[0]));
+    (server, client)
+}
+
+fn cue_texts(trace: &MemoryTrace, kind: EventKind) -> Vec<String> {
+    let records = of_kind(trace, kind);
+    assert!(records.iter().all(|record| record.event.cue_type == 0 && record.event.name == b"TestCue"));
+    records.iter().map(|record| text(record).to_string()).collect()
+}
+
+#[test]
+fn the_life_of_a_cue_is_traced_with_its_value_only_with_frame_data() {
+    for wants in [NOTHING_MORE, FRAME_DATA] {
+        let (mut server, mut client) = trace_a_cue(wants);
+        let mut texts = Vec::new();
+        for kind in [EventKind::CueEmitted, EventKind::CueSent] {
+            texts.extend(cue_texts(server.trace(), kind));
+        }
+        for kind in [EventKind::CueReceived, EventKind::CuePlayed] {
+            texts.extend(cue_texts(client.trace(), kind));
+        }
+        assert_eq!(texts.len(), 4);
+        assert!(texts.iter().all(|text| text.contains("id=7") == wants.frame_data), "{texts:?}");
+        assert!(of_kind(client.trace(), EventKind::CueConfirmed).is_empty());
+        let played: Vec<(TestCue, u32)> = client.world.played.borrow().iter().map(|(_, cue, frame)| (*cue, *frame)).collect();
+        assert_eq!(played, vec![(TestCue { id: 7 }, 1)]);
+    }
+}
+
+#[test]
+fn a_cue_that_a_job_emits_is_traced_in_the_frame_of_the_simulation() {
+    let mut server = ServerSide::with_client(define_position_actor, tracer(NOTHING_MORE));
+    let entity = server.spawn();
+    server.world.set_position(entity, Position { x: 1.0, y: 2.0 });
+    let emitted = server.server.schema().emitted.clone();
+    let mut has_fired = false;
+    server.host.job = Some(Box::new(move |registry, frame| {
+        if !has_fired {
+            registry.write_singleton(&emitted).emit::<AllCues>(frame, entity, Cue::First(TestCue { id: 7 }), 1.0, false).unwrap();
+            has_fired = true;
+        }
+    }));
+    assert_eq!(server.tick().len(), 1);
+    assert_eq!(server.server.frame(), 1);
+    for kind in [EventKind::CueEmitted, EventKind::CueSent] {
+        let frames: Vec<u32> = of_kind(server.trace(), kind).iter().map(|record| record.event.frame).collect();
+        assert_eq!(frames, vec![1], "{kind:?}");
+    }
+}

@@ -1,0 +1,144 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{NoReferences, References};
+use registry::Registry;
+use storage::Entity;
+use wire::{read_number, write_number};
+
+use crate::{CueCodec, CueError, CueQueue, CueValue, Cues, Emitted, NoCue, Played, expiry};
+
+ghost { from Rattle.wire.specs use low_bits };
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+struct Sound(u8);
+
+#[derive(Drop)]
+struct SoundCodec;
+
+impl CueCodec for SoundCodec {
+    type Value = Sound;
+    type Stored = u8;
+
+    ghost encoded = { λ _ sound. low_bits 8 sound.field-0 };
+    ghost portable = { λ _ sound. ltb sound.field-0 (2 ^ 8) };
+    ghost stored = { λ sound. sound.field-0 };
+    ghost restored = { λ number. record { field-0 = number } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Sound";
+
+    fn serialize<R: References>(&self, value: &Sound, _: &mut R, out: &mut BitBuffer) {
+        write_number(out, value.0 as u32, 8);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Sound, DecodeError> {
+        Ok(Sound(read_number(input, 8)? as u8))
+    }
+
+    fn store(value: &Sound) -> u8 {
+        value.0
+    }
+
+    fn restore(number: u8) -> Sound {
+        Sound(number)
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, _: &Sound, _: Played) -> bool {
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Sound) {}
+
+    fn same(&self, one: &Sound, other: &Sound) -> bool {
+        one == other
+    }
+}
+
+type Sounds = (SoundCodec, (SoundCodec, ()));
+
+const SOUND: CueValue<Sound, CueValue<Sound, NoCue>> = CueValue::First(Sound(200));
+const OTHER_SOUND: CueValue<Sound, CueValue<Sound, NoCue>> = CueValue::First(Sound(3));
+const SECOND_KIND: CueValue<Sound, CueValue<Sound, NoCue>> = CueValue::Rest(CueValue::First(Sound(9)));
+
+#[test]
+#[partial]
+fn kinds_are_numbered_and_named() {
+    assert!(Sounds::count() == 2);
+    assert!(Sounds::kind(&SOUND) == 0);
+    assert!(Sounds::kind(&SECOND_KIND) == 1);
+    assert!(Sounds::name(0) == "Sound");
+}
+
+#[test]
+#[partial]
+fn cues_read_back() {
+    let codecs: Sounds = (SoundCodec, (SoundCodec, ()));
+    let mut bits = BitBuffer::new();
+    codecs.serialize(&SOUND, &mut NoReferences, &mut bits);
+    codecs.serialize(&OTHER_SOUND, &mut NoReferences, &mut bits);
+    assert!(bits.bit_size() == 16);
+    let sound = codecs.deserialize(0, &NoReferences, &mut bits);
+    assert!(sound.is_ok() && codecs.same(&sound.unwrap(), &SOUND));
+    let other = codecs.deserialize(0, &NoReferences, &mut bits);
+    assert!(other.is_ok() && codecs.same(&other.unwrap(), &OTHER_SOUND));
+    assert!(!codecs.same(&SOUND, &OTHER_SOUND));
+}
+
+#[test]
+#[partial]
+fn an_unknown_kind_is_refused() {
+    let codecs: Sounds = (SoundCodec, (SoundCodec, ()));
+    let mut bits = BitBuffer::new();
+    write_number(&mut bits, 1, 8);
+    assert!(codecs.deserialize(2, &NoReferences, &mut bits).unwrap_err() == DecodeError::Invalid);
+}
+
+#[test]
+#[partial]
+fn cues_expire_after_their_relevance() {
+    assert!(expiry(10, 0.0, 0.5) == Some(10));
+    assert!(expiry(10, 1.0, 0.5) == Some(12));
+    assert!(expiry(10, 1.1, 0.5) == Some(13));
+    assert!(expiry(10, -1.0, 0.5).is_none());
+    assert!(expiry(10, f32::NAN, 0.5).is_none());
+    assert!(expiry(10, f32::INFINITY, 0.5).is_none());
+    assert!(expiry(10, 1.0, 0.0).is_none());
+    assert!(expiry(u32::MAX - 1, 1.0, 0.5).is_none());
+    assert!(expiry(u32::MAX - 2, 1.0, 0.5) == Some(u32::MAX));
+}
+
+#[test]
+#[partial]
+fn the_queue_keeps_what_was_emitted_in_order() {
+    let mut queue = CueQueue::new(0.5);
+    let entity = Entity::from_bits(1 << 32 | 4);
+    assert!(queue.emit::<Sounds>(3, entity, SOUND, 1.0, false).is_ok());
+    assert!(queue.emit::<Sounds>(4, entity, SECOND_KIND, 0.0, true).is_ok());
+    assert!(queue.emit::<Sounds>(0, entity, SOUND, 1.0, false) == Err(CueError::NoFrame));
+    assert!(queue.emit::<Sounds>(4, Entity::default(), SOUND, 1.0, false) == Err(CueError::NoEntity));
+    assert!(queue.emit::<Sounds>(4, entity, SOUND, -1.0, false) == Err(CueError::BadRelevance));
+    assert!(queue.len() == 2);
+    let codecs: Sounds = (SoundCodec, (SoundCodec, ()));
+    let mut out: Vec<Emitted<CueValue<Sound, CueValue<Sound, NoCue>>>> = Vec::new();
+    queue.drain_into::<Sounds>(&mut out);
+    assert!(queue.is_empty());
+    assert!(out.len() == 2);
+    assert!(out[0].frame == 3 && out[0].expires == 5 && out[0].relevance_seconds == 1.0);
+    assert!(codecs.same(&out[0].value, &SOUND));
+    assert!(out[1].frame == 4 && out[1].expires == 4 && out[1].only_to_owner);
+    assert!(codecs.same(&out[1].value, &SECOND_KIND));
+}
+
+#[test]
+#[partial]
+fn a_drained_queue_is_used_again() {
+    let mut queue = CueQueue::new(0.5);
+    let entity = Entity::from_bits(1 << 32 | 4);
+    let mut out: Vec<Emitted<CueValue<Sound, CueValue<Sound, NoCue>>>> = Vec::new();
+    assert!(queue.emit::<Sounds>(3, entity, SOUND, 1.0, false).is_ok());
+    queue.drain_into::<Sounds>(&mut out);
+    assert!(queue.emit::<Sounds>(4, entity, OTHER_SOUND, 1.0, false).is_ok());
+    queue.drain_into::<Sounds>(&mut out);
+    let codecs: Sounds = (SoundCodec, (SoundCodec, ()));
+    assert!(out.len() == 2 && codecs.same(&out[1].value, &OTHER_SOUND) && out[1].frame == 4);
+}

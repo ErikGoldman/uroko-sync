@@ -1,0 +1,91 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::bits::fits_in;
+use crate::{read_flag, read_number, write_flag, write_number};
+
+const MEDIUM_BITS: usize = 23;
+const FULL_BITS: usize = 32;
+
+/// How many bits the smallest network ids take, after the bit that says that it is one of those.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NetworkIdWidth {
+    bits: usize,
+    ghost short: { (0 < bits) × (bits < 23) },
+}
+
+impl NetworkIdWidth {
+    pub fn new(bits: usize) -> Option<NetworkIdWidth>
+        ensures { (width : _) → result ≡ Some width → width.bits ≡ bits }
+    {
+        if bits > 0 && bits < MEDIUM_BITS { Some(NetworkIdWidth { bits }) } else { None }
+    }
+
+    /// What both sides use unless they agree on another.
+    pub fn standard() -> NetworkIdWidth
+        ensures { result.bits ≡ 11 }
+    {
+        NetworkIdWidth { bits: 11 }
+    }
+
+    pub fn bits(self) -> usize
+        ensures { result ≡ self.bits }
+    {
+        self.bits
+    }
+
+    /// How many bits `write_network_id` appends for this id.
+    pub fn encoded_bits(self, id: u32) -> usize
+        ensures { result ≡ length (specs.network_id self.bits id) }
+        ensures at_most { result ≤ 34 }
+    {
+        if fits_in(id, self.bits) {
+            1 + self.bits
+        } else if fits_in(id, MEDIUM_BITS) {
+            2 + MEDIUM_BITS
+        } else {
+            2 + FULL_BITS
+        }
+    }
+}
+
+pub fn write_network_id(out: &mut BitBuffer, id: u32, width: NetworkIdWidth)
+    ensures { out.new ≡ specs.append out.old (specs.network_id width.bits id) }
+{
+    let is_short = fits_in(id, width.bits);
+    write_flag(out, !is_short);
+    if is_short {
+        write_number(out, id, width.bits);
+    } else {
+        write_either_width(out, id, MEDIUM_BITS, FULL_BITS);
+    }
+}
+
+pub fn read_network_id(input: &mut BitBuffer, width: NetworkIdWidth) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.network_id width.bits) (λ id. id < 2 ^ 32) input.old input.new result
+    }
+{
+    if read_flag(input)? { read_either_width(input, MEDIUM_BITS, FULL_BITS) } else { read_number(input, width.bits) }
+}
+
+/// Writes a number in the narrower of two widths that it fits in.
+pub fn write_either_width(out: &mut BitBuffer, value: u32, narrow: usize, wide: usize)
+    requires { (0 < narrow) × (narrow < 32) × (0 < wide) × (wide ≤ 32) }
+    ensures { out.new ≡ specs.append out.old (specs.either_width narrow wide value) }
+{
+    let is_narrow = fits_in(value, narrow);
+    write_flag(out, !is_narrow);
+    write_number(out, value, if is_narrow { narrow } else { wide });
+}
+
+pub fn read_either_width(input: &mut BitBuffer, narrow: usize, wide: usize) -> Result<u32, DecodeError>
+    requires { (0 < narrow) × (narrow < 32) × (0 < wide) × (wide ≤ 32) }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.either_width narrow wide) (λ value. value < 2 ^ wide) input.old input.new result
+    }
+{
+    if read_flag(input)? { read_number(input, wide) } else { read_number(input, narrow) }
+}

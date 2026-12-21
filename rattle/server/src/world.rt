@@ -1,0 +1,216 @@
+use component::{Archetype, ClientId, Components, FrameData, audience_includes};
+use cue::Cues;
+use registry::Registry;
+use schema::Schema;
+use storage::{Entity, SparseSet};
+
+use crate::frames::{FrameId, FramePool};
+use crate::slots::{Slot, Slots};
+
+ghost { from Rattle.registry.specs use is_alive, members_at };
+
+/// What the server knows of the replicated entities apart from any client.
+#[derive(Drop)]
+pub(crate) struct World {
+    pub slots: Slots,
+    pub frames: FramePool,
+    scratch: FrameData,
+    scratch_generations: Vec<u64>,
+}
+
+impl World {
+    pub fn new() -> World {
+        World {
+            slots: Slots::new(),
+            frames: FramePool::new(),
+            scratch: FrameData::new(),
+            scratch_generations: Vec::new(),
+        }
+    }
+
+    /// The entity's state as this client may see it now, with a reference for the caller. What hasn't changed since
+    /// the baseline is copied from there. None if the client may see nothing of it.
+    #[partial]
+    pub fn frame_for<C: Components, Q: Cues>(
+        &mut self,
+        registry: &Registry,
+        schema: &Schema<C, Q>,
+        client: ClientId,
+        slot: u32,
+        frame: u32,
+        baseline: Option<FrameId>,
+    ) -> Option<FrameId> {
+        self.forget_older(slot, frame);
+        let entry = self.slots.get(slot);
+        let (seen_alike, id) = (entry.seen_alike, entry.archetype);
+        if seen_alike {
+            if let Some(same) = self.latest_in_use(slot, frame) {
+                self.frames.retain(same);
+                return Some(same);
+            }
+        }
+        let archetype = schema.archetype(id).expect("a slot's archetype is the schema's");
+        self.quantize(registry, schema, archetype, client, slot, baseline);
+        if self.scratch.present == 0 && archetype.tags().is_empty() {
+            return None;
+        }
+        if !seen_alike {
+            if let Some(same) = self.latest_like_scratch(slot, frame) {
+                self.frames.retain(same);
+                return Some(same);
+            }
+        }
+        let made = self.frames.add(slot, frame, id, &mut self.scratch, &mut self.scratch_generations);
+        self.slots.remember_frame(slot, made);
+        Some(made)
+    }
+
+    #[partial]
+    fn forget_older(&mut self, slot: u32, frame: u32) {
+        self.slots.forget_frames_before(slot, frame);
+    }
+
+    #[partial]
+    fn latest_in_use(&self, slot: u32, frame: u32) -> Option<FrameId> {
+        let latest = &self.slots.get(slot).latest;
+        for i in 0..latest.len() {
+            if self.frames.is_of(latest[i], slot, frame) {
+                return Some(latest[i]);
+            }
+        }
+        None
+    }
+
+    #[partial]
+    fn latest_like_scratch(&self, slot: u32, frame: u32) -> Option<FrameId> {
+        let latest = &self.slots.get(slot).latest;
+        for i in 0..latest.len() {
+            if self.frames.is_of(latest[i], slot, frame) && self.is_like_scratch(latest[i]) {
+                return Some(latest[i]);
+            }
+        }
+        None
+    }
+
+    fn is_like_scratch(&self, id: FrameId) -> bool {
+        match self.frames.get(id) {
+            Some(other) => {
+                other.data.tags == self.scratch.tags
+                    && other.data.present == self.scratch.present
+                    && other.generations == self.scratch_generations
+                    && other.data.words == self.scratch.words
+            }
+            None => false,
+        }
+    }
+
+    #[partial]
+    fn quantize<C: Components, Q: Cues>(
+        &mut self,
+        registry: &Registry,
+        schema: &Schema<C, Q>,
+        archetype: &Archetype,
+        client: ClientId,
+        slot: u32,
+        baseline: Option<FrameId>,
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        let entry = self.slots.get(slot);
+        let entity = entry.entity;
+        let owner = schema.owner_of(registry, entity);
+        self.scratch.reset(archetype);
+        self.scratch_generations.clear();
+        self.scratch_generations.resize(archetype.slots(), 0);
+        self.scratch.tags = visible_tags(registry, archetype, entity, owner, client);
+        if !archetype.tags().is_empty() {
+            self.scratch_generations[0] = generation(entry, 0);
+        }
+        for i in 0..archetype.components().len() {
+            let place = &archetype.components()[i];
+            if !audience_includes(place.audience, owner, client) || !contains(registry, place.id, entity) {
+                continue;
+            }
+            let generation = generation(entry, i + 1);
+            self.scratch_generations[i + 1] = generation;
+            let words = self.scratch.component_mut(archetype, i);
+            match unchanged(&self.frames, baseline, archetype, i, generation) {
+                Some(same) => words.copy_from_slice(same),
+                None => {
+                    schema.components.quantize(place.index, registry, entity, words);
+                }
+            }
+        }
+    }
+}
+
+/// How often the entity's sync slot has changed. Panics if the archetype has no such slot.
+#[partial]
+fn generation(entry: &Slot, sync_slot: usize) -> u64 {
+    *entry.generations.get(sync_slot).expect("a slot has a generation for each of its sync slots")
+}
+
+/// The baseline's words for a component that hasn't changed since.
+fn unchanged<'a>(
+    frames: &'a FramePool,
+    baseline: Option<FrameId>,
+    archetype: &Archetype,
+    component: usize,
+    generation: u64,
+) -> Option<&'a [u32]>
+    requires { component < length archetype.now.components }
+{
+    let baseline = frames.get(baseline?)?;
+    if baseline.generations.get(component + 1) == Some(&generation) && baseline.data.words.len() == archetype.words() {
+        baseline.data.view().component(archetype, component)
+    } else {
+        None
+    }
+}
+
+#[partial]
+fn visible_tags(
+    registry: &Registry,
+    archetype: &Archetype,
+    entity: Entity,
+    owner: ClientId,
+    client: ClientId,
+) -> u64 {
+    let mut visible = 0;
+    for i in 0..archetype.tags().len() {
+        let tag = &archetype.tags()[i];
+        if audience_includes(tag.audience, owner, client) && contains(registry, tag.tag, entity) {
+            visible |= 1 << i;
+        }
+    }
+    visible
+}
+
+/// The members of a component. Panics if the registry hasn't the component, as it has if the schema was made for it.
+#[partial]
+pub(crate) fn entities_with(registry: &Registry, id: Entity) -> &SparseSet
+    ensures { Some result.now ≡ members_at registry.now id }
+{
+    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
+    registry.entities_with(id)
+}
+
+/// Whether the entity has the component. Panics as `entities_with` does.
+#[partial]
+pub(crate) fn contains(registry: &Registry, id: Entity, entity: Entity) -> bool {
+    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
+    registry.contains(id, entity)
+}
+
+/// The live entity at this index. Panics if there is none, as there is for each member of a component.
+#[partial]
+pub(crate) fn entity_at(registry: &Registry, index: u32) -> Entity
+    ensures the_live_one {
+        (entity : _) → entity.index ≡ index → is_alive registry.now.entities.entities entity ≡ true → entity ≡ result
+    }
+    ensures at_index { result.index ≡ index }
+{
+    let entity = *registry.entity_slots().get(index as usize).expect("each member of a component is an entity");
+    assert!(entity.index() == index, "each member of a component is a live entity at its index");
+    entity
+}

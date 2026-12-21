@@ -1,0 +1,191 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Write ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    List, Some, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.record.crate.needs use
+    write-write_delta-in_bounds-value-2-goal, write-write_delta-index-2-requires-goal,
+    write-write_delta-index-3-requires-goal, write-write_delta-index-requires-goal,
+    write-write_delta-index-then-present-ne0-requires-goal, write-write_delta-overflow_add-end-2-goal,
+    write-write_delta-overflow_add-end-goal, write-write_delta-serialize-requires-clause-baseline-goal,
+    write-write_delta-serialize-requires-clause-unnamed-1-goal, write-write_full-index-words-requires-goal,
+    write-write_full-overflow_add-words-goal, write-write_full-serialize-requires-clause-unnamed-1-goal
+from Rattle.component.specs use AreSized, IsSize, Laid
+from Rattle.component.specs.Lemmas.Laid use laid_within
+from Rattle.component.specs.Lemmas.Slots use length-between
+from Rattle.component.types use
+    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.core.specs.Numbers.Bits use TrailingZeros
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from RattleLanguage.Target use address_space
+from native.List use get_elem?
+from native.Bits use two-pow-le-two-pow
+from native.Nat use div-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A component's words, where its archetype lays them, are within a frame of that archetype, and as many as its
+-- codec takes.
+pub place_within : (sizes error_sizes : List ℕ) (archetype : Archetype) (listed : List ArchetypeComponent)
+    (i : ℕ) (place : ArchetypeComponent) (words : List ℕ)
+    → AreSized sizes error_sizes archetype.components → listed ≡ archetype.components
+    → Laid 0 0 listed archetype.words archetype.error_words → get_elem? listed i ≡ Some place
+    → length words ≡ archetype.words
+    → (place.offset + place.words ≤ length words)
+      × IsSize sizes place.index (between words place.offset (place.offset + place.words))
+place_within sizes error_sizes archetype listed i place words sized is laid found fits =
+    let inside = (laid_within 0 0 listed archetype.words archetype.error_words laid i place found).1 in
+    let within : place.offset + place.words ≤ length words = omega only (inside, fits) in
+    let size = (sized i place (ap (λ list. get_elem? list i) (sym is) ∙ found)).0 in
+    (within, size ∙ ap Some (sym (length-between words place.offset place.words within)))
+
+-- The lowest one of a number is one of its low bits.
+pub lowest_one_below : (n width count : ℕ) → ¬ (n ≡ 0) → n < 2 ^ width → TrailingZeros 64 n count → count < width
+lowest_one_below n width count some small zeros =
+    elim (ltb count width) as (λ t. ltb count width ≡ t → count < width) [
+    | true ↦ λ is. grind only is
+    | false ↦ λ is.
+        let wide : 2 ^ width ≤ 2 ^ count = two-pow-le-two-pow width count (grind only is) in
+        let gone : n / 2 ^ count ≡ 0 = div-eq_of_lt (omega only (small, wide)) in
+        absurd (grind only ((zeros.below_one (omega only some)).1, gone))
+    ] refl
+
+-- ---- write_full
+
+pub write-write_full-overflow_add-words {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_full-overflow_add-words-goal {𝓁}
+write-write_full-overflow_add-words g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
+      known.requires.sized (known.components-place.ensures.value) known.components-place.ensures.laid
+      known.element-value.is known.requires.fits in
+    omega only (p.0, known.ranges.current-data-words-length)
+
+pub write-write_full-index-words-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_full-index-words-requires-goal {𝓁}
+write-write_full-index-words-requires g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
+      known.requires.sized (known.components-place.ensures.value) known.components-place.ensures.laid
+      known.element-value.is known.requires.fits in
+    (omega, p.0)
+
+pub write-write_full-serialize-requires-clause-unnamed-1 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_full-serialize-requires-clause-unnamed-1-goal {𝓁}
+write-write_full-serialize-requires-clause-unnamed-1 g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
+      known.requires.sized (known.components-place.ensures.value) known.components-place.ensures.laid
+      known.element-value.is known.requires.fits in
+    subst (IsSize g.C-Components.sizes known.element-value.value.index) (sym known.index-words.ensures.value) p.1
+
+-- ---- write_delta: which components changed
+
+pub write-write_delta-overflow_add-end {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-overflow_add-end-goal {𝓁}
+write-write_delta-overflow_add-end g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
+      known.requires.sized known.components-place.ensures.value known.components-place.ensures.laid
+      known.element-value.is known.requires.fits in
+    omega only (p.0, known.ranges.current-data-words-length)
+
+pub write-write_delta-index-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-index-requires-goal {𝓁}
+write-write_delta-index-requires g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
+      known.requires.sized known.components-place.ensures.value known.components-place.ensures.laid
+      known.element-value.is known.requires.fits in
+    (omega only (known.end.is), omega only (p.0, known.end.is))
+
+pub write-write_delta-index-then-present-ne0-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-index-then-present-ne0-requires-goal {𝓁}
+write-write_delta-index-then-present-ne0-requires g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place.result.now known.loop-i.i known.element-value.value known.args.baseline.data.words.now
+      known.requires.sized known.components-place.ensures.value known.components-place.ensures.laid
+      known.element-value.is known.requires.baseline_fits in
+    (omega only (known.end.is), omega only (p.0, known.end.is))
+
+-- ---- write_delta: the values of those
+
+pub write-write_delta-in_bounds-value-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-in_bounds-value-2-goal {𝓁}
+write-write_delta-in_bounds-value-2 g known =
+    subst (λ list. known.trailing_zeros.result < length list) {x = known.args.archetype.now.components}
+      {y = known.components-place-2.result.now} (sym known.components-place-2.ensures.value)
+      (lowest_one_below known.loop-changed.changed _ _ known.loop-changed-test.is known.loop-changed.invariant
+        known.trailing_zeros.ensures.value)
+
+pub write-write_delta-overflow_add-end-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-overflow_add-end-2-goal {𝓁}
+write-write_delta-overflow_add-end-2 g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.current.data.words.now
+      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
+      known.element-value.is known.requires.fits in
+    omega only (p.0, known.ranges.current-data-words-length)
+
+pub write-write_delta-index-2-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-index-2-requires-goal {𝓁}
+write-write_delta-index-2-requires g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.baseline.data.words.now
+      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
+      known.element-value.is known.requires.baseline_fits in
+    (omega only (known.end.is), omega only (p.0, known.end.is))
+
+pub write-write_delta-index-3-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-index-3-requires-goal {𝓁}
+write-write_delta-index-3-requires g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.current.data.words.now
+      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
+      known.element-value.is known.requires.fits in
+    (omega only (known.end.is), omega only (p.0, known.end.is))
+
+pub write-write_delta-serialize-requires-clause-unnamed-1 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-serialize-requires-clause-unnamed-1-goal {𝓁}
+write-write_delta-serialize-requires-clause-unnamed-1 g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.current.data.words.now
+      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
+      known.element-value.is known.requires.fits in
+    subst (IsSize g.C-Components.sizes known.element-value.value.index) (sym (known.index-3.ensures.value ∙ ap (between _ _) known.end.is)) p.1
+
+pub write-write_delta-serialize-requires-clause-baseline {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → write-write_delta-serialize-requires-clause-baseline-goal {𝓁}
+write-write_delta-serialize-requires-clause-baseline g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
+      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.baseline.data.words.now
+      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
+      known.element-value.is known.requires.baseline_fits in
+    subst (IsSize g.C-Components.sizes known.element-value.value.index) (sym (known.index-2.ensures.value ∙ ap (between _ _) known.end.is)) p.1
+

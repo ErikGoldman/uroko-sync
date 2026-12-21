@@ -1,0 +1,183 @@
+use std::collections::HashMap;
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Connection, Mode};
+use registry::Registry;
+use replay::{Playback, PlaybackOptions, Recording};
+use server::{PeerId, Server, ServerOptions};
+use storage::Entity;
+use wire::Protocol;
+
+use crate::game::{self, Death, Game, Position, SECONDS_PER_FRAME, Showing};
+
+const DEATH_FRAME: u32 = 48;
+const OPTIONS: PlaybackOptions = PlaybackOptions { preroll_frames: 24, tail_frames: 32 };
+/// The last frame that is played.
+const END_FRAME: u32 = DEATH_FRAME + OPTIONS.tail_frames;
+const PEER: PeerId = 1;
+
+/// Where the killer and the victim are, and whether the victim is dead.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Snapshot {
+    killer: Position,
+    victim: Position,
+    is_dead: bool,
+}
+
+#[unconfined]
+fn snapshot(game: &Game, killer: Entity, victim: Entity) -> Snapshot {
+    Snapshot {
+        killer: game.position(killer),
+        victim: game.position(victim),
+        is_dead: game.registry.get(&game.keys.death, victim).unwrap().is_dead,
+    }
+}
+
+#[derive(Drop)]
+struct Recorded {
+    recording: Recording,
+    /// What the recorded frames show.
+    snapshots: HashMap<u32, Snapshot>,
+    /// The id and the frame of each shot.
+    shots: Vec<(u32, u32)>,
+}
+
+/// The killer walks right until the victim dies, and then left. The killer shoots every 8 frames.
+#[unconfined]
+fn record_kill() -> Recorded {
+    let (mut game, mut server) = Game::with_server();
+    let mut source = game::Recording::new(&mut server, 16, 4);
+    let mut recorded = Recorded { recording: Recording::new(128), snapshots: HashMap::new(), shots: Vec::new() };
+    let killer = game.spawn(server.schema(), game.actor, 0.0, 0.0);
+    let victim = game.spawn(server.schema(), game.actor, 3.0, 10.0);
+    let _ = game.registry.add(&game.keys.death, victim, Death { is_dead: false });
+    for frame in 1..END_FRAME + 17 {
+        let step = if frame < DEATH_FRAME { 0.25 } else { -0.25 };
+        let x = game.position(killer).x + step;
+        game.move_to(killer, x, 0.0);
+        if frame % 8 == 0 {
+            game.shoot(server.schema(), frame, killer, frame / 8, victim, 10.0);
+            recorded.shots.push((frame / 8, frame));
+        }
+        if frame == DEATH_FRAME {
+            let _ = game.registry.add(&game.keys.death, victim, Death { is_dead: true });
+        }
+        server.tick(&mut game.registry, SECONDS_PER_FRAME, &mut source);
+        if let Some(new) = source.frames.pop() {
+            recorded.snapshots.insert(new.frame, snapshot(&game, killer, victim));
+            recorded.recording.push(new);
+        }
+    }
+    recorded
+}
+
+#[derive(Drop)]
+struct Watching {
+    sent: Vec<BitBuffer>,
+}
+
+impl client::Host for Watching {
+    #[unconfined]
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn resimulate(&mut self, _: &mut Registry, _: u32, _: Option<&[Entity]>) {}
+}
+
+#[unconfined]
+fn find_by_y(game: &Game, y: f32) -> Option<Entity> {
+    for index in game.registry.entities_with(game.keys.position.id()).members() {
+        let entity = game.registry.entity_slots()[*index as usize];
+        if game.position(entity).y == y {
+            return Some(entity);
+        }
+    }
+    None
+}
+
+#[test]
+#[unconfined]
+fn a_client_sees_the_recorded_movement_and_cues_in_their_frames() {
+    let recorded = record_kill();
+
+    let (mut shown, schema) = Game::new();
+    let options = ServerOptions { bytes_per_tick: 64 * 1024, ..ServerOptions::new(Protocol::default()) };
+    let mut server = Server::new(&mut shown.registry, schema, options);
+    let mut host = Showing::new(b"killcam", 7);
+    let mut playback =
+        Playback::begin(&recorded.recording, DEATH_FRAME, OPTIONS, &mut shown.registry, &mut server).unwrap();
+
+    let (mut watched, client_schema) = Game::new();
+    let mut client_options = ClientOptions::connecting(Protocol::default(), b"killcam");
+    client_options.default_mode = Mode::Buffered;
+    client_options.clock.buffered_lag.auto = false;
+    client_options.clock.buffered_lag.frames = 2;
+    let mut client = Client::new(&mut watched.registry, client_schema, client_options).ok().unwrap();
+    let mut watching = Watching { sent: Vec::new() };
+
+    let mut seen: Vec<(u32, Snapshot)> = Vec::new();
+    let mut last_server_frame = 0;
+    for _ in 0..420 {
+        client.tick(&mut watched.registry, SECONDS_PER_FRAME, &mut watching);
+        for mut packet in std::mem::take(&mut watching.sent) {
+            assert!(server.process(PEER, &mut packet, &mut host));
+        }
+        if host.is_ready {
+            playback.tick(&recorded.recording, &mut shown.registry, &mut server, &mut host).unwrap();
+        }
+        for packet in std::mem::take(&mut host.sent) {
+            client.receive(packet);
+        }
+        client.tick(&mut watched.registry, 0.0, &mut watching);
+        if let Some(frame) = client.last_server_frame() {
+            assert!(frame >= last_server_frame);
+            last_server_frame = frame;
+        }
+        let Some(frame) = client.buffered_frame() else {
+            continue;
+        };
+        if frame > END_FRAME {
+            break;
+        }
+        if seen.last().is_some_and(|(last, _)| *last == frame) {
+            continue;
+        }
+        let (Some(expected), Some(killer), Some(victim)) =
+            (recorded.snapshots.get(&frame), find_by_y(&watched, 0.0), find_by_y(&watched, 10.0))
+        else {
+            continue;
+        };
+        let actual = snapshot(&watched, killer, victim);
+        assert_eq!(actual, *expected);
+        seen.push((frame, actual));
+    }
+
+    assert_eq!(client.connection(), Connection::Ready);
+    assert_eq!(client.id(), 7);
+    assert_eq!(playback.next_frame(), None);
+    assert!(seen.len() >= recorded.snapshots.len() / 2);
+    let is_moving = |right: bool| {
+        seen.windows(2).any(|pair| {
+            let is_before = pair[1].0 < DEATH_FRAME;
+            let moved = pair[1].1.killer.x - pair[0].1.killer.x;
+            is_before == right && if right { moved > 0.0 } else { moved < 0.0 }
+        })
+    };
+    assert!(is_moving(true));
+    assert!(is_moving(false));
+    let first_dead = seen.iter().find(|(_, snapshot)| snapshot.is_dead).unwrap().0;
+    assert_eq!(first_dead, DEATH_FRAME);
+
+    let (first, last) = (seen[0].0, seen[seen.len() - 1].0);
+    let expected: Vec<(u32, u32)> =
+        recorded.shots.iter().copied().filter(|(_, frame)| *frame >= first && *frame <= last).collect();
+    let shots: Vec<(u32, u32)> = watched.seen.borrow().iter().map(|seen| (seen.shot.id, seen.frame)).collect();
+    assert_eq!(shots, expected);
+    assert!(!shots.is_empty());
+    for seen in watched.seen.borrow().iter() {
+        assert_eq!(Some(seen.shot.at.entity), find_by_y(&watched, 10.0));
+    }
+}

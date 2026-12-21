@@ -1,0 +1,62 @@
+-- Reading a payload's scopes, one at a time.
+
+mod Scopes where
+
+from RattleGenerated.Prelude use Err, List, Ok, Result, length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.trace.specs use ReadsBack, ScopeFits, ScopesFit, each_scope, scope
+from Rattle.trace.types use event-Scope as Scope
+from std.List use [], append-nil, append_assoc, ◌∷◌
+from std.Path use ap, sym, ◌∙◌
+
+-- Some of the scopes are read, and the bytes start with those that are left.
+pub record Left (bytes : List ℕ) (read all : List Scope) (rest : List ℕ) (count end : ℕ) : Type 0 where
+  pub left : List Scope
+  pub are_all : read ++ left ≡ all
+  pub bytes_are : bytes ≡ each_scope left ++ rest
+  pub fit : ScopesFit left
+  pub counted : count + length left ≡ end
+
+-- What holds of the loop, whenever the bytes that it started with are those of a list.
+abbrev pub ReadSoFar : (start bytes : List ℕ) (read : List Scope) (count end : ℕ) → Type 0
+ReadSoFar start bytes read count end =
+    (all : List Scope) (rest : List ℕ) → length all < 2 ^ 32 → ScopesFit all
+    → start ≡ little_endian 4 (length all) ++ each_scope all ++ rest → Left bytes read all rest count end
+
+pub next : {E : Type 0} (bytes after : List ℕ) (read all : List Scope) (rest : List ℕ) (count end : ℕ)
+    (it : Scope) (result : Result Scope E)
+    → Left bytes read all rest count end → count < end → ReadsBack scope ScopeFits bytes after result → result ≡ Ok it
+    → Left after (read ++ [ it ]) all rest (count + 1) end
+next bytes after read all rest count end it result (record { left = []; counted = counted; .. }) below _ _ =
+    absurd (omega only (counted, below))
+next bytes after read all rest count end it result
+    (record { left = first ∷ left; are_all = are_all; bytes_are = bytes_are; fit = (fits, fit); counted = counted; .. })
+    below reads_back is_ok =
+    let (is_first, moved) =
+      reads_back first (each_scope left ++ rest) fits (bytes_are ∙ append_assoc (scope first) (each_scope left) rest) in
+    let same : it ≡ first = cc only (is_ok, is_first) in
+    record {
+      left = left;
+      are_all = append_assoc read [ it ] left ∙ ap (λ one. read ++ (one ∷ left)) same ∙ are_all;
+      bytes_are = moved;
+      fit = fit;
+      counted = omega only counted;
+    }
+
+pub failed : {E : Type 0} (bytes after : List ℕ) (read all : List Scope) (rest : List ℕ) (count end : ℕ)
+    (error : E) (result : Result Scope E)
+    → Left bytes read all rest count end → count < end → ReadsBack scope ScopeFits bytes after result → result ≡ Err error
+    → ⊥
+failed bytes after read all rest count end error result (record { left = []; counted = counted; .. }) below _ _ =
+    omega only (counted, below)
+failed bytes after read all rest count end error result
+    (record { left = first ∷ left; bytes_are = bytes_are; fit = (fits, _); .. }) below reads_back is_err =
+    let (is_first, _) =
+      reads_back first (each_scope left ++ rest) fits (bytes_are ∙ append_assoc (scope first) (each_scope left) rest) in
+    cc only (is_err, is_first)
+
+pub done : (bytes : List ℕ) (read all : List Scope) (rest : List ℕ) (count end : ℕ)
+    → Left bytes read all rest count end → end ≤ count → (read ≡ all) × (bytes ≡ rest)
+done bytes read all rest count end (record { left = []; are_all = are_all; bytes_are = bytes_are; .. }) _ =
+    (sym (append-nil read) ∙ are_all, bytes_are)
+done bytes read all rest count end (record { left = _ ∷ _; counted = counted; .. }) over = absurd (omega only (counted, over))

@@ -1,0 +1,111 @@
+-- The proof that `each_changed` counts every entity index that its set has as dirty: a dirty member, or one removed.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Counting ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌<◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, refl, true, ℕ, ◌≡◌, ◌⊎◌, ◌∷◌
+from native.List use get_elem?
+from Rattle.storage.specs.Lists use is_some, one_further, place_of
+from Rattle.storage.specs.Sets use Set, is_dirty, is_dirty_at, latest_in
+from Rattle.storage.types use sparse_set-Removal as Removal
+from Rattle.server.crate.proofs.Lists use found_inside
+from Rattle.storage.contracts use sparse_set-SparseSet-read-Hidden
+from Rattle.server.crate.needs use changes-each_changed-returns-clause-listed-goal,
+    changes-impl-Watch-count_changes-returns-clause-watched-goal
+from Rattle.server.specs use CountsDirty, Keeps, archetypes_of, sends
+from Rattle.registry.specs use World
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+
+pub some_of : {A : Type 0} (option : Option A) → is_some option ≡ true → (it : A) × (option ≡ Some it)
+some_of (Some it) _ = (it, refl)
+some_of None none = absurd (cc none)
+
+found_further : (rest : List ℕ) (n : ℕ) (place : Option ℕ) → place_of rest n ≡ place
+    → (p : ℕ) → one_further place ≡ Some p → (q : ℕ) × (p ≡ suc q) × (place_of rest n ≡ Some q)
+found_further rest n (Some q) is p further = (q, grind (further), is)
+found_further rest n None _ p further = absurd (cc further)
+
+-- What a value is found at holds it.
+pub found_at_place : (xs : List ℕ) (n p : ℕ) → place_of xs n ≡ Some p → get_elem? xs p ≡ Some n
+found_at_place [] n p found = absurd (cc found)
+found_at_place (first ∷ rest) n p found =
+    at_first_or_further first rest n p (eqb n first) refl found (λ q deeper. found_at_place rest n q deeper)
+  where
+    at_first_or_further : (first : ℕ) (rest : List ℕ) (n p : ℕ) (here : Bool) → eqb n first ≡ here
+        → cond here (Some 0) (one_further (place_of rest n)) ≡ Some p
+        → ((q : ℕ) → place_of rest n ≡ Some q → get_elem? rest q ≡ Some n) → get_elem? (first ∷ rest) p ≡ Some n
+    at_first_or_further first rest n p true here found _ = grind (here, found)
+    at_first_or_further first rest n p false _ found in_rest =
+        let (q, is, deeper) = found_further rest n (place_of rest n) refl p found in
+        grind (is, in_rest q deeper)
+
+-- The latest removal of an index is one of the removals, and of that index.
+pub latest_found : (removals : List Removal) (index : ℕ) (removal : Removal) → latest_in removals index ≡ Some removal
+    → (k : ℕ) × (get_elem? removals k ≡ Some removal) × (removal.entity.index ≡ index)
+latest_found [] index removal found = absurd (cc found)
+latest_found (first ∷ rest) index removal found =
+    first_or_later first rest index removal (eqb index first.entity.index) refl found
+      (λ later. latest_found rest index removal later)
+  where
+    first_or_later : (first : Removal) (rest : List Removal) (index : ℕ) (removal : Removal) (here : Bool)
+        → eqb index first.entity.index ≡ here → cond here (Some first) (latest_in rest index) ≡ Some removal
+        → (latest_in rest index ≡ Some removal
+            → (k : ℕ) × (get_elem? rest k ≡ Some removal) × (removal.entity.index ≡ index))
+        → (k : ℕ) × (get_elem? (first ∷ rest) k ≡ Some removal) × (removal.entity.index ≡ index)
+    first_or_later first rest index removal true here found _ = (zero, found, grind (here, found))
+    first_or_later first rest index removal false _ found in_rest =
+        let (k, at, of) = in_rest found in (suc k, at, of)
+
+dirty_by_place : (set : Set) (index : ℕ) (place : Option ℕ) → place_of set.members index ≡ place
+    → is_dirty set index ≡ true
+    → ((p : ℕ) × (is_dirty_at set p ≡ true) × (get_elem? set.members p ≡ Some index))
+      ⊎ ((removal : Removal) × (set.removals index ≡ Some removal))
+dirty_by_place set index (Some p) is dirty = inl (p, grind (is, dirty), found_at_place set.members index p is)
+dirty_by_place set index None is dirty = inr (some_of (set.removals index) (grind (is, dirty)))
+
+-- A dirty index is a dirty member's, or has a removal.
+pub dirty_cases : (set : Set) (index : ℕ) → is_dirty set index ≡ true
+    → ((p : ℕ) × (is_dirty_at set p ≡ true) × (get_elem? set.members p ≡ Some index))
+      ⊎ ((removal : Removal) × (set.removals index ≡ Some removal))
+dirty_cases set index dirty = dirty_by_place set index (place_of set.members index) refl dirty
+
+pub changes-each_changed-returns-clause-listed {𝓁} : ⦃the-sparse_set-SparseSet-read : sparse_set-SparseSet-read-Hidden {𝓁}⦄
+    → changes-each_changed-returns-clause-listed-goal {𝓁}
+changes-each_changed-returns-clause-listed generics known = λ index slot dirty by counts.
+    let inv = known.loop-i.invariant in
+    let removals = known.removals-removals.result.now in
+    elim (dirty_cases known.args.entities.now index dirty) [
+      | inl member ↦ grind (inv.2 member.0 index member.1 member.2 slot by counts, known.end-changed)
+      | inr removed ↦
+          let latest : latest_in removals index ≡ Some removed.0 =
+            grind (known.removals-removals.ensures.value, removed.1) in
+          let (k, at, of) = latest_found removals index removed.0 latest in
+          let below : k < known.loop-i.i =
+            let inside = found_inside removals k removed.0 at in
+            omega (inside, known.loop-i-test.is, known.len-2.ensures.value) in
+          grind (inv.3 k removed.0 below at slot (grind (of, by)) counts, known.end-changed)
+    ]
+
+-- What was counted stays counted as more is listed.
+pub counts_dirty_kept : (world : World) (id : Entity) (counts : ℕ → Bool) (by_index old new : List ℕ)
+    → CountsDirty world id counts by_index old → Keeps old new → CountsDirty world id counts by_index new
+counts_dirty_kept _ _ _ _ _ _ counted keeps = λ set at index dirty slot is counts. keeps slot (counted set at index dirty slot is counts)
+
+pub changes-impl-Watch-count_changes-returns-clause-watched {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Watch-count_changes-returns-clause-watched-goal {𝓁}
+changes-impl-Watch-count_changes-returns-clause-watched generics known = λ k watched at.
+    let below : k < known.loop-i.i =
+      let inside = found_inside known.args.self.now.watched k watched at in
+      omega (inside, known.loop-i-test.is, known.len.ensures.value) in
+    counts_dirty_kept known.args.registry.now watched.id
+      (sends watched.sync_slots (archetypes_of known.args.slots.old.slots)) known.args.slots.old.by_entity_index
+      known.loop-i.changed.listed known.args.changed.new.listed
+      (known.loop-i.invariant.2 k watched below at) known.each_changed-2.ensures.kept

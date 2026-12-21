@@ -1,0 +1,84 @@
+-- What the clock's configuration, frames and packets have to satisfy.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.clock.types use
+    client-ClientClock, config-ClockConfig, config-OffsetConfig, packet_loss-PacketLoss, position-FrameRange,
+    stats-ClockStats, stats-OffsetStats
+from RattleIeee.Compare use le
+from RattleIeee.Float use Float, fin
+from RattleIntegers.Integer use pos
+from native.Bool use leb
+from std.Bool use cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub one : Float
+one = fin false 1 (pos 0)
+
+-- This also says that neither is a NaN.
+abbrev pub IsAtMost : Float → Float → Type 0
+IsAtMost x y = le x y ≡ true
+
+abbrev pub IsWithin : (low high x : Float) → Type 0
+IsWithin low high x = IsAtMost low x × IsAtMost x high
+
+abbrev pub IsValidOffset : config-OffsetConfig → Type 0
+IsValidOffset config =
+    config.frames < config.capacity × config.auto_min_frames < config.capacity
+      × IsWithin config.dilation.min config.dilation.max one
+
+abbrev pub IsValidConfig : config-ClockConfig → Type 0
+IsValidConfig config = IsValidOffset config.buffered_lag × IsValidOffset config.prediction_lead
+
+abbrev pub HasTargetsWithin : config-OffsetConfig → stats-OffsetStats → Type 0
+HasTargetsWithin config stats =
+    stats.desired < config.capacity × stats.target < config.capacity
+      × IsWithin config.dilation.min config.dilation.max stats.time_dilation
+
+-- The current prediction lead has no limit, since it is measured.
+abbrev pub AreWithinLimits : config-ClockConfig → stats-ClockStats → Type 0
+AreWithinLimits config stats =
+    HasTargetsWithin config.buffered_lag stats.buffered_lag
+      × stats.buffered_lag.current < config.buffered_lag.capacity
+      × HasTargetsWithin config.prediction_lead stats.prediction_lead
+
+abbrev pub IsBetween : (one_end other_end x : ℕ) → Type 0
+IsBetween a b x = (a ≤ x × x ≤ b) ⊎ (b ≤ x × x ≤ a)
+
+abbrev pub KeepsSetup : (old new : client-ClientClock) → Type 0
+KeepsSetup old new = (new.config ≡ old.config) × (new.bootstrapped ≡ old.bootstrapped)
+
+abbrev pub KeepsFrames : (old new : client-ClientClock) → Type 0
+KeepsFrames old new =
+    (new.config ≡ old.config) × (new.bootstrapped ≡ old.bootstrapped)
+      × (new.buffered ≡ old.buffered) × (new.predicted ≡ old.predicted)
+
+-- The range is all that comes after `old`, up to `new`, also when frame numbers wrapped around in between.
+abbrev pub CoversSteps : (old new : ℕ) → Option position-FrameRange → Type 0
+CoversSteps old new none = new ≡ old
+CoversSteps old new (some range) = (range.first ≡ (old + 1) % 2 ^ 32) × (range.last ≡ new)
+
+abbrev pub CoversRise : (old new : ℕ) → Option position-FrameRange → Type 0
+CoversRise old new none = new ≤ old
+CoversRise old new (some range) = old < new × (range.first ≡ old + 1) × (range.last ≡ new)
+
+-- Frames only go forward. A `most` of 0 is no limit.
+abbrev pub StepsAtMost : (most old new : ℕ) → Type 0
+StepsAtMost most old new = (steps : ℕ) × ((most ≡ 0) ⊎ (steps ≤ most)) × (new ≡ (old + steps) % 2 ^ 32)
+
+-- Input is only asked for ahead of what there is, and never further than its buffer reaches.
+abbrev pub IsPrefill : (server_frame last_input capacity frame : ℕ) → Type 0
+IsPrefill server_frame last_input capacity frame =
+    (lead : ℕ) × (last_input - server_frame < lead) × lead < capacity × (frame ≡ (server_frame + lead) % 2 ^ 32)
+
+abbrev pub IsNoPacket : (max_packet_id packet_id : ℕ) → Type 0
+IsNoPacket max_packet_id packet_id = (packet_id ≡ 0) ⊎ (max_packet_id < packet_id)
+
+-- How many ids `to` comes after `from`, where 1 follows the last.
+abbrev pub steps_between : (max_packet_id from_id to_id : ℕ) → ℕ
+steps_between max_packet_id from_id to_id =
+    cond (leb from_id to_id) (to_id - from_id) (max_packet_id - from_id + to_id)
+
+abbrev pub KeepsIds : (old new : packet_loss-PacketLoss) → Type 0
+KeepsIds old new = (new.max_packet_id ≡ old.max_packet_id) × (new.newest ≡ old.newest)

@@ -1,0 +1,51 @@
+-- Reading and writing a number of up to 64 bits, and how many bits one takes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Bits ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use log2, suc
+from RattleGenerated.Prelude use Ok, inl, inr, refl, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.codec.specs.Lemmas.Reading use same_ok
+use Rattle.quantize.crate.needs as needs
+from Rattle.quantize.specs use IsWidthOf
+from Rattle.wire.specs.Lemmas.Stream use read_number_unread
+from native.Bits use log2_self-le, lt-log2_self
+
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub bits-read_wide_number-returns-in_err-read_unsigned_bits-clause-reads_back {𝓁} :
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_wide_number-returns-in_err-read_unsigned_bits-clause-reads_back-goal {𝓁}
+bits-read_wide_number-returns-in_err-read_unsigned_bits-clause-reads_back known value rest small is =
+    let (is_ok, _) = read_number_unread known.args.bits value rest known.args.input.old known.args.input.new
+          known.read_unsigned_bits.result small known.requires.0 is known.read_unsigned_bits.ensures.reads in
+    absurd (grind only (is_ok, known.in_err-read_unsigned_bits.is))
+
+pub bits-read_wide_number-returns-clause-reads_back {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_wide_number-returns-clause-reads_back-goal {𝓁}
+bits-read_wide_number-returns-clause-reads_back known value rest small is =
+    let (is_ok, left) = read_number_unread known.args.bits value rest known.args.input.old known.args.input.new
+          known.read_unsigned_bits.result small known.requires.0 is known.read_unsigned_bits.ensures.reads in
+    (ap Ok (same_ok known.in_ok-read_unsigned_bits.field-0 value known.in_ok-read_unsigned_bits.is is_ok), left)
+
+width_of : (most bits : ℕ) → 0 < most → log2 most + 1 ≡ bits → bits < 65 → IsWidthOf most bits
+width_of most bits some is small = record {
+  some = omega only is;
+  within_word = omega only small;
+  holds = subst (λ it. most < 2 ^ it) {x = suc (log2 most)} (omega only is) (lt-log2_self most);
+  least = inr (subst (λ it. 2 ^ it ≤ most) {x = log2 most} (omega only is) (log2_self-le most some));
+}
+
+width_of_zero : IsWidthOf 0 1
+width_of_zero = record { some = omega; within_word = omega; holds = omega; least = inl refl }
+
+pub bits-bits_for-returns {𝓁} : needs.bits-bits_for-returns-goal {𝓁}
+bits-bits_for-returns known = elim known.if-most-eq0.branch [
+  | inl way ↦ subst (IsWidthOf known.args.most) (sym way.value-is)
+      (subst (λ most. IsWidthOf most 1) (sym way.if-most-eq0.is) width_of_zero)
+  | inr way ↦
+    let some : 0 < known.args.most = omega only way.if-most-eq0.is in
+    let count = way.leading_zeros.ensures.value.above_one some in
+    width_of known.args.most known.if-most-eq0.value some (omega only (count, way.value-is)) (omega only way.value-is)
+]

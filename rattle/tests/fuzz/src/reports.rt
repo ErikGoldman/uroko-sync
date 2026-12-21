@@ -1,0 +1,78 @@
+//! How a server and a client must report what they refuse: each refused packet is a bad packet, and each bad packet is
+//! an event until there have been too many of them from one peer or of one message.
+
+use bit_buffer::BitBuffer;
+use fixture::message_of;
+
+use crate::peers::{ClientSide, PEER, ServerSide};
+
+/// What a side had reported before a packet.
+#[derive(Clone, Copy, Drop)]
+pub struct Before {
+    events: usize,
+    bad_packets: u64,
+}
+
+impl Before {
+    pub fn client(side: &ClientSide) -> Before {
+        Before { events: side.host.events.len(), bad_packets: side.client.stats().bad_packets }
+    }
+
+    pub fn server(side: &ServerSide) -> Before {
+        Before { events: side.host.events.len(), bad_packets: side.server.stats().bad_packets }
+    }
+}
+
+/// Checks how the client reported a packet that it had seen few bad packets before.
+pub fn check_client_report(side: &ClientSide, before: Before, packet: &BitBuffer, accepted: bool, case: &str) {
+    let refused = side.client.stats().bad_packets - before.bad_packets;
+    assert_eq!(refused, if accepted { 0 } else { 1 }, "{case}");
+    let bad: Vec<&client::Event> =
+        side.host.events[before.events..].iter().filter(|event| matches!(event, client::Event::BadPacket { .. })).collect();
+    if accepted {
+        assert!(bad.is_empty(), "{case}: {bad:?}");
+        return;
+    }
+    let [client::Event::BadPacket { message, problem }] = bad.as_slice() else {
+        panic!("{case}: {bad:?}");
+    };
+    assert_eq!(*message, message_of(packet), "{case}");
+    assert_eq!(*problem == client::PacketProblem::NoMessage, message.is_none(), "{case}");
+    check_client_totals(side, case);
+}
+
+/// Checks how the server reported a packet from `PEER`, which it had seen few bad packets of before. An acknowledgement
+/// of what isn't awaited any more is refused without being bad.
+pub fn check_server_report(side: &ServerSide, before: Before, packet: &BitBuffer, accepted: bool, case: &str) {
+    let bad_packets = side.server.stats().bad_packets - before.bad_packets;
+    assert!(bad_packets <= 1 && !(accepted && bad_packets == 1), "{case}");
+    let bad: Vec<&server::Event> =
+        side.host.events[before.events..].iter().filter(|event| matches!(event, server::Event::BadPacket { .. })).collect();
+    if bad_packets == 0 {
+        assert!(bad.is_empty(), "{case}: {bad:?}");
+        return;
+    }
+    let [server::Event::BadPacket { peer, message, problem }] = bad.as_slice() else {
+        panic!("{case}: {bad:?}");
+    };
+    assert_eq!((*peer, *message), (PEER as u64, message_of(packet)), "{case}");
+    assert_eq!(*problem == server::PacketProblem::NoMessage, message.is_none(), "{case}");
+    check_server_totals(side, case);
+}
+
+/// Every bad packet was reported or silenced.
+pub fn check_client_totals(side: &ClientSide, case: &str) {
+    let stats = side.client.stats();
+    let reported = side.host.events.iter().filter(|event| matches!(event, client::Event::BadPacket { .. })).count();
+    assert_eq!(stats.bad_packets, reported as u64 + stats.silenced_bad_packets, "{case}");
+    let silenced = side.host.events.iter().filter(|event| matches!(event, client::Event::BadPacketsSilenced { .. }));
+    assert_eq!(silenced.count() != 0, stats.silenced_bad_packets != 0, "{case}");
+}
+
+pub fn check_server_totals(side: &ServerSide, case: &str) {
+    let stats = side.server.stats();
+    let reported = side.host.events.iter().filter(|event| matches!(event, server::Event::BadPacket { .. })).count();
+    assert_eq!(stats.bad_packets, reported as u64 + stats.silenced_bad_packets, "{case}");
+    let silenced = side.host.events.iter().filter(|event| matches!(event, server::Event::BadPacketsSilenced { .. }));
+    assert_eq!(silenced.count() != 0, stats.silenced_bad_packets != 0, "{case}");
+}

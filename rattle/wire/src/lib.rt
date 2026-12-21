@@ -1,0 +1,34 @@
+//! The fields that packets are made of, bit for bit as the C++ library has them.
+//!
+//! Each `write_` function says which bits it appends, and its `read_` function gives the value back whenever those
+//! bits come next. What is read may come from anyone, so reading anything else is an error or some other value, and
+//! never a panic.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod bits;
+mod frames;
+mod messages;
+mod network_id;
+#[cfg(test)]
+mod tests;
+
+pub use bits::{read_flag, read_number, write_flag, write_number};
+pub use frames::{read_baseline_frame, read_cue_frame, write_baseline_frame, write_cue_frame};
+pub use messages::{
+    Message, Moment, Pong, Protocol, SUBFRAMES, UpdateHeader, bits_for, read_message, read_pong, read_text,
+    read_update_header, write_message, write_pong, write_text, write_update_header,
+};
+pub use network_id::{NetworkIdWidth, read_either_width, read_network_id, write_either_width, write_network_id};
+
+/// How many bits name a client in connect packets.
+pub const CLIENT_ID_BITS: usize = 8;
+pub const ACK_COUNT_BITS: usize = 5;
+pub const MAX_ACK_COUNT: usize = 31;
+pub const INPUT_COUNT_BITS: usize = 5;
+pub const MAX_INPUT_COUNT: usize = 31;
+
+/// How many frames each side keeps as possible baselines. The capacities match, so that the client still has a
+/// candidate for every ack that the server may choose.
+pub const BASELINE_RETENTION: usize = 64;

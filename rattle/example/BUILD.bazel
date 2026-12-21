@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The usage example of the README, proved like any crate, so that it shows what proving an application takes.
+rattle_binary(
+    name = "example",
+    deps = [
+        "//client",
+        "//component",
+        "//cue",
+        "//link",
+        "//schema",
+        "//server",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+

@@ -1,0 +1,183 @@
+//! Ported from tests/components.test.cpp, and from tests/quantized_bytes.test.cpp what concerns frames.
+
+ghost { from Rattle.core.specs.Numbers.Int use signed, unsigned };
+ghost { from Rattle.component.specs.Lemmas.Casts use unsigned_signed };
+use std::any::Any;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use registry::{Key, Registry};
+use storage::Entity;
+use wire::{read_number, write_number};
+
+use crate::{Components, Entry, Frames, References, SyncCodec};
+
+mod archetypes;
+mod builtin;
+mod codecs;
+mod frames;
+mod references;
+mod words;
+
+ghost { from Rattle.wire.specs use low_bits };
+ghost { from Rattle.registry.specs use IsKeyOf, Kept };
+
+pub const NO_BASELINE: Frames = Frames { current: 1, baseline: 0 };
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Point {
+    pub x: u8,
+    pub y: u8,
+}
+
+/// Sends `y` only if it is asked to, so that one component has two encodings.
+#[derive(Clone, Copy, Drop)]
+pub struct PointCodec {
+    pub sends_y: bool,
+}
+
+impl SyncCodec for PointCodec {
+    type Value = Point;
+    type Quantized = (u8, u8);
+    type Error = ();
+
+    ghost quantized = { λ _ point. (point.x, point.y) };
+    ghost restored = { λ _ point. record { x = point.0; y = point.1 } };
+    ghost Fits = { λ _ point. (point.0 < 2 ^ 8) × (point.1 < 2 ^ 8) };
+    ghost rounds_once = { λ _ _ _. refl };
+    ghost encoded = { λ self _ _ point. cond self.sends_y (low_bits 16 (point.0 + point.1 * 256)) (low_bits 8 point.0) };
+    ghost portable = {
+        λ self point. ltb point.0 (2 ^ 8) && ltb point.1 (2 ^ 8) && (self.sends_y || eqb point.1 0)
+    };
+
+    const INTERPOLATES: bool = true;
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Point) -> (u8, u8) {
+        (value.x, value.y)
+    }
+
+    fn dequantize(&self, quantized: (u8, u8)) -> Point {
+        Point { x: quantized.0, y: quantized.1 }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(u8, u8)>,
+        current: (u8, u8),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        if self.sends_y {
+            write_number(out, current.0 as u32 + current.1 as u32 * 256, 16);
+        } else {
+            write_number(out, current.0 as u32, 8);
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(u8, u8)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(u8, u8), DecodeError> {
+        if self.sends_y {
+            let both = read_number(input, 16)?;
+            return Ok(((both % 256) as u8, (both / 256) as u8));
+        }
+        Ok((read_number(input, 8)? as u8, 0))
+    }
+
+    fn should_roll_back(&self, predicted: (u8, u8), authoritative: (u8, u8)) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: (u8, u8), _: (u8, u8)) {}
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Health(pub i32);
+
+/// Can neither interpolate nor roll back.
+#[derive(Clone, Copy, Drop)]
+pub struct HealthCodec;
+
+impl SyncCodec for HealthCodec {
+    type Value = Health;
+    type Quantized = u32;
+    type Error = ();
+
+    ghost quantized = { λ _ health. unsigned 32 health.field-0 };
+    ghost restored = { λ _ health. record { field-0 = signed 32 health } };
+    ghost Fits = { λ _ health. health < 2 ^ 32 };
+    ghost rounds_once = { λ _ health fits. unsigned_signed 32 health fits };
+    ghost encoded = { λ _ _ _ health. low_bits 32 health };
+    ghost portable = { λ _ health. ltb health (2 ^ 32) };
+
+    fn quantize(&self, value: &Health) -> u32 {
+        value.0.cast_unsigned()
+    }
+
+    fn dequantize(&self, quantized: u32) -> Health {
+        Health(quantized.cast_signed())
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<u32>, current: u32, _: &mut R, out: &mut BitBuffer) {
+        write_number(out, current, 32);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<u32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u32, DecodeError> {
+        read_number(input, 32)
+    }
+
+    fn error_between(&self, _: u32, _: u32) {}
+}
+
+pub const POINT: usize = 0;
+pub const POINT_X_ONLY: usize = 1;
+pub const HEALTH: usize = 2;
+
+pub type All = (Entry<PointCodec>, (Entry<PointCodec>, (Entry<HealthCodec>, ())));
+
+#[partial]
+pub fn registered<T: Any + Drop>(registry: &mut Registry, name: &str) -> Key<T>
+    ensures { IsKeyOf registry.new result }
+    ensures keys { Kept registry.old registry.new }
+    panics_only_if { ⊤ }
+{
+    match registry.register(name) {
+        Ok(key) => key,
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+pub fn tag(registry: &mut Registry, name: &str) -> Entity
+    ensures { Kept registry.old registry.new }
+    panics_only_if { ⊤ }
+{
+    match registry.register_tag(name) {
+        Ok(tag) => tag,
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+pub fn all_components(registry: &mut Registry) -> All
+    panics_only_if { ⊤ }
+{
+    let point = registered::<Point>(registry, "Point");
+    let health = registered::<Health>(registry, "Health");
+    (
+        Entry { key: point.clone(), codec: PointCodec { sends_y: true } },
+        (Entry { key: point, codec: PointCodec { sends_y: false } }, (Entry { key: health, codec: HealthCodec }, ())),
+    )
+}

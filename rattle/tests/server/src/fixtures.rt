@@ -1,0 +1,495 @@
+//! A game for the server to send: the components of `sample`, whose codecs here also note how they are used, a cue
+//! that notes where it is played, and a host that keeps what the server asks of it.
+
+#![dialect(Rust)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    ArchetypeId, ClientId, Components, EntityReference, Entry, Frames, NetworkOwner, NoReferences, References,
+    Replicate, SyncCodec, read_reference, write_reference,
+};
+use cue::{CueCodec, CueValue, Cues, NoCue, Played};
+use registry::{Key, Registry};
+use sample::{
+    DeltaCodec, DeltaPosition, Target, HealthCodec, Keys, LargeCodec, PositionCodec, TargetCodec, TinyCodec,
+};
+use schema::Schema;
+use server::{Decision, Destroyed, Display, Event, FrameBatch, Host, PeerId, Server, ServerOptions, SimulatedFrame};
+use storage::Entity;
+use wire::Protocol;
+
+use crate::packets::{Decoder, Update};
+
+pub use sample::{DELTA, HEALTH, LARGE, POSITION, TARGET, TINY};
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+
+/// What the codecs and the cue saw.
+#[derive(Default)]
+pub struct Calls {
+    pub quantized: usize,
+    /// The frames that each serialized value was given, and whether it had a baseline.
+    pub serialized: Vec<(Frames, bool)>,
+    pub deserialized: Vec<(Frames, bool)>,
+    pub played: Vec<(Entity, Shot, Played)>,
+}
+
+pub type Log = Rc<RefCell<Calls>>;
+
+/// A codec of `sample` that notes its calls.
+pub struct Noted<S: SyncCodec> {
+    pub codec: S,
+    pub log: Log,
+}
+
+impl<S: SyncCodec> SyncCodec for Noted<S> {
+    type Value = S::Value;
+    type Quantized = S::Quantized;
+    type Error = S::Error;
+
+    const HAS_REFERENCES: bool = S::HAS_REFERENCES;
+    const INTERPOLATES: bool = S::INTERPOLATES;
+    const BLENDS_ERRORS: bool = S::BLENDS_ERRORS;
+    const ROLLS_BACK: bool = S::ROLLS_BACK;
+
+    fn quantize(&self, value: &S::Value) -> S::Quantized {
+        self.log.borrow_mut().quantized += 1;
+        self.codec.quantize(value)
+    }
+
+    fn dequantize(&self, quantized: S::Quantized) -> S::Value {
+        self.codec.dequantize(quantized)
+    }
+
+    fn serialize<R: References>(
+        &self,
+        frames: Frames,
+        baseline: Option<S::Quantized>,
+        current: S::Quantized,
+        references: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        self.log.borrow_mut().serialized.push((frames, baseline.is_some()));
+        self.codec.serialize(frames, baseline, current, references, out);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        frames: Frames,
+        baseline: Option<S::Quantized>,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<S::Quantized, DecodeError> {
+        self.log.borrow_mut().deserialized.push((frames, baseline.is_some()));
+        self.codec.deserialize(frames, baseline, references, input)
+    }
+
+    fn interpolate(&self, from: S::Quantized, to: S::Quantized, alpha: f32) -> S::Quantized {
+        self.codec.interpolate(from, to, alpha)
+    }
+
+    fn should_roll_back(&self, predicted: S::Quantized, authoritative: S::Quantized) -> bool {
+        self.codec.should_roll_back(predicted, authoritative)
+    }
+
+    fn error_between(&self, shown: S::Quantized, actual: S::Quantized) -> S::Error {
+        self.codec.error_between(shown, actual)
+    }
+
+    fn with_error(&self, actual: S::Quantized, error: S::Error) -> S::Quantized {
+        self.codec.with_error(actual, error)
+    }
+
+    fn blend_out(&self, error: S::Error, seconds: f32) -> S::Error {
+        self.codec.blend_out(error, seconds)
+    }
+}
+
+/// A shot, maybe at someone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shot {
+    pub id: u32,
+    pub at: EntityReference,
+}
+
+pub struct ShotCodec {
+    log: Log,
+}
+
+impl CueCodec for ShotCodec {
+    type Value = Shot;
+    type Stored = (u32, EntityReference);
+
+    ghost stored = { λ shot. (shot.id, shot.at) };
+    ghost restored = { λ words. record { id = words.0; at = words.1 } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Shot";
+    const HAS_REFERENCES: bool = true;
+
+    fn serialize<R: References>(&self, value: &Shot, references: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(value.id as u64, 16);
+        write_reference(out, value.at.entity, references);
+    }
+
+    fn deserialize<R: References>(&self, references: &R, input: &mut BitBuffer) -> Result<Shot, DecodeError> {
+        let id = input.read_unsigned_bits(16)? as u32;
+        Ok(Shot { id, at: read_reference(input, references)? })
+    }
+
+    fn play(&self, _: &mut Registry, entity: Entity, value: &Shot, played: Played) -> bool {
+        self.log.borrow_mut().played.push((entity, *value, played));
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Shot) {}
+
+    fn same(&self, one: &Shot, other: &Shot) -> bool {
+        one.id == other.id
+    }
+
+    fn store(value: &Shot) -> (u32, EntityReference) {
+        (value.id, value.at)
+    }
+
+    fn restore((id, at): (u32, EntityReference)) -> Shot {
+        Shot { id, at }
+    }
+}
+
+pub type All = (
+    Entry<Noted<PositionCodec>>,
+    (
+        Entry<Noted<HealthCodec>>,
+        (
+            Entry<Noted<DeltaCodec>>,
+            (Entry<Noted<LargeCodec>>, (Entry<Noted<TinyCodec>>, (Entry<Noted<TargetCodec>>, ()))),
+        ),
+    ),
+);
+pub type AllCues = (ShotCodec, ());
+pub type GameSchema = Schema<All, AllCues>;
+pub type GameServer = Server<All, AllCues>;
+pub type ShotCue = CueValue<Shot, NoCue>;
+
+fn noted<S: SyncCodec>(key: &Key<S::Value>, codec: S, log: &Log) -> Entry<Noted<S>> {
+    Entry { key: key.clone(), codec: Noted { codec, log: log.clone() } }
+}
+
+/// A registry with the components of `sample`, and what is noted of them. Tests place entities by their
+/// `DeltaPosition`, a place that is sent in small steps once the client has a baseline.
+pub struct World {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub log: Log,
+}
+
+fn registered<T: std::any::Any>(registry: &mut Registry, name: &str) -> Key<T> {
+    registry.register::<T>(name).ok().unwrap()
+}
+
+impl World {
+    /// With a schema that has no archetypes yet.
+    pub fn new(seconds_per_frame: f64) -> (World, GameSchema) {
+        let mut registry = Registry::new();
+        let keys = Keys {
+            position: registered(&mut registry, "Position"),
+            health: registered(&mut registry, "Health"),
+            delta: registered(&mut registry, "DeltaPosition"),
+            large: registered(&mut registry, "LargePayload"),
+            tiny: registered(&mut registry, "TinyFlags"),
+            target: registered(&mut registry, "Target"),
+            owner: registered::<NetworkOwner>(&mut registry, "NetworkOwner"),
+        };
+        let log: Log = Rc::new(RefCell::new(Calls::default()));
+        let components = (
+            noted(&keys.position, PositionCodec, &log),
+            (
+                noted(&keys.health, HealthCodec, &log),
+                (
+                    noted(&keys.delta, DeltaCodec, &log),
+                    (
+                        noted(&keys.large, LargeCodec, &log),
+                        (noted(&keys.tiny, TinyCodec, &log), (noted(&keys.target, TargetCodec, &log), ())),
+                    ),
+                ),
+            ),
+        );
+        let cues = (ShotCodec { log: log.clone() }, ());
+        let schema = Schema::new(&mut registry, keys.owner.clone(), components, cues, seconds_per_frame).ok().unwrap();
+        (World { registry, keys, log }, schema)
+    }
+
+    /// An entity at this place, to be sent with this archetype.
+    pub fn spawn(&mut self, schema: &GameSchema, archetype: ArchetypeId, x: i32, y: i32) -> Entity {
+        let entity = self.registry.create();
+        self.move_to(entity, x, y);
+        assert!(schema.replicate(&mut self.registry, entity, archetype));
+        entity
+    }
+
+    pub fn move_to(&mut self, entity: Entity, x: i32, y: i32) {
+        self.registry.add(&self.keys.delta, entity, DeltaPosition { x, y }).ok().unwrap();
+    }
+
+    pub fn aim(&mut self, source: Entity, target: Entity) {
+        let target = Target { target: EntityReference { entity: target, ..EntityReference::default() } };
+        self.registry.add(&self.keys.target, source, target).ok().unwrap();
+    }
+
+    pub fn place(&self, entity: Entity) -> DeltaPosition {
+        *self.registry.get(&self.keys.delta, entity).unwrap()
+    }
+
+    pub fn shoot(&mut self, schema: &GameSchema, frame: u32, by: Entity, id: u32, at: Entity, only_to_owner: bool) {
+        let shot = CueValue::First(Shot { id, at: EntityReference { entity: at, ..EntityReference::default() } });
+        self.registry.write_singleton(&schema.emitted).emit::<AllCues>(frame, by, shot, 0.5, only_to_owner).unwrap();
+    }
+
+    pub fn quantized(&self) -> usize {
+        self.log.borrow().quantized
+    }
+}
+
+/// The archetype that most tests send: a `DeltaPosition`, to everyone.
+pub fn define_moving(world: &World, schema: &mut GameSchema) -> ArchetypeId {
+    schema.define(&world.registry, "Moving", &[], &[Replicate::to_all(DELTA)]).unwrap()
+}
+
+/// A server of moving entities, and its archetype.
+pub fn moving_server(options: ServerOptions) -> (World, GameServer, ArchetypeId) {
+    moving_server_every(SECONDS_PER_FRAME, options)
+}
+
+pub fn moving_server_every(seconds_per_frame: f64, options: ServerOptions) -> (World, GameServer, ArchetypeId) {
+    let (mut world, mut schema) = World::new(seconds_per_frame);
+    let moving = define_moving(&world, &mut schema);
+    let server = Server::new(&mut world.registry, schema, options);
+    (world, server, moving)
+}
+
+pub fn options() -> ServerOptions {
+    ServerOptions::new(Protocol::default())
+}
+
+/// What the host's game does in each frame.
+pub enum Game {
+    Still,
+    /// Each entity with a `DeltaPosition`, which is its owner's input, moves its `Position` by it.
+    InputMovesPosition(Keys),
+    /// Each `DeltaPosition` is (10, 20) times the frame.
+    FollowFrame(Keys),
+}
+
+/// Who connects. Without a token, anyone does.
+pub struct Doorman {
+    pub token: Option<Vec<u8>>,
+    /// The id to give instead of the proposed one.
+    pub client: Option<ClientId>,
+}
+
+/// What the host says of entities: `usual`, unless one of `chosen` is for the client and the entity.
+pub struct Decider {
+    pub usual: Decision,
+    pub chosen: Vec<(Option<ClientId>, Entity, Decision)>,
+    pub count: usize,
+}
+
+impl Decider {
+    pub fn choose(&mut self, entity: Entity, priority: f32) {
+        self.chosen.push((None, entity, Decision { priority, ..Decision::ALWAYS }));
+    }
+}
+
+/// A frame as `Host::simulated` saw it.
+pub struct Published {
+    pub frame: u32,
+    pub changed: Vec<u32>,
+    pub destroyed: Vec<Destroyed>,
+    /// Each cue's entity, frame, id, relevance and whether only the owner gets it.
+    pub cues: Vec<(Entity, u32, u32, f32, bool)>,
+}
+
+/// A host that keeps what it is asked to send and what it is told.
+pub struct Net {
+    pub sent: Vec<(PeerId, BitBuffer)>,
+    pub events: Vec<Event>,
+    pub simulated: Vec<u32>,
+    pub published: Vec<Published>,
+    /// Each batch of frames, with how many packets had been sent by then.
+    pub batches: Vec<(FrameBatch, usize)>,
+    pub game: Game,
+    pub doorman: Doorman,
+    pub decider: Decider,
+    pub display: Option<(Display, ClientId)>,
+    pub decoder: Decoder,
+}
+
+impl Net {
+    pub fn new() -> Net {
+        Net {
+            sent: Vec::new(),
+            events: Vec::new(),
+            simulated: Vec::new(),
+            published: Vec::new(),
+            batches: Vec::new(),
+            game: Game::Still,
+            doorman: Doorman { token: None, client: None },
+            decider: Decider { usual: Decision::ALWAYS, chosen: Vec::new(), count: 0 },
+            display: None,
+            decoder: Decoder::new(Protocol::default()),
+        }
+    }
+
+    pub fn with_protocol(protocol: Protocol) -> Net {
+        Net { decoder: Decoder::new(protocol), ..Net::new() }
+    }
+
+    /// Takes the packets sent so far, which must all be updates, and reads them.
+    pub fn updates(&mut self, schema: &GameSchema) -> Vec<(PeerId, Update)> {
+        let sent = std::mem::take(&mut self.sent);
+        let mut updates = Vec::new();
+        for (peer, packet) in sent {
+            updates.push((peer, self.decoder.read(schema, peer, &packet)));
+        }
+        updates
+    }
+
+    /// The only update that was sent since the last look.
+    pub fn update(&mut self, schema: &GameSchema) -> Update {
+        let mut updates = self.updates(schema);
+        assert_eq!(updates.len(), 1);
+        updates.pop().unwrap().1
+    }
+
+    /// The update to this peer, of those sent since the last look, which must be one for each.
+    pub fn update_to(updates: &[(PeerId, Update)], peer: PeerId) -> &Update {
+        let mine: Vec<&Update> = updates.iter().filter(|(to, _)| *to == peer).map(|(_, update)| update).collect();
+        assert_eq!(mine.len(), 1);
+        mine[0]
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+}
+
+impl Host for Net {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        self.sent.push((peer, packet.clone()));
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        self.simulated.push(frame);
+        match &self.game {
+            Game::Still => {}
+            Game::InputMovesPosition(keys) => {
+                for entity in entities_with(registry, &keys.delta) {
+                    let step = *registry.get(&keys.delta, entity).unwrap();
+                    let position = registry.write(&keys.position, entity).unwrap();
+                    position.x += step.x as f32;
+                    position.y += step.y as f32;
+                }
+            }
+            Game::FollowFrame(keys) => {
+                for entity in entities_with(registry, &keys.delta) {
+                    let place = DeltaPosition { x: frame as i32 * 10, y: frame as i32 * 20 };
+                    registry.add(&keys.delta, entity, place).ok().unwrap();
+                }
+            }
+        }
+    }
+
+    fn connect(&mut self, _: PeerId, token: &[u8], proposed: ClientId) -> Result<ClientId, Vec<u8>> {
+        match &self.doorman.token {
+            Some(wanted) if wanted.as_slice() != token => Err(b"bad token".to_vec()),
+            _ => Ok(self.doorman.client.unwrap_or(proposed)),
+        }
+    }
+
+    fn decide(&mut self, client: ClientId, entity: Entity) -> Decision {
+        let decider = &mut self.decider;
+        decider.count += 1;
+        for (only_for, chosen, decision) in decider.chosen.iter() {
+            if *chosen == entity && only_for.is_none_or(|only| only == client) {
+                return *decision;
+            }
+        }
+        decider.usual
+    }
+
+    fn event(&mut self, event: Event) {
+        self.events.push(event);
+    }
+
+    fn simulated<C: Components, Q: Cues>(&mut self, frame: SimulatedFrame<'_, C, Q>) {
+        let mut cues = Vec::new();
+        for cue in frame.cues {
+            let id = shot_id(frame.schema, &cue.value);
+            cues.push((cue.entity, cue.frame, id, cue.relevance_seconds, cue.only_to_owner));
+        }
+        if let Some((display, viewer)) = &mut self.display {
+            display.capture(&frame, *viewer);
+        }
+        self.published.push(Published {
+            frame: frame.frame,
+            changed: frame.changed.to_vec(),
+            destroyed: frame.destroyed.to_vec(),
+            cues,
+        });
+    }
+
+    fn frames_completed(&mut self, _: &mut Registry, batch: FrameBatch) {
+        self.batches.push((batch, self.sent.len()));
+    }
+}
+
+/// The id of a shot, which a host that is generic in its cues can't name: its first 16 bits.
+fn shot_id<C: Components, Q: Cues>(schema: &Schema<C, Q>, cue: &Q::Value) -> u32 {
+    let mut bits = BitBuffer::new();
+    schema.cues.serialize(cue, &mut NoReferences, &mut bits);
+    bits.read_unsigned_bits(16).unwrap() as u32
+}
+
+fn entities_with<T>(registry: &Registry, key: &Key<T>) -> Vec<Entity> {
+    let mut entities = Vec::new();
+    for index in registry.entities_with(key.id()).members() {
+        entities.push(registry.entity_slots()[*index as usize]);
+    }
+    entities
+}
+
+/// Ticks one frame.
+pub fn step(server: &mut GameServer, world: &mut World, net: &mut Net) {
+    let seconds = server.schema().seconds_per_frame();
+    assert!(server.tick(&mut world.registry, seconds, net));
+}
+
+/// A client's host that keeps what it is asked to send, and simulates nothing.
+pub struct Player {
+    sent: Vec<BitBuffer>,
+}
+
+impl Player {
+    pub fn new() -> Player {
+        Player { sent: Vec::new() }
+    }
+
+    pub fn take_sent(&mut self) -> Vec<BitBuffer> {
+        std::mem::take(&mut self.sent)
+    }
+}
+
+impl client::Host for Player {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn resimulate(&mut self, _: &mut Registry, _: u32, _: Option<&[Entity]>) {}
+}

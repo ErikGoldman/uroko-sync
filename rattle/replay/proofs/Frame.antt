@@ -1,0 +1,35 @@
+-- Changing one of an archetype's components leaves what the entity has of the others.
+
+mod Frame where
+
+from RattleGenerated.Prelude use List, Option, Some, refl, ℕ, ◌≡◌
+from std.Path use ◌∙◌
+from native.List use get_elem?
+from RattleOwnership.Ends use Ends
+from Rattle.registry.specs use World
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.specs use Apart, ReadsOwn
+from Rattle.replay.specs use KeptOutside
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+
+-- `changed` is the component at `place`, and only its storage changed; `ids` and `words_in` are the components'.
+pub others_kept : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → ReadsOwn ids words_in
+    → (components : List ArchetypeComponent) → Apart components
+    → ((p : ℕ) (one : ArchetypeComponent) → get_elem? components p ≡ Some one → get_elem? ids one.index ≡ Some one.id)
+    → (place : ℕ) (changed : ArchetypeComponent) → get_elem? components place ≡ Some changed
+    → (ends : Ends) (old new : World)
+    → ((at : ℕ) → (at ≡ changed.id.index → ⊥) → new.components at ≡ old.components at) → new.entities ≡ old.entities
+    → (entity : Entity) (p : ℕ) (one : ArchetypeComponent) → get_elem? components p ≡ Some one → (p ≡ place → ⊥)
+    → words_in ends new one.index entity ≡ words_in ends old one.index entity
+others_kept ids words_in local components apart id_of place changed at_place ends old new storage alive
+    entity p one found apart_place =
+  let apart_ids : one.id.index ≡ changed.id.index → ⊥ = λ same. apart_place (apart p place one changed found at_place same) in
+  local ends old new one.index one.id entity (id_of p one found) (storage one.id.index apart_ids) (grind (alive))
+
+pub kept_same : (components : List ArchetypeComponent) (world : World) → KeptOutside components world world
+kept_same components world = (λ _ _. refl, refl)
+
+pub kept_then : (components : List ArchetypeComponent) (first second third : World) → KeptOutside components first second
+    → KeptOutside components second third → KeptOutside components first third
+kept_then components first second third (storage, alive) (storage', alive') =
+    (λ at outside. storage' at outside ∙ storage at outside, alive' ∙ alive)

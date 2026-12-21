@@ -1,0 +1,125 @@
+-- The bytes of an event, and what it means to read them.
+
+pub mod Codes
+
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Result, [], cond, length, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.trace.types use
+    event-Event as Event, event-Payload as Payload, event-Scope as Scope, event-Subject as Subject,
+    header-Header as Header, codes-Mode as Mode
+from Rattle.storage.types use entity-Entity as Entity
+from Codes use *
+pub from Codes use kind_byte, mode_byte, role_byte, source_byte
+
+abbrev pub Any : {A : Type 0} → A → Type 0
+Any _ = record {}
+
+-- Reading gives back any value that `Fits`, wherever its bytes come next, and leaves what follows them.
+-- Fields that are written one after another are thus read one after another.
+abbrev pub ReadsBack : {A E : Type 0} (bytes_of : A → List ℕ) (Fits : A → Type 0) (old new : List ℕ)
+    → Result A E → Type 0
+ReadsBack {A = A} bytes_of Fits old new result =
+    (value : A) (rest : List ℕ) → Fits value → old ≡ bytes_of value ++ rest
+    → (result ≡ Ok value) × (new ≡ rest)
+
+abbrev pub entity : Entity → List ℕ
+entity it = little_endian 8 (it.version * 2 ^ 32 + it.index)
+
+abbrev pub flag : Bool → List ℕ
+flag it = [ cond it 1 0 ]
+
+abbrev pub text : List ℕ → List ℕ
+text it = little_endian 4 (length it) ++ it
+
+abbrev pub subject : Subject → List ℕ
+subject it = entity it.server_entity ++ (entity it.local_entity ++ (little_endian 8 it.client_network_id
+    ++ (little_endian 4 it.wire_network_id ++ (little_endian 4 it.network_version ++ little_endian 4 it.archetype))))
+
+abbrev pub scope : Scope → List ℕ
+scope it = little_endian 4 it.id ++ (little_endian 4 it.parent ++ (text it.name.now
+    ++ (little_endian 8 it.begin_bits ++ (little_endian 8 it.end_bits ++ little_endian 8 it.payload_bits))))
+
+abbrev pub each_scope : List Scope → List ℕ
+each_scope [] = []
+each_scope (it ∷ rest) = scope it ++ each_scope rest
+
+-- The fields from an event's `component` to its `remove`.
+abbrev pub change : Entity → Entity → (cue_type : ℕ) → (previous_mode mode : Mode) → (remove : Bool) → List ℕ
+change component tag cue_type previous_mode mode remove = entity component ++ (entity tag
+    ++ (little_endian 2 cue_type ++ ([ mode_byte previous_mode ] ++ ([ mode_byte mode ] ++ flag remove))))
+
+mod _ {Scopes : Type 0} where
+  abbrev pub payload : Payload Scopes → List Scope → List ℕ
+  payload it scopes = [ source_byte it.source ] ++ (little_endian 8 it.wire_bits ++ (little_endian 8 it.payload_bits
+      ++ ([ it.tags ] ++ (little_endian 4 (length scopes) ++ each_scope scopes))))
+
+  -- The scopes are apart, since an event that is written lends them and one that was read owns them.
+  abbrev pub event : Event Scopes → List Scope → List ℕ
+  event it scopes = [ role_byte it.role ] ++ (little_endian 8 it.client ++ (little_endian 4 it.frame
+      ++ (subject it.subject ++ (change it.component it.tag it.cue_type it.previous_mode it.mode it.remove
+      ++ (text it.text.now ++ (text it.name.now ++ payload it.payload scopes))))))
+
+  abbrev pub record_bytes : ℕ → Event Scopes → List Scope → List ℕ
+  record_bytes timestamp it scopes = [ kind_byte it.kind ] ++ (little_endian 8 timestamp
+      ++ (little_endian 4 (length (event it scopes)) ++ event it scopes))
+
+-- ---- Clauses see a `u32` as any natural number, so its size is said here. Every value that the code can hold fits.
+
+abbrev pub EntityFits : Entity → Type 0
+EntityFits it = (it.version < 2 ^ 32) × (it.index < 2 ^ 32)
+
+pub record SubjectFits (it : Subject) : Type 0 where
+  pub server_entity : EntityFits it.server_entity
+  pub local_entity : EntityFits it.local_entity
+  pub client_network_id : it.client_network_id < 2 ^ 64
+  pub wire_network_id : it.wire_network_id < 2 ^ 32
+  pub network_version : it.network_version < 2 ^ 32
+  pub archetype : it.archetype < 2 ^ 32
+
+pub record ScopeFits (it : Scope) : Type 0 where
+  pub id : it.id < 2 ^ 32
+  pub parent : it.parent < 2 ^ 32
+  pub name : length it.name.now < 2 ^ 32
+  pub begin_bits : it.begin_bits < 2 ^ 64
+  pub end_bits : it.end_bits < 2 ^ 64
+  pub payload_bits : it.payload_bits < 2 ^ 64
+
+abbrev pub ChangeFits : (component tag : Entity) → (cue_type : ℕ) → Type 0
+ChangeFits component tag cue_type = EntityFits component × EntityFits tag × (cue_type < 2 ^ 16)
+
+abbrev pub ScopesFit : List Scope → Type 0
+ScopesFit [] = record {}
+ScopesFit (it ∷ rest) = ScopeFits it × ScopesFit rest
+
+mod _ {Scopes : Type 0} where
+  pub record PayloadFits (it : Payload Scopes) (scopes : List Scope) : Type 0 where
+    pub wire_bits : it.wire_bits < 2 ^ 64
+    pub payload_bits : it.payload_bits < 2 ^ 64
+    pub count : length scopes < 2 ^ 32
+    pub each : ScopesFit scopes
+
+  pub record EventFits (it : Event Scopes) (scopes : List Scope) : Type 0 where
+    pub client : it.client < 2 ^ 8
+    pub frame : it.frame < 2 ^ 32
+    pub subject : SubjectFits it.subject
+    pub change : ChangeFits it.component it.tag it.cue_type
+    pub text : length it.text.now < 2 ^ 32
+    pub name : length it.name.now < 2 ^ 32
+    pub payload : PayloadFits it.payload scopes
+
+abbrev pub read_event_bytes : Event (List Scope) → List ℕ
+read_event_bytes it = event it it.payload.scopes
+
+-- "KTRACE03"
+abbrev pub magic : List ℕ
+magic = [ 75, 84, 82, 65, 67, 69, 48, 51 ]
+
+abbrev pub header_bytes : Header → List ℕ
+header_bytes it = magic ++ (little_endian 2 8 ++ ([ role_byte it.role ]
+    ++ (little_endian 8 it.recorded_unix_ns ++ (little_endian 8 it.client ++ little_endian 4 it.flags))))
+
+pub record HeaderFits (it : Header) : Type 0 where
+  pub client : it.client < 2 ^ 8
+  pub recorded_unix_ns : it.recorded_unix_ns < 2 ^ 64
+  pub flags : it.flags < 2 ^ 32

@@ -1,0 +1,65 @@
+use client::{ClientOptions, Mode};
+use fixture::{ClientHost, NetworkedPosition, Position, define_networked_actor, define_position_actor};
+use trace::{EventKind, MemoryTrace};
+use wire::Protocol;
+
+use crate::pair::{CLIENT, ClientSide, FRAME_DATA, NOTHING_MORE, ServerSide, of_kind, tracer};
+
+/// How many components were traced of each frame, from frame 1.
+fn traced_frames(trace: &MemoryTrace, kind: EventKind) -> Vec<usize> {
+    let mut counts = Vec::new();
+    for record in of_kind(trace, kind) {
+        let frame = record.event.frame as usize;
+        if counts.len() < frame {
+            counts.resize(frame, 0);
+        }
+        counts[frame - 1] += 1;
+    }
+    counts
+}
+
+#[test]
+fn a_client_traces_its_components_once_for_each_frame_that_passes() {
+    let mut server = ServerSide::with_client(define_networked_actor, tracer(NOTHING_MORE));
+    let entity = server.spawn();
+    server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
+    let update = server.tick().remove(0);
+    let mut client = ClientSide::connected(define_networked_actor, tracer(FRAME_DATA));
+    assert!(client.process(&update));
+    client.trace().clear();
+
+    let quarter = |client: &mut ClientSide, count: usize| {
+        for _ in 0..count {
+            client.tick(0.25);
+        }
+        traced_frames(client.trace(), EventKind::FrameComponent)
+    };
+    assert_eq!(quarter(&mut client, 3), Vec::<usize>::new());
+    assert_eq!(quarter(&mut client, 1), vec![1]);
+    assert_eq!(quarter(&mut client, 3), vec![1]);
+    assert_eq!(quarter(&mut client, 1), vec![1, 1]);
+    client.tick(2.0);
+    assert_eq!(traced_frames(client.trace(), EventKind::FrameComponent), vec![1, 1, 1, 1]);
+}
+
+#[test]
+fn a_predicted_entity_is_traced_once_and_in_its_mode() {
+    let mut server = ServerSide::with_client(define_position_actor, tracer(NOTHING_MORE));
+    let entity = server.spawn();
+    server.world.set_position(entity, Position { x: 1.0, y: 2.0 });
+    let update = server.tick().remove(0);
+    let mut options = ClientOptions::connected(Protocol::default(), CLIENT);
+    options.default_mode = Mode::Predicted;
+    let mut client = ClientSide::new(define_position_actor, None, options, tracer(FRAME_DATA));
+    client.host = ClientHost::moving(&client.world.keys);
+
+    assert!(client.process(&update));
+    let modes = |client: &mut ClientSide, kind: EventKind| -> Vec<(u32, trace::Mode)> {
+        of_kind(client.trace(), kind).iter().map(|record| (record.event.frame, record.event.mode)).collect()
+    };
+    assert_eq!(modes(&mut client, EventKind::ComponentReceived), vec![(1, trace::Mode::Predict)]);
+    assert!(modes(&mut client, EventKind::ComponentApplied).is_empty());
+    client.trace().clear();
+    client.tick(1.0);
+    assert_eq!(modes(&mut client, EventKind::FrameComponent), vec![(2, trace::Mode::Predict)]);
+}

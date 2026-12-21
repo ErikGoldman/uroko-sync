@@ -1,0 +1,119 @@
+use crate::changes::ChangedSlots;
+use crate::host::Destroyed;
+use crate::slots::Slots;
+
+ghost { from native.List use get_elem? };
+
+/// Names one of the server's subscribers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SubscriberId(u32);
+
+/// What changed since a subscriber last took its changes. The server keeps adding to it however long that is, as it does
+/// for a client until the client acknowledges.
+#[derive(Drop)]
+pub struct Changes {
+    pub destroyed: ChangedSlots,
+    pub changed: ChangedSlots,
+}
+
+impl Changes {
+    pub fn new() -> Changes {
+        Changes { destroyed: ChangedSlots::new(), changed: ChangedSlots::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.destroyed.clear();
+        self.changed.clear();
+    }
+
+    /// Adds the slots that a frame destroyed and changed.
+    fn note(&mut self, destroyed: &[Destroyed], changed: &[u32])
+        ensures kept {
+            specs.Keeps self.old.destroyed.listed self.new.destroyed.listed
+            × specs.Keeps self.old.changed.listed self.new.changed.listed
+        }
+        ensures destroyed {
+            (k : ℕ) (gone : types.host-Destroyed) → get_elem? destroyed.now k ≡ Some gone
+            → specs.IsListed self.new.destroyed.listed gone.slot
+        }
+        ensures changed {
+            (k slot : ℕ) → get_elem? changed.now k ≡ Some slot → specs.IsListed self.new.changed.listed slot
+        }
+    {
+        for i in 0..destroyed.len() {
+            self.destroyed.add(destroyed[i].slot);
+        }
+        for i in 0..changed.len() {
+            self.changed.add(changed[i]);
+        }
+    }
+}
+
+/// The changes that each subscriber hasn't taken yet.
+#[derive(Drop)]
+pub struct Subscribers {
+    /// By id. None where a subscriber has left.
+    all: Vec<Option<Changes>>,
+    ghost few: { length all < 2 ^ 32 },
+}
+
+impl Subscribers {
+    pub(crate) fn new() -> Subscribers {
+        Subscribers { all: Vec::new() }
+    }
+
+    /// A new subscriber, to whom every entity there is has changed.
+    #[partial]
+    pub(crate) fn add(&mut self, slots: &Slots) -> SubscriberId {
+        let mut changes = Changes::new();
+        for slot in 0..slots.len() as u32 {
+            if slots.is_active(slot) {
+                changes.changed.add(slot);
+            }
+        }
+        let mut place = 0;
+        while place < self.all.len() {
+            if self.all[place].is_none() {
+                self.all[place] = Some(changes);
+                return SubscriberId(place as u32);
+            }
+            place += 1;
+        }
+        assert!(self.all.len() < u32::MAX as usize, "subscriber ids have 32 bits");
+        self.all.push(Some(changes));
+        SubscriberId((self.all.len() - 1) as u32)
+    }
+
+    /// Does nothing if there is no such subscriber.
+    pub(crate) fn remove(&mut self, id: SubscriberId) {
+        if let Some(place) = self.all.get_mut(id.0 as usize) {
+            *place = None;
+        }
+    }
+
+    /// Adds a frame's destroyed and changed slots to the changes of each subscriber.
+    pub(crate) fn note(&mut self, destroyed: &[Destroyed], changed: &[u32])
+        ensures noted {
+            (id : ℕ) (old : types.subscribers-Changes) → get_elem? self.old.all id ≡ Some (Some old)
+            → (new : types.subscribers-Changes) × (get_elem? self.new.all id ≡ Some (Some new))
+              × specs.Notes old new destroyed.now changed.now
+        }
+        ensures same_ids { length self.new.all ≡ length self.old.all }
+    {
+        for place in 0..self.all.len() {
+            if let Some(changes) = &mut self.all[place] {
+                changes.note(destroyed, changed);
+            }
+        }
+    }
+
+    /// Swaps the subscriber's changes into `out`, and starts it again with none. Panics if there is no such subscriber.
+    #[partial]
+    pub(crate) fn take(&mut self, id: SubscriberId, out: &mut Changes) {
+        let Some(Some(changes)) = self.all.get_mut(id.0 as usize) else {
+            panic!("no such subscriber");
+        };
+        std::mem::swap(changes, out);
+        changes.clear();
+    }
+}

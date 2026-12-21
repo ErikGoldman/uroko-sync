@@ -1,0 +1,153 @@
+use std::num::casts::FloatCast;
+
+use storage::Entity;
+
+use crate::Cues;
+
+/// A cue that waits to be sent, or to be shown by the client that predicted it.
+#[derive(Clone, Debug, Drop)]
+pub struct Emitted<V> {
+    pub entity: Entity,
+    pub frame: u32,
+    /// The last frame in which it is still worth sending.
+    pub expires: u32,
+    /// How long it was said to be worth sending. A replay emits it again with this.
+    pub relevance_seconds: f32,
+    pub only_to_owner: bool,
+    pub value: V,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CueError {
+    /// Frame 0 comes before the first one.
+    NoFrame,
+    NoEntity,
+    /// The time is negative or not a number, or ends after the last frame that there is.
+    BadRelevance,
+}
+
+/// A cue in a queue. Its value is in the queue's words, after those of the cues before it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Queued {
+    entity: Entity,
+    frame: u32,
+    expires: u32,
+    relevance_seconds: f32,
+    only_to_owner: bool,
+    kind: usize,
+}
+
+/// The cues that jobs have emitted since the last frame was sent. The registry has one, for the jobs to write to.
+///
+/// The values of all kinds are stored in one buffer of words, as frames store components, so the queue isn't generic.
+/// It is emitted to and drained with the schema's `Cues`. Draining it with others is a bug: it panics if the words
+/// don't line up, and otherwise gives values that mean nothing.
+#[derive(Drop)]
+pub struct CueQueue {
+    seconds_per_frame: f64,
+    cues: Vec<Queued>,
+    words: Vec<u32>,
+}
+
+impl CueQueue {
+    pub fn new(seconds_per_frame: f64) -> CueQueue
+        ensures { result ≡ record { seconds_per_frame = seconds_per_frame; cues = []; words = [] } }
+    {
+        CueQueue { seconds_per_frame, cues: Vec::new(), words: Vec::new() }
+    }
+
+    /// Emits a cue that is worth sending for `relevance_seconds` from `frame` on.
+    pub fn emit<Q: Cues>(
+        &mut self,
+        frame: u32,
+        entity: Entity,
+        value: Q::Value,
+        relevance_seconds: f32,
+        only_to_owner: bool,
+    ) -> Result<(), CueError>
+        ensures emits {
+            result ≡ Ok tt
+            → specs.Emits self.old self.new entity frame relevance_seconds only_to_owner
+                (specs.counted (Q-Cues.kind_of value))
+                (Q-Cues.stored value)
+        }
+        ensures refuses { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        if entity == Entity::default() {
+            return Err(CueError::NoEntity);
+        }
+        if frame == 0 {
+            return Err(CueError::NoFrame);
+        }
+        let Some(expires) = expiry(frame, relevance_seconds, self.seconds_per_frame) else {
+            return Err(CueError::BadRelevance);
+        };
+        let kind = Q::kind(&value);
+        self.cues.push(Queued { entity, frame, expires, relevance_seconds, only_to_owner, kind });
+        store::<Q>(&mut self.words, &value);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.cues }
+    {
+        self.cues.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.cues) 0 }
+    {
+        self.cues.is_empty()
+    }
+
+    /// Moves all cues to the end of `out`, in the order that they were emitted in. Panics if they weren't emitted with
+    /// these `Cues`, as far as it can tell.
+    #[partial]
+    pub fn drain_into<Q: Cues>(&mut self, out: &mut Vec<Emitted<Q::Value>>)
+        ensures { length out.new ≡ length out.old + length self.old.cues }
+        ensures empties {
+            self.new ≡ record { seconds_per_frame = self.old.seconds_per_frame; cues = []; words = [] }
+        }
+    {
+        let mut at = 0;
+        for i in 0..self.cues.len() {
+            let cue = self.cues[i];
+            assert!(cue.kind < Q::count(), "a queue is drained with the cues that it was emitted with");
+            let size = Q::words(cue.kind);
+            assert!(size <= self.words.len() - at, "a queue is drained with the cues that it was emitted with");
+            let value = Q::restore(cue.kind, &self.words[at..at + size]);
+            out.push(Emitted {
+                entity: cue.entity,
+                frame: cue.frame,
+                expires: cue.expires,
+                relevance_seconds: cue.relevance_seconds,
+                only_to_owner: cue.only_to_owner,
+                value,
+            });
+            at += size;
+        }
+        self.cues.clear();
+        self.words.clear();
+    }
+}
+
+/// Appends the words that the value is stored as.
+fn store<Q: Cues>(words: &mut Vec<u32>, value: &Q::Value)
+    ensures { words.new ≡ words.old ++ Q-Cues.stored value.now }
+{
+    let at = words.len();
+    words.resize(at.saturating_add(Q::words_of(value)), 0);
+    Q::store(value, &mut words[at..]);
+}
+
+/// The frame that so many seconds after this one end in. None if there is no such frame.
+pub fn expiry(frame: u32, seconds: f32, seconds_per_frame: f64) -> Option<u32>
+    ensures { (expires : _) → result ≡ Some expires → frame ≤ expires }
+{
+    // An endless time would be no frame anyway; leaving it out keeps the quotient a number.
+    if !(seconds >= 0.0 && seconds < f32::INFINITY && seconds_per_frame > 0.0) {
+        return None;
+    }
+    let frames = (seconds as f64 / seconds_per_frame).ceil();
+    if frames <= (u32::MAX - frame) as f64 { frame.checked_add(FloatCast::<u32>::cast(frames)) } else { None }
+}

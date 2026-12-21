@@ -1,0 +1,73 @@
+-- How a recording's ids are resolved.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Replayed ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, Option, Some, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_elem?-eq-none
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.replay.crate.needs as needs
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.replay.crate.proofs.Entries use inside
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.specs use AreSized, IfSome
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+pub replayed-entity_at-returns {𝓁} : needs.replayed-entity_at-returns-goal {𝓁}
+replayed-entity_at-returns known = elim known.if-place-len.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦
+      let none : get_elem? known.args.entities.now known.args.id ≡ None =
+            get_elem?-eq-none known.args.entities.now (omega) in
+      grind_qf
+  ]
+
+-- A component that the state lacks is one of the schema's, since the archetype's are.
+pub replayed-remove_absent-remove-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-remove_absent-remove-requires-goal {𝓁}
+replayed-remove_absent-remove-requires generics known =
+    let sizes = generics.C-Components.sizes in
+    let found : get_elem? known.args.archetype.now.components known.loop-i.i ≡ Some known.element-components.value =
+          ap (λ it. get_elem? it known.loop-i.i) (sym known.components-components.ensures.value)
+          ∙ known.element-components.is in
+    at_bound sizes known.element-components.value.index (known.requires.unnamed-1 known.loop-i.i known.element-components.value found).0
+
+pub replayed-set_tag-returns-clause-sets {𝓁} : needs.replayed-set_tag-returns-clause-sets-goal {𝓁}
+replayed-set_tag-returns-clause-sets known was_alive = elim known.if-on.branch [
+  | inl way ↦
+      way.add_tag.ensures.tagged was_alive ∙ sym way.if-on.is
+  | inr way ↦ way.remove_by_id.ensures.gone ∙ sym way.if-on.is
+  ]
+
+-- What `get` promises, once its result is known.
+gets_some : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} {it : A} → result ≡ Some it
+    → Gets Fits Picks result → Fits × Picks it
+gets_some {A} {Fits} {Picks} is gets = subst (Gets Fits Picks) is gets
+
+gets_none : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} → result ≡ None
+    → Gets Fits Picks result → Fits → ⊥
+gets_none {A} {Fits} {Picks} is gets = subst (Gets Fits Picks) is gets
+
+pub replayed-impl-ReplayedEntities-entity-returns-clause-found {𝓁} :
+    needs.replayed-impl-ReplayedEntities-entity-returns-clause-found-goal {𝓁}
+replayed-impl-ReplayedEntities-entity-returns-clause-found known replayed found not_default =
+    let inside_list = inside known.deref.result.now known.args.id replayed (grind (found, known.deref.ensures.value)) in
+    elim known.after-match-get.branch [
+      | inl way ↦
+          let (_, picked) = gets_some way.in-Some.is known.get.ensures.value in
+          let same : way.in-Some.field-0.now ≡ replayed = grind (picked, found, known.deref.ensures.value) in
+          grind (way.value-is, same)
+      | inr way ↦ elim way.not-in-Some.branch [
+          | inl none ↦ absurd (gets_none none.in-None.is known.get.ensures.value (grind (inside_list)))
+          | inr equal ↦
+              let (_, picked) = gets_some equal.in-Some.is known.get.ensures.value in
+              let same : equal.in-Some.field-0.now ≡ replayed = grind (picked, found, known.deref.ensures.value) in
+              absurd (not_default (grind (equal.eq.ensures.value, equal.if-not-eq.is, equal.default.ensures.value, same)))
+        ]
+    ]

@@ -1,0 +1,396 @@
+use component::{Archetype, ClientId, Components, EntityReference, NO_CLIENT, NetworkId, References};
+use registry::Registry;
+use std::collections::HashMap;
+use storage::Entity;
+use wire::NetworkIdWidth;
+
+use crate::members::Members;
+use crate::options::Mode;
+use crate::replica::{Following, Local, Replica, StateOf};
+use crate::world;
+
+const NONE: u32 = u32::MAX;
+
+/// The entities that the client knows of, by several names. Their indices are used again after they are removed.
+#[derive(Drop)]
+pub(crate) struct Entities<V: Drop> {
+    replicas: Vec<Option<Replica<V>>>,
+    free: Vec<u32>,
+    /// By the id on the wire.
+    wires: Vec<Wire>,
+    /// Those that the server has destroyed, so that their id on the wire is free for another. They are still there until
+    /// their buffered states are shown.
+    outlived: HashMap<NetworkId, u32>,
+    /// By the index of the local entity. A lookup by local entity reads only this, not the replica, which is large.
+    by_local: Vec<LocalSlot>,
+    pub all: Members,
+    pub buffered: Members,
+    pub predicted: Members,
+    pub with_errors: Members,
+    /// The predicted ones with a rollback to do.
+    pub to_correct: Members,
+}
+
+#[derive(Clone, Copy)]
+struct Wire {
+    /// How often the id was used for another entity. It is counted from 1, but 0 here means 1 too.
+    version: u32,
+    index: u32,
+    /// The last frame in which an entity with this id was destroyed, or 0. Whole states from before it are too late.
+    destroyed: u32,
+}
+
+/// The entry of a wire id that was never used.
+fn unused() -> Wire
+    ensures { result ≡ specs.unused_wire }
+{
+    Wire { version: 0, index: NONE, destroyed: 0 }
+}
+
+/// The replica that a local entity stands for, if `entity` is still the one at this index.
+#[derive(Clone, Copy, Drop)]
+struct LocalSlot {
+    entity: Entity,
+    index: u32,
+    id: NetworkId,
+}
+
+fn no_local() -> LocalSlot {
+    LocalSlot { entity: Entity::default(), index: NONE, id: NetworkId::NONE }
+}
+
+impl<V: Drop> Entities<V> {
+    pub fn new() -> Entities<V> {
+        Entities {
+            replicas: Vec::new(),
+            free: Vec::new(),
+            wires: Vec::new(),
+            outlived: HashMap::new(),
+            by_local: Vec::new(),
+            all: Members::new(),
+            buffered: Members::new(),
+            predicted: Members::new(),
+            with_errors: Members::new(),
+            to_correct: Members::new(),
+        }
+    }
+
+    /// None if there is none with this index. Those in the lists and those that the lookups return are there.
+    pub fn get(&self, index: u32) -> Option<&Replica<V>>
+        ensures { specs.now_of result ≡ specs.replica_at self.now index }
+    {
+        let index = index as usize;
+        if index >= self.replicas.len() {
+            return None;
+        }
+        match &self.replicas[index] {
+            Some(replica) => Some(replica),
+            None => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, index: u32) -> Option<&mut Replica<V>> {
+        match self.replicas.get_mut(index as usize) {
+            Some(Some(replica)) => Some(replica),
+            _ => None,
+        }
+    }
+
+    fn wire(&self, wire_id: u32) -> Wire
+        ensures { result ≡ specs.wire_at self.now wire_id }
+    {
+        if (wire_id as usize) < self.wires.len() { self.wires[wire_id as usize] } else { unused() }
+    }
+
+    /// The id must be within `NetworkId::MAX_WIRE_ID`, which also bounds the memory for this.
+    fn wire_mut(&mut self, wire_id: u32) -> &mut Wire {
+        let index = wire_id as usize;
+        if index >= self.wires.len() {
+            self.wires.resize(index + 1, unused());
+        }
+        &mut self.wires[index]
+    }
+
+    /// What this client calls the entity that the wire id stands for now. `NONE` if the id is out of range.
+    pub fn id_of_wire(&self, client: ClientId, wire_id: u32) -> NetworkId
+        ensures { result ≡ specs.id_of_wire self.now client wire_id }
+    {
+        if wire_id == 0 || wire_id > NetworkId::MAX_WIRE_ID {
+            return NetworkId::NONE;
+        }
+        NetworkId::new(if client == NO_CLIENT { 0 } else { client }, wire_id, self.wire(wire_id).version.max(1))
+    }
+
+    pub fn find(&self, id: NetworkId) -> Option<u32>
+        ensures { result ≡ specs.found self.now id }
+    {
+        let index = self.wire(id.wire_id()).index;
+        if index != NONE && self.has_id(index, id) {
+            return Some(index);
+        }
+        self.outlived.get(&id).copied()
+    }
+
+    fn has_id(&self, index: u32, id: NetworkId) -> bool
+        ensures { result ≡ specs.has_id self.now index id }
+    {
+        match self.get(index) {
+            Some(replica) => replica.id == id,
+            None => false,
+        }
+    }
+
+    pub fn find_wire(&self, wire_id: u32) -> Option<u32> {
+        let index = self.wire(wire_id).index;
+        if index == NONE { None } else { Some(index) }
+    }
+
+    pub fn find_local(&self, entity: Entity) -> Option<u32> {
+        Some(self.local_slot(entity)?.index)
+    }
+
+    /// The id of the replica that the local entity stands for, without reading the replica.
+    pub fn id_of_local(&self, entity: Entity) -> Option<NetworkId> {
+        Some(self.local_slot(entity)?.id)
+    }
+
+    fn local_slot(&self, entity: Entity) -> Option<LocalSlot> {
+        let slot = *self.by_local.get(entity.index() as usize)?;
+        if slot.index != NONE && slot.entity == entity { Some(slot) } else { None }
+    }
+
+    /// The local entity of the replica with this index, unless it has none.
+    pub fn local_of(&self, index: u32) -> Option<Entity>
+        ensures { result ≡ specs.local_of self.now index }
+    {
+        self.get(index)?.local.entity
+    }
+
+    /// What a reference that came earlier stands for now. A reference to an entity that was destroyed is `None`.
+    pub fn refresh(&self, id: NetworkId) -> Option<EntityReference> {
+        if !id.is_some() {
+            return None;
+        }
+        let entity = match self.find(id) {
+            Some(index) => self.local_of(index),
+            None if self.wire(id.wire_id()).version.max(1) != id.version() => return None,
+            None => None,
+        };
+        Some(EntityReference { entity: entity.unwrap_or(Entity::default()), network_id: id })
+    }
+
+    /// Its wire id must not stand for another one. None, with the replica dropped, once there are 2^32 - 1, which no
+    /// memory holds.
+    pub fn add(&mut self, replica: Replica<V>) -> Option<u32> {
+        let id = replica.id;
+        let index = match self.free.pop() {
+            Some(index) if (index as usize) < self.replicas.len() => {
+                self.replicas[index as usize] = Some(replica);
+                index
+            }
+            _ => {
+                let index = self.replicas.len();
+                if index >= NONE as usize {
+                    return None;
+                }
+                self.replicas.push(Some(replica));
+                index as u32
+            }
+        };
+        self.wire_mut(id.wire_id()).index = index;
+        self.all.insert(index);
+        self.list(index);
+        Some(index)
+    }
+
+    /// Puts the entity into the lists that its mode and state say.
+    pub fn list(&mut self, index: u32) {
+        let Some(replica) = self.get(index) else {
+            return;
+        };
+        let mode = replica.mode();
+        let to_correct = match &replica.following {
+            Following::Predicted(predicted) => predicted.rollback != 0,
+            _ => false,
+        };
+        let has_errors = !replica.errors.is_empty();
+        set(&mut self.buffered, index, mode == Mode::Buffered);
+        set(&mut self.predicted, index, mode == Mode::Predicted);
+        set(&mut self.to_correct, index, to_correct);
+        set(&mut self.with_errors, index, has_errors);
+    }
+
+    pub fn note_errors(&mut self, index: u32) {
+        if let Some(replica) = self.get(index) {
+            let has_errors = !replica.errors.is_empty();
+            set(&mut self.with_errors, index, has_errors);
+        }
+    }
+
+    pub fn note_rollback(&mut self, index: u32) {
+        if let Some(Replica { following: Following::Predicted(predicted), .. }) = self.get(index) {
+            let to_correct = predicted.rollback != 0;
+            set(&mut self.to_correct, index, to_correct);
+        }
+    }
+
+    #[partial]
+    pub fn remove(&mut self, registry: &mut Registry, index: u32) {
+        let Some(replica) = self.get(index) else {
+            return;
+        };
+        let id = replica.id;
+        self.remove_local(registry, index);
+        self.all.remove(index);
+        self.buffered.remove(index);
+        self.predicted.remove(index);
+        self.with_errors.remove(index);
+        self.to_correct.remove(index);
+        let wire = self.wire_mut(id.wire_id());
+        if wire.index == index {
+            wire.index = NONE;
+        } else {
+            self.outlived.remove(&id);
+        }
+        if let Some(slot) = self.replicas.get_mut(index as usize) {
+            *slot = None;
+        }
+        self.free.push(index);
+    }
+
+    /// Gives the local entity a state, but of the components only those in `components`, unless the entity has to be
+    /// made first. False if the replica has no such state.
+    #[partial]
+    pub fn show<C: Components>(
+        &mut self,
+        registry: &mut Registry,
+        available: &C,
+        archetype: &Archetype,
+        index: u32,
+        state: StateOf,
+        components: u64,
+    ) -> bool
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        match self.get(index) {
+            Some(replica) if replica.state(state).is_some() => {}
+            _ => return false,
+        }
+        let components = if self.ensure_local(registry, index) { u64::MAX } else { components };
+        if let Some(replica) = self.get_mut(index) {
+            replica.apply(registry, available, archetype, state, components);
+        }
+        true
+    }
+
+    /// Whether there is a local entity that hasn't been destroyed.
+    pub fn is_shown(&self, registry: &Registry, index: u32) -> bool {
+        match self.local_of(index) {
+            Some(entity) => registry.is_alive(entity),
+            None => false,
+        }
+    }
+
+    /// Makes the local entity if there is none, and says whether it did.
+    #[partial]
+    fn ensure_local(&mut self, registry: &mut Registry, index: u32) -> bool {
+        if let Some(entity) = self.local_of(index) {
+            if registry.is_alive(entity) {
+                return false;
+            }
+            self.forget_local(entity);
+        }
+        let Some(replica) = self.get_mut(index) else {
+            return false;
+        };
+        let entity = registry.create();
+        replica.local = Local::new(Some(entity));
+        let slot = LocalSlot { entity, index, id: replica.id };
+        let place = entity.index() as usize;
+        if place >= self.by_local.len() {
+            self.by_local.resize(place + 1, no_local());
+        }
+        self.by_local[place] = slot;
+        true
+    }
+
+    #[partial]
+    fn remove_local(&mut self, registry: &mut Registry, index: u32) {
+        if let Some(entity) = self.local_of(index) {
+            self.forget_local(entity);
+            world::destroy(registry, entity);
+        }
+        if let Some(replica) = self.get_mut(index) {
+            replica.local = Local::new(None);
+        }
+    }
+
+    fn forget_local(&mut self, entity: Entity) {
+        if self.find_local(entity).is_some() {
+            if let Some(slot) = self.by_local.get_mut(entity.index() as usize) {
+                *slot = no_local();
+            }
+        }
+    }
+
+    pub fn was_destroyed_since(&self, wire_id: u32, frame: u32) -> bool {
+        frame <= self.wire(wire_id).destroyed
+    }
+
+    /// The server has destroyed the entity with this id, which stands for another one from now on. Has to be told only
+    /// once for each entity, and `was_destroyed_since` must be false.
+    pub fn retire_wire(&mut self, wire_id: u32, frame: u32) {
+        let wire = self.wire_mut(wire_id);
+        let was_told = wire.index == NONE && wire.destroyed != 0;
+        wire.destroyed = frame;
+        if was_told {
+            return;
+        }
+        wire.version = wire.version.max(1).wrapping_add(1);
+        let index = std::mem::replace(&mut wire.index, NONE);
+        if let Some(replica) = self.get(index) {
+            let id = replica.id;
+            self.outlived.insert(id, index);
+        }
+    }
+
+    /// A whole state came, so the entity that it is of isn't one that was destroyed.
+    pub fn forget_destroyed(&mut self, wire_id: u32) {
+        self.wire_mut(wire_id).destroyed = 0;
+    }
+}
+
+fn set(list: &mut Members, member: u32, is_in: bool) {
+    if is_in { list.insert(member) } else { list.remove(member) }
+}
+
+/// How to name entities that an update refers to.
+#[derive_where(Drop)]
+pub(crate) struct ReceivedReferences<'a, V: Drop> {
+    pub entities: &'a Entities<V>,
+    pub client: ClientId,
+    pub width: NetworkIdWidth,
+}
+
+impl<'a, V: Drop> References for ReceivedReferences<'a, V> {
+    ghost short_bits = { λ it. it.width.bits };
+    ghost resolved = { specs.resolved };
+
+    fn width(&self) -> NetworkIdWidth {
+        self.width
+    }
+
+    /// Only for reading.
+    fn wire_id(&mut self, _: Entity) -> u32 {
+        0
+    }
+
+    fn resolve(&self, wire_id: u32) -> EntityReference {
+        let id = self.entities.id_of_wire(self.client, wire_id);
+        let entity = match self.entities.find(id) {
+            Some(index) => self.entities.local_of(index),
+            None => None,
+        };
+        EntityReference { entity: entity.unwrap_or(Entity::default()), network_id: id }
+    }
+}

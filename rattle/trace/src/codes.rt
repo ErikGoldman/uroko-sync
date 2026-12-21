@@ -1,0 +1,216 @@
+//! The enums of an event, and the bytes that stand for them in the files.
+
+/// What happened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum EventKind {
+    ClientConnected,
+    ClientDisconnected,
+    EntityStartedSyncing,
+    EntityReceived,
+    ComponentSent,
+    ComponentReceived,
+    ComponentApplied,
+    ComponentRemoved,
+    TagSent,
+    TagApplied,
+    ModeChanged,
+    BufferedStarved,
+    PredictionRollbackConflict,
+    FrameComponent,
+    CueEmitted,
+    CueSent,
+    CueReceived,
+    CuePlayed,
+    CueRolledBack,
+    CueConfirmed,
+    TagReceived,
+    EntityDestroyed,
+    ResimulatedFrameComponent,
+    ComponentName,
+    CueName,
+    RollbackReason,
+    InputStarved,
+    PacketLog,
+    ClockSkew,
+    SerializationPayload,
+    SerializationPayloadTagName,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Role {
+    Server,
+    Client,
+}
+
+/// How a client shows an entity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Mode {
+    Snap,
+    BufferedInterpolation,
+    Predict,
+}
+
+/// Where the bits of a serialization payload go to or come from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum PayloadSource {
+    Network,
+    Replay,
+}
+
+impl EventKind {
+    pub fn to_byte(self) -> u8
+        ensures { result ≡ specs.kind_byte self }
+    {
+        match self {
+            EventKind::ClientConnected => 1,
+            EventKind::ClientDisconnected => 2,
+            EventKind::EntityStartedSyncing => 3,
+            EventKind::EntityReceived => 4,
+            EventKind::ComponentSent => 5,
+            EventKind::ComponentReceived => 6,
+            EventKind::ComponentApplied => 7,
+            EventKind::ComponentRemoved => 8,
+            EventKind::TagSent => 9,
+            EventKind::TagApplied => 10,
+            EventKind::ModeChanged => 11,
+            EventKind::BufferedStarved => 12,
+            EventKind::PredictionRollbackConflict => 13,
+            EventKind::FrameComponent => 14,
+            EventKind::CueEmitted => 15,
+            EventKind::CueSent => 16,
+            EventKind::CueReceived => 17,
+            EventKind::CuePlayed => 18,
+            EventKind::CueRolledBack => 19,
+            EventKind::CueConfirmed => 20,
+            EventKind::TagReceived => 21,
+            EventKind::EntityDestroyed => 22,
+            EventKind::ResimulatedFrameComponent => 23,
+            EventKind::ComponentName => 24,
+            EventKind::CueName => 25,
+            EventKind::RollbackReason => 26,
+            EventKind::InputStarved => 27,
+            EventKind::PacketLog => 28,
+            EventKind::ClockSkew => 29,
+            EventKind::SerializationPayload => 30,
+            EventKind::SerializationPayloadTagName => 31,
+        }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<EventKind>
+        ensures reads_back { (kind : _) → byte ≡ specs.kind_byte kind → result ≡ Some kind }
+        ensures none_is_zero { byte ≡ 0 → result ≡ None }
+    {
+        Some(match byte {
+            1 => EventKind::ClientConnected,
+            2 => EventKind::ClientDisconnected,
+            3 => EventKind::EntityStartedSyncing,
+            4 => EventKind::EntityReceived,
+            5 => EventKind::ComponentSent,
+            6 => EventKind::ComponentReceived,
+            7 => EventKind::ComponentApplied,
+            8 => EventKind::ComponentRemoved,
+            9 => EventKind::TagSent,
+            10 => EventKind::TagApplied,
+            11 => EventKind::ModeChanged,
+            12 => EventKind::BufferedStarved,
+            13 => EventKind::PredictionRollbackConflict,
+            14 => EventKind::FrameComponent,
+            15 => EventKind::CueEmitted,
+            16 => EventKind::CueSent,
+            17 => EventKind::CueReceived,
+            18 => EventKind::CuePlayed,
+            19 => EventKind::CueRolledBack,
+            20 => EventKind::CueConfirmed,
+            21 => EventKind::TagReceived,
+            22 => EventKind::EntityDestroyed,
+            23 => EventKind::ResimulatedFrameComponent,
+            24 => EventKind::ComponentName,
+            25 => EventKind::CueName,
+            26 => EventKind::RollbackReason,
+            27 => EventKind::InputStarved,
+            28 => EventKind::PacketLog,
+            29 => EventKind::ClockSkew,
+            30 => EventKind::SerializationPayload,
+            31 => EventKind::SerializationPayloadTagName,
+            _ => return None,
+        })
+    }
+
+    /// Whether an event of this kind has its cue's name in `Event::name`.
+    pub fn is_about_cue(self) -> bool {
+        match self {
+            EventKind::CueEmitted
+            | EventKind::CueSent
+            | EventKind::CueReceived
+            | EventKind::CuePlayed
+            | EventKind::CueRolledBack
+            | EventKind::CueConfirmed => true,
+            _ => false,
+        }
+    }
+}
+
+impl Role {
+    pub fn to_byte(self) -> u8
+        ensures { result ≡ specs.role_byte self }
+    {
+        match self {
+            Role::Server => 1,
+            Role::Client => 2,
+        }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<Role>
+        ensures { (role : _) → byte ≡ specs.role_byte role → result ≡ Some role }
+    {
+        match byte {
+            1 => Some(Role::Server),
+            2 => Some(Role::Client),
+            _ => None,
+        }
+    }
+}
+
+impl Mode {
+    pub fn to_byte(self) -> u8
+        ensures { result ≡ specs.mode_byte self }
+    {
+        match self {
+            Mode::Snap => 0,
+            Mode::BufferedInterpolation => 1,
+            Mode::Predict => 2,
+        }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<Mode>
+        ensures { (mode : _) → byte ≡ specs.mode_byte mode → result ≡ Some mode }
+    {
+        match byte {
+            0 => Some(Mode::Snap),
+            1 => Some(Mode::BufferedInterpolation),
+            2 => Some(Mode::Predict),
+            _ => None,
+        }
+    }
+}
+
+impl PayloadSource {
+    pub fn to_byte(self) -> u8
+        ensures { result ≡ specs.source_byte self }
+    {
+        match self {
+            PayloadSource::Network => 1,
+            PayloadSource::Replay => 2,
+        }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<PayloadSource>
+        ensures { (source : _) → byte ≡ specs.source_byte source → result ≡ Some source }
+    {
+        match byte {
+            1 => Some(PayloadSource::Network),
+            2 => Some(PayloadSource::Replay),
+            _ => None,
+        }
+    }
+}

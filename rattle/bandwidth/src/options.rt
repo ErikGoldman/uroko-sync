@@ -1,0 +1,66 @@
+/// How a budget follows what a connection can take.
+#[derive(Clone, Copy, Debug)]
+pub struct BandwidthOptions {
+    pub min_bytes_per_second: usize,
+    pub initial_bytes_per_second: usize,
+    pub max_bytes_per_second: usize,
+    /// How many unspent bytes are kept. 0 is a tenth of a second's at the initial rate.
+    pub max_burst_bytes: usize,
+    /// What the transport adds to each packet, which the server counts as sent.
+    pub transport_overhead_bytes_per_packet: usize,
+    /// For how many frames a packet's delivery or loss counts.
+    pub sample_window_frames: u32,
+    /// The rate goes down if a larger share of packets than this is lost.
+    pub loss_decrease_threshold: f32,
+    /// The rate goes down if a round trip takes this many times as long as the shortest did.
+    pub rtt_inflation_decrease_threshold: f32,
+    pub multiplicative_decrease: f32,
+    pub additive_increase_bytes_per_second: f32,
+}
+
+impl Default for BandwidthOptions {
+    fn default() -> BandwidthOptions {
+        BandwidthOptions {
+            min_bytes_per_second: 8 * 1024,
+            initial_bytes_per_second: 32 * 1024,
+            max_bytes_per_second: 512 * 1024,
+            max_burst_bytes: 0,
+            transport_overhead_bytes_per_packet: 28,
+            sample_window_frames: 60,
+            loss_decrease_threshold: 0.02,
+            rtt_inflation_decrease_threshold: 1.5,
+            multiplicative_decrease: 0.75,
+            additive_increase_bytes_per_second: 2400.0,
+        }
+    }
+}
+
+impl BandwidthOptions {
+    /// A budget is safe with any options, but only keeps its rate within the limits if these are valid.
+    pub fn is_valid(&self) -> bool
+        ensures {
+            result ≡ true
+            → 0 < self.now.min_bytes_per_second
+              × self.now.min_bytes_per_second ≤ self.now.initial_bytes_per_second
+              × self.now.initial_bytes_per_second ≤ self.now.max_bytes_per_second
+              × 0 < self.now.sample_window_frames
+        }
+    {
+        0 < self.min_bytes_per_second
+            && self.min_bytes_per_second <= self.initial_bytes_per_second
+            && self.initial_bytes_per_second <= self.max_bytes_per_second
+            && 0 < self.sample_window_frames
+            && 0.0 <= self.loss_decrease_threshold
+            && self.loss_decrease_threshold.is_finite()
+            && 1.0 <= self.rtt_inflation_decrease_threshold
+            && self.rtt_inflation_decrease_threshold.is_finite()
+            && 0.0 < self.multiplicative_decrease
+            && self.multiplicative_decrease <= 1.0
+            && 0.0 < self.additive_increase_bytes_per_second
+            && self.additive_increase_bytes_per_second.is_finite()
+    }
+
+    pub(crate) fn burst_bytes(&self) -> usize {
+        if self.max_burst_bytes == 0 { (self.initial_bytes_per_second / 10).max(1) } else { self.max_burst_bytes }
+    }
+}

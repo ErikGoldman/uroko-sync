@@ -1,0 +1,22 @@
+module(name = "uroko_sync")
+
+# Rattle isn't in a registry, so user.bazelrc has to say where its checkout is. See README.md.
+bazel_dep(name = "rattle")
+
+# The ECS. Pass --override_module=uroko=/path/to/Uroko/rattle to build against a local checkout instead.
+bazel_dep(name = "uroko")
+git_override(
+    module_name = "uroko",
+    commit = "dd6daef6979d437f75a31864fc1092fac0a418ba",
+    # Proved word loads and aligned copies in Uroko's BitBuffer, which this library's speed relies on. Drop the patch
+    # once Uroko has them, and pin that commit instead.
+    patch_strip = 1,
+    # The registry's `distinct` invariant (no component has an entity twice) and the tag facts built on it. Drop with
+    # the patch above.
+    patches = [
+        "//patches:uroko-bit-buffer-word-access.patch",
+        "//patches:uroko-registry-distinct.patch",
+    ],
+    remote = "https://github.com/ErikGoldman/Uroko.git",
+    strip_prefix = "rattle",
+)

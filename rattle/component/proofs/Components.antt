@@ -1,0 +1,94 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Components ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.component.crate.needs use
+    components-impl-Components-for-Entry-C-Rest-quantize-returns-goal, components-impl-Components-for-Entry-C-Rest-deserialize-returns-goal, components-impl-Components-for-Entry-C-Rest-interpolate-returns-goal, components-impl-Components-for-Entry-C-Rest-add_error-returns-goal
+from Rattle.component.specs use Holds, IfSome, is_stored, mapped, now_of
+from Rattle.component.specs.Lemmas.Stored use holds_value, is_what_it_stores
+from Rattle.registry.contracts use key-Key-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from std.Path use ap, subst, sym, ◌∙◌
+
+portable_when_loaded : {A : Type 0} (loaded : List ℕ → A) (portable : A → Bool) (is_stored : List ℕ → Bool)
+    (baseline : Option (List ℕ)) (read : Option A) → read ≡ mapped loaded baseline
+    → IfSome (Holds λ words. is_stored words && portable (loaded words)) baseline → IfSome (Holds portable) read
+portable_when_loaded loaded portable is_stored (Some words) read is holds =
+    subst (IfSome (Holds portable)) {x = Some (loaded words)} {y = read} (sym is) (grind only holds)
+portable_when_loaded loaded portable is_stored None read is _ =
+    subst (IfSome (Holds portable)) {x = None} {y = read} (sym is) (record {})
+
+pub components-impl-Components-for-Entry-C-Rest-quantize-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → components-impl-Components-for-Entry-C-Rest-quantize-returns-goal {𝓁}
+components-impl-Components-for-Entry-C-Rest-quantize-returns g known = elim known.match-get.branch [
+  | inl way ↦
+      let is = holds_value g.C-Quantized-Words.stored g.C-Quantized-Words.loaded way.quantize-in-Some.result
+          way.borrow-store.new (g.C-Quantized-Words.loads_back way.quantize-in-Some.result way.store.ensures.fits)
+          way.store.ensures.value in
+      record {
+        stores = λ _. grind only (known.if-index-ne0.is, known.end-out, way.out-is, is);
+        keeps = λ kept. absurd (grind only (kept, way.value-is));
+        reads = grind (known.if-index-ne0.is, known.get.ensures.value, way.in-Some.is,
+          way.quantize-in-Some.ensures.value, way.store.ensures.value, way.out-is, known.end-out, way.value-is);
+      }
+  | inr way ↦ record {
+      stores = λ stored. absurd (grind only (stored, way.value-is));
+      keeps = λ _. known.end-out ∙ way.out-is;
+      reads = grind (known.if-index-ne0.is, known.get.ensures.value, way.in-None.is, way.out-is, known.end-out,
+        way.value-is);
+    }
+]
+
+pub components-impl-Components-for-Entry-C-Rest-deserialize-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → components-impl-Components-for-Entry-C-Rest-deserialize-returns-goal {𝓁}
+components-impl-Components-for-Entry-C-Rest-deserialize-returns g known =
+    let value = known.in_ok-deserialize.field-0 in
+    let is = holds_value g.C-Quantized-Words.stored g.C-Quantized-Words.loaded value
+        known.borrow-store.new (g.C-Quantized-Words.loads_back value known.store.ensures.fits)
+        known.store.ensures.value in
+    record {
+      keeps_bits = known.deserialize-2.ensures.keeps_bits;
+      stores = λ _. grind only (known.if-index-ne0.is, known.end-out, is);
+      reads_back = λ known_baseline words rest is_portable next.
+        let stored = g.C-Quantized-Words.stored in
+        let loaded = g.C-Quantized-Words.loaded in
+        let codec = known.args.self.now.0.codec in
+        let here = known.if-index-ne0.is in
+        let holds : (is_stored stored loaded words && g.C-SyncCodec.portable codec (loaded words)) ≡ true =
+          grind only (is_portable, here) in
+        let read = known.deserialize-2.ensures.reads_back
+          (portable_when_loaded g.C-Quantized-Words.loaded (g.C-SyncCodec.portable codec) (is_stored stored loaded)
+            (now_of known.args.baseline) known.loaded.result known.loaded.ensures.value (grind only (known_baseline, here)))
+          (loaded words) rest (grind only holds)
+          (grind only (next, here, known.loaded.ensures.value)) in
+        (refl,
+          known.end-out ∙ known.store.ensures.value ∙ ap stored (same_ok value (loaded words) known.in_ok-deserialize.is read.0)
+            ∙ is_what_it_stores stored loaded words (grind only holds),
+          read.1);
+    }
+
+pub components-impl-Components-for-Entry-C-Rest-interpolate-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → components-impl-Components-for-Entry-C-Rest-interpolate-returns-goal {𝓁}
+components-impl-Components-for-Entry-C-Rest-interpolate-returns g known =
+    let is = holds_value g.C-Quantized-Words.stored g.C-Quantized-Words.loaded known.interpolate-2.result
+        known.borrow-store.new (g.C-Quantized-Words.loads_back known.interpolate-2.result known.store.ensures.fits)
+        known.store.ensures.value in
+    grind only (known.if-index-ne0.is, known.end-out, is)
+
+pub components-impl-Components-for-Entry-C-Rest-add_error-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → components-impl-Components-for-Entry-C-Rest-add_error-returns-goal {𝓁}
+components-impl-Components-for-Entry-C-Rest-add_error-returns g known =
+    let is = holds_value g.C-Quantized-Words.stored g.C-Quantized-Words.loaded known.with_error.result
+        known.borrow-store.new (g.C-Quantized-Words.loads_back known.with_error.result known.store.ensures.fits)
+        known.store.ensures.value in
+    grind only (known.if-index-ne0.is, known.end-value, is)

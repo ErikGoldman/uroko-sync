@@ -1,0 +1,510 @@
+//! What the server reports to its tracer. Nothing here changes what the server does, and with `NoTrace` none of it is
+//! compiled.
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{ArchetypeId, ClientId, Components, NO_CLIENT, NetworkId};
+use cue::Cues;
+use registry::Registry;
+use storage::Entity;
+use trace::{Capture, Event, EventKind, OUTGOING, PayloadSource, Role, Subject, Tracer};
+use wire::{ACK_COUNT_BITS, INPUT_COUNT_BITS, Message, Pong, Protocol, read_flag, read_number};
+
+use crate::destroys::Destroy;
+use crate::dissect::{Dissection, Dissector};
+use crate::flush::Flush;
+use crate::frames::FrameId;
+use crate::host::Host;
+use crate::clients::Client;
+use crate::packets::SentRecord;
+use crate::replication::Replication;
+use crate::server::Server;
+
+impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+    pub(crate) fn trace_connection(&mut self, kind: EventKind, client: ClientId) {
+        if T::ENABLED && self.tracer.wants(kind, client) {
+            self.tracer.trace(&Event::new(kind, Role::Server, client, self.frame));
+        }
+    }
+
+    /// Records the components of every replicated entity as they are now. `tick` does this for each frame. Panics if the
+    /// registry isn't the one that the schema was made for.
+    #[partial]
+    pub fn trace_frame(&mut self, registry: &Registry) {
+        if !T::ENABLED
+            || !self.tracer.wants(EventKind::FrameComponent, NO_CLIENT)
+            || !self.tracer.wants_frame_data()
+        {
+            return;
+        }
+        let mut words = Vec::new();
+        let mut text = String::new();
+        for slot in 0..self.world.slots.len() as u32 {
+            let entry = self.world.slots.get(slot);
+            if !entry.active {
+                continue;
+            }
+            let archetype = self.schema.archetype(entry.archetype).expect("a slot's archetype is the schema's");
+            for i in 0..archetype.components().len() {
+                let component = &archetype.components()[i];
+                words.clear();
+                words.resize(component.words, 0);
+                if !self.schema.components.quantize(component.index, registry, entry.entity, &mut words) {
+                    continue;
+                }
+                text.clear();
+                self.schema.components.describe(component.index, &words, &mut text);
+                self.tracer.trace(&Event {
+                    subject: subject(entry.entity, entry.archetype, NetworkId::NONE),
+                    component: component.id,
+                    name: name_of(registry, component.id),
+                    text: text.as_bytes(),
+                    ..Event::new(EventKind::FrameComponent, Role::Server, NO_CLIENT, self.frame)
+                });
+            }
+        }
+    }
+
+    #[partial]
+    pub(crate) fn trace_cue_emitted(&mut self, slot: u32, index: usize) {
+        if !T::ENABLED || !self.tracer.wants(EventKind::CueEmitted, NO_CLIENT) {
+            return;
+        }
+        let Some(cue) = self.cues.get(index) else {
+            return;
+        };
+        let kind = self.schema.cue_kind(&cue.value);
+        let mut text = String::new();
+        if self.tracer.wants_frame_data() {
+            self.schema.cues.describe(&cue.value, &mut text);
+        }
+        push_field(&mut text, "source=server");
+        self.tracer.trace(&Event {
+            subject: subject(cue.entity, self.world.slots.get(slot).archetype, NetworkId::NONE),
+            cue_type: kind,
+            name: Q::name(kind as usize).as_bytes(),
+            text: text.as_bytes(),
+            ..Event::new(EventKind::CueEmitted, Role::Server, NO_CLIENT, cue.frame)
+        });
+    }
+
+    /// Records the bits of the cue's value, which `cue_value` has.
+    #[partial]
+    pub(crate) fn trace_cue_payload(&mut self, client: ClientId, slot: u32, index: usize) {
+        if !T::ENABLED || !self.tracer.wants(EventKind::SerializationPayload, client) {
+            return;
+        }
+        let Some(cue) = self.cues.get(index) else {
+            return;
+        };
+        let kind = self.schema.cue_kind(&cue.value);
+        let bits = self.cue_value.bit_size() as u64;
+        let mut capture = Capture::new();
+        let _ = capture.begin(b"server_cue_payload", 0);
+        let _ = capture.begin(Q::name(kind as usize).as_bytes(), 0);
+        capture.finish(bits);
+        let text = format!("payload_kind=cue,payload_bits={bits},payload_bytes={}", bits.div_ceil(8));
+        let mut event = Event {
+            subject: subject(cue.entity, self.world.slots.get(slot).archetype, self.network_id_of(client, cue.entity)),
+            cue_type: kind,
+            name: Q::name(kind as usize).as_bytes(),
+            text: text.as_bytes(),
+            payload: capture.payload(PayloadSource::Network, OUTGOING),
+            ..Event::new(EventKind::SerializationPayload, Role::Server, client, cue.frame)
+        };
+        event.payload.payload_bits = bits;
+        self.tracer.trace(&event);
+    }
+
+    /// Records the input that the entity was given in this frame, and whether it was an old one or none.
+    #[partial]
+    pub(crate) fn trace_input(&mut self, registry: &Registry, entity: Entity, owner: ClientId) {
+        if !T::ENABLED {
+            return;
+        }
+        let Some(place) = self.clients.place_of(owner) else {
+            return;
+        };
+        let Some(Client { inputs: Some(inputs), .. }) = self.clients.all.get(place) else {
+            return;
+        };
+        let component = inputs.component();
+        let selected = inputs.selected();
+        let id = self.schema.components.id(component);
+        let archetype = match self.world.slots.of_entity(entity) {
+            Some(slot) => Some(self.world.slots.get(slot).archetype),
+            None => None,
+        };
+        let subject = Subject {
+            archetype: archetype.map_or(trace::NO_ARCHETYPE, |archetype| archetype.0),
+            ..subject(entity, ArchetypeId(0), self.network_id_of(owner, entity))
+        };
+        let of_input = Event {
+            subject,
+            component: id,
+            name: name_of(registry, id),
+            ..Event::new(EventKind::FrameComponent, Role::Server, owner, self.frame)
+        };
+        let used = inputs.selected_frame();
+        if used != 0 && self.tracer.wants(EventKind::FrameComponent, owner) {
+            let mut text = String::new();
+            if self.tracer.wants_frame_data() {
+                self.schema.components.describe(component, selected, &mut text);
+            }
+            self.tracer.trace(&Event { text: text.as_bytes(), ..of_input });
+        }
+        if used != self.frame && self.tracer.wants(EventKind::InputStarved, owner) {
+            let text = format!("input_frame={used}");
+            self.tracer.trace(&Event { kind: EventKind::InputStarved, text: text.as_bytes(), ..of_input });
+        }
+    }
+
+    /// Logs a packet that is about to be processed, unless its header is malformed.
+    pub(crate) fn log_received(&mut self, client: ClientId, message: Message, packet: &BitBuffer) {
+        if !T::ENABLED || !self.tracer.wants(EventKind::PacketLog, client) {
+            return;
+        }
+        if let Ok(Some(text)) = describe_received(client, message, packet, self.options.protocol) {
+            self.log_packet(client, &text);
+        }
+    }
+
+    pub(crate) fn log_pong(&mut self, place: usize, pong: Pong) {
+        let Some(client) = self.clients.all.get(place) else {
+            return;
+        };
+        let id = client.id;
+        if T::ENABLED && self.tracer.wants(EventKind::PacketLog, id) {
+            let text = format!(
+                "direction=out,message=server_pong,client={id},peer={},sequence={},server_receive_frame={},server_frame={}",
+                client.peer, pong.sequence, pong.received.frame, pong.sent.frame,
+            );
+            self.log_packet(id, &text);
+        }
+    }
+
+    fn log_packet(&mut self, client: ClientId, text: &str) {
+        let event = Event::new(EventKind::PacketLog, Role::Server, client, self.frame);
+        self.tracer.trace(&Event { text: text.as_bytes(), ..event });
+    }
+}
+
+impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
+    /// Reports the entities that were given a network id since the last call.
+    #[partial]
+    pub(crate) fn trace_newly_named(&mut self, client: &mut Replication) {
+        if T::ENABLED && self.tracer.wants(EventKind::EntityStartedSyncing, client.client) {
+            for i in 0..client.entities.newly_named.len() {
+                let slot = client.entities.newly_named[i];
+                let subject = self.subject_of(client, slot);
+                let event = Event::new(EventKind::EntityStartedSyncing, Role::Server, client.client, self.frame);
+                self.tracer.trace(&Event { subject, ..event });
+            }
+        }
+        client.entities.newly_named.clear();
+    }
+
+    pub(crate) fn trace_destroy(&mut self, client: ClientId, destroy: Destroy) {
+        if T::ENABLED && self.tracer.wants(EventKind::EntityDestroyed, client) {
+            let id = NetworkId::new(client, destroy.network_id, destroy.version);
+            self.tracer.trace(&Event {
+                subject: Subject { archetype: trace::NO_ARCHETYPE, ..subject(destroy.entity, ArchetypeId(0), id) },
+                remove: true,
+                ..Event::new(EventKind::EntityDestroyed, Role::Server, client, self.frame)
+            });
+        }
+    }
+
+    /// Reports what the update in `buffers.update` has. The client's baseline must still be the one that it was made
+    /// for.
+    #[partial]
+    pub(crate) fn trace_update(&mut self, client: &Replication, slot: u32, data: FrameId) {
+        if !T::ENABLED {
+            return;
+        }
+        let id = self.world.slots.get(slot).archetype;
+        let dissector = Dissector {
+            registry: self.registry,
+            schema: self.schema,
+            archetype: self.schema.archetype(id).expect("a slot's archetype is the schema's"),
+            width: self.options.protocol.network_ids(),
+            frame: self.frame,
+            baseline: match client.entities.tracked(slot).baseline {
+                Some(baseline) => self.world.frames.view(baseline),
+                None => None,
+            },
+        };
+        // It was just written here, so it can be read.
+        let Ok(dissection) = dissector.dissect(&self.buffers.update) else {
+            return;
+        };
+        let event = Event {
+            subject: self.subject_of(client, slot),
+            ..Event::new(EventKind::ComponentSent, Role::Server, client.client, self.frame)
+        };
+        self.trace_values(event, data, id, &dissection);
+        self.trace_cues(event, &dissection);
+        if self.tracer.wants(EventKind::SerializationPayload, client.client) {
+            self.tracer.trace(&Event {
+                kind: EventKind::SerializationPayload,
+                text: b"message=server_update_record",
+                payload: dissection.capture.payload(PayloadSource::Network, OUTGOING),
+                ..event
+            });
+        }
+        if self.tracer.wants(EventKind::PacketLog, client.client) {
+            self.note_cues(event.subject.server_entity, &dissection);
+        }
+    }
+
+    #[partial]
+    fn trace_values(
+        &mut self,
+        event: Event<'_>,
+        data: FrameId,
+        id: ArchetypeId,
+        dissection: &Dissection<'_, Q::Value>,
+    ) {
+        let sent = self.world.frames.view(data).expect("the frame was just sent");
+        let archetype = self.schema.archetype(id).expect("a slot's archetype is the schema's");
+        if dissection.has_tags && self.tracer.wants(EventKind::TagSent, event.client) {
+            for i in 0..archetype.tags().len() {
+                self.tracer.trace(&Event {
+                    kind: EventKind::TagSent,
+                    tag: archetype.tags()[i].tag,
+                    remove: sent.tags >> i & 1 == 0,
+                    ..event
+                });
+            }
+        }
+        if !self.tracer.wants(EventKind::ComponentSent, event.client) {
+            return;
+        }
+        for part in dissection.components.iter() {
+            let Some(component) = archetype.components().get(part.place) else {
+                continue;
+            };
+            let mut text = String::new();
+            if self.tracer.wants_frame_data() {
+                let end = component.offset.checked_add(component.words).expect("an archetype's words fit in memory");
+                assert!(end <= sent.words.len(), "a frame has its archetype's words");
+                self.schema.components.describe(component.index, &sent.words[component.offset..end], &mut text);
+            }
+            let bits = part.bits;
+            push_field(&mut text, &format!("payload_kind=component,wire_bits={bits},wire_bytes={}", bits.div_ceil(8)));
+            let mut sent = Event {
+                component: component.id,
+                name: name_of(self.registry, component.id),
+                text: text.as_bytes(),
+                ..event
+            };
+            sent.payload.wire_bits = bits;
+            sent.payload.payload_bits = bits;
+            self.tracer.trace(&sent);
+        }
+    }
+
+    #[partial]
+    fn trace_cues(&mut self, event: Event<'_>, dissection: &Dissection<'_, Q::Value>) {
+        if !self.tracer.wants(EventKind::CueSent, event.client) {
+            return;
+        }
+        for cue in dissection.cues.iter() {
+            let kind = self.schema.cue_kind(&cue.value);
+            let mut text = String::new();
+            if self.tracer.wants_frame_data() {
+                self.schema.cues.describe(&cue.value, &mut text);
+            }
+            let (payload_bits, bits) = (cue.payload_bits, cue.bits);
+            push_field(
+                &mut text,
+                &format!(
+                    "source=server,payload_kind=cue,payload_bits={payload_bits},payload_bytes={},wire_bits={bits},\
+                     wire_bytes={}",
+                    payload_bits.div_ceil(8),
+                    bits.div_ceil(8),
+                ),
+            );
+            let mut sent = Event {
+                kind: EventKind::CueSent,
+                frame: cue.frame,
+                cue_type: kind,
+                name: Q::name(kind as usize).as_bytes(),
+                text: text.as_bytes(),
+                ..event
+            };
+            sent.payload.wire_bits = bits;
+            sent.payload.payload_bits = payload_bits;
+            self.tracer.trace(&sent);
+        }
+    }
+
+    /// Keeps the cues for the log of the packet that they will be in.
+    #[partial]
+    fn note_cues(&mut self, entity: Entity, dissection: &Dissection<'_, Q::Value>) {
+        for cue in dissection.cues.iter() {
+            let mut data = String::new();
+            if self.tracer.wants_frame_data() {
+                self.schema.cues.describe(&cue.value, &mut data);
+            }
+            let noted = &mut self.buffers.noted_cues;
+            if !noted.is_empty() {
+                noted.push(';');
+            }
+            noted.push_str(&format!("{{entity={},frame={},type={}", entity.to_bits(), cue.frame, cue.kind));
+            if !data.is_empty() {
+                noted.push_str(",data=");
+                noted.push_str(&data);
+            }
+            noted.push('}');
+        }
+    }
+
+    #[partial]
+    pub(crate) fn log_sent(&mut self, client: ClientId, packet_id: u32) {
+        if !T::ENABLED || !self.tracer.wants(EventKind::PacketLog, client) {
+            return;
+        }
+        let sent = &self.buffers.sent;
+        let text = format!(
+            "direction=out,message=server_update,client={client},sequence={packet_id},server_frame={},input_ack={},\
+             record_count={},replicated_count={},client_count={},updated_server_entities={},\
+             destroyed_server_entities={},cues=[{}]",
+            self.frame,
+            self.input_ack,
+            sent.len(),
+            self.world.slots.active(),
+            self.client_count,
+            list_entities(sent, false),
+            list_entities(sent, true),
+            self.buffers.noted_cues,
+        );
+        self.buffers.noted_cues.clear();
+        let event = Event::new(EventKind::PacketLog, Role::Server, client, self.frame);
+        self.tracer.trace(&Event { text: text.as_bytes(), ..event });
+    }
+
+    #[partial]
+    pub(crate) fn log_too_big(&mut self, client: ClientId, slot: u32, packet_bytes: usize) {
+        if !T::ENABLED || !self.tracer.wants(EventKind::PacketLog, client) {
+            return;
+        }
+        let entry = self.world.slots.get(slot);
+        let text = format!(
+            "direction=meta,message=server_entity_update_exceeds_mtu,client={client},entity={},archetype={},\
+             packet_bytes={packet_bytes},mtu_bytes={},record_bits={}",
+            entry.entity.to_bits(),
+            entry.archetype.0,
+            self.options.mtu_bytes,
+            self.buffers.update.bit_size().saturating_sub(1),
+        );
+        self.tracer.trace(&Event {
+            subject: subject(entry.entity, entry.archetype, NetworkId::NONE),
+            text: text.as_bytes(),
+            ..Event::new(EventKind::PacketLog, Role::Server, client, self.frame)
+        });
+    }
+
+    #[partial]
+    fn subject_of(&self, client: &Replication, slot: u32) -> Subject {
+        let entry = self.world.slots.get(slot);
+        subject(entry.entity, entry.archetype, client.entities.network_id_of(slot, client.client))
+    }
+}
+
+fn subject(entity: Entity, archetype: ArchetypeId, id: NetworkId) -> Subject {
+    Subject {
+        server_entity: entity,
+        client_network_id: id.to_bits(),
+        wire_network_id: id.wire_id(),
+        network_version: id.version(),
+        archetype: archetype.0,
+        ..Subject::none()
+    }
+}
+
+fn push_field(text: &mut String, field: &str) {
+    if !text.is_empty() {
+        text.push(',');
+    }
+    text.push_str(field);
+}
+
+/// None for messages that aren't logged.
+fn describe_received(
+    client: ClientId,
+    message: Message,
+    packet: &BitBuffer,
+    protocol: Protocol,
+) -> Result<Option<String>, DecodeError> {
+    let mut packet = packet.clone();
+    match message {
+        Message::Ping => {
+            let sequence = read_number(&mut packet, 32)?;
+            Ok(Some(format!("direction=in,message=client_ping,client={client},sequence={sequence}")))
+        }
+        Message::ClientAck => {
+            let acks = list(&read_acks(&mut packet, protocol)?);
+            Ok(Some(format!("direction=in,message=client_ack,client={client},acks={acks}")))
+        }
+        Message::Input => {
+            let acks = list(&read_acks(&mut packet, protocol)?);
+            let baseline = read_number(&mut packet, 32)?;
+            let first = if read_flag(&mut packet)? { read_number(&mut packet, 32)? } else { baseline.wrapping_add(1) };
+            let count = read_number(&mut packet, INPUT_COUNT_BITS)?;
+            let frames = if first != 0 && count > 0 {
+                format!("{first}-{}", first.wrapping_add(count - 1))
+            } else {
+                String::from("none")
+            };
+            Ok(Some(format!(
+                "direction=in,message=client_input,client={client},acks={acks},input_frames={frames},baseline={baseline}"
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn read_acks(packet: &mut BitBuffer, protocol: Protocol) -> Result<Vec<u64>, DecodeError> {
+    let mut acks = Vec::new();
+    for _ in 0..read_number(packet, ACK_COUNT_BITS)? {
+        acks.push(read_number(packet, protocol.packet_id_bits())? as u64);
+    }
+    Ok(acks)
+}
+
+/// The numbers as `[1,2,3]`.
+fn list(numbers: &[u64]) -> String {
+    let mut text = String::from("[");
+    for &number in numbers {
+        push_listed(&mut text, number);
+    }
+    text.push(']');
+    text
+}
+
+/// The entities of the records that destroy, or of those that don't, as `list` has them.
+fn list_entities(records: &[SentRecord], destroys: bool) -> String {
+    let mut text = String::from("[");
+    for record in records {
+        if record.destroys == destroys {
+            push_listed(&mut text, record.entity.to_bits());
+        }
+    }
+    text.push(']');
+    text
+}
+
+fn push_listed(text: &mut String, number: u64) {
+    if text.len() > 1 {
+        text.push(',');
+    }
+    text.push_str(&number.to_string());
+}
+
+/// Panics if the registry hasn't the component, as it has if the schema was made for it.
+#[partial]
+fn name_of(registry: &Registry, id: Entity) -> &[u8] {
+    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
+    registry.name_of(id).as_bytes()
+}

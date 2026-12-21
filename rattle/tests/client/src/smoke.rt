@@ -1,0 +1,221 @@
+use std::num::MaybeNan;
+
+use bit_buffer::BitBuffer;
+use client::{Connection, Mode, ModeError};
+use component::ClientId;
+use link::{LinkSettings, SimulatedLink};
+use server::PeerId;
+use storage::Entity;
+
+use crate::fixtures::{Choice, Match, SECONDS_PER_FRAME, Walk};
+
+/// A match whose packets go over simulated links, both ways.
+struct Network {
+    game: Match,
+    up: SimulatedLink<(PeerId, BitBuffer)>,
+    down: SimulatedLink<(PeerId, BitBuffer)>,
+    now: f64,
+}
+
+impl Network {
+    fn new(game: Match, settings: LinkSettings) -> Network {
+        Network { game, up: SimulatedLink::new(settings, 11), down: SimulatedLink::new(settings, 22), now: 0.0 }
+    }
+
+    fn set_latency(&mut self, latency_ms: f64) {
+        self.up.settings.latency_ms = latency_ms.into();
+        self.down.settings.latency_ms = latency_ms.into();
+    }
+
+    fn set_link(&mut self, settings: LinkSettings) {
+        self.up.settings = settings;
+        self.down.settings = settings;
+    }
+
+    /// Each client takes what has arrived and ticks, then the server does the same.
+    #[unconfined]
+    fn frame(&mut self) {
+        let now: MaybeNan<f64> = self.now.into();
+        while let Some((peer, packet)) = self.down.receive(now) {
+            self.game.players[peer as usize - 1].client.receive(packet);
+        }
+        for i in 0..self.game.players.len() {
+            let player = &mut self.game.players[i];
+            assert!(player.tick(SECONDS_PER_FRAME));
+            for packet in std::mem::take(&mut player.side.sent) {
+                let _may_be_lost = self.up.send((i as PeerId + 1, packet), now);
+            }
+        }
+        while let Some((peer, mut packet)) = self.up.receive(now) {
+            self.game.server.process(peer, &mut packet, &mut self.game.hosting);
+        }
+        assert!(self.game.server.tick(&mut self.game.world.registry, SECONDS_PER_FRAME, &mut self.game.hosting));
+        for sent in std::mem::take(&mut self.game.hosting.sent) {
+            let _may_be_lost = self.down.send(sent, now);
+        }
+        self.now += SECONDS_PER_FRAME;
+    }
+}
+
+#[test]
+fn clients_in_each_mode_connect_and_follow_the_same_walker() {
+    let modes = [Mode::Predicted, Mode::Snap, Mode::Buffered];
+    let mut game = Match::connecting(3, |_| {});
+    for (player, mode) in game.players.iter_mut().zip(modes) {
+        player.side.choice = Choice::Always(mode);
+    }
+    let walker = game.spawn_walking(0, 1);
+    game.world.set_pos(walker, 0, 10);
+    let mut network = Network::new(game, LinkSettings::default());
+    let mut buffered_xs = Vec::new();
+    for _ in 0..180 {
+        network.frame();
+        if let Some(x) = network.game.pos_on(3, walker).map(|pos| pos.x) {
+            buffered_xs.push(x);
+        }
+    }
+
+    let game = &network.game;
+    let server_x = game.world.pos(walker).unwrap().x;
+    assert!(server_x > 150);
+    for (i, mode) in modes.iter().enumerate() {
+        let client = i as ClientId + 1;
+        let player = &game.players[i];
+        assert_eq!(player.client.connection(), Connection::Ready);
+        assert_eq!(game.mode_on(client, walker), Some(*mode));
+        assert_eq!(game.pos_on(client, walker).unwrap().y, 10);
+    }
+    assert_eq!(server_x, game.server.frame() as i32);
+    let x_at = |frame: Option<u32>| frame.unwrap() as i32;
+    let players = &game.players;
+    assert_eq!(game.pos_on(1, walker).unwrap().x, x_at(players[0].client.predicted_frame()));
+    assert_eq!(game.pos_on(2, walker).unwrap().x, x_at(players[1].client.last_server_frame()));
+    let buffered_x = game.pos_on(3, walker).unwrap().x;
+    assert_eq!(buffered_x, x_at(players[2].client.buffered_frame()));
+    assert!(buffered_x < server_x && buffered_x >= server_x - 8, "{buffered_x}");
+    assert!(buffered_xs.windows(2).all(|pair| pair[0] <= pair[1]));
+}
+
+/// A server that keeps `count` walkers alive, each for a while, and replaces each that it destroys.
+struct Churn {
+    walkers: Vec<(Entity, u32)>,
+    count: usize,
+    spawned: u32,
+    random: link::Mt19937,
+}
+
+impl Churn {
+    fn keep_up(&mut self, game: &mut Match) {
+        while self.walkers.len() < self.count {
+            let walker = game.spawn_walking((self.spawned % 17) as i32, 1);
+            let lifetime = 90 + self.random.next_u32() % 150;
+            self.walkers.push((walker, lifetime));
+            self.spawned += 1;
+        }
+    }
+
+    #[unconfined]
+    fn age(&mut self, game: &mut Match) {
+        for (walker, left) in self.walkers.iter_mut() {
+            *left -= 1;
+            if *left == 0 {
+                game.world.registry.destroy(*walker);
+            }
+        }
+        self.walkers.retain(|(_, left)| *left > 0);
+        self.keep_up(game);
+    }
+}
+
+#[test]
+fn churn_stays_bounded_while_switching_modes_through_latency_spikes() {
+    let mut game = Match::with_options(1, |options| {
+        options.clock.buffered_lag.frames = 3;
+        options.clock.prediction_lead.frames = 3;
+        options.rollback_scope = client::RollbackScope::Affected;
+    });
+    game.players[0].side.choice = Choice::Always(Mode::Buffered);
+    let count = 60;
+    let mut churn = Churn { walkers: Vec::new(), count, spawned: 0, random: link::Mt19937::new(1701) };
+    churn.keep_up(&mut game);
+    let mut network = Network::new(game, LinkSettings { latency_ms: 35.0.into(), ..LinkSettings::default() });
+
+    let (least, most) = (count * 7 / 10, count * 13 / 10);
+    let mut seen = Vec::new();
+    for tick in 0..960 {
+        match tick {
+            240 | 600 => switch_modes(&mut network.game, &churn, Mode::Predicted),
+            420 | 780 => switch_modes(&mut network.game, &churn, Mode::Buffered),
+            _ => {}
+        }
+        let is_spiking = (300..390).contains(&tick) || (660..750).contains(&tick);
+        network.set_latency(if is_spiking { 450.0 } else { 35.0 });
+        network.frame();
+        churn.age(&mut network.game);
+        let player = &network.game.players[0];
+        let (known, shown) = (player.client.entity_count(), player.world.positioned().len());
+        if tick >= 180 {
+            assert!(known >= least && known <= most, "tick {tick}: {known} known");
+            assert!(shown >= least && shown <= most, "tick {tick}: {shown} shown");
+            seen.push(known);
+        }
+        if tick == 410 || tick == 770 {
+            let game = &network.game;
+            let is_predicted = |walker: &Entity| game.mode_on(1, *walker) == Some(Mode::Predicted);
+            let predicted = churn.walkers.iter().filter(|(walker, _)| is_predicted(walker)).count();
+            assert!(predicted >= least, "tick {tick}: {predicted} predicted");
+        }
+    }
+    assert!(seen.iter().min().unwrap() <= &count);
+    assert!(seen.iter().max().unwrap() >= &count);
+}
+
+/// Has the client follow every walker in this mode from now on. Those it hasn't heard of yet are skipped.
+#[unconfined]
+fn switch_modes(game: &mut Match, churn: &Churn, mode: Mode) {
+    game.players[0].side.choice = Choice::Always(mode);
+    for (walker, _) in churn.walkers.iter() {
+        match game.set_mode_on(1, *walker, mode) {
+            Ok(()) | Err(ModeError::NoEntity) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+
+#[test]
+fn entities_converge_after_mode_churn_over_a_lossy_jittery_link() {
+    let mut game = Match::new(1);
+    let walkers: Vec<_> = (0..12).map(|i| game.spawn_walking(i, i % 3)).collect();
+    let red = game.world.keys.red;
+    assert!(game.world.registry.add_tag(red, walkers[0]));
+    let lossy = LinkSettings { latency_ms: 30.0.into(), jitter_ms: 25.0.into(), loss_percent: 10.0.into() };
+    let mut network = Network::new(game, lossy);
+    let mut random = link::Mt19937::new(7);
+    for _ in 0..300 {
+        let walker = walkers[(random.next_u32() % 12) as usize];
+        let mode = [Mode::Snap, Mode::Buffered, Mode::Predicted][(random.next_u32() % 3) as usize];
+        match network.game.set_mode_on(1, walker, mode) {
+            Ok(()) | Err(ModeError::NoEntity) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+        network.frame();
+    }
+
+    for walker in walkers.iter() {
+        *network.game.world.registry.write(&network.game.world.keys.walk, *walker).unwrap() = Walk { dx: 0 };
+        network.game.set_mode_on(1, *walker, Mode::Snap).unwrap();
+    }
+    network.set_link(LinkSettings::default());
+    for _ in 0..60 {
+        network.frame();
+    }
+    let game = &network.game;
+    for walker in walkers.iter() {
+        assert_eq!(game.pos_on(1, *walker), game.world.pos(*walker));
+    }
+    let player = &game.players[0];
+    let tagged = game.on(1, walkers[0]).unwrap();
+    assert!(player.world.has_tag(red, tagged));
+    assert_eq!(player.client.entity_count(), walkers.len());
+    assert!(player.client.packet_loss().missing > 0);
+}

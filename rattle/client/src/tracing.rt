@@ -1,0 +1,687 @@
+//! What the client reports to its tracer. Nothing here changes what the client does, and with `NoTrace` none of it is
+//! compiled.
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{Archetype, Components, FrameView, NO_CLIENT};
+use schema::Schema;
+use cue::Cues;
+use registry::Registry;
+use storage::Entity;
+use trace::{Capture, Event, EventKind, INCOMING, PayloadSource, Role, Subject, Tracer};
+use wire::{ACK_COUNT_BITS, INPUT_COUNT_BITS, Message, Pong, UpdateHeader, read_flag, read_message, read_number};
+
+use crate::client::Client;
+use crate::float::plain;
+use crate::host::PacketProblem;
+use crate::layout::{place_of, sized_archetype};
+use crate::options::Mode;
+use crate::replica::{Contradiction, Replica, StateOf};
+use crate::session::ReceiveTimes;
+use crate::world;
+
+ghost { from native.List use get_elem? };
+
+/// The component that the clock's events are about, which is none.
+const CLOCK: u64 = u64::MAX - 1;
+
+/// Which tags and components of an entity's archetype its local entity has.
+#[derive(Clone, Copy)]
+pub(crate) struct Presence {
+    tags: u64,
+    components: u64,
+}
+
+/// Which entities to record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Traced {
+    /// Those that aren't predicted.
+    Followed,
+    Predicted,
+    /// Those that are being simulated again.
+    Corrected,
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+    fn wants(&self, kind: EventKind) -> bool {
+        T::ENABLED && self.tracer.wants(kind, self.id)
+    }
+
+    /// An event with nothing but the entity that it is about.
+    fn event_about(&self, kind: EventKind, index: u32, frame: u32) -> Event<'static> {
+        let event = self.event(kind, frame);
+        match self.entities.get(index) {
+            Some(replica) => Event { subject: subject_of(replica), mode: traced_mode(replica.mode()), ..event },
+            None => event,
+        }
+    }
+
+    fn event(&self, kind: EventKind, frame: u32) -> Event<'static> {
+        Event::new(kind, Role::Client, self.id, frame)
+    }
+
+    pub(crate) fn trace_entity(&mut self, kind: EventKind, index: u32, frame: u32) {
+        if self.wants(kind) {
+            let event = self.event_about(kind, index, frame);
+            self.tracer.trace(&Event { remove: kind == EventKind::EntityDestroyed, ..event });
+        }
+    }
+
+    pub(crate) fn trace_mode_change(&mut self, index: u32, previous: Mode, frame: u32) {
+        let is_changed = self.entities.get(index).is_some_and(|replica| replica.mode() != previous);
+        if self.wants(EventKind::ModeChanged) && is_changed {
+            let event = self.event_about(EventKind::ModeChanged, index, frame);
+            self.tracer.trace(&Event { previous_mode: traced_mode(previous), ..event });
+        }
+    }
+
+    pub(crate) fn trace_connection(&mut self, kind: EventKind, reason: &[u8]) {
+        if self.wants(kind) {
+            let event = self.event(kind, whole_frame(plain(self.clock.estimated_server_frame())));
+            self.tracer.trace(&Event { text: reason, ..event });
+        }
+    }
+
+    /// Reports the state and the cues that were just decoded. Slot 0 is the tags.
+    #[partial]
+    pub(crate) fn trace_received(&mut self, registry: &Registry, index: u32, slots: u64, frame: u32) {
+        if !T::ENABLED {
+            return;
+        }
+        self.trace_received_cues(index, frame);
+        let Some(replica) = self.entities.get(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let state = self.decoded.view();
+        if state.words.len() != archetype.words() {
+            return;
+        }
+        if slots & 1 != 0 && self.wants(EventKind::TagReceived) {
+            for i in 0..archetype.tags().len() {
+                let event = self.event_about(EventKind::TagReceived, index, frame);
+                self.tracer.trace(&Event {
+                    tag: archetype.tags()[i].tag,
+                    remove: state.tags >> i & 1 == 0,
+                    ..event
+                });
+            }
+        }
+        if !self.wants(EventKind::ComponentReceived) {
+            return;
+        }
+        for i in 0..archetype.components().len() {
+            let Some(component) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            let Some(words) = state.component(archetype, i) else {
+                continue;
+            };
+            if slots >> (i + 1) & 1 == 0 {
+                continue;
+            }
+            let mut text = String::new();
+            if self.tracer.wants_frame_data() {
+                self.schema.components.describe(component.index, words, &mut text);
+            }
+            let event = self.event_about(EventKind::ComponentReceived, index, frame);
+            self.tracer.trace(&Event {
+                component: component.id,
+                name: world::name_of(registry, component.id),
+                text: text.as_bytes(),
+                ..event
+            });
+        }
+    }
+
+    fn trace_received_cues(&mut self, index: u32, frame: u32) {
+        let logs_packets = self.wants(EventKind::PacketLog);
+        let wants_cues = self.wants(EventKind::CueReceived);
+        if !logs_packets && !wants_cues {
+            return;
+        }
+        let about = self.event_about(EventKind::CueReceived, index, frame);
+        for cue in self.decoded_cues.iter() {
+            let mut text = String::new();
+            if self.tracer.wants_frame_data() {
+                self.schema.cues.describe(&cue.value, &mut text);
+            }
+            let kind = self.schema.cue_kind(&cue.value);
+            if logs_packets {
+                note_cue(&mut self.noted_cues, about.subject.client_network_id, cue.frame, kind as usize, &text);
+            }
+            if wants_cues {
+                push_field(&mut text, "source", "server");
+                self.tracer.trace(&Event {
+                    frame: cue.frame,
+                    cue_type: kind,
+                    name: Q::name(kind as usize).as_bytes(),
+                    text: text.as_bytes(),
+                    ..about
+                });
+            }
+        }
+    }
+
+    /// What the local entity has before it is given another state. None if nobody wants to know.
+    #[partial]
+    pub(crate) fn traced_presence(&self, registry: &Registry, index: u32) -> Option<Presence> {
+        if !self.wants(EventKind::TagApplied) && !self.wants(EventKind::ComponentRemoved) {
+            return None;
+        }
+        let replica = self.entities.get(index)?;
+        let archetype = self.schema.archetype(replica.archetype)?;
+        let tags = match replica.local.entity {
+            Some(entity) => world::tags_of(registry, archetype, entity),
+            None => 0,
+        };
+        Some(Presence { tags, components: replica.local.applied })
+    }
+
+    /// Reports the tags that came or went and the components that went.
+    #[partial]
+    pub(crate) fn trace_changed_presence(&mut self, registry: &Registry, index: u32, before: Presence, frame: u32) {
+        let Some(after) = self.traced_presence(registry, index) else {
+            return;
+        };
+        let Some(replica) = self.entities.get(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let changed_tags = before.tags ^ after.tags;
+        let tags = archetype.tags();
+        for i in 0..tags.len() {
+            if changed_tags >> i & 1 != 0 {
+                let event = self.event_about(EventKind::TagApplied, index, frame);
+                self.tracer.trace(&Event {
+                    tag: tags[i].tag,
+                    remove: after.tags >> i & 1 == 0,
+                    ..event
+                });
+            }
+        }
+        let gone = before.components & !after.components;
+        let components = archetype.components();
+        for i in 0..components.len() {
+            if gone >> i & 1 != 0 {
+                let id = components[i].id;
+                let event = self.event_about(EventKind::ComponentRemoved, index, frame);
+                self.tracer.trace(&Event {
+                    component: id,
+                    name: world::name_of(registry, id),
+                    remove: true,
+                    ..event
+                });
+            }
+        }
+    }
+
+    /// Reports how the state that was just decoded contradicts what was predicted for its frame.
+    #[partial]
+    pub(crate) fn trace_contradiction(&mut self, registry: &Registry, index: u32, found: Contradiction, frame: u32) {
+        let kind = EventKind::PredictionRollbackConflict;
+        if !self.wants(kind) && !self.wants(EventKind::RollbackReason) {
+            return;
+        }
+        let event = self.event_about(kind, index, frame);
+        let Contradiction::Component(i) = found else {
+            self.tracer.trace(&event);
+            return;
+        };
+        let Some(replica) = self.entities.get(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let Some(component) = place_of::<C>(archetype, i) else {
+            return;
+        };
+        let event = Event { component: component.id, name: world::name_of(registry, component.id), ..event };
+        let decoded = self.decoded.view();
+        if decoded.words.len() != archetype.words() {
+            return;
+        }
+        let Some(actual) = decoded.component(archetype, i) else {
+            return;
+        };
+        let mut text = String::new();
+        if let Some(predicted) = replica.state(StateOf::Predicted(frame)).and_then(|state| component_of(archetype, state, i)) {
+            self.schema.components.explain_roll_back(component.index, predicted, actual, &mut text);
+        }
+        if !text.is_empty() {
+            self.tracer.trace(&Event { kind: EventKind::RollbackReason, text: text.as_bytes(), ..event });
+            text.clear();
+        }
+        if self.tracer.wants_frame_data() {
+            self.schema.components.describe(component.index, actual, &mut text);
+        }
+        self.tracer.trace(&Event { text: text.as_bytes(), ..event });
+    }
+
+    /// Reports a cue that the simulation emitted.
+    pub(crate) fn trace_emitted_cue(&mut self, index: u32, frame: u32, value: &Q::Value) {
+        if self.wants(EventKind::CueEmitted) {
+            let event = self.event_about(EventKind::CueEmitted, index, frame);
+            report_cue(&mut self.tracer, &self.schema, event, value, "local_prediction", "");
+        }
+    }
+
+    /// Reports what became of the cue at this place among those that the entity has played.
+    pub(crate) fn trace_played_cue(&mut self, kind: EventKind, index: u32, place: usize, is_confirmed: bool) {
+        let Some(cue) = self.entities.get(index).and_then(|replica| replica.played.get(place)) else {
+            return;
+        };
+        if self.wants(kind) {
+            let source = if is_confirmed { "server" } else { "local_prediction" };
+            let event = self.event_about(kind, index, cue.frame);
+            report_cue(&mut self.tracer, &self.schema, event, &cue.value, source, "");
+        }
+    }
+
+    /// Reports the components of the entities as they are now in the registry.
+    #[partial]
+    pub(crate) fn trace_frame(&mut self, registry: &Registry, frame: u32, traced: Traced) {
+        let kind = if traced == Traced::Corrected {
+            EventKind::ResimulatedFrameComponent
+        } else {
+            EventKind::FrameComponent
+        };
+        if !self.wants(kind) || !self.tracer.wants_frame_data() {
+            return;
+        }
+        let mut words = Vec::new();
+        let mut text = String::new();
+        for place in 0..self.entities.all.len() {
+            let Some(index) = self.entities.all.get(place) else {
+                break;
+            };
+            let Some(replica) = self.entities.get(index) else {
+                continue;
+            };
+            let is_traced = match traced {
+                Traced::Followed => replica.mode() != Mode::Predicted,
+                Traced::Predicted => replica.mode() == Mode::Predicted,
+                Traced::Corrected => self.prediction.is_corrected(index),
+            };
+            let Some(entity) = replica.local.entity else {
+                continue;
+            };
+            if !is_traced || !registry.is_alive(entity) {
+                continue;
+            }
+            let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+                continue;
+            };
+            for i in 0..archetype.components().len() {
+                let Some(component) = place_of::<C>(archetype, i) else {
+                    continue;
+                };
+                words.clear();
+                words.resize(component.words, 0);
+                if !self.schema.components.quantize(component.index, registry, entity, &mut words) {
+                    continue;
+                }
+                text.clear();
+                self.schema.components.describe(component.index, &words, &mut text);
+                let event = self.event_about(kind, index, frame);
+                self.tracer.trace(&Event {
+                    component: component.id,
+                    name: world::name_of(registry, component.id),
+                    text: text.as_bytes(),
+                    ..event
+                });
+            }
+        }
+    }
+
+    /// Reports the input that a frame is simulated with, for each entity that will be given it.
+    #[partial]
+    pub(crate) fn trace_input(&mut self, registry: &Registry, frame: u32) {
+        if !self.wants(EventKind::FrameComponent) || !self.tracer.wants_frame_data() || self.id == NO_CLIENT {
+            return;
+        }
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
+        let Some(words) = inputs.used_for(frame) else {
+            return;
+        };
+        let component = inputs.component();
+        let id = self.schema.components.id(component);
+        let mut text = String::new();
+        self.schema.components.describe(component, words, &mut text);
+        let owner = self.schema.owner.id();
+        for position in 0..world::count_with(registry, owner) {
+            let Some(entity) = world::member_at(registry, owner, position) else {
+                break;
+            };
+            if self.schema.owner_of(registry, entity) != self.id {
+                continue;
+            }
+            let event = match self.entities.find_local(entity) {
+                Some(index) => self.event_about(EventKind::FrameComponent, index, frame),
+                None => Event {
+                    subject: Subject { local_entity: entity, ..Subject::none() },
+                    ..self.event(EventKind::FrameComponent, frame)
+                },
+            };
+            self.tracer.trace(&Event {
+                component: id,
+                name: world::name_of(registry, id),
+                text: text.as_bytes(),
+                ..event
+            });
+        }
+    }
+
+    /// Reports how the client's frames relate to the server's. `server_frame` is the last one that came, and `estimated`
+    /// the one that the server is at.
+    pub(crate) fn trace_clock(&mut self, stage: &str, server_frame: u32, estimated: f64, prefill: u32) {
+        if !self.wants(EventKind::ClockSkew) {
+            return;
+        }
+        let stats = self.clock.stats();
+        let (lag, lead) = (&stats.buffered_lag, &stats.prediction_lead);
+        let predicted = self.clock.predicted_frame();
+        let recorded = self.last_recorded_input();
+        let text = format!(
+            "stage={stage},server_frame={server_frame},estimated_server_frame={estimated},buffered_frame={},\
+             predicted_frame={predicted},last_recorded_input={recorded},last_predicted={},observed_downstream={},\
+             measured_prediction={},predicted_lead={},prediction_current={},prediction_target={},\
+             prediction_desired={},prediction_measured={},predicted_dilation={},buffered_lag_current={},\
+             buffered_lag_target={},buffered_lag_desired={},buffered_lag_measured={},buffered_dilation={},\
+             prefill_input={prefill},active_snap_lead={},pending_catchup={},pending_catchup_server={},\
+             has_predicted_entities={},has_predicted_frame={}",
+            self.clock.buffered_frame(),
+            self.prediction.last.unwrap_or(0),
+            plain(MaybeNan::new(estimated) - server_frame.cast()).max(0.0),
+            recorded.saturating_sub(server_frame),
+            predicted.saturating_sub(server_frame),
+            lead.current,
+            lead.target,
+            lead.desired,
+            f32::from_bits(lead.measured.to_bits()),
+            f32::from_bits(lead.time_dilation.to_bits()),
+            lag.current,
+            lag.target,
+            lag.desired,
+            f32::from_bits(lag.measured.to_bits()),
+            f32::from_bits(lag.time_dilation.to_bits()),
+            self.prediction.held_lead,
+            self.prediction.catch_up_to,
+            self.prediction.catch_up_since,
+            !self.entities.predicted.is_empty() as u32,
+            self.prediction.last.is_some() as u32,
+        );
+        let event = self.event(EventKind::ClockSkew, whole_frame(estimated));
+        self.tracer.trace(&Event {
+            subject: Subject {
+                local_entity: Entity::from_bits(if self.id == NO_CLIENT { 0 } else { self.id as u64 }),
+                ..Subject::none()
+            },
+            component: Entity::from_bits(CLOCK),
+            name: b"Clock",
+            text: text.as_bytes(),
+            ..event
+        });
+    }
+
+    fn log_packet(&mut self, frame: u32, text: &str) {
+        let event = self.event(EventKind::PacketLog, frame);
+        self.tracer.trace(&Event { text: text.as_bytes(), ..event });
+    }
+
+    pub(crate) fn log_pong(&mut self, pong: Pong, times: ReceiveTimes) {
+        if self.wants(EventKind::PacketLog) {
+            let text = format!(
+                "direction=in,message=server_pong,sequence={},server_receive_frame={},server_frame={}",
+                pong.sequence, pong.received.frame, pong.sent.frame,
+            );
+            self.log_packet(whole_frame(plain(times.server_frame)), &text);
+        }
+    }
+
+    /// Logs an update after its records were taken in, or some of them.
+    pub(crate) fn log_update(
+        &mut self,
+        header: UpdateHeader,
+        result: Result<(), PacketProblem>,
+        times: ReceiveTimes,
+    ) {
+        if !self.wants(EventKind::PacketLog) {
+            return;
+        }
+        let failure = match result {
+            Ok(()) => String::new(),
+            Err(problem) => format!(",apply_failure={problem:?}"),
+        };
+        let text = format!(
+            "direction=in,message=server_update,client={},sequence={},server_frame={},input_ack={},record_count={},\
+             applied={}{failure},cues=[{}]",
+            self.id,
+            header.packet_id,
+            header.frame,
+            header.input_ack,
+            header.records,
+            result.is_ok(),
+            self.noted_cues,
+        );
+        self.noted_cues.clear();
+        self.log_packet(whole_frame(plain(times.server_frame)), &text);
+    }
+
+    /// Reports the packet in `session.out`, which is about to be sent: its log, and what its bits are for.
+    #[partial]
+    pub(crate) fn trace_sent(&mut self, registry: &Registry) {
+        if !self.wants(EventKind::PacketLog) && !self.wants(EventKind::SerializationPayload) {
+            return;
+        }
+        // It was just written here, so it can be read.
+        let Ok(Some(sent)) = self.dissect(&self.session.out) else {
+            return;
+        };
+        if self.wants(EventKind::SerializationPayload) && !sent.message.is_empty() {
+            let frame = self.clock.predicted_frame();
+            let event = self.event(EventKind::SerializationPayload, frame);
+            let component = match &self.inputs {
+                Some(inputs) if sent.is_input => self.schema.components.id(inputs.component()),
+                _ => Entity::default(),
+            };
+            let name = if sent.is_input { world::name_of(registry, component) } else { b"".as_slice() };
+            self.tracer.trace(&Event {
+                component,
+                name,
+                text: sent.message.as_bytes(),
+                payload: sent.capture.payload(PayloadSource::Network, INCOMING),
+                ..event
+            });
+        }
+        if self.wants(EventKind::PacketLog) {
+            self.log_packet(self.clock.predicted_frame(), &sent.log);
+        }
+    }
+
+    /// None for packets that aren't reported.
+    fn dissect(&self, packet: &BitBuffer) -> Result<Option<Sent>, DecodeError> {
+        let mut parts = Parts { input: packet.clone(), size: packet.remaining_bits(), capture: Capture::new() };
+        let message = read_message(&mut packet.clone())?;
+        let (whole, header) = match message {
+            Message::Ping => {
+                let mut packet = packet.clone();
+                let _ = read_message(&mut packet)?;
+                let log = format!("direction=out,message=client_ping,sequence={}", read_number(&mut packet, 32)?);
+                return Ok(Some(Sent { is_input: false, message: "", log, capture: parts.capture }));
+            }
+            Message::ClientAck => (parts.begin(b"client_ack_packet"), parts.begin(b"header")),
+            Message::Input => (parts.begin(b"client_input_packet"), parts.begin(b"message_header")),
+            _ => return Ok(None),
+        };
+        let _ = parts.read(b"message", |input| Ok(read_message(input)?))?;
+        let count = parts.read(b"ack_count", |input| read_number(input, ACK_COUNT_BITS))?;
+        parts.end(header);
+        let mut acks = String::from("[");
+        for i in 0..count {
+            let id = parts.read(b"ack", |input| read_number(input, self.options.protocol.packet_id_bits()))?;
+            if i > 0 {
+                acks.push(',');
+            }
+            acks.push_str(&id.to_string());
+        }
+        acks.push(']');
+        if message == Message::ClientAck {
+            parts.end(whole);
+            let log = format!("direction=out,message=client_ack,acks={acks}");
+            return Ok(Some(Sent { is_input: false, message: "message=client_ack", log, capture: parts.capture }));
+        }
+
+        let header = parts.begin(b"input_header");
+        let baseline = parts.read(b"acked_frame", |input| read_number(input, 32))?;
+        let first = parts.read(b"first_input_frame", |input| {
+            Ok(if read_flag(input)? { read_number(input, 32)? } else { baseline.wrapping_add(1) })
+        })?;
+        parts.end(header);
+        let count = parts.read(b"input_count", |input| read_number(input, INPUT_COUNT_BITS))?;
+        let inputs = parts.begin(b"inputs");
+        parts.skip_rest();
+        parts.end(inputs);
+        parts.end(whole);
+        let frames = if count > 0 {
+            format!("{first}-{}", first.wrapping_add(count - 1))
+        } else {
+            String::from("none")
+        };
+        let log =
+            format!("direction=out,message=client_input,acks={acks},input_frames={frames},baseline={baseline}");
+        Ok(Some(Sent { is_input: true, message: "message=client_input", log, capture: parts.capture }))
+    }
+}
+
+/// What the reports of a sent packet say.
+#[derive(Drop)]
+struct Sent {
+    is_input: bool,
+    message: &'static str,
+    log: String,
+    capture: Capture<'static>,
+}
+
+/// Bits that are read under names.
+#[derive(Drop)]
+struct Parts {
+    input: BitBuffer,
+    size: usize,
+    capture: Capture<'static>,
+}
+
+impl Parts {
+    fn position(&self) -> u64 {
+        self.size.saturating_sub(self.input.remaining_bits()) as u64
+    }
+
+    fn begin(&mut self, name: &'static [u8]) -> u32 {
+        let position = self.position();
+        self.capture.begin(name, position)
+    }
+
+    fn end(&mut self, scope: u32) {
+        let position = self.position();
+        self.capture.end(scope, position);
+    }
+
+    fn read<R: Drop, F>(&mut self, name: &'static [u8], read: F) -> Result<R, DecodeError>
+    where
+        F: FnOnce(&mut BitBuffer) -> Result<R, DecodeError> + Unconditional + Drop,
+    {
+        let scope = self.begin(name);
+        let value = read(&mut self.input)?;
+        self.end(scope);
+        Ok(value)
+    }
+
+    fn skip_rest(&mut self) {
+        self.input.clear();
+    }
+}
+
+pub(crate) fn report_cue<C: Components, Q: Cues, T: Tracer>(
+    tracer: &mut T,
+    schema: &Schema<C, Q>,
+    event: Event<'_>,
+    value: &Q::Value,
+    source: &str,
+    rollback_reason: &str,
+) {
+    let kind = schema.cue_kind(value);
+    let mut text = String::new();
+    if tracer.wants_frame_data() {
+        schema.cues.describe(value, &mut text);
+    }
+    push_field(&mut text, "source", source);
+    if !rollback_reason.is_empty() {
+        push_field(&mut text, "rollback_reason", rollback_reason);
+    }
+    tracer.trace(&Event { cue_type: kind, name: Q::name(kind as usize).as_bytes(), text: text.as_bytes(), ..event });
+}
+
+/// The component's words in the state, unless the state hasn't the archetype's words.
+fn component_of<'a>(archetype: &Archetype, state: FrameView<'a>, i: usize) -> Option<&'a [u32]>
+    ensures {
+        (place words : _) → get_elem? archetype.now.components i ≡ Some place → result ≡ Some words
+        → length words.now ≡ place.words
+    }
+{
+    if i < archetype.components().len() && state.words.len() == archetype.words() { state.component(archetype, i) } else { None }
+}
+
+pub(crate) fn subject_of<V: Drop>(replica: &Replica<V>) -> Subject {
+    Subject {
+        // The server's own name for the entity isn't known here.
+        server_entity: Entity::from_bits(replica.id.to_bits()),
+        local_entity: replica.local.entity.unwrap_or(Entity::default()),
+        client_network_id: replica.id.to_bits(),
+        wire_network_id: replica.id.wire_id(),
+        network_version: replica.id.version(),
+        archetype: replica.archetype.0,
+    }
+}
+
+fn note_cue(noted: &mut String, entity: u64, frame: u32, kind: usize, data: &str) {
+    if !noted.is_empty() {
+        noted.push(';');
+    }
+    noted.push_str(&format!("{{entity={entity},frame={frame},type={kind}"));
+    if !data.is_empty() {
+        noted.push_str(",data=");
+        noted.push_str(data);
+    }
+    noted.push('}');
+}
+
+fn push_field(text: &mut String, key: &str, value: &str) {
+    if !text.is_empty() {
+        text.push(',');
+    }
+    text.push_str(key);
+    text.push('=');
+    text.push_str(value);
+}
+
+fn traced_mode(mode: Mode) -> trace::Mode {
+    match mode {
+        Mode::Snap => trace::Mode::Snap,
+        Mode::Buffered => trace::Mode::BufferedInterpolation,
+        Mode::Predicted => trace::Mode::Predict,
+    }
+}
+
+fn whole_frame(frame: f64) -> u32 {
+    MaybeNan::new(frame.max(0.0)).cast()
+}

@@ -1,0 +1,21 @@
+//! What an update says of one entity: that it is gone, or its state, whole or as what changed since a baseline.
+//!
+//! A record that says an entity's state is a start, its state, and its cues, each of which has a function here to write
+//! it and one to read it.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod cues;
+mod read;
+mod start;
+#[cfg(test)]
+mod tests;
+mod write;
+
+pub use cues::{ReceivedCue, read_cue, write_cue, write_no_more_cues};
+pub use read::{read_delta, read_full};
+pub use start::{
+    RecordKind, StateKind, destroy_record_bits, read_record_kind, read_state_kind, write_destroy, write_update_start,
+};
+pub use write::{Sent, write_delta, write_full};

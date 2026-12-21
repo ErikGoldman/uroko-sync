@@ -1,0 +1,71 @@
+use client::Mode;
+use component::EntityReference;
+use storage::Entity;
+
+use crate::fixtures::{Choice, Match, POINTER, ROCK};
+
+fn link_on(game: &Match, pointer: Entity) -> EntityReference {
+    let local = game.on(1, pointer).unwrap();
+    game.players[0].world.link(local).unwrap()
+}
+
+#[test]
+fn a_reference_names_the_clients_entity_whichever_comes_first_in_the_packet() {
+    let mut game = Match::new(1);
+    let early_pointer = game.spawn(POINTER, 0);
+    let rock = game.spawn(ROCK, 0);
+    let late_pointer = game.spawn(POINTER, 0);
+    game.point(early_pointer, rock);
+    game.point(late_pointer, rock);
+    game.frame();
+
+    let expected = EntityReference { entity: game.on(1, rock).unwrap(), network_id: game.id_on(1, rock) };
+    for pointer in [early_pointer, late_pointer] {
+        let link = link_on(&game, pointer);
+        assert_eq!(game.players[0].client.refresh(link), Some(expected));
+    }
+    assert_eq!(link_on(&game, late_pointer), expected);
+}
+
+#[test]
+fn a_reference_to_an_entity_that_isnt_shown_yet_waits_and_then_names_it() {
+    let mut game = Match::new(1);
+    game.player(1).side.choice = Choice::PerArchetype([Mode::Snap, Mode::Buffered, Mode::Snap, Mode::Snap]);
+    let pointer = game.spawn(POINTER, 0);
+    let rock = game.spawn(ROCK, 0);
+    game.point(pointer, rock);
+    let frame = game.send_frame(1);
+
+    let id = game.id_on(1, rock);
+    let waiting = game.players[0].client.refresh(link_on(&game, pointer));
+    assert_eq!(waiting, Some(EntityReference { entity: Entity::default(), network_id: id }));
+    game.player(1).show(frame);
+    let shown = game.players[0].client.refresh(link_on(&game, pointer));
+    assert_eq!(shown, Some(EntityReference { entity: game.on(1, rock).unwrap(), network_id: id }));
+}
+
+#[test]
+fn a_reference_to_a_destroyed_entity_stays_dead_when_its_wire_id_is_reused() {
+    let mut game = Match::new(1);
+    let mut rock = game.spawn(ROCK, 0);
+    game.frame();
+    let old = EntityReference { entity: game.on(1, rock).unwrap(), network_id: game.id_on(1, rock) };
+    assert_eq!(game.players[0].client.refresh(old), Some(old));
+
+    loop {
+        assert!(game.world.registry.destroy(rock));
+        game.frame();
+        assert_eq!(game.players[0].client.refresh(old), None);
+        rock = game.spawn(ROCK, 5);
+        game.frame();
+        if game.id_on(1, rock).wire_id() == old.network_id.wire_id() {
+            break;
+        }
+    }
+    let new = game.id_on(1, rock);
+    assert!(new != old.network_id);
+    assert_eq!(game.players[0].client.refresh(old), None);
+    let resolved = game.players[0].client.refresh(EntityReference { entity: Entity::default(), network_id: new });
+    assert_eq!(resolved.map(|reference| reference.entity), game.on(1, rock));
+    assert!(game.on(1, rock) != Some(old.entity));
+}

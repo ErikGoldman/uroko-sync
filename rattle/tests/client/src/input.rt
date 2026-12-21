@@ -1,0 +1,174 @@
+use client::{ClientOptions, Connection, Event};
+use wire::MAX_INPUT_COUNT;
+
+use crate::fixtures::{Match, Pos, ROCK, SECONDS_PER_FRAME, WALKER, input_packets, with_input_ack};
+
+#[test]
+fn an_input_is_given_at_once_to_the_players_own_entities_only() {
+    let mut game = Match::new(2);
+    let own = game.spawn_owned(WALKER, 1, 0);
+    let other = game.spawn_owned(WALKER, 2, 0);
+    game.frames(2);
+    game.player(1).set_walk(3);
+    let walks = [own, other].map(|walker| {
+        let local = game.on(1, walker).unwrap();
+        game.players[0].world.walk(local)
+    });
+    assert_eq!(walks, [Some(3), Some(0)]);
+}
+
+/// A client that connected through a handshake, and so runs ahead of the server.
+fn ahead_of_the_server<F: Fn(&mut ClientOptions) + Drop>(change: F) -> Match {
+    let mut game = Match::connecting(1, change);
+    game.until_ready();
+    game
+}
+
+#[test]
+fn the_players_input_moves_its_walker_on_the_server_and_in_prediction_alike() {
+    let mut game = ahead_of_the_server(|_| {});
+    let walker = game.spawn_owned(WALKER, 1, 0);
+    game.frames(2);
+    game.set_mode_on(1, walker, client::Mode::Predicted).unwrap();
+    game.player(1).set_walk(2);
+    game.frames(20);
+    let rollbacks = game.player(1).client.stats().rollbacks;
+    let starved = game.server.input_stats(1).starved;
+    game.frames(20);
+    assert_eq!(game.player(1).client.stats().rollbacks, rollbacks);
+    assert_eq!(game.server.input_stats(1).starved, starved);
+    let predicted = game.player(1).client.clock().predicted_frame();
+    let ahead = (predicted - game.server.frame()) as i32;
+    let server_x = game.world.pos(walker).unwrap().x;
+    assert!(server_x > 60, "{server_x}");
+    assert_eq!(game.pos_on(1, walker), Some(Pos { x: server_x + 2 * ahead, y: 0 }));
+}
+
+#[test]
+fn input_packets_carry_the_frames_the_server_lacks_and_the_frame_it_has() {
+    let mut game = ahead_of_the_server(|_| {});
+    game.spawn_owned(WALKER, 1, 0);
+    game.player(1).set_walk(1);
+    game.frames(5);
+    let known = game.server.input_stats(1).latest_received;
+    game.server_frame();
+    let player = game.player(1);
+    player.side.sent.clear();
+    player.take_mail_and_tick();
+    let packets = input_packets(&player.side.sent);
+    assert_eq!(packets.len(), 1);
+    let packet = &packets[0];
+    assert_eq!(packet.last(), player.client.clock().predicted_frame());
+    assert_eq!((packet.acknowledged, packet.first, packet.first_is_full), (known, known + 1, false));
+    let stats = game.player(1).client.stats();
+    assert_eq!((stats.cut_input_packets, stats.cut_inputs), (0, 0));
+}
+
+#[test]
+fn an_unacknowledged_window_longer_than_a_packet_sends_the_newest_frames() {
+    let mut game = ahead_of_the_server(|_| {});
+    game.spawn_owned(WALKER, 1, 0);
+    game.player(1).set_walk(1);
+    game.frames(2);
+    for _ in 0..40 {
+        game.player(1).side.sent.clear();
+        game.player(1).tick(SECONDS_PER_FRAME);
+    }
+    let packet = input_packets(&game.player(1).side.sent).pop().unwrap();
+    assert_eq!(packet.count, MAX_INPUT_COUNT as u32);
+    assert_eq!(packet.last(), game.player(1).client.clock().predicted_frame());
+    assert!(packet.first_is_full);
+    assert_eq!(game.player(1).client.stats().cut_input_packets, 0);
+}
+
+#[test]
+fn a_packet_that_the_mtu_cuts_short_still_carries_the_newest_frame_and_the_cut_is_counted() {
+    const MTU_BYTES: usize = 60;
+    let mut game = ahead_of_the_server(|options| options.mtu_bytes = MTU_BYTES);
+    game.spawn_owned(WALKER, 1, 0);
+    game.frames(2);
+    for frame in 0..12 {
+        game.player(1).set_walk(frame);
+        game.player(1).side.sent.clear();
+        game.player(1).tick(SECONDS_PER_FRAME);
+    }
+    let player = game.player(1);
+    let packet = input_packets(&player.side.sent).pop().unwrap();
+    assert!(player.side.sent.iter().all(|packet| packet.byte_size() <= MTU_BYTES));
+    assert!(packet.count >= 1 && packet.count < 12, "{}", packet.count);
+    assert_eq!(packet.last(), player.client.clock().predicted_frame());
+    let stats = player.client.stats();
+    let cut: Vec<u32> = player
+        .take_events()
+        .iter()
+        .filter_map(|event| match event {
+            Event::InputCut { frames } => Some(*frames),
+            _ => None,
+        })
+        .collect();
+    assert!(stats.cut_input_packets > 0);
+    assert_eq!(cut.len() as u64, stats.cut_input_packets);
+    assert_eq!(cut.iter().map(|frames| *frames as u64).sum::<u64>(), stats.cut_inputs);
+    assert_eq!(*cut.last().unwrap(), 12 - packet.count);
+}
+
+#[test]
+fn no_input_is_sent_before_the_first_update() {
+    let mut game = Match::connecting(1, |_| {});
+    game.player(1).set_walk(5);
+    for _ in 0..30 {
+        game.server_frame();
+        game.client_frame_keeping_sent(1);
+    }
+    assert_eq!(game.player(1).client.connection(), Connection::Accepted);
+    assert_eq!(input_packets(&game.player(1).side.sent), vec![]);
+    game.spawn(ROCK, 0);
+    game.server_frame();
+    game.client_frame_keeping_sent(1);
+    assert_eq!(game.player(1).client.connection(), Connection::Ready);
+    assert_eq!(input_packets(&game.player(1).side.sent).len(), 1);
+}
+
+#[test]
+fn an_acknowledgement_of_inputs_that_werent_sent_is_ignored() {
+    let mut game = ahead_of_the_server(|_| {});
+    game.spawn_walking(0, 1);
+    game.player(1).set_walk(5);
+    game.frames(2);
+    game.server_frame();
+    game.client_frame_keeping_sent(1);
+    let before = input_packets(&game.player(1).side.sent).pop().unwrap().acknowledged;
+    game.server_frame();
+    let update = game.player(1).inbox.remove(0);
+    let player = game.player(1);
+    assert!(player.process(&with_input_ack(&update, 1_000_000)));
+    player.side.sent.clear();
+    player.tick(SECONDS_PER_FRAME);
+    let packets = input_packets(&player.side.sent);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].acknowledged, before);
+    assert!(before > 0);
+    assert_eq!(packets[0].last(), player.client.clock().predicted_frame());
+}
+
+#[test]
+fn when_not_even_the_newest_input_fits_nothing_is_sent_and_every_frame_counts_as_cut() {
+    let mut game = ahead_of_the_server(|options| options.mtu_bytes = 12);
+    game.spawn_owned(WALKER, 1, 0);
+    game.player(1).set_walk(1);
+    game.frames(2);
+    let player = game.player(1);
+    player.side.sent.clear();
+    player.take_events();
+    let before = player.client.stats();
+    assert!(player.tick(SECONDS_PER_FRAME));
+    let after = player.client.stats();
+    assert_eq!(input_packets(&player.side.sent), vec![]);
+    let events = player.take_events();
+    let [Event::InputCut { frames }] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!(*frames >= 1);
+    assert_eq!(after.cut_input_packets, before.cut_input_packets + 1);
+    assert_eq!(after.cut_inputs, before.cut_inputs + *frames as u64);
+}

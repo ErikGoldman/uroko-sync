@@ -1,0 +1,299 @@
+//! Finds out what each bit of a finished update is for, by reading it back. Writing one needn't know of tracing then.
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{Archetype, Components, EntityReference, FrameView, Frames, NetworkId, References};
+use cue::Cues;
+use registry::Registry;
+use schema::Schema;
+use storage::Entity;
+use trace::Capture;
+use wire::{NetworkIdWidth, bits_for, read_baseline_frame, read_cue_frame, read_flag, read_network_id, read_number};
+
+
+ghost { from Rattle.component.specs use network_id };
+
+const ARCHETYPE_BITS: usize = 32;
+const COUNT_BITS: usize = 16;
+const KIND_BITS: usize = 16;
+
+/// What an update has.
+#[derive_where(Drop)]
+pub(crate) struct Dissection<'a, V: Drop> {
+    pub capture: Capture<'a>,
+    pub bits: u64,
+    pub has_tags: bool,
+    pub components: Vec<DissectedComponent>,
+    pub cues: Vec<DissectedCue<V>>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct DissectedComponent {
+    /// Its place in the archetype.
+    pub place: usize,
+    pub bits: u64,
+}
+
+#[derive_where(Drop)]
+pub(crate) struct DissectedCue<V: Drop> {
+    pub frame: u32,
+    pub kind: usize,
+    pub value: V,
+    pub payload_bits: u64,
+    pub bits: u64,
+}
+
+/// What reading an update back takes, besides its bits.
+#[derive_where(Drop)]
+#[keyed_by(Components, Cues)]
+pub(crate) struct Dissector<'a, 'b, C: Components, Q: Cues> {
+    pub registry: &'a Registry,
+    pub schema: &'a Schema<C, Q>,
+    pub archetype: &'a Archetype,
+    pub width: NetworkIdWidth,
+    pub frame: u32,
+    pub baseline: Option<FrameView<'b>>,
+    pub ghost sized: { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components },
+}
+
+impl<'a, 'b, C: Components, Q: Cues> Dissector<'a, 'b, C, Q> {
+    /// `update` is a whole record of this entity, with the flag that says that it isn't a destroy. Panics if the
+    /// registry or the baseline isn't the one that the update was written with.
+    #[partial]
+    pub fn dissect(&self, update: &BitBuffer) -> Result<Dissection<'a, Q::Value>, DecodeError> {
+        let mut input = update.clone();
+        let _ = read_flag(&mut input)?;
+        let mut parts = Parts { size: input.remaining_bits(), input, capture: Capture::new() };
+        let whole = parts.begin(b"server_update_entity_record");
+        let mut dissection =
+            Dissection { capture: Capture::new(), bits: 0, has_tags: false, components: Vec::new(), cues: Vec::new() };
+        let baseline_frame = self.read_header(&mut parts)?;
+        match self.baseline {
+            Some(baseline) if baseline_frame != 0 => {
+                self.read_delta(&mut parts, baseline_frame, baseline, &mut dissection)?;
+            }
+            _ => self.read_full(&mut parts, &mut dissection)?,
+        }
+        self.read_cues(&mut parts, &mut dissection)?;
+        parts.end(whole);
+        dissection.bits = parts.position();
+        dissection.capture = parts.capture;
+        Ok(dissection)
+    }
+
+    /// Returns the baseline's frame, or 0 if there is none.
+    fn read_header(&self, parts: &mut Parts<'a>) -> Result<u32, DecodeError> {
+        let header = parts.begin(b"entity_header");
+        let scope = parts.begin(b"network_id");
+        let _ = read_network_id(&mut parts.input, self.width)?;
+        parts.end(scope);
+        let is_full = parts.flag(b"full_state")?;
+        let baseline = if is_full {
+            let _ = parts.number(b"archetype", ARCHETYPE_BITS)?;
+            0
+        } else {
+            let scope = parts.begin(b"baseline_frame");
+            let frame = read_baseline_frame(&mut parts.input, self.frame)?;
+            parts.end(scope);
+            frame
+        };
+        parts.end(header);
+        Ok(baseline)
+    }
+
+    #[partial]
+    fn read_delta(
+        &self,
+        parts: &mut Parts<'a>,
+        baseline_frame: u32,
+        baseline: FrameView<'b>,
+        found: &mut Dissection<'a, Q::Value>,
+    ) -> Result<(), DecodeError> {
+        found.has_tags = parts.flag(b"tags_changed")?;
+        let components = self.archetype.components();
+        let mut changed = Vec::new();
+        for place in 0..components.len() {
+            if parts.flag(b"component_changed")? {
+                changed.push(place);
+            }
+        }
+        if found.has_tags {
+            let tags = parts.begin(b"tag_mask");
+            self.read_tags(parts)?;
+            parts.end(tags);
+        }
+        assert!(baseline.words.len() == self.archetype.words(), "a baseline has its archetype's words");
+        let frames = Frames { current: self.frame, baseline: baseline_frame };
+        for &place in &changed {
+            assert!(place < components.len());
+            let known = baseline.component(self.archetype, place);
+            found.components.push(self.read_component(parts, place, frames, known)?);
+        }
+        Ok(())
+    }
+
+    #[partial]
+    fn read_full(&self, parts: &mut Parts<'a>, found: &mut Dissection<'a, Q::Value>) -> Result<(), DecodeError> {
+        let slots = self.archetype.slots();
+        let slot_bits = bits_for(slots as u32 - 1);
+        let presence = parts.begin(b"presence");
+        let as_mask = parts.flag(b"uses_mask")?;
+        let (mask, count) = if as_mask {
+            let scope = parts.begin(b"mask");
+            let mask = parts.input.read_unsigned_bits(slots)?;
+            parts.end(scope);
+            (mask, mask.count_ones())
+        } else {
+            (0, parts.number(b"component_count", COUNT_BITS)?)
+        };
+        parts.end(presence);
+
+        let mut left = mask;
+        for _ in 0..count {
+            let slot = if as_mask {
+                let slot = left.trailing_zeros() as usize;
+                left &= left.wrapping_sub(1);
+                slot
+            } else {
+                parts.number(b"component_slot", slot_bits)? as usize
+            };
+            if slot == 0 {
+                found.has_tags = true;
+                let tags = parts.begin(b"tag_mask");
+                self.read_tags(parts)?;
+                parts.end(tags);
+            } else {
+                let frames = Frames { current: self.frame, baseline: 0 };
+                found.components.push(self.read_component(parts, slot - 1, frames, None)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_tags(&self, parts: &mut Parts<'a>) -> Result<(), DecodeError> {
+        let scope = parts.begin(b"value");
+        let _ = parts.input.read_unsigned_bits(self.archetype.tags().len())?;
+        parts.end(scope);
+        Ok(())
+    }
+
+    /// Panics if the registry isn't the one that the schema was made for.
+    #[partial]
+    fn read_component(
+        &self,
+        parts: &mut Parts<'a>,
+        place: usize,
+        frames: Frames,
+        baseline: Option<&[u32]>,
+    ) -> Result<DissectedComponent, DecodeError> {
+        let Some(component) = self.archetype.components().get(place) else {
+            return Err(DecodeError::Invalid);
+        };
+        let baseline_fits = match baseline {
+            Some(words) => words.len() == component.words,
+            None => true,
+        };
+        if !baseline_fits {
+            return Err(DecodeError::Invalid);
+        }
+        let before = parts.position();
+        let mut words = vec![0; component.words];
+        let references = Unresolved { width: self.width };
+        assert!(self.registry.is_component(component.id), "the registry isn't the one that the schema was made for");
+        let scope = parts.begin(self.registry.name_of(component.id).as_bytes());
+        self.schema.components.deserialize(component.index, frames, baseline, &references, &mut parts.input, &mut words)?;
+        parts.end(scope);
+        Ok(DissectedComponent { place, bits: parts.position().saturating_sub(before) })
+    }
+
+    #[partial]
+    fn read_cues(&self, parts: &mut Parts<'a>, found: &mut Dissection<'a, Q::Value>) -> Result<(), DecodeError> {
+        let references = Unresolved { width: self.width };
+        while parts.flag(b"has_cue")? {
+            let before = parts.position();
+            let cue = parts.begin(b"cue");
+            let scope = parts.begin(b"frame");
+            let frame = read_cue_frame(&mut parts.input, self.frame)?;
+            parts.end(scope);
+            let kind = parts.number(b"type", KIND_BITS)? as usize;
+            let payload = parts.position();
+            let scope = parts.begin(b"payload");
+            let value = self.schema.cues.deserialize(kind, &references, &mut parts.input)?;
+            parts.end(scope);
+            parts.end(cue);
+            let after = parts.position();
+            found.cues.push(DissectedCue {
+                frame,
+                kind,
+                value,
+                payload_bits: after.saturating_sub(payload),
+                bits: after.saturating_sub(before),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Bits that are read under names.
+#[derive(Drop)]
+struct Parts<'a> {
+    input: BitBuffer,
+    size: usize,
+    capture: Capture<'a>,
+}
+
+impl<'a> Parts<'a> {
+    fn position(&self) -> u64 {
+        self.size.saturating_sub(self.input.remaining_bits()) as u64
+    }
+
+    fn begin(&mut self, name: &'a [u8]) -> u32 {
+        let position = self.position();
+        self.capture.begin(name, position)
+    }
+
+    fn end(&mut self, scope: u32) {
+        let position = self.position();
+        self.capture.end(scope, position);
+    }
+
+    fn flag(&mut self, name: &'a [u8]) -> Result<bool, DecodeError> {
+        let scope = self.begin(name);
+        let value = read_flag(&mut self.input)?;
+        self.end(scope);
+        Ok(value)
+    }
+
+    fn number(&mut self, name: &'a [u8], bits: usize) -> Result<u32, DecodeError>
+        requires { (0 < bits) × (bits ≤ 32) }
+    {
+        let scope = self.begin(name);
+        let value = read_number(&mut self.input, bits)?;
+        self.end(scope);
+        Ok(value)
+    }
+}
+
+/// Reads references without looking up what they refer to.
+#[derive(Clone, Copy)]
+struct Unresolved {
+    width: NetworkIdWidth,
+}
+
+impl References for Unresolved {
+    ghost short_bits = { λ it. it.width.bits };
+    ghost resolved = { λ _ id. record { entity = record { version = 0; index = 0 }; network_id = network_id 1 id 1 } };
+
+    fn width(&self) -> NetworkIdWidth {
+        self.width
+    }
+
+    fn wire_id(&mut self, _: Entity) -> u32 {
+        0
+    }
+
+    /// `read_reference` refuses a reference to nothing, so any id has to do.
+    fn resolve(&self, wire_id: u32) -> EntityReference {
+        EntityReference { entity: Entity::default(), network_id: NetworkId::new(1, wire_id, 1) }
+    }
+}

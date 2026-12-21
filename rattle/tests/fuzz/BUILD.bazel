@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Random and damaged packets into a server and a client. Another seed or more iterations, as in
+# `bazel test //tests/fuzz:all --test_env=UROKO_SYNC_FUZZ_SEED=7 --test_env=UROKO_SYNC_FUZZ_ITERATIONS=200000`, look
+# further; UROKO_SYNC_FUZZ_VERBOSE=1 prints each case first, to find one that crashes.
+rattle_library(
+    name = "fuzz_tests",
+    proved = False,
+    deps = [
+        "//client",
+        "//component",
+        "//link",
+        "//server",
+        "//tests/fixture",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "fuzz_test",
+    size = "small",
+    crate = ":fuzz_tests",
+    proved = False,
+)

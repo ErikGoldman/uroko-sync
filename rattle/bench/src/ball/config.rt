@@ -1,0 +1,239 @@
+//! The C++ program's options, with its defaults and its checks.
+
+use client::Mode;
+
+use crate::args::{Args, ArgsError, invalid};
+
+pub const USAGE: &str = "Usage: ball_stress [options]
+  --duration-seconds N
+  --clients N
+  --max-balls N
+  --spawn-interval-ms N
+  --poison-min N --poison-max N
+  --health-min N --health-max N
+  --tick-rate N
+  --mtu N
+  --bandwidth-limit N
+  --seed N
+  --latency-ms N --jitter-ms N --loss-percent N
+  --server-to-client-latency-ms N --client-to-server-latency-ms N
+  --server-to-client-jitter-ms N --client-to-server-jitter-ms N
+  --server-to-client-loss-percent N --client-to-server-loss-percent N
+  --client-mode snap|buffered-interpolation
+  --buffered-frame-lag N
+  --buffered-frame-lag-capacity N
+  --buffered-time-dilation-min N --buffered-time-dilation-max N --buffered-time-dilation-gain N
+  --ping-interval-seconds N
+  --wire-diagnostics
+  --report text|json
+";
+
+/// How bad one direction of the network is.
+#[derive(Clone, Copy)]
+pub struct Path {
+    pub latency_ms: f64,
+    pub jitter_ms: f64,
+    pub loss_percent: f64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub duration_seconds: f64,
+    pub clients: u32,
+    pub max_balls: u32,
+    pub spawn_interval_ms: f64,
+    pub poison_min: i32,
+    pub poison_max: i32,
+    pub health_min: i32,
+    pub health_max: i32,
+    pub tick_rate: f64,
+    pub mtu: usize,
+    pub bandwidth_limit: usize,
+    pub seed: u32,
+    /// What both directions have where one isn't given its own.
+    pub network: Path,
+    pub server_to_client: Path,
+    pub client_to_server: Path,
+    pub client_mode: Mode,
+    pub buffered_frame_lag: u32,
+    pub buffered_time_dilation_min: f64,
+    pub buffered_time_dilation_max: f64,
+    pub buffered_time_dilation_gain: f64,
+    pub ping_interval_seconds: f64,
+    pub wire_diagnostics: bool,
+    pub json: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            duration_seconds: 10.0,
+            clients: 4,
+            max_balls: 4096,
+            spawn_interval_ms: 5.0,
+            poison_min: 1,
+            poison_max: 8,
+            health_min: 20,
+            health_max: 80,
+            tick_rate: 30.0,
+            mtu: 1200,
+            bandwidth_limit: 1024 * 1024,
+            seed: 0xC0FFEE,
+            network: Path::PERFECT,
+            server_to_client: Path::PERFECT,
+            client_to_server: Path::PERFECT,
+            client_mode: Mode::Snap,
+            buffered_frame_lag: 2,
+            buffered_time_dilation_min: 0.95,
+            buffered_time_dilation_max: 1.05,
+            buffered_time_dilation_gain: 0.05,
+            ping_interval_seconds: 3.0,
+            wire_diagnostics: false,
+            json: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn seconds_per_tick(&self) -> f64 {
+        1.0 / self.tick_rate
+    }
+
+    pub fn is_buffered(&self) -> bool {
+        self.client_mode == Mode::Buffered
+    }
+}
+
+impl Path {
+    const PERFECT: Path = Path { latency_ms: 0.0, jitter_ms: 0.0, loss_percent: 0.0 };
+}
+
+/// The values that a direction was given of its own.
+#[derive(Clone, Copy, Default)]
+struct OwnPath {
+    latency_ms: Option<f64>,
+    jitter_ms: Option<f64>,
+    loss_percent: Option<f64>,
+}
+
+impl OwnPath {
+    fn or(self, shared: Path) -> Path {
+        Path {
+            latency_ms: self.latency_ms.unwrap_or(shared.latency_ms),
+            jitter_ms: self.jitter_ms.unwrap_or(shared.jitter_ms),
+            loss_percent: self.loss_percent.unwrap_or(shared.loss_percent),
+        }
+    }
+}
+
+const MODES: [&str; 2] = ["snap", "buffered-interpolation"];
+
+pub fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Snap => MODES[0],
+        Mode::Buffered => MODES[1],
+        Mode::Predicted => "predict",
+    }
+}
+
+pub fn parse(args: &mut Args) -> Result<Config, ArgsError> {
+    let mut config = Config::default();
+    // The shared values count for a direction only where it wasn't given its own, whatever the order of the flags.
+    let mut server_to_client = OwnPath::default();
+    let mut client_to_server = OwnPath::default();
+    while let Some(flag) = args.next_flag() {
+        match flag.as_str() {
+            "--duration-seconds" => config.duration_seconds = args.parsed(&flag)?,
+            "--clients" => config.clients = args.parsed::<u64>(&flag)? as u32,
+            "--max-balls" => config.max_balls = args.parsed::<u64>(&flag)? as u32,
+            "--spawn-interval-ms" => config.spawn_interval_ms = args.parsed(&flag)?,
+            "--poison-min" => config.poison_min = args.parsed(&flag)?,
+            "--poison-max" => config.poison_max = args.parsed(&flag)?,
+            "--health-min" => config.health_min = args.parsed(&flag)?,
+            "--health-max" => config.health_max = args.parsed(&flag)?,
+            "--tick-rate" => config.tick_rate = args.parsed(&flag)?,
+            "--mtu" => config.mtu = args.parsed::<u64>(&flag)? as usize,
+            "--bandwidth-limit" => config.bandwidth_limit = args.parsed::<u64>(&flag)? as usize,
+            "--seed" => config.seed = args.parsed::<u64>(&flag)? as u32,
+            "--latency-ms" => config.network.latency_ms = args.parsed(&flag)?,
+            "--jitter-ms" => config.network.jitter_ms = args.parsed(&flag)?,
+            "--loss-percent" => config.network.loss_percent = args.parsed(&flag)?,
+            "--server-to-client-latency-ms" => server_to_client.latency_ms = Some(args.parsed(&flag)?),
+            "--server-to-client-jitter-ms" => server_to_client.jitter_ms = Some(args.parsed(&flag)?),
+            "--server-to-client-loss-percent" => server_to_client.loss_percent = Some(args.parsed(&flag)?),
+            "--client-to-server-latency-ms" => client_to_server.latency_ms = Some(args.parsed(&flag)?),
+            "--client-to-server-jitter-ms" => client_to_server.jitter_ms = Some(args.parsed(&flag)?),
+            "--client-to-server-loss-percent" => client_to_server.loss_percent = Some(args.parsed(&flag)?),
+            "--client-mode" => {
+                let refusal = "--client-mode must be snap or buffered-interpolation";
+                let snap = args.choice(&flag, &MODES, refusal)? == 0;
+                config.client_mode = if snap { Mode::Snap } else { Mode::Buffered };
+            }
+            "--buffered-frame-lag" => config.buffered_frame_lag = args.parsed::<u64>(&flag)? as u32,
+            "--buffered-time-dilation-min" => config.buffered_time_dilation_min = args.parsed(&flag)?,
+            "--buffered-time-dilation-max" => config.buffered_time_dilation_max = args.parsed(&flag)?,
+            "--buffered-time-dilation-gain" => config.buffered_time_dilation_gain = args.parsed(&flag)?,
+            "--ping-interval-seconds" => config.ping_interval_seconds = args.parsed(&flag)?,
+            "--wire-diagnostics" => config.wire_diagnostics = true,
+            "--report" => config.json = args.choice(&flag, &["text", "json"], "--report must be text or json")? == 1,
+            "--help" | "-h" => return Err(ArgsError::Help),
+            _ => return Err(ArgsError::Invalid(format!("unknown argument: {flag}"))),
+        }
+    }
+    config.server_to_client = server_to_client.or(config.network);
+    config.client_to_server = client_to_server.or(config.network);
+    validate(&config)?;
+    Ok(config)
+}
+
+/// The C++ program's checks, with its messages.
+fn validate(config: &Config) -> Result<(), ArgsError> {
+    let (down, up) = (config.server_to_client, config.client_to_server);
+    if config.clients == 0 {
+        return invalid("--clients must be greater than zero");
+    }
+    if config.max_balls == 0 {
+        return invalid("--max-balls must be greater than zero");
+    }
+    if !(config.duration_seconds > 0.0) {
+        return invalid("--duration-seconds must be greater than zero");
+    }
+    if !(config.tick_rate > 0.0) {
+        return invalid("--tick-rate must be greater than zero");
+    }
+    if !(config.spawn_interval_ms > 0.0) {
+        return invalid("--spawn-interval-ms must be greater than zero");
+    }
+    if config.poison_min < 0 || config.poison_max < config.poison_min {
+        return invalid("poison range is invalid");
+    }
+    if config.health_min <= 0 || config.health_max < config.health_min {
+        return invalid("health range is invalid");
+    }
+    if config.mtu == 0 || config.bandwidth_limit == 0 {
+        return invalid("--mtu and --bandwidth-limit must be greater than zero");
+    }
+    let delays = [config.network.latency_ms, config.network.jitter_ms, down.latency_ms, up.latency_ms, down.jitter_ms, up.jitter_ms];
+    if delays.iter().any(|delay| *delay < 0.0) {
+        return invalid("latency and jitter values must be non-negative");
+    }
+    if config.buffered_frame_lag >= BUFFERED_FRAME_CAPACITY {
+        return invalid("--buffered-frame-lag must be smaller than capacity");
+    }
+    if config.buffered_time_dilation_min <= 0.0 || config.buffered_time_dilation_min > 1.0 {
+        return invalid("--buffered-time-dilation-min must be in the range (0, 1]");
+    }
+    if config.buffered_time_dilation_max < 1.0 {
+        return invalid("--buffered-time-dilation-max must be at least 1");
+    }
+    if config.buffered_time_dilation_gain < 0.0 {
+        return invalid("--buffered-time-dilation-gain must be non-negative");
+    }
+    if config.ping_interval_seconds <= 0.0 {
+        return invalid("--ping-interval-seconds must be positive");
+    }
+    Ok(())
+}
+
+/// The default capacity of a client's buffered frames, which the C++ program checks the lag against.
+pub const BUFFERED_FRAME_CAPACITY: u32 = 64;

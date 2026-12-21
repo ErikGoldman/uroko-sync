@@ -1,0 +1,128 @@
+use bit_buffer::BitBuffer;
+use component::{ArchetypeId, ClientId, Components};
+use cue::{Cues, Emitted};
+use registry::Registry;
+use schema::Schema;
+use storage::Entity;
+use wire::Message;
+
+use crate::subscribers::{Changes, SubscriberId, Subscribers};
+use crate::{ServerOptions, Slots};
+
+/// Names a connection of the transport.
+pub type PeerId = u64;
+
+/// Whether and how an entity is sent to one client.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Decision {
+    /// How often it is sent relative to others. If it isn't positive, it isn't sent.
+    pub priority: f32,
+    /// Bit i lets the archetype's component i through.
+    pub components: u64,
+}
+
+impl Decision {
+    pub const ALWAYS: Decision = Decision { priority: 1.0, components: u64::MAX };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PacketProblem {
+    NoMessage,
+    UnknownPeer,
+    /// The server isn't sent such messages.
+    WrongMessage,
+    Malformed,
+    /// It answers a connect response that another client got.
+    WrongClient,
+    /// The client hasn't acknowledged that it is connected.
+    NotReady,
+    /// The schema has no input component.
+    NoInput,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub enum Event {
+    Accepted { peer: PeerId, client: ClientId },
+    Ready { peer: PeerId, client: ClientId },
+    Rejected { peer: PeerId, reason: Vec<u8> },
+    Removed { peer: PeerId, client: ClientId },
+    TimedOut { peer: PeerId, client: ClientId },
+    /// `peer` is what the packet came from, which may be anyone.
+    BadPacket { peer: PeerId, message: Option<Message>, problem: PacketProblem },
+    /// No more bad packets of this peer are reported.
+    BadPacketsSilenced { peer: PeerId },
+    /// The entity can never be sent, since a packet with nothing but its update is too big.
+    UpdateExceedsMtu { client: ClientId, entity: Entity, archetype: ArchetypeId, packet_bytes: usize },
+}
+
+/// An entity that isn't replicated any more. Another may have its slot by now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Destroyed {
+    pub slot: u32,
+    pub entity: Entity,
+}
+
+/// A frame that was just simulated, for those who record or replay what happens.
+#[derive_where(Drop)]
+#[keyed_by(Components, Cues)]
+pub struct SimulatedFrame<'a, C: Components, Q: Cues> {
+    pub registry: &'a Registry,
+    pub schema: &'a Schema<C, Q>,
+    pub options: &'a ServerOptions,
+    pub frame: u32,
+    pub slots: &'a Slots,
+    pub destroyed: &'a [Destroyed],
+    /// The slots of the replicated entities that are new or have changed, each once.
+    pub changed: &'a [u32],
+    pub cues: &'a [Emitted<Q::Value>],
+    pub(crate) subscribers: &'a mut Subscribers,
+}
+
+impl<'a, C: Components, Q: Cues> SimulatedFrame<'a, C, Q> {
+    /// Swaps what changed since the subscriber last took its changes, this frame too, into `out`. Panics if there is no
+    /// such subscriber.
+    #[partial]
+    pub fn take_changes(&mut self, subscriber: SubscriberId, out: &mut Changes) {
+        self.subscribers.take(subscriber, out);
+    }
+}
+
+/// The frames that one call to `Server::tick` or `Server::publish_frame` ran, once their updates are sent.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FrameBatch {
+    /// The time that the call was given, or one frame's for `publish_frame`.
+    pub seconds: f64,
+    pub frames: u32,
+}
+
+/// What the server asks of the program that it runs in.
+pub trait Host {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer);
+
+    /// Runs one frame of the game.
+    fn simulate(&mut self, registry: &mut Registry, frame: u32);
+
+    /// Accepts a peer as a client, by default with the id that is proposed, or says why not.
+    fn connect(&mut self, peer: PeerId, token: &[u8], proposed: ClientId) -> Result<ClientId, Vec<u8>> {
+        let _ = (peer, token);
+        Ok(proposed)
+    }
+
+    fn decide(&mut self, client: ClientId, entity: Entity) -> Decision {
+        let _ = (client, entity);
+        Decision::ALWAYS
+    }
+
+    fn event(&mut self, event: Event) {
+        let _ = event;
+    }
+
+    fn simulated<C: Components, Q: Cues>(&mut self, frame: SimulatedFrame<'_, C, Q>) {
+        let _ = frame;
+    }
+
+    /// After the frames of a call have run and the clients have been sent their updates, if any frame ran.
+    fn frames_completed(&mut self, registry: &mut Registry, batch: FrameBatch) {
+        let _ = (registry, batch);
+    }
+}

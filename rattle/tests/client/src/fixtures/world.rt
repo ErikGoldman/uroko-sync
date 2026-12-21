@@ -1,0 +1,265 @@
+//! The game: its components, its rules, and the schema that a server and its clients share.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use client::Client;
+use component::{
+    ArchetypeId, Audience, Entry, EntityReference, NetworkId, NetworkOwner, OwnerCodec, Replicate, ReplicateTag,
+};
+use cue::{CueQueue, CueValue, Played};
+use registry::{Key, Registry, SingletonKey};
+use schema::Schema;
+use server::Server;
+use storage::Entity;
+
+use super::*;
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+
+/// How far a corrected position moves back toward the truth in one second.
+pub const ERROR_UNITS_PER_SECOND: f32 = 60.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Pos {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A value that only changes in steps, and can't be predicted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Hp {
+    pub value: u32,
+}
+
+/// What a player does: each frame, the player's walker moves by `dx`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Walk {
+    pub dx: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Link {
+    pub to: EntityReference,
+}
+
+/// A cue that may be aimed at another entity.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Bang {
+    pub id: u32,
+    pub at: EntityReference,
+}
+
+impl Bang {
+    pub fn new(id: u32) -> Bang {
+        Bang { id, at: EntityReference { entity: Entity::default(), network_id: NetworkId::NONE } }
+    }
+}
+
+pub const POS: usize = 0;
+pub const HP: usize = 1;
+pub const WALK: usize = 2;
+pub const LINK: usize = 3;
+pub const OWNER: usize = 4;
+
+/// Moves when its owner walks, and can be predicted.
+pub const WALKER: ArchetypeId = ArchetypeId(0);
+/// Is moved by the server alone, and has a health that can't be predicted.
+pub const ROCK: ArchetypeId = ArchetypeId(1);
+/// Refers to another entity.
+pub const POINTER: ArchetypeId = ArchetypeId(2);
+/// Shows its health only to its owner, and its walk only to the others.
+pub const SECRET: ArchetypeId = ArchetypeId(3);
+
+pub type All =
+    (Entry<PosCodec>, (Entry<HpCodec>, (Entry<WalkCodec>, (Entry<LinkCodec>, (Entry<OwnerCodec>, ())))));
+pub type AllCues = (BangCodec, ());
+pub type GameSchema = Schema<All, AllCues>;
+pub type GameClient = Client<All, AllCues>;
+pub type GameServer = Server<All, AllCues>;
+
+/// What a cue codec did, in order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum CueDone {
+    /// `late_frames` is how late it is played, in whole frames.
+    Played { entity: Entity, id: u32, frame: u32, late_frames: u32, at: Entity },
+    TakenBack { entity: Entity, id: u32 },
+}
+
+pub type CueLog = Rc<RefCell<Vec<CueDone>>>;
+
+#[derive(Clone, Drop)]
+pub struct Keys {
+    pub pos: Key<Pos>,
+    pub hp: Key<Hp>,
+    pub walk: Key<Walk>,
+    pub link: Key<Link>,
+    pub owner: Key<NetworkOwner>,
+    pub red: Entity,
+    pub blue: Entity,
+    pub bangs: Rc<SingletonKey<CueQueue>>,
+}
+
+/// One side's registry, and how to reach what is in it.
+#[derive(Drop)]
+pub struct World {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub cues: CueLog,
+}
+
+impl World {
+    #[unconfined]
+    pub fn pos(&self, entity: Entity) -> Option<Pos> {
+        self.registry.get(&self.keys.pos, entity).copied()
+    }
+
+    #[unconfined]
+    pub fn hp(&self, entity: Entity) -> Option<u32> {
+        self.registry.get(&self.keys.hp, entity).map(|hp| hp.value)
+    }
+
+    #[unconfined]
+    pub fn walk(&self, entity: Entity) -> Option<i32> {
+        self.registry.get(&self.keys.walk, entity).map(|walk| walk.dx)
+    }
+
+    #[unconfined]
+    pub fn link(&self, entity: Entity) -> Option<EntityReference> {
+        self.registry.get(&self.keys.link, entity).map(|link| link.to)
+    }
+
+    pub fn has_tag(&self, tag: Entity, entity: Entity) -> bool {
+        self.registry.contains(tag, entity)
+    }
+
+    #[unconfined]
+    pub fn set_pos(&mut self, entity: Entity, x: i32, y: i32) {
+        *self.registry.write(&self.keys.pos, entity).unwrap() = Pos { x, y };
+    }
+
+    #[unconfined]
+    pub fn set_hp(&mut self, entity: Entity, value: u32) {
+        let _ = self.registry.add(&self.keys.hp, entity, Hp { value });
+    }
+
+    /// Every entity that has a position.
+    pub fn positioned(&self) -> Vec<Entity> {
+        positioned(&self.registry, &self.keys)
+    }
+
+    #[unconfined]
+    pub fn take_cues(&self) -> Vec<CueDone> {
+        std::mem::take(&mut *self.cues.borrow_mut())
+    }
+}
+
+/// Every entity of the registry that has a position.
+#[unconfined]
+pub fn positioned(registry: &Registry, keys: &Keys) -> Vec<Entity> {
+    let slots = registry.entity_slots();
+    registry.entities_with(keys.pos.id()).members().iter().map(|index| slots[*index as usize]).collect()
+}
+
+/// The rules of the game: walkers move by what their owners do, and bang in the frames that are asked for.
+#[derive(Clone, Drop)]
+pub struct Rules {
+    pub keys: Keys,
+    pub bang_frames: Vec<u32>,
+}
+
+impl Rules {
+    #[unconfined]
+    pub fn step(&self, registry: &mut Registry, frame: u32, only: Option<&[Entity]>) {
+        for entity in positioned(registry, &self.keys) {
+            let is_chosen = only.is_none_or(|only| only.contains(&entity));
+            let Some(dx) = registry.get(&self.keys.walk, entity).map(|walk| walk.dx) else {
+                continue;
+            };
+            if !is_chosen {
+                continue;
+            }
+            registry.write(&self.keys.pos, entity).unwrap().x += dx;
+            if self.bang_frames.contains(&frame) {
+                emit_bang(registry, &self.keys, frame, entity, Bang::new(frame));
+            }
+        }
+    }
+}
+
+#[unconfined]
+pub fn emit_bang(registry: &mut Registry, keys: &Keys, frame: u32, entity: Entity, bang: Bang) {
+    emit_bang_to(registry, keys, frame, entity, bang, Relevance { seconds: 0.5, only_to_owner: false });
+}
+
+/// For how long a cue is worth sending, and to whom.
+#[derive(Clone, Copy, Drop)]
+pub struct Relevance {
+    pub seconds: f32,
+    pub only_to_owner: bool,
+}
+
+#[unconfined]
+pub fn emit_bang_to(
+    registry: &mut Registry,
+    keys: &Keys,
+    frame: u32,
+    entity: Entity,
+    bang: Bang,
+    relevance: Relevance,
+) {
+    let queue = registry.write_singleton(&keys.bangs);
+    queue.emit::<AllCues>(frame, entity, CueValue::First(bang), relevance.seconds, relevance.only_to_owner).unwrap();
+}
+
+#[unconfined]
+fn registered<T: std::any::Any + Drop>(registry: &mut Registry, name: &str) -> Key<T> {
+    registry.register::<T>(name).ok().unwrap()
+}
+
+/// A walker has the tags Red and Blue, and its position is interpolated. A rock's position is interpolated too, but its
+/// health is a step. A pointer refers to another entity, and has a health.
+#[unconfined]
+pub fn new_world() -> (World, GameSchema) {
+    let mut registry = Registry::new();
+    let red = registry.register_tag("Red").unwrap();
+    let blue = registry.register_tag("Blue").unwrap();
+    let pos = registered(&mut registry, "Pos");
+    let hp = registered(&mut registry, "Hp");
+    let walk = registered(&mut registry, "Walk");
+    let link = registered(&mut registry, "Link");
+    let owner = registered(&mut registry, "NetworkOwner");
+    let cues = Rc::new(RefCell::new(Vec::new()));
+    let components = (
+        Entry { key: pos.clone(), codec: PosCodec },
+        (
+            Entry { key: hp.clone(), codec: HpCodec },
+            (
+                Entry { key: walk.clone(), codec: WalkCodec },
+                (Entry { key: link.clone(), codec: LinkCodec }, (Entry { key: owner.clone(), codec: OwnerCodec }, ())),
+            ),
+        ),
+    );
+    let bangs = (BangCodec { log: cues.clone() }, ());
+    let mut schema = Schema::new(&mut registry, owner.clone(), components, bangs, SECONDS_PER_FRAME)
+        .ok()
+        .unwrap();
+    let tags =
+        [ReplicateTag { tag: red, audience: Audience::All }, ReplicateTag { tag: blue, audience: Audience::Owner }];
+    let walker = [Replicate::to_all(POS).interpolated().displayed(), Replicate::to_all(WALK), Replicate::to_all(OWNER)];
+    assert_eq!(schema.define(&registry, "Walker", &tags, &walker).unwrap(), WALKER);
+    let rock = [Replicate::to_all(POS).interpolated().displayed(), Replicate::to_all(HP).displayed()];
+    assert_eq!(schema.define(&registry, "Rock", &[], &rock).unwrap(), ROCK);
+    let pointer = [Replicate::to_all(LINK), Replicate::to_all(HP)];
+    assert_eq!(schema.define(&registry, "Pointer", &[], &pointer).unwrap(), POINTER);
+    let secret = [
+        Replicate::to_all(POS).displayed(),
+        Replicate::to_all(HP).to(Audience::Owner),
+        Replicate::to_all(WALK).to(Audience::EveryoneExceptOwner),
+        Replicate::to_all(OWNER),
+    ];
+    assert_eq!(schema.define(&registry, "Secret", &tags, &secret).unwrap(), SECRET);
+    schema.set_input(WALK);
+    let keys = Keys { pos, hp, walk, link, owner, red, blue, bangs: schema.emitted.clone() };
+    (World { registry, keys, cues }, schema)
+}

@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "trace",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "trace_test",
+    size = "small",
+    crate = ":trace",
+)

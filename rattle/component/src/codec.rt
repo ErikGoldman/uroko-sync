@@ -1,0 +1,116 @@
+use std::any::Any;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::{References, Words};
+
+/// The frames that a value and its baseline are from, for codecs that extrapolate between them. `baseline` is 0 if
+/// there is no baseline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Frames {
+    pub current: u32,
+    pub baseline: u32,
+}
+
+/// Turns a component's values into bits in two steps: quantizing, which may round, and serializing, which may not.
+///
+/// The constants say which of the optional methods mean something. Leave the others as they are.
+pub trait SyncCodec: Drop {
+    type Value: Any + Drop;
+    type Quantized: Words;
+    /// How far what is shown is from what is so, while a correction is blended out.
+    type Error: Words;
+
+    /// What `quantize` makes of a value, and `dequantize` of a quantized one.
+    ghost quantized: { Self → Self-Value → Self-Quantized };
+    ghost restored: { Self → Self-Quantized → Self-Value };
+    /// Which quantized values there are. Clauses see a `u32` as any natural number, so what its size allows has to be
+    /// said here.
+    ghost Fits: { Self → Self-Quantized → Type 0 };
+    /// Quantizing a restored value changes nothing, so a side that only has a value as it was restored, such as a
+    /// replay or a client, quantizes it to what was sent.
+    ghost rounds_once: {
+        (codec : Self) (value : Self-Quantized) → Fits codec value → quantized codec (restored codec value) ≡ value
+    };
+    /// The bits of a value, given the frames and the baseline if there is one.
+    ghost encoded: { Self → types.codec-Frames → Option Self-Quantized → Self-Quantized → List Bool };
+    /// Which values mean the same on both sides, and so read back as they were written. A value that refers to an entity
+    /// doesn't: its bits depend on what the receiver calls that entity, and it is read as the receiver's own.
+    ghost portable: { Self → Self-Quantized → Bool };
+
+    const HAS_REFERENCES: bool = false;
+    const INTERPOLATES: bool = false;
+    const BLENDS_ERRORS: bool = false;
+    /// Whether a misprediction can cause a rollback. A component without this can't be predicted.
+    const ROLLS_BACK: bool = false;
+
+    fn quantize(&self, value: &Self::Value) -> Self::Quantized
+        ensures { result ≡ quantized self.now value.now }
+        ensures fits { Fits self.now result };
+
+    fn dequantize(&self, value: Self::Quantized) -> Self::Value
+        ensures { result ≡ restored self.now value };
+
+    fn serialize<R: References>(
+        &self,
+        frames: Frames,
+        baseline: Option<Self::Quantized>,
+        current: Self::Quantized,
+        references: &mut R,
+        out: &mut BitBuffer,
+    )
+        ensures { specs.Appends out.old out.new }
+        ensures encodes {
+            specs.IfSome (specs.Holds (portable self.now)) baseline → portable self.now current ≡ true
+            → out.new ≡ specs.append out.old (encoded self.now frames baseline current)
+        };
+
+    /// Any bits may come. If they start with those of a portable value, whatever is after them, it reads that value.
+    fn deserialize<R: References>(
+        &self,
+        frames: Frames,
+        baseline: Option<Self::Quantized>,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<Self::Quantized, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.IfSome (specs.Holds (portable self.now)) baseline
+            → specs.ReadsBack (encoded self.now frames baseline) (specs.Holds (portable self.now)) input.old input.new result
+        }
+        ensures decoded_fits { specs.IfOk (Fits self.now) result };
+
+    fn interpolate(&self, from: Self::Quantized, to: Self::Quantized, alpha: f32) -> Self::Quantized {
+        let _ = (to, alpha);
+        from
+    }
+
+    fn should_roll_back(&self, predicted: Self::Quantized, authoritative: Self::Quantized) -> bool {
+        let _ = (predicted, authoritative);
+        false
+    }
+
+    fn error_between(&self, shown: Self::Quantized, actual: Self::Quantized) -> Self::Error;
+
+    fn with_error(&self, actual: Self::Quantized, error: Self::Error) -> Self::Quantized {
+        let _ = error;
+        actual
+    }
+
+    /// What is left of the error after so many seconds.
+    fn blend_out(&self, error: Self::Error, seconds: f32) -> Self::Error {
+        let _ = seconds;
+        error
+    }
+
+    /// Appends to a trace why `should_roll_back` is true for these.
+    fn explain_roll_back(&self, predicted: Self::Quantized, authoritative: Self::Quantized, out: &mut String) {
+        let _ = (predicted, authoritative, out);
+    }
+
+    /// Appends a readable form of the value to a trace.
+    fn describe(&self, quantized: Self::Quantized, out: &mut String) {
+        let _ = (quantized, out);
+    }
+}

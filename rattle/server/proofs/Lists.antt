@@ -1,0 +1,155 @@
+-- Facts about lists that the server's proofs share.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Lists ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.storage.specs.Lists use IsIn, NoneTwice
+from std.List use map
+from Rattle.server.specs use Distinct, slot_of_index
+from RattleGenerated.Prelude use take, ◌-◌, ◌^◌
+
+pub length_set : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → length (set xs i x) ≡ length xs
+length_set [] i x = refl
+length_set (y ∷ ys) zero x = refl
+length_set (y ∷ ys) (suc i) x = ap suc (length_set ys i x)
+
+pub get_set_here : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → i < length xs → get_elem? (set xs i x) i ≡ Some x
+get_set_here [] i x inside = absurd (omega (inside))
+get_set_here (y ∷ ys) zero x _ = refl
+get_set_here (y ∷ ys) (suc i) x inside = get_set_here ys i x (omega (inside))
+
+pub get_set_elsewhere : {A : Type 0} (xs : List A) (i j : ℕ) (x : A) → (j ≡ i → ⊥)
+    → get_elem? (set xs i x) j ≡ get_elem? xs j
+get_set_elsewhere [] i j x _ = refl
+get_set_elsewhere (y ∷ ys) zero zero x apart = absurd (apart refl)
+get_set_elsewhere (y ∷ ys) zero (suc j) x _ = refl
+get_set_elsewhere (y ∷ ys) (suc i) zero x _ = refl
+get_set_elsewhere (y ∷ ys) (suc i) (suc j) x apart = get_set_elsewhere ys i j x (λ same. apart (ap suc same))
+
+pub get_or_set : (xs : List ℕ) (i j d x : ℕ) → i < length xs
+    → get_or (set xs i x) j d ≡ cond (eqb j i) x (get_or xs j d)
+get_or_set [] i j d x inside = absurd (omega (inside))
+get_or_set (y ∷ ys) zero zero d x _ = grind
+get_or_set (y ∷ ys) zero (suc j) d x _ = grind
+get_or_set (y ∷ ys) (suc i) zero d x _ = grind
+get_or_set (y ∷ ys) (suc i) (suc j) d x inside = grind (get_or_set ys i j d x (omega (inside)))
+
+pub found_inside : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → i < length xs
+found_inside [] i x found = absurd (cc found)
+found_inside (y ∷ ys) zero x found = omega
+found_inside (y ∷ ys) (suc i) x found = grind (found_inside ys i x found)
+
+pub same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+same_or_not zero zero = inl refl
+same_or_not zero (suc b) = inr (λ same. cc same)
+same_or_not (suc a) zero = inr (λ same. cc same)
+same_or_not (suc a) (suc b) = elim (same_or_not a b) [
+  | inl same ↦ inl (ap suc same)
+  | inr apart ↦ inr (λ same. apart (grind (same)))
+  ]
+
+pub kept_by_append : {A : Type 0} (xs ys : List A) (k : ℕ) (x : A) → get_elem? xs k ≡ Some x
+    → get_elem? (xs ++ ys) k ≡ Some x
+kept_by_append [] ys k x found = absurd (cc found)
+kept_by_append (z ∷ zs) ys zero x found = grind (found)
+kept_by_append (z ∷ zs) ys (suc k) x found = grind (kept_by_append zs ys k x found)
+
+pub pushed_at_end : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ (x ∷ [])) (length xs) ≡ Some x
+pushed_at_end [] x = refl
+pushed_at_end (z ∷ zs) x = grind (pushed_at_end zs x)
+
+pub below_or_at : (k i : ℕ) → k < suc i → (k < i) ⊎ (k ≡ i)
+below_or_at zero zero _ = inr refl
+below_or_at zero (suc i) _ = inl omega
+below_or_at (suc k) zero below = absurd (omega (below))
+below_or_at (suc k) (suc i) below = elim (below_or_at k i (omega (below))) [
+  | inl before ↦ inl (omega (before))
+  | inr here ↦ inr (grind (here))
+  ]
+
+pub at_pushed : {A : Type 0} (xs : List A) (y : A) (i : ℕ) (x : A) → get_elem? (xs ++ [ y ]) i ≡ Some x
+    → ((i ≡ length xs) × (x ≡ y)) ⊎ (get_elem? xs i ≡ Some x)
+at_pushed [] y zero x is = inl (refl, grind (is))
+at_pushed [] y (suc i) x is = absurd (cc is)
+at_pushed (_ ∷ _) y zero x is = inr is
+at_pushed (_ ∷ rest) y (suc i) x is = elim (at_pushed rest y i x is) [
+  | inl here ↦ inl (ap suc here.0, here.1)
+  | inr before ↦ inr before
+]
+
+pub map_set : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (y : A) → map f (set xs i y) ≡ set (map f xs) i (f y)
+map_set f [] i y = refl
+map_set f (z ∷ zs) zero y = refl
+map_set f (z ∷ zs) (suc i) y = grind (map_set f zs i y)
+
+-- Pushing an item that isn't there keeps the items apart.
+pub distinct_after_push : (xs : List ℕ) (y : ℕ) → Distinct xs → ((place : ℕ) → get_elem? xs place ≡ Some y → ⊥)
+    → Distinct (xs ++ [ y ])
+distinct_after_push xs y apart absent p q item at_p at_q = elim (at_pushed xs y p item at_p) [
+  | inl p_last ↦ elim (at_pushed xs y q item at_q) [
+      | inl q_last ↦ p_last.0 ∙ sym q_last.0
+      | inr q_before ↦ absurd (absent q (grind (q_before, p_last.1)))
+    ]
+  | inr p_before ↦ elim (at_pushed xs y q item at_q) [
+      | inl q_last ↦ absurd (absent p (grind (p_before, q_last.1)))
+      | inr q_before ↦ apart p q item p_before q_before
+    ]
+]
+
+-- Clearing an index of the index of entities: it has no slot, and the others keep theirs.
+pub cleared_here : (by_index : List ℕ) (index : ℕ) → index < length by_index
+    → slot_of_index (set by_index index (2 ^ 32 - 1)) index ≡ None
+cleared_here by_index index inside = grind (get_set_here by_index index (2 ^ 32 - 1) inside)
+
+pub cleared_elsewhere : (by_index : List ℕ) (index other : ℕ) → (other ≡ index → ⊥)
+    → slot_of_index (set by_index index (2 ^ 32 - 1)) other ≡ slot_of_index by_index other
+cleared_elsewhere by_index index other apart = grind (get_set_elsewhere by_index index other (2 ^ 32 - 1) apart)
+
+pub get_take : {A : Type 0} (n k : ℕ) (xs : List A) (x : A) → get_elem? (take n xs) k ≡ Some x
+    → (k < n) × (get_elem? xs k ≡ Some x)
+get_take zero k xs x found = absurd (cc found)
+get_take (suc n) k [] x found = absurd (cc found)
+get_take (suc n) zero (y ∷ ys) x found = (omega, found)
+get_take (suc n) (suc k) (y ∷ ys) x found =
+    let (below, at) = get_take n k ys x found in (omega (below), at)
+
+pub map_append : {A B : Type 0} (f : A → B) (xs ys : List A) → map f (xs ++ ys) ≡ map f xs ++ map f ys
+map_append f [] ys = refl
+map_append f (x ∷ xs) ys = grind (map_append f xs ys)
+
+pub pushed_empty : (by_index : List ℕ) (index : ℕ) → slot_of_index (by_index ++ [ 2 ^ 32 - 1 ]) index ≡ slot_of_index by_index index
+pushed_empty [] zero = refl
+pushed_empty [] (suc index) = refl
+pushed_empty (b ∷ bs) zero = refl
+pushed_empty (b ∷ bs) (suc index) = pushed_empty bs index
+
+pub some_of_mapped : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (y : B) → get_elem? (map f xs) i ≡ Some y
+    → (x : A) × (get_elem? xs i ≡ Some x) × (f x ≡ y)
+some_of_mapped f [] i y found = absurd (cc found)
+some_of_mapped f (x ∷ xs) zero y found = (x, refl, grind (found))
+some_of_mapped f (x ∷ xs) (suc i) y found = some_of_mapped f xs i y found
+
+pub in_at : (xs : List ℕ) (place n : ℕ) → get_elem? xs place ≡ Some n → IsIn n xs
+in_at [] place n at = absurd (cc at)
+in_at (x ∷ xs) zero n at = inl (grind (at))
+in_at (x ∷ xs) (suc place) n at = inr (in_at xs place n at)
+
+pub none_twice_distinct : (xs : List ℕ) → NoneTwice xs → Distinct xs
+none_twice_distinct [] _ place other item at _ = absurd (cc at)
+none_twice_distinct (x ∷ xs) apart zero zero item _ _ = refl
+none_twice_distinct (x ∷ xs) apart zero (suc other) item at_first at_other =
+    let same : item ≡ x = grind (at_first) in
+    absurd (apart.0 (subst (λ n. IsIn n xs) same (in_at xs other item at_other)))
+none_twice_distinct (x ∷ xs) apart (suc place) zero item at_place at_first =
+    let same : item ≡ x = grind (at_first) in
+    absurd (apart.0 (subst (λ n. IsIn n xs) same (in_at xs place item at_place)))
+none_twice_distinct (x ∷ xs) apart (suc place) (suc other) item at_place at_other =
+    ap suc (none_twice_distinct xs apart.1 place other item at_place at_other)
+
+pub eqb_same : (n : ℕ) → eqb n n ≡ true
+eqb_same zero = refl
+eqb_same (suc n) = grind (eqb_same n)

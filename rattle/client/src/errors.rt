@@ -1,0 +1,122 @@
+use component::{Archetype, ArchetypeComponent, Components, FrameView};
+
+use crate::layout::{place_of, take_lowest};
+
+/// How far what is shown of an entity is from what is so, by component. The errors shrink with time, so that a
+/// correction isn't seen as a jump.
+#[derive(Drop)]
+pub(crate) struct Errors {
+    /// Bit i says that component i has an error. The words of the others mean nothing.
+    present: u64,
+    /// Empty until there is the first error.
+    words: Vec<u32>,
+}
+
+impl Errors {
+    pub fn new() -> Errors {
+        Errors { present: 0, words: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.present == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.present = 0;
+    }
+
+    /// Drops the errors of components that aren't in the mask.
+    pub fn keep(&mut self, components: u64) {
+        self.present &= components;
+    }
+
+    /// The error of the component at this place of the archetype, if it has one.
+    pub fn get(&self, archetype: &Archetype, place: &ArchetypeComponent, component: usize) -> Option<&[u32]>
+        requires within { specs.IsWithin archetype.now place.now }
+        requires few { component < 64 }
+        ensures { (error : _) → result ≡ Some error → length error.now ≡ place.now.traits.error_words }
+    {
+        if self.present >> component & 1 == 0 {
+            return None;
+        }
+        self.words.get(place.error_offset..place.error_offset + place.traits.error_words)
+    }
+
+    /// Notes how far what was shown of the components in the mask is from what they are now, for those that blend their
+    /// errors and that both states have.
+    pub fn note_between<C: Components>(
+        &mut self,
+        components: &C,
+        archetype: &Archetype,
+        shown: FrameView<'_>,
+        actual: FrameView<'_>,
+        mask: u64,
+    )
+        requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        requires shown { length shown.words.now ≡ archetype.now.words }
+        requires actual { length actual.words.now ≡ archetype.now.words }
+    {
+        let mut left = mask;
+        for _ in 0..left.count_ones() {
+            let i = take_lowest(&mut left);
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            if let (true, Some(shown), Some(actual)) =
+                (place.traits.blends_errors, shown.component(archetype, i), actual.component(archetype, i))
+            {
+                let error = self.words_mut(archetype, place);
+                components.error_between(place.index, shown, actual, error);
+                let is_left = !is_zero(error);
+                self.mark(i, is_left);
+            }
+        }
+    }
+
+    /// Lets the errors fade for so many seconds.
+    pub fn blend_out<C: Components>(&mut self, components: &C, archetype: &Archetype, seconds: f32)
+        requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        for i in 0..archetype.components().len() {
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            if self.present >> i & 1 != 0 {
+                let error = self.words_mut(archetype, place);
+                components.blend_out(place.index, error, seconds);
+                let is_left = !is_zero(error);
+                self.mark(i, is_left);
+            }
+        }
+    }
+
+    /// The words of a component's error. Those of all components are made if there are none yet.
+    fn words_mut(&mut self, archetype: &Archetype, place: &ArchetypeComponent) -> &mut [u32]
+        requires { specs.IsWithin archetype.now place.now }
+        ensures { length result.old ≡ place.now.traits.error_words }
+    {
+        if self.words.len() < archetype.error_words() {
+            self.words.resize(archetype.error_words(), 0);
+        }
+        &mut self.words[place.error_offset..place.error_offset + place.traits.error_words]
+    }
+
+    fn mark(&mut self, component: usize, has_error: bool)
+        requires { component < 64 }
+    {
+        if has_error {
+            self.present |= 1 << component;
+        } else {
+            self.present &= !(1 << component);
+        }
+    }
+}
+
+fn is_zero(words: &[u32]) -> bool {
+    for i in 0..words.len() {
+        if words[i] != 0 {
+            return false;
+        }
+    }
+    true
+}

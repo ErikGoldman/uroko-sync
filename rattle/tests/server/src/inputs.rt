@@ -1,0 +1,303 @@
+#![dialect(Rust)]
+
+use client::{Client, ClientOptions, Connection};
+use component::{ArchetypeId, Frames, Replicate};
+use sample::{DeltaCodec, DeltaPosition, Position};
+use server::{Event, InputStats, PacketProblem, Server};
+use storage::Entity;
+use wire::{Message, Protocol};
+
+use crate::fixtures::{
+    All, AllCues, DELTA, Game, GameSchema, GameServer, Net, POSITION, Player, SECONDS_PER_FRAME, World, options, step,
+};
+use crate::packets::{Inputs, message_of};
+
+const OWNER: u8 = 1;
+const PEER: u64 = OWNER as u64;
+
+/// A schema whose players send a `DeltaPosition` as input and are sent their `Position`.
+fn player_schema() -> (World, GameSchema, ArchetypeId) {
+    let (world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let player = schema.define(&world.registry, "Player", &[], &[Replicate::to_all(POSITION)]);
+    schema.set_input(DELTA);
+    (world, schema, player.unwrap())
+}
+
+/// A server with one player, owned by client 1, which its input moves.
+fn player_server() -> (World, GameServer, Net, Entity) {
+    let (mut world, schema, player) = player_schema();
+    let mut server = Server::new(&mut world.registry, schema, options());
+    let owned = world.registry.create();
+    world.registry.add(&world.keys.position, owned, Position { x: 0.0, y: 0.0 }).ok().unwrap();
+    assert!(server.schema().set_owner(&mut world.registry, owned, OWNER));
+    assert!(server.schema().replicate(&mut world.registry, owned, player));
+    let mut net = Net::new();
+    net.game = Game::InputMovesPosition(world.keys.clone());
+    assert!(server.add_client(OWNER, &mut net));
+    (world, server, net, owned)
+}
+
+fn send(server: &mut GameServer, net: &mut Net, inputs: Inputs) -> bool {
+    let mut packet = inputs.packet(server.options().protocol);
+    server.process(PEER, &mut packet, net)
+}
+
+fn whole_from(first: u32, values: &[(i32, i32)]) -> Inputs {
+    Inputs { acks: Vec::new(), baseline: 0, first_whole: Some(first), values: values.to_vec() }
+}
+
+fn input_of(world: &World, entity: Entity) -> (i32, i32) {
+    let input = world.place(entity);
+    (input.x, input.y)
+}
+
+#[test]
+fn a_clients_input_moves_its_entity_and_the_moved_state_is_sent_back_with_the_input_acknowledged() {
+    let (mut server_world, mut server, mut net, owned) = player_server();
+    let (mut client_world, client_schema, _) = player_schema();
+    let mut client =
+        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(Protocol::default(), OWNER))
+            .ok()
+            .unwrap();
+    let mut player = Player::new();
+
+    client.set_input(&mut client_world.registry, &DeltaCodec, &DeltaPosition { x: 5, y: 6 });
+    assert!(client.tick(&mut client_world.registry, SECONDS_PER_FRAME, &mut player));
+    let mut sent = player.take_sent();
+    assert!(sent.iter().any(|packet| message_of(packet) == Message::Input));
+    for packet in sent.iter_mut() {
+        assert!(server.process(PEER, packet, &mut net));
+    }
+    step(&mut server, &mut server_world, &mut net);
+
+    assert_eq!(input_of(&server_world, owned), (5, 6));
+    let position = *server_world.registry.get(&server_world.keys.position, owned).unwrap();
+    assert_eq!((position.x, position.y), (5.0, 6.0));
+    let stats = server.input_stats(OWNER);
+    assert_eq!(stats, InputStats { applied: 1, starved: 0, reused: 0, latest_received: 1, latest_applied: 1 });
+
+    let (_, update) = net.sent.pop().unwrap();
+    let read = net.decoder.read(server.schema(), PEER, &update);
+    assert_eq!(read.frame, 1);
+    assert_eq!(read.input_ack, 1);
+    client.receive(update);
+    assert!(client.tick(&mut client_world.registry, 0.0, &mut player));
+    assert_eq!(client.last_server_frame(), Some(1));
+    let shown = client.local_entity(client.network_id_of_wire(1)).unwrap();
+    let position = *client_world.registry.get(&client_world.keys.position, shown).unwrap();
+    assert_eq!((position.x, position.y), (5.0, 6.0));
+    assert!(player.take_sent().iter().any(|packet| message_of(packet) == Message::ClientAck));
+}
+
+#[test]
+fn the_local_clients_input_is_applied_without_packets() {
+    let (mut world, schema, player) = player_schema();
+    let mut server = Server::new(&mut world.registry, schema, options());
+    let mut net = Net::new();
+    let local = server.add_local_client().unwrap();
+    let owned = world.registry.create();
+    world.registry.add(&world.keys.delta, owned, DeltaPosition { x: 0, y: 0 }).ok().unwrap();
+    assert!(server.schema().set_owner(&mut world.registry, owned, local));
+    assert!(server.schema().replicate(&mut world.registry, owned, player));
+
+    assert!(server.set_local_input(&[7, 8]));
+    step(&mut server, &mut world, &mut net);
+
+    assert_eq!(input_of(&world, owned), (7, 8));
+    let stats = server.input_stats(local);
+    assert_eq!((stats.latest_received, stats.latest_applied, stats.applied), (1, 1, 1));
+    assert!(net.sent.is_empty());
+}
+
+#[test]
+fn inputs_that_come_early_are_applied_in_their_frames_and_the_last_is_reused_when_none_comes() {
+    let (mut world, mut server, mut net, owned) = player_server();
+    assert!(send(&mut server, &mut net, whole_from(1, &[(1, 1), (2, 2), (3, 3)])));
+    let frames = |current, baseline| (Frames { current, baseline }, baseline != 0);
+    assert_eq!(world.log.borrow().deserialized, [frames(1, 0), frames(2, 1), frames(3, 2)]);
+
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        step(&mut server, &mut world, &mut net);
+        let stats = server.input_stats(OWNER);
+        seen.push((input_of(&world, owned), stats.latest_applied, stats.applied, stats.starved, stats.reused));
+    }
+    assert_eq!(
+        seen,
+        [((1, 1), 1, 1, 0, 0), ((2, 2), 2, 2, 0, 0), ((3, 3), 3, 3, 0, 0), ((3, 3), 3, 3, 1, 1)]
+    );
+}
+
+#[test]
+fn a_frame_without_any_input_yet_is_starved_and_changes_nothing() {
+    let (mut world, mut server, mut net, owned) = player_server();
+    world.move_to(owned, 4, 4);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(input_of(&world, owned), (4, 4));
+    let stats = server.input_stats(OWNER);
+    assert_eq!((stats.applied, stats.starved, stats.reused), (0, 1, 0));
+}
+
+#[test]
+fn an_input_that_was_received_is_not_changed_by_a_later_packet() {
+    let (mut world, mut server, mut net, owned) = player_server();
+    assert!(send(&mut server, &mut net, whole_from(1, &[(1, 2)])));
+    assert!(send(&mut server, &mut net, whole_from(1, &[(5, 5), (9, 10)])));
+
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(input_of(&world, owned), (1, 2));
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(input_of(&world, owned), (9, 10));
+    assert_eq!(server.input_stats(OWNER).latest_applied, 2);
+}
+
+#[test]
+fn input_packets_are_read_by_their_baseline_and_count() {
+    struct Case {
+        name: &'static str,
+        inputs: Inputs,
+        trailing_bits: usize,
+        latest_received: u32,
+        input_ack: u32,
+    }
+    let repeated = |acks: Vec<u32>| Inputs {
+        acks,
+        baseline: 2,
+        first_whole: Some(1),
+        values: vec![(10, 10), (11, 11), (12, 12), (13, 13)],
+    };
+    let cases = [
+        Case {
+            name: "inputs up to the baseline are skipped",
+            inputs: repeated(Vec::new()),
+            trailing_bits: 0,
+            latest_received: 4,
+            input_ack: 4,
+        },
+        Case {
+            name: "a stale acknowledgement is ignored",
+            inputs: repeated(vec![42]),
+            trailing_bits: 0,
+            latest_received: 4,
+            input_ack: 4,
+        },
+        Case {
+            name: "bits after the count are ignored",
+            inputs: whole_from(1, &[(1, 1)]),
+            trailing_bits: 16,
+            latest_received: 1,
+            input_ack: 1,
+        },
+        Case {
+            name: "deltas from an unknown baseline are dropped but the baseline acknowledged",
+            inputs: Inputs { acks: Vec::new(), baseline: 7, first_whole: None, values: vec![(9, 9)] },
+            trailing_bits: 0,
+            latest_received: 0,
+            input_ack: 7,
+        },
+    ];
+    for case in cases {
+        let (mut world, mut server, mut net, _) = player_server();
+        let mut packet = case.inputs.packet(server.options().protocol);
+        packet.write_unsigned_bits(0, case.trailing_bits);
+        assert!(server.process(PEER, &mut packet, &mut net), "{}", case.name);
+        assert_eq!(server.input_stats(OWNER).latest_received, case.latest_received, "{}", case.name);
+        step(&mut server, &mut world, &mut net);
+        assert_eq!(net.update(server.schema()).input_ack, case.input_ack, "{}", case.name);
+        assert!(net.events.iter().all(|event| !matches!(event, Event::BadPacket { .. })), "{}", case.name);
+    }
+}
+
+#[test]
+fn an_input_packet_cut_short_is_malformed() {
+    let (_world, mut server, mut net, _) = player_server();
+    let whole = whole_from(1, &[(1, 1)]).packet(server.options().protocol);
+    let mut cut = whole.clone();
+    cut.truncate_bits(whole.bit_size() - 8);
+    net.events.clear();
+
+    assert!(!server.process(PEER, &mut cut, &mut net));
+    assert_eq!(
+        net.events,
+        [Event::BadPacket { peer: PEER, message: Some(Message::Input), problem: PacketProblem::Malformed }]
+    );
+    assert_eq!(server.input_stats(OWNER).latest_received, 0);
+}
+
+/// A client that connects with a token, and the world that it shows.
+struct Connecting {
+    peer: u64,
+    world: World,
+    client: Client<All, AllCues>,
+    player: Player,
+}
+
+impl Connecting {
+    fn new(peer: u64) -> Connecting {
+        let (mut world, schema, _) = player_schema();
+        let options = ClientOptions::connecting(Protocol::default(), b"token");
+        let client = Client::new(&mut world.registry, schema, options).ok().unwrap();
+        Connecting { peer, world, client, player: Player::new() }
+    }
+
+    fn tick(&mut self, input: DeltaPosition, server: &mut GameServer, net: &mut Net) {
+        if self.client.connection() == Connection::Ready {
+            self.client.set_input(&mut self.world.registry, &DeltaCodec, &input);
+        }
+        assert!(self.client.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.player));
+        for mut packet in self.player.take_sent() {
+            assert!(server.process(self.peer, &mut packet, net));
+        }
+    }
+
+    fn deliver(&mut self, net: &mut Net) {
+        let sent = std::mem::take(&mut net.sent);
+        for (peer, packet) in sent {
+            if peer == self.peer {
+                self.client.receive(packet);
+            } else {
+                net.sent.push((peer, packet));
+            }
+        }
+    }
+}
+
+#[test]
+fn clients_that_connect_with_a_token_move_their_own_entities_with_their_input() {
+    let (mut world, schema, player) = player_schema();
+    let mut server = Server::new(&mut world.registry, schema, options());
+    let mut net = Net::new();
+    net.game = Game::InputMovesPosition(world.keys.clone());
+    net.doorman.token = Some(b"token".to_vec());
+    let mut owned = Vec::new();
+    for client in [1, 2] {
+        let entity = world.registry.create();
+        world.registry.add(&world.keys.position, entity, Position { x: 0.0, y: 0.0 }).ok().unwrap();
+        assert!(server.schema().set_owner(&mut world.registry, entity, client));
+        assert!(server.schema().replicate(&mut world.registry, entity, player));
+        owned.push(entity);
+    }
+    let mut clients = [Connecting::new(101), Connecting::new(202)];
+    let inputs = [DeltaPosition { x: 1, y: 0 }, DeltaPosition { x: -1, y: 0 }];
+
+    for _ in 0..30 {
+        for (client, input) in clients.iter_mut().zip(inputs) {
+            client.tick(input, &mut server, &mut net);
+        }
+        step(&mut server, &mut world, &mut net);
+        for client in clients.iter_mut() {
+            client.deliver(&mut net);
+        }
+    }
+
+    for (i, client) in clients.iter().enumerate() {
+        let id = i as u8 + 1;
+        assert_eq!(client.client.connection(), Connection::Ready);
+        assert_eq!(client.client.id(), id);
+        let stats = server.input_stats(id);
+        assert!(stats.applied >= 10);
+        let moved = (stats.applied + stats.reused) as f32 * inputs[i].x as f32;
+        let position = *world.registry.get(&world.keys.position, owned[i]).unwrap();
+        assert_eq!((position.x, position.y), (moved, 0.0));
+    }
+}

@@ -1,0 +1,123 @@
+use bit_buffer::BitBuffer;
+use fixture::{NETWORKED, NetworkedPosition, Position, define_networked_actor, define_position_actor, message_of};
+use trace::{EventKind, Role};
+use wire::{Message, Protocol, UpdateHeader, read_message, read_number, write_message, write_update_header};
+
+use crate::pair::{CLIENT, ClientSide, NOTHING_MORE, PACKET_LOGS, ServerSide, Wants, has_log, of_kind, text, tracer};
+
+fn server_with_entity(traced: crate::pair::Traced) -> ServerSide {
+    let mut server = ServerSide::with_client(define_networked_actor, traced);
+    let entity = server.spawn();
+    server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
+    server
+}
+
+#[test]
+fn packet_logs_have_the_details_of_updates_and_acknowledgements_on_both_sides() {
+    let mut server = server_with_entity(tracer(PACKET_LOGS));
+    let entity = server.world.registry.entity_slots()[server.world.registry.entities_with(server.world.keys.networked.id()).members()[0] as usize];
+    let packets = server.tick();
+    assert_eq!(packets.len(), 1);
+    let updated = format!("updated_server_entities=[{}]", entity.to_bits());
+    let fields = ["message=server_update", "sequence=1", "record_count=1", "replicated_count=1", "client_count=1", updated.as_str()];
+    assert!(has_log(server.trace(), Role::Server, &fields));
+
+    let mut client = ClientSide::connected(define_networked_actor, tracer(PACKET_LOGS));
+    assert!(client.process(&packets[0]));
+    let fields = ["message=server_update", "sequence=1", "record_count=1", "applied=true"];
+    assert!(has_log(client.trace(), Role::Client, &fields));
+    let sent = client.tick(0.0);
+    let ack = sent.iter().find(|packet| message_of(packet) == Some(Message::ClientAck)).unwrap();
+    assert!(has_log(client.trace(), Role::Client, &["message=client_ack", "acks=[1]"]));
+    assert!(server.process(ack));
+    assert!(has_log(server.trace(), Role::Server, &["message=client_ack", "acks=[1]"]));
+}
+
+#[test]
+fn packet_logs_are_only_recorded_when_wanted() {
+    let mut server = server_with_entity(tracer(NOTHING_MORE));
+    server.tick();
+    assert!(of_kind(server.trace(), EventKind::PacketLog).is_empty());
+}
+
+#[test]
+fn acknowledgements_without_inputs_are_logged_as_client_acks() {
+    let mut server = server_with_entity(None);
+    let update = server.tick().remove(0);
+    let options = client::ClientOptions::connected(Protocol::default(), CLIENT);
+    let mut client = ClientSide::new(define_networked_actor, Some(NETWORKED), options, tracer(PACKET_LOGS));
+    assert!(client.process(&update));
+    let sent = client.tick(0.0);
+    assert!(sent.iter().any(|packet| message_of(packet) == Some(Message::ClientAck)));
+    assert!(!sent.iter().any(|packet| message_of(packet) == Some(Message::Input)));
+    assert!(has_log(client.trace(), Role::Client, &["message=client_ack", "acks=[1]"]));
+    assert!(!has_log(client.trace(), Role::Client, &["message=client_input"]));
+}
+
+#[test]
+fn an_update_that_was_not_taken_in_is_logged_with_why() {
+    let mut client = ClientSide::connected(define_position_actor, tracer(PACKET_LOGS));
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, Message::ServerUpdate);
+    let header = UpdateHeader { frame: 1, packet_id: 1, input_ack: 0, records: 1 };
+    write_update_header(&mut packet, Protocol::default(), header);
+    assert!(!client.process(&packet));
+    let fields = ["message=server_update", "applied=false", "apply_failure=Malformed"];
+    assert!(has_log(client.trace(), Role::Client, &fields));
+}
+
+#[test]
+fn pings_and_pongs_are_logged_on_both_sides() {
+    let mut client = ClientSide::connected(define_position_actor, tracer(PACKET_LOGS));
+    let sent = client.tick(0.0);
+    let ping = sent.iter().find(|packet| message_of(packet) == Some(Message::Ping)).unwrap();
+    let mut reading = ping.clone();
+    read_message(&mut reading).unwrap();
+    let sequence = format!("sequence={}", read_number(&mut reading, 32).unwrap());
+    assert!(has_log(client.trace(), Role::Client, &["direction=out", "message=client_ping", &sequence]));
+
+    let mut server = ServerSide::with_client(define_position_actor, tracer(PACKET_LOGS));
+    assert!(server.process(ping));
+    let pongs = server.host.take_sent();
+    assert_eq!(pongs.len(), 1);
+    assert!(has_log(server.trace(), Role::Server, &["direction=in", "message=client_ping", &sequence]));
+    let pong_fields =
+        ["direction=out", "message=server_pong", "client=1", "peer=1", &sequence, "server_receive_frame=", "server_frame="];
+    assert!(has_log(server.trace(), Role::Server, &pong_fields));
+    let logs = of_kind(server.trace(), EventKind::PacketLog);
+    assert!(logs.iter().filter(|record| text(record).contains("server_pong")).all(|record| record.event.client == CLIENT));
+
+    assert!(client.process(&pongs[0]));
+    let fields = ["direction=in", "message=server_pong", &sequence, "server_receive_frame=", "server_frame="];
+    assert!(has_log(client.trace(), Role::Client, &fields));
+}
+
+/// Both sides log an update that has cue 7.
+fn log_a_cue(frame_data: bool) -> (ServerSide, ClientSide) {
+    let wants = Wants { frame_data, packet_logs: true, payloads: false };
+    let mut server = ServerSide::with_client(define_position_actor, tracer(wants));
+    let entity = server.spawn();
+    server.world.set_position(entity, Position { x: 1.0, y: 2.0 });
+    server.world.emit(server.server.schema(), 1, entity, 7);
+    let packets = server.tick();
+    let mut client = ClientSide::connected(define_position_actor, tracer(wants));
+    assert!(client.process(&packets[0]));
+    (server, client)
+}
+
+#[test]
+fn packet_logs_sum_up_the_cues() {
+    let (mut server, mut client) = log_a_cue(false);
+    let fields = ["message=server_update", "cues=[{", "type=0"];
+    assert!(has_log(server.trace(), Role::Server, &fields));
+    assert!(has_log(client.trace(), Role::Client, &fields));
+    assert!(!has_log(server.trace(), Role::Server, &["data="]));
+}
+
+#[test]
+fn packet_logs_have_the_values_of_cues_with_frame_data() {
+    let (mut server, mut client) = log_a_cue(true);
+    let fields = ["message=server_update", "data=id=7"];
+    assert!(has_log(server.trace(), Role::Server, &fields));
+    assert!(has_log(client.trace(), Role::Client, &fields));
+}

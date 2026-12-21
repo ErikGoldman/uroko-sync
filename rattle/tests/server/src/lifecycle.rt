@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+use component::ArchetypeId;
+use server::{Destroyed, FrameBatch, ServerOptions};
+use storage::Entity;
+use wire::{Moment, SUBFRAMES};
+
+use crate::fixtures::{Net, moving_server, moving_server_every, options, step};
+use crate::packets::{ping, pong};
+
+#[test]
+fn an_entity_is_replicated_from_the_tick_after_it_is_marked_until_it_is_unmarked() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(server.replicated_count(), 0);
+
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    assert!(!server.is_replicated(entity));
+    step(&mut server, &mut world, &mut net);
+    assert!(server.is_replicated(entity));
+    assert_eq!(server.replicated_count(), 1);
+
+    assert!(world.registry.remove(&server.schema().replicated, entity).is_some());
+    step(&mut server, &mut world, &mut net);
+    assert!(!server.is_replicated(entity));
+    assert_eq!(server.replicated_count(), 0);
+}
+
+#[test]
+fn an_entity_of_an_unknown_archetype_is_not_replicated() {
+    let (mut world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    let entity = world.spawn(server.schema(), ArchetypeId(999), 1, 2);
+    step(&mut server, &mut world, &mut net);
+    assert!(!server.is_replicated(entity));
+    assert_eq!(server.replicated_count(), 0);
+}
+
+#[test]
+fn time_is_kept_until_a_whole_frame_has_passed() {
+    let (mut world, mut server, _) = moving_server_every(0.25, options());
+    let mut net = Net::new();
+
+    assert!(server.tick(&mut world.registry, 0.125, &mut net));
+    assert!(net.simulated.is_empty());
+    assert_eq!(server.frame(), 0);
+    assert_eq!(server.accumulated_seconds(), 0.125);
+    assert_eq!(server.continuous_frame(), 0.5);
+    assert_eq!(server.frame_fraction(), 0.5);
+
+    assert!(server.tick(&mut world.registry, 0.5, &mut net));
+    assert_eq!(net.simulated, [1, 2]);
+    assert_eq!(server.frame(), 2);
+    assert_eq!(server.accumulated_seconds(), 0.125);
+    assert_eq!(server.continuous_frame(), 2.5);
+
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.simulated, [1, 2, 3]);
+    assert_eq!(server.frame(), 3);
+}
+
+#[test]
+fn a_tick_of_a_negative_or_endless_time_is_refused() {
+    let (mut world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    for seconds in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(!server.tick(&mut world.registry, seconds, &mut net));
+    }
+    assert_eq!(server.accumulated_seconds(), 0.0);
+}
+
+#[test]
+fn frames_past_the_limit_of_a_tick_are_dropped() {
+    let (mut world, mut server, _) = moving_server_every(0.25, ServerOptions { max_steps_per_tick: 2, ..options() });
+    let mut net = Net::new();
+
+    assert!(server.tick(&mut world.registry, 5.5 * 0.25, &mut net));
+    assert_eq!(net.simulated, [1, 2]);
+    assert_eq!(server.frame(), 2);
+    assert!((server.accumulated_seconds() - 0.125).abs() < 1e-9);
+    assert_eq!(server.stats().dropped_frames, 3);
+    assert_eq!(server.stats().long_ticks, 1);
+
+    assert!(server.tick(&mut world.registry, 0.5 * 0.25, &mut net));
+    assert_eq!(net.simulated, [1, 2, 3]);
+    assert_eq!(server.stats().dropped_frames, 3);
+}
+
+#[test]
+fn jobs_are_told_the_frame_and_that_it_is_authoritative() {
+    let (mut world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    step(&mut server, &mut world, &mut net);
+    step(&mut server, &mut world, &mut net);
+    let info = world.registry.singleton(&server.schema().frame);
+    assert_eq!(info.frame, 2);
+    assert!(info.authoritative);
+}
+
+#[test]
+fn each_simulated_frame_is_published_with_the_slots_that_changed() {
+    let (mut world, mut server, moving) = moving_server_every(0.25, options());
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    let mut net = Net::new();
+
+    assert!(server.tick(&mut world.registry, 0.5, &mut net));
+    step(&mut server, &mut world, &mut net);
+    world.move_to(entity, 3, 2);
+    step(&mut server, &mut world, &mut net);
+
+    let frames: Vec<u32> = net.published.iter().map(|published| published.frame).collect();
+    assert_eq!(frames, [1, 2, 3, 4]);
+    let changed: Vec<Vec<u32>> = net.published.iter().map(|published| published.changed.clone()).collect();
+    assert_eq!(changed, [vec![0], vec![], vec![], vec![0]]);
+    assert!(net.published.iter().all(|published| published.cues.is_empty() && published.destroyed.is_empty()));
+}
+
+#[test]
+fn a_frame_is_published_with_its_cues() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    let mut net = Net::new();
+
+    world.shoot(server.schema(), 1, entity, 42, Entity::default(), true);
+    step(&mut server, &mut world, &mut net);
+    step(&mut server, &mut world, &mut net);
+
+    assert_eq!(net.published[0].cues, [(entity, 1, 42, 0.5, true)]);
+    assert!(net.published[1].cues.is_empty());
+}
+
+#[test]
+fn a_frame_is_published_with_the_slots_of_entities_that_are_gone() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    let mut net = Net::new();
+
+    step(&mut server, &mut world, &mut net);
+    assert!(world.registry.destroy(entity));
+    step(&mut server, &mut world, &mut net);
+
+    assert!(net.published[0].destroyed.is_empty());
+    assert_eq!(net.published[1].destroyed, [Destroyed { slot: 0, entity }]);
+}
+
+#[test]
+fn clients_are_sent_one_update_after_several_frames_in_one_tick() {
+    let (mut world, mut server, moving) = moving_server_every(0.25, options());
+    world.spawn(server.schema(), moving, 1, 2);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+
+    assert!(server.tick(&mut world.registry, 0.75, &mut net));
+    assert_eq!(server.frame(), 3);
+    let updates = net.updates(server.schema());
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].0, 1);
+    assert_eq!(updates[0].1.frame, 3);
+}
+
+#[test]
+fn a_tick_that_runs_frames_reports_them_as_one_batch_after_the_clients_are_sent_their_updates() {
+    let (mut world, mut server, moving) = moving_server_every(0.25, options());
+    world.spawn(server.schema(), moving, 1, 2);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+
+    assert!(server.tick(&mut world.registry, 0.75, &mut net));
+    assert!(server.tick(&mut world.registry, 0.1, &mut net));
+    server.publish_frame(&mut world.registry, 9, &mut net);
+
+    assert_eq!(net.batches, [(FrameBatch { seconds: 0.75, frames: 3 }, 1), (FrameBatch { seconds: 0.25, frames: 1 }, 2)]);
+}
+
+#[test]
+fn the_local_client_plays_cues_at_once_with_the_entities_they_refer_to() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let shooter = world.spawn(server.schema(), moving, 1, 2);
+    let target = world.spawn(server.schema(), moving, 3, 4);
+    let mut net = Net::new();
+    server.add_local_client().unwrap();
+
+    world.shoot(server.schema(), 1, shooter, 77, target, false);
+    step(&mut server, &mut world, &mut net);
+
+    let played = &world.log.borrow().played;
+    assert_eq!(played.len(), 1);
+    let (by, shot, when) = played[0];
+    assert_eq!(by, shooter);
+    assert_eq!(shot.id, 77);
+    assert_eq!(shot.at.entity, target);
+    assert_eq!((when.frame, when.late_seconds), (1, 0.0));
+    assert!(net.sent.is_empty());
+}
+
+#[test]
+fn a_queued_ping_is_answered_at_the_time_of_the_tick_that_takes_it() {
+    let (mut world, mut server, _) = moving_server_every(1.0, options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+
+    server.receive(1, ping(7));
+    assert!(server.tick(&mut world.registry, 0.5, &mut net));
+
+    assert_eq!(net.sent.len(), 1);
+    let answer = pong(&net.sent[0].1);
+    let half = Moment { frame: 0, subframe: (SUBFRAMES / 2) as u16 };
+    assert_eq!((answer.sequence, answer.received, answer.sent), (7, half, half));
+}

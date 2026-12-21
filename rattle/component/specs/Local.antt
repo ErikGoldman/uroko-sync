@@ -1,0 +1,34 @@
+-- What an entity has of a component reads only that component's storage, and whether the entity is alive.
+
+mod Local where
+
+from RattleGenerated.Prelude use List, None, Option, Some, cond, refl, ℕ, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.Path use ap, sym, ◌∙◌
+from RattleOwnership.Ends use Ends
+from Rattle.registry.specs use KeyValue, World, alive, value_of
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.specs.Codecs use first_or, mapped_some
+
+abbrev pub ReadsOwn : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → Type 0
+ReadsOwn ids words_in =
+    (ends : Ends) (old new : World) (index : ℕ) (id entity : Entity) → get_elem? ids index ≡ Some id
+    → new.components id.index ≡ old.components id.index → alive new entity ≡ alive old entity
+    → words_in ends new index entity ≡ words_in ends old index entity
+
+-- A value of the key reads only the key's storage and whether the entity is alive.
+pub value_local : {T : Type 0} (key : KeyValue T) (ends : Ends) (old new : World) (entity : Entity)
+    → new.components key.id.index ≡ old.components key.id.index → alive new entity ≡ alive old entity
+    → value_of key ends new entity ≡ value_of key ends old entity
+value_local key ends old new entity same alive = grind only (same, alive)
+
+pub pair_local : {T : Type 0} (key : KeyValue T) (stored : T → List ℕ) (rest_ids : List Entity)
+    (rest : Ends → World → ℕ → Entity → Option (List ℕ)) → ReadsOwn rest_ids rest
+    → ReadsOwn (key.id ∷ rest_ids)
+        (λ ends world. first_or (λ entity. mapped_some stored (value_of key ends world entity)) (rest ends world))
+pair_local key stored rest_ids rest rest_local ends old new zero id entity found same alive =
+    let is : key.id ≡ id = grind (found) in
+    ap (mapped_some stored) (value_local key ends old new entity (grind (same, is)) alive)
+pair_local key stored rest_ids rest rest_local ends old new (suc index) id entity found same alive =
+    rest_local ends old new index id entity found same alive

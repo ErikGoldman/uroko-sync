@@ -1,0 +1,59 @@
+use crate::{Capture, NO_PARENT, OUTGOING, PayloadSource, Scope};
+
+fn capture_with<'a>(scopes: &mut Capture<'a>, name: &'a [u8], from: u64, to: u64) {
+    let id = scopes.begin(name, from);
+    scopes.end(id, to);
+}
+
+#[test]
+#[partial]
+fn capture_records_nested_scopes_and_payload_bits() {
+    let mut capture = Capture::new();
+    let _ = capture.begin(b"packet", 0);
+    capture_with(&mut capture, b"header", 0, 8);
+    let body = capture.begin(b"body", 8);
+    capture_with(&mut capture, b"entity", 10, 20);
+    capture.end(body, 24);
+    capture.finish(24);
+
+    let payload = capture.payload(PayloadSource::Network, OUTGOING);
+    assert_eq!(payload.wire_bits, 24);
+    assert_eq!(payload.payload_bits, 24);
+    assert_eq!(payload.tags, OUTGOING);
+    let packet = Scope { id: 0, parent: NO_PARENT, name: b"packet", begin_bits: 0, end_bits: 24, payload_bits: 24 };
+    let header = Scope { id: 1, parent: 0, name: b"header", begin_bits: 0, end_bits: 8, payload_bits: 8 };
+    let body = Scope { id: 2, parent: 0, name: b"body", begin_bits: 8, end_bits: 24, payload_bits: 16 };
+    let entity = Scope { id: 3, parent: 2, name: b"entity", begin_bits: 10, end_bits: 20, payload_bits: 10 };
+    assert!(payload.scopes == &[packet, header, body, entity]);
+}
+
+#[test]
+#[partial]
+fn capture_truncation_drops_scopes_that_began_later_and_clamps_the_others() {
+    let mut capture = Capture::new();
+    let _ = capture.begin(b"packet", 0);
+    capture_with(&mut capture, b"kept", 0, 8);
+    capture_with(&mut capture, b"clamped", 8, 20);
+    let _ = capture.begin(b"dropped", 16);
+    capture.truncate(16);
+    // It is inside the packet, since the dropped scope is no longer open.
+    capture_with(&mut capture, b"next", 16, 18);
+    capture.finish(18);
+
+    let scopes = capture.payload(PayloadSource::Network, 0).scopes;
+    assert_eq!(scopes.len(), 4);
+    assert!(scopes[0].payload_bits == 18 && scopes[1].payload_bits == 8);
+    assert!(scopes[2].name == b"clamped" && scopes[2].end_bits == 16 && scopes[2].payload_bits == 8);
+    assert!(scopes[3].name == b"next" && scopes[3].id == 3 && scopes[3].parent == 0);
+}
+
+#[test]
+#[partial]
+fn a_cleared_capture_starts_over() {
+    let mut capture = Capture::new();
+    let _ = capture.begin(b"packet", 0);
+    capture.finish(8);
+    capture.clear();
+    let payload = capture.payload(PayloadSource::Replay, 0);
+    assert!(payload.wire_bits == 0 && payload.payload_bits == 0 && payload.scopes.is_empty());
+}

@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bits
+pub mod Floats
+pub mod Varints
+
+pub from Bits use
+    bits-bits_for-returns, bits-read_wide_number-returns-clause-reads_back,
+    bits-read_wide_number-returns-in_err-read_unsigned_bits-clause-reads_back
+pub from Floats use
+    float-impl-QuantizedFloat-dequantize-returns-clause-within, float-impl-QuantizedFloat-quantize-returns,
+    float-impl-QuantizedFloat-unclamped_float_at-returns, float-step_count-returns, step_within
+pub from Varints use
+    varint-impl-VarInt2-read-returns-clause-reads_back,
+    varint-impl-VarInt2-read-returns-in_err-read_flag-clause-reads_back, varint-impl-VarInt2-write-returns,
+    varint-impl-VarInt3-read-returns-clause-reads_back,
+    varint-impl-VarInt3-read-returns-in_err-read_flag-clause-reads_back, varint-impl-VarInt3-write-returns
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append_assoc
+
+pub ruleset default_tactic = (auto, append_assoc, step_within)

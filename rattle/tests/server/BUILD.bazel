@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The tests of `server` that drive a whole server, some of them with a client.
+rattle_library(
+    name = "server_tests",
+    proved = False,
+    deps = [
+        "//bandwidth",
+        "//client",
+        "//component",
+        "//cue",
+        "//sample",
+        "//schema",
+        "//server",
+        "//record",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "server_test",
+    size = "small",
+    crate = ":server_tests",
+    proved = False,
+)

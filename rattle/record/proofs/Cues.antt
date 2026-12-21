@@ -1,0 +1,145 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Cues ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Option, Ok, Result, Some, [], false, refl, true, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.record.crate.needs use
+    cues-write_cue-returns-goal, cues-read_cue-returns-in_err-frame-clause-reads_back-goal,
+    cues-read_cue-returns-in_err-read_number-clause-reads_back-goal,
+    cues-read_cue-returns-in_err-value-clause-reads_back-goal, cues-read_cue-returns-clause-reads_back-goal
+from Rattle.record.specs use Any, Buffer, CueFits, ReadsBack, cue_or_end, earlier_frame, low_bits
+from Rattle.record.types use cues-ReceivedCue as ReceivedCue
+from Rattle.wire.specs use unread
+from Rattle.wire.specs.Lemmas.Stream use append_then, read_field, read_number_field
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.codec.specs.Lemmas.Reading use never_both, same_ok
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub cues-write_cue-returns {𝓁} : cues-write_cue-returns-goal {𝓁}
+cues-write_cue-returns known =
+    append_then known.args.out.old [ true ] _ known.write_flag.ensures.value
+      (append_then known.borrow-write_flag.new _ _ known.write_cue_frame.ensures.value
+        (append_then known.borrow-write_cue_frame.new _ _ known.write_number.ensures.value
+          known.write_buffer_bits.ensures.value))
+
+-- The end of the cues is never what a reader that found a cue's first bit was given.
+by_cue : {V E : Type 0} (sent : ℕ) (kind_of : V → ℕ) (encoded : V → List Bool) (portable : V → Bool)
+    (old new : Buffer) (result : Result (Option (ReceivedCue V)) E)
+    → ((rest : List Bool) → unread old ≡ false ∷ rest → ⊥)
+    → ((received : ReceivedCue V) (rest : List Bool) → CueFits kind_of portable (Some received)
+        → unread old ≡ cue_or_end sent kind_of encoded (Some received) ++ rest
+        → (result ≡ Ok (Some received)) × (unread new ≡ rest))
+    → ReadsBack (cue_or_end sent kind_of encoded) (CueFits kind_of portable) old new result
+by_cue _ _ _ _ _ _ _ ended _ None rest _ is = absurd (ended rest is)
+by_cue _ _ _ _ _ _ _ _ some (Some received) rest fits is = some received rest fits is
+
+-- No cue starts with the bit that ends them, so a reader that found a cue's first bit wasn't given the end.
+no_end : {E : Type 0} (old new : Buffer) (flag : Result Bool E) (rest : List Bool)
+    → ReadsBack (λ flag. [ flag ]) Any old new flag → flag ≡ Ok true → unread old ≡ false ∷ rest → ⊥
+no_end old new flag rest reads is ended = grind only (is, (reads false rest (record {}) ended).0)
+
+-- A cue's flag and frame come first.
+flag_and_frame : {V E : Type 0} (sent : ℕ) (kind_of : V → ℕ) (encoded : V → List Bool) (b0 b1 b2 : Buffer)
+    (flag : Result Bool E) (frame : Result ℕ E) (received : ReceivedCue V) (rest : List Bool)
+    → ReadsBack (λ flag. [ flag ]) Any b0 b1 flag
+    → ReadsBack (earlier_frame 7 sent) (λ frame. frame < 2 ^ 32) b1 b2 frame
+    → received.frame < 2 ^ 32 → unread b0 ≡ cue_or_end sent kind_of encoded (Some received) ++ rest
+    → (flag ≡ Ok true) × (frame ≡ Ok received.frame)
+      × (unread b2 ≡ (low_bits 16 (kind_of received.value) ++ encoded received.value) ++ rest)
+flag_and_frame sent kind_of encoded b0 b1 b2 flag frame received rest reads_flag reads_frame fits is =
+    let more = low_bits 16 (kind_of received.value) ++ encoded received.value in
+    let flagged = reads_flag true ((earlier_frame 7 sent received.frame ++ more) ++ rest) (record {}) is in
+    let framed = read_field (earlier_frame 7 sent) (λ frame. frame < 2 ^ 32) b1 b2 frame reads_frame received.frame
+      more rest fits flagged.1 in
+    (flagged.0, framed.0, framed.1)
+
+pub cues-read_cue-returns-in_err-frame-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → cues-read_cue-returns-in_err-frame-clause-reads_back-goal {𝓁}
+cues-read_cue-returns-in_err-frame-clause-reads_back g known =
+    let kind_of = g.Q-Cues.kind_of in
+    let encoded = g.Q-Cues.encoded known.args.cues.now in
+    let flagged : known.read_flag.result ≡ Ok true = grind only (known.in_ok-read_flag.is, known.if-not-read_flag.is) in
+    by_cue known.args.sent_frame kind_of encoded (g.Q-Cues.portable known.args.cues.now) known.args.input.old
+      known.args.input.new _
+      (λ rest ended. no_end known.args.input.old known.borrow-read_flag.new known.read_flag.result rest
+        known.read_flag.ensures.reads_back flagged ended)
+      λ received rest fits is.
+        let fields = flag_and_frame known.args.sent_frame kind_of encoded known.args.input.old known.borrow-read_flag.new
+          known.borrow-read_cue_frame.new known.read_flag.result known.read_cue_frame-frame.result received rest
+          known.read_flag.ensures.reads_back known.read_cue_frame-frame.ensures.reads_back fits.0 is in
+        absurd (never_both received.frame known.in_err-frame.field-0 fields.1 known.in_err-frame.is)
+
+pub cues-read_cue-returns-in_err-read_number-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → cues-read_cue-returns-in_err-read_number-clause-reads_back-goal {𝓁}
+cues-read_cue-returns-in_err-read_number-clause-reads_back g known =
+    let kind_of = g.Q-Cues.kind_of in
+    let encoded = g.Q-Cues.encoded known.args.cues.now in
+    let flagged : known.read_flag.result ≡ Ok true = grind only (known.in_ok-read_flag.is, known.if-not-read_flag.is) in
+    by_cue known.args.sent_frame kind_of encoded (g.Q-Cues.portable known.args.cues.now) known.args.input.old
+      known.args.input.new _
+      (λ rest ended. no_end known.args.input.old known.borrow-read_flag.new known.read_flag.result rest
+        known.read_flag.ensures.reads_back flagged ended)
+      λ received rest fits is.
+        let fields = flag_and_frame known.args.sent_frame kind_of encoded known.args.input.old known.borrow-read_flag.new
+          known.borrow-read_cue_frame.new known.read_flag.result known.read_cue_frame-frame.result received rest
+          known.read_flag.ensures.reads_back known.read_cue_frame-frame.ensures.reads_back fits.0 is in
+        let number = read_number_field 16 known.borrow-read_cue_frame.new known.borrow-read_number.new
+          known.read_number.result known.read_number.ensures.reads_back (kind_of received.value) (encoded received.value)
+          rest fits.1 fields.2 in
+        absurd (never_both (kind_of received.value) known.in_err-read_number.field-0 number.0 known.in_err-read_number.is)
+
+pub cues-read_cue-returns-in_err-value-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → cues-read_cue-returns-in_err-value-clause-reads_back-goal {𝓁}
+cues-read_cue-returns-in_err-value-clause-reads_back g known =
+    let kind_of = g.Q-Cues.kind_of in
+    let encoded = g.Q-Cues.encoded known.args.cues.now in
+    let flagged : known.read_flag.result ≡ Ok true = grind only (known.in_ok-read_flag.is, known.if-not-read_flag.is) in
+    by_cue known.args.sent_frame kind_of encoded (g.Q-Cues.portable known.args.cues.now) known.args.input.old
+      known.args.input.new _
+      (λ rest ended. no_end known.args.input.old known.borrow-read_flag.new known.read_flag.result rest
+        known.read_flag.ensures.reads_back flagged ended)
+      λ received rest fits is.
+        let fields = flag_and_frame known.args.sent_frame kind_of encoded known.args.input.old known.borrow-read_flag.new
+          known.borrow-read_cue_frame.new known.read_flag.result known.read_cue_frame-frame.result received rest
+          known.read_flag.ensures.reads_back known.read_cue_frame-frame.ensures.reads_back fits.0 is in
+        let number = read_number_field 16 known.borrow-read_cue_frame.new known.borrow-read_number.new
+          known.read_number.result known.read_number.ensures.reads_back (kind_of received.value) (encoded received.value)
+          rest fits.1 fields.2 in
+        let kind : kind_of received.value ≡ known.kind.result =
+          same_ok _ _ number.0 known.in_ok-read_number.is ∙ sym known.kind.is in
+        let read = known.deserialize-value.ensures.reads_back received.value rest (kind, fits.2) number.1 in
+        absurd (never_both received.value known.in_err-value.field-0 read.0 known.in_err-value.is)
+
+pub cues-read_cue-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → cues-read_cue-returns-clause-reads_back-goal {𝓁}
+cues-read_cue-returns-clause-reads_back g known =
+    let kind_of = g.Q-Cues.kind_of in
+    let encoded = g.Q-Cues.encoded known.args.cues.now in
+    let flagged : known.read_flag.result ≡ Ok true = grind only (known.in_ok-read_flag.is, known.if-not-read_flag.is) in
+    by_cue known.args.sent_frame kind_of encoded (g.Q-Cues.portable known.args.cues.now) known.args.input.old
+      known.args.input.new _
+      (λ rest ended. no_end known.args.input.old known.borrow-read_flag.new known.read_flag.result rest
+        known.read_flag.ensures.reads_back flagged ended)
+      λ received rest fits is.
+        let fields = flag_and_frame known.args.sent_frame kind_of encoded known.args.input.old known.borrow-read_flag.new
+          known.borrow-read_cue_frame.new known.read_flag.result known.read_cue_frame-frame.result received rest
+          known.read_flag.ensures.reads_back known.read_cue_frame-frame.ensures.reads_back fits.0 is in
+        let number = read_number_field 16 known.borrow-read_cue_frame.new known.borrow-read_number.new
+          known.read_number.result known.read_number.ensures.reads_back (kind_of received.value) (encoded received.value)
+          rest fits.1 fields.2 in
+        let kind : kind_of received.value ≡ known.kind.result =
+          same_ok _ _ number.0 known.in_ok-read_number.is ∙ sym known.kind.is in
+        let read = known.deserialize-value.ensures.reads_back received.value rest (kind, fits.2) number.1 in
+        let frame = same_ok _ _ known.in_ok-frame.is fields.1 in
+        let value = same_ok _ _ known.in_ok-value.is read.0 in
+        (grind only (frame, value), read.1)

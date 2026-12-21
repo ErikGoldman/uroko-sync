@@ -1,0 +1,56 @@
+use storage::Entity;
+
+use crate::{EntityReference, NetworkId, Words};
+
+#[test]
+#[partial]
+fn quantized_values_load_back() {
+    let mut one = [0; 1];
+    (-7).store(&mut one);
+    assert!(i32::load(&one) == -7);
+    1.5f32.store(&mut one);
+    assert!(f32::load(&one) == 1.5);
+    200u8.store(&mut one);
+    assert!(u8::load(&one) == 200);
+    true.store(&mut one);
+    assert!(bool::load(&one));
+
+    let mut two = [0; 2];
+    0x1234_5678_9abc_def0u64.store(&mut two);
+    assert!(two == [0x9abc_def0, 0x1234_5678]);
+    assert!(u64::load(&two) == 0x1234_5678_9abc_def0);
+    let entity = Entity::from_bits(0x0000_0003_0000_0009);
+    entity.store(&mut two);
+    assert!(two == [9, 3]);
+    assert!(Entity::load(&two) == entity);
+
+    let mut three = [0; 3];
+    [i32::MIN, -1, i32::MAX].store(&mut three);
+    assert!(<[i32; 3]>::load(&three) == [i32::MIN, -1, i32::MAX]);
+}
+
+#[test]
+#[partial]
+fn values_of_several_parts_are_stored_one_after_another() {
+    assert!(<((u8, u64), i32)>::count() == 4);
+    let mut words = [0; 4];
+    ((5u8, 1u64 << 32), -1i32).store(&mut words);
+    assert!(words == [5, 0, 1, u32::MAX]);
+    assert!(<((u8, u64), i32)>::load(&words) == ((5, 1 << 32), -1));
+
+    let reference = EntityReference { entity: Entity::from_bits(1 << 32 | 2), network_id: NetworkId::new(7, 3, 4) };
+    reference.store(&mut words);
+    assert!(EntityReference::load(&words) == reference);
+}
+
+#[test]
+#[partial]
+fn there_can_be_as_many_words_as_an_archetype_takes() {
+    let mut words = [0; 300];
+    let mut values = [0; 300];
+    for i in 0..300 {
+        values[i] = (i * 13 + 7) as i32;
+    }
+    values.store(&mut words);
+    assert!(<[i32; 300]>::load(&words) == values);
+}

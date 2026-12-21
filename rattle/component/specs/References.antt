@@ -1,0 +1,26 @@
+-- How a reference to an entity is sent, and what it is read as.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, eqb, false, true, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.codec.types use Invalid, error-DecodeError as DecodeError
+from Rattle.component.specs.Words use EntityReference
+from Rattle.wire.specs use Buffer, network_id, unread
+
+abbrev pub no_reference : EntityReference
+no_reference = record { entity = record { version = 0; index = 0 }; network_id = 0 }
+
+-- An id of 0 is none.
+abbrev pub reference : (short_bits id : ℕ) → List Bool
+reference short_bits id = cond (eqb id 0) [ false ] (true ∷ network_id short_bits id)
+
+-- A reader refuses an id that it knows nothing by.
+abbrev pub read_as : (resolved : ℕ → EntityReference) → ℕ → Result EntityReference DecodeError
+read_as resolved id =
+    cond (eqb id 0) (Ok no_reference) (cond (eqb (resolved id).network_id 0) (Err Invalid) (Ok (resolved id)))
+
+-- As `ReadsBack`, but the reader gets what it calls the entity itself, and not the id.
+abbrev pub ReadsReference : (short_bits : ℕ) (resolved : ℕ → EntityReference) (old new : Buffer)
+    → Result EntityReference DecodeError → Type 0
+ReadsReference short_bits resolved old new result =
+    (id : ℕ) (rest : List Bool) → id < 2 ^ 32 → unread old ≡ reference short_bits id ++ rest
+    → (result ≡ read_as resolved id) × (unread new ≡ rest)

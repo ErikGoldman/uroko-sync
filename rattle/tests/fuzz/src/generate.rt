@@ -1,0 +1,125 @@
+//! Packets made at random: bytes, bytes after a message that the receiver knows, and valid packets with damage.
+
+use bit_buffer::BitBuffer;
+use link::Mt19937;
+use wire::{Message, write_message};
+
+/// The C++ fuzzer's largest packet.
+pub const MAX_PACKET_BYTES: usize = 4096;
+/// Most packets are this short, so that their bits often mean something.
+const USUAL_PACKET_BYTES: u32 = 64;
+
+#[derive(Drop)]
+pub struct Random {
+    numbers: Mt19937,
+}
+
+impl Random {
+    pub fn new(seed: u32) -> Random {
+        Random { numbers: Mt19937::new(seed) }
+    }
+
+    /// A number below `bound`, which must be positive.
+    pub fn below(&mut self, bound: u32) -> u32 {
+        self.numbers.next_u32() % bound
+    }
+
+    pub fn index(&mut self, length: usize) -> usize {
+        self.below(length as u32) as usize
+    }
+
+    /// True one time in `times`.
+    pub fn one_in(&mut self, times: u32) -> bool {
+        self.below(times) == 0
+    }
+
+    pub fn byte(&mut self) -> u8 {
+        self.numbers.next_u32() as u8
+    }
+
+    fn bytes(&mut self, count: usize) -> Vec<u8> {
+        (0..count).map(|_| self.byte()).collect()
+    }
+
+    fn packet_bytes(&mut self) -> usize {
+        if self.one_in(64) { self.index(MAX_PACKET_BYTES + 1) } else { self.below(USUAL_PACKET_BYTES + 1) as usize }
+    }
+
+    /// Bytes, as many bits of them as they have or a few less.
+    pub fn noise(&mut self) -> BitBuffer {
+        let bytes = self.packet_bytes();
+        let bits = (bytes * 8).saturating_sub(self.index(8));
+        BitBuffer::from_bytes(self.bytes(bytes), bits).unwrap()
+    }
+
+    /// One of the messages, then noise.
+    pub fn after_message(&mut self, messages: &[Message]) -> BitBuffer {
+        let mut packet = BitBuffer::new();
+        write_message(&mut packet, messages[self.index(messages.len())]);
+        let tail = self.noise();
+        append_bits(&mut packet, &tail, tail.bit_size());
+        packet
+    }
+
+    /// One of the valid packets, a little damaged.
+    pub fn mutated(&mut self, valid: &[BitBuffer]) -> BitBuffer {
+        let mut packet = valid[self.index(valid.len())].clone();
+        for _ in 0..1 + self.below(4) {
+            packet = self.mutate(&packet);
+        }
+        packet
+    }
+
+    fn mutate(&mut self, packet: &BitBuffer) -> BitBuffer {
+        let bits = packet.bit_size();
+        match self.below(4) {
+            0 if bits != 0 => with_bit_flipped(packet, self.index(bits)),
+            1 => {
+                let mut cut = BitBuffer::new();
+                append_bits(&mut cut, packet, self.index(bits + 1));
+                cut
+            }
+            2 => {
+                let mut longer = packet.clone();
+                for _ in 0..1 + self.below(64) {
+                    longer.write_bool(self.one_in(2));
+                }
+                longer
+            }
+            _ if bits >= 8 => {
+                let mut bytes = packet.bytes().to_vec();
+                let place = self.index(bits / 8);
+                bytes[place] = self.byte();
+                BitBuffer::from_bytes(bytes, bits).unwrap()
+            }
+            _ => self.noise(),
+        }
+    }
+}
+
+fn with_bit_flipped(packet: &BitBuffer, bit: usize) -> BitBuffer {
+    let mut bytes = packet.bytes().to_vec();
+    bytes[bit / 8] ^= 1 << (bit % 8);
+    BitBuffer::from_bytes(bytes, packet.bit_size()).unwrap()
+}
+
+/// Writes the first `count` bits of `from` to the end of `out`.
+fn append_bits(out: &mut BitBuffer, from: &BitBuffer, count: usize) {
+    let mut reading = from.clone();
+    let mut left = count;
+    while left != 0 {
+        let chunk = left.min(64);
+        out.write_unsigned_bits(reading.read_unsigned_bits(chunk).unwrap(), chunk);
+        left -= chunk;
+    }
+}
+
+#[test]
+fn damage_keeps_packets_within_the_largest_size() {
+    let mut random = Random::new(3);
+    let valid = [random.noise(), BitBuffer::new()];
+    for _ in 0..2000 {
+        assert!(random.noise().bytes().len() <= MAX_PACKET_BYTES);
+        assert!(random.mutated(&valid).bytes().len() <= MAX_PACKET_BYTES + 32);
+    }
+}

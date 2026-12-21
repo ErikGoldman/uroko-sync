@@ -1,0 +1,209 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, false, length, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.server.contracts use inputs-Inputs-invariant-as-written
+from Rattle.server.crate.given use changes-impl-ChangedSlots-add-given, changes-impl-ChangedSlots-clear-given,
+    subscribers-impl-Subscribers-add-given, changes-impl-CountChange-for-OwnerChange-count-given,
+    changes-each_changed-given, changes-impl-Watch-count_changes-given, changes-impl-Watched-send_in-given,
+    changes-impl-Watch-new-given, changes-impl-Arrivals-collect-given, slots-impl-Slots-add-given,
+    server-impl-Server-C-Q-T-take_arrivals-given,
+    subscribers-impl-Changes-note-given, subscribers-impl-Subscribers-note-given, inputs-impl-Inputs-C-read-given, world-impl-World-quantize-given
+from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    collections-hash_map-map-HashMap-read-Hidden
+from native.List use get_elem?, get_or
+from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of
+from Rattle.server.specs use Announced, ArrivedUpTo, Released, Distinct, Entity, Holds, marked_indices, slot_of_index, ComponentsWatched, TagsWatched, WatchesUpTo, Counted, CountsDirty, IsListed, Keeps, Notes, SameShape, archetypes_of, sends
+from Rattle.storage.specs.Sets use is_dirty_at, latest_in
+from Rattle.registry.specs use value_of
+from RattleGenerated.Prelude use ◌||◌
+from Rattle.storage.contracts use sparse_set-SparseSet-read-Hidden
+
+abbrev pub inputs-impl-Inputs-C-read {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → inputs-impl-Inputs-C-read-given {𝓁, _} generics
+inputs-impl-Inputs-C-read generics = record {
+  loop-i = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+}
+
+abbrev pub world-impl-World-quantize {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → world-impl-World-quantize-given {𝓁, _} generics
+world-impl-World-quantize generics = record {
+  loop-i = λ now. (length now.self.old.scratch_generations ≡ length now.args.archetype.now.components + 1)
+    × (length now.self.old.scratch.words ≡ now.args.archetype.now.words);
+}
+
+abbrev pub changes-impl-ChangedSlots-add {𝓁} : changes-impl-ChangedSlots-add-given {𝓁, _}
+changes-impl-ChangedSlots-add = record {
+  loop-self = λ now. (k : ℕ) → get_or now.self.old.is_listed k false ≡ get_or now.args.self.old.is_listed k false;
+  loop-self-measure = λ now. now.place + 1 - length now.self.is_listed;
+}
+
+abbrev pub changes-impl-ChangedSlots-clear {𝓁} : changes-impl-ChangedSlots-clear-given {𝓁, _}
+changes-impl-ChangedSlots-clear = record {
+  loop-slot = λ now. NoneTwice now.slot-iterator
+    × ((k : ℕ) → get_or now.self.old.is_listed k false ≡ is_some (place_of now.slot-iterator k));
+}
+
+abbrev pub subscribers-impl-Subscribers-add {𝓁} : subscribers-impl-Subscribers-add-given {𝓁, _}
+subscribers-impl-Subscribers-add = record {
+  loop-slot = λ _. ⊤;
+  loop-place = λ now. (now.place ≤ length now.self.old.all) × (length now.self.old.all < 2 ^ 32)
+    × (length now.self.old.all ≡ length now.args.self.old.all);
+}
+
+abbrev pub changes-impl-CountChange-for-OwnerChange-count {𝓁} : changes-impl-CountChange-for-OwnerChange-count-given {𝓁, _}
+changes-impl-CountChange-for-OwnerChange-count = record {
+  loop-sync_slot = λ now. SameShape now.args.slots.old now.slots.old;
+}
+
+-- The changes that `each_changed` has counted so far: those of the dirty members before `position`, and then of the
+-- removals before `i`.
+abbrev pub changes-each_changed {𝓁} : ⦃the-sparse_set-SparseSet-read : sparse_set-SparseSet-read-Hidden {𝓁}⦄
+    → (generics : _) → changes-each_changed-given {𝓁, _} generics
+changes-each_changed generics = record {
+  loop-position = λ now.
+    let counts = generics.C-CountChange.counts now.args.change.now (archetypes_of now.args.slots.old.slots) in
+    SameShape now.args.slots.old now.slots.old × Keeps now.args.changed.old.listed now.changed.old.listed
+    × ((place index : ℕ) → place < now.position → is_dirty_at now.args.entities.now place ≡ true
+        → get_elem? now.args.entities.now.members place ≡ Some index
+        → Counted counts now.args.slots.old.by_entity_index now.changed.old.listed index);
+  loop-i = λ now.
+    let counts = generics.C-CountChange.counts now.args.change.now (archetypes_of now.args.slots.old.slots) in
+    SameShape now.args.slots.old now.slots.old × Keeps now.args.changed.old.listed now.changed.old.listed
+    × ((place index : ℕ) → is_dirty_at now.args.entities.now place ≡ true
+        → get_elem? now.args.entities.now.members place ≡ Some index
+        → Counted counts now.args.slots.old.by_entity_index now.changed.old.listed index)
+    × ((k : ℕ) (removal : _) → k < now.i → get_elem? now.removals.now k ≡ Some removal
+        → Counted counts now.args.slots.old.by_entity_index now.changed.old.listed removal.entity.index);
+}
+
+-- The watched components and tags before `i` have had their changes counted.
+abbrev pub changes-impl-Watch-count_changes {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → changes-impl-Watch-count_changes-given {𝓁, _} generics
+changes-impl-Watch-count_changes generics = record {
+  loop-i = λ now.
+    SameShape now.args.slots.old now.slots.old × Keeps now.args.changed.old.listed now.changed.old.listed
+    × ((k : ℕ) (watched : _) → k < now.i → get_elem? now.args.self.now.watched k ≡ Some watched
+        → CountsDirty now.args.registry.now watched.id (sends watched.sync_slots (archetypes_of now.args.slots.old.slots))
+            now.args.slots.old.by_entity_index now.changed.old.listed);
+}
+
+-- The destroyed slots before `i` have been noted, and then the changed ones before `i`.
+abbrev pub subscribers-impl-Changes-note {𝓁} : subscribers-impl-Changes-note-given {𝓁, _}
+subscribers-impl-Changes-note = record {
+  loop-i = λ now.
+    Keeps now.args.self.old.destroyed.listed now.self.old.destroyed.listed
+    × (now.self.old.changed.listed ≡ now.args.self.old.changed.listed)
+    × ((k : ℕ) (gone : _) → k < now.i → get_elem? now.args.destroyed.now k ≡ Some gone
+        → IsListed now.self.old.destroyed.listed gone.slot);
+  loop-i-2 = λ now.
+    Keeps now.args.self.old.destroyed.listed now.self.old.destroyed.listed
+    × Keeps now.args.self.old.changed.listed now.self.old.changed.listed
+    × ((k : ℕ) (gone : _) → get_elem? now.args.destroyed.now k ≡ Some gone
+        → IsListed now.self.old.destroyed.listed gone.slot)
+    × ((k slot : ℕ) → k < now.i → get_elem? now.args.changed.now k ≡ Some slot
+        → IsListed now.self.old.changed.listed slot);
+}
+
+-- The subscribers before `place` have noted the frame; the rest are as they were.
+abbrev pub subscribers-impl-Subscribers-note {𝓁} : subscribers-impl-Subscribers-note-given {𝓁, _}
+subscribers-impl-Subscribers-note = record {
+  loop-place = λ now.
+    (length now.self.old.all ≡ length now.args.self.old.all)
+    × ((p : ℕ) → now.place ≤ p → get_elem? now.self.old.all p ≡ get_elem? now.args.self.old.all p)
+    × ((p : ℕ) (old : _) → p < now.place → get_elem? now.args.self.old.all p ≡ Some (Some old)
+        → (new : _) × (get_elem? now.self.old.all p ≡ Some (Some new))
+          × Notes old new now.args.destroyed.now now.args.changed.now);
+}
+
+abbrev pub changes-impl-Watched-send_in {𝓁} : changes-impl-Watched-send_in-given {𝓁, _}
+changes-impl-Watched-send_in = record {
+  loop-self = λ now.
+    ((k : ℕ) → get_or now.self.old.sync_slots k 255 ≡ get_or now.args.self.old.sync_slots k 255)
+    × (now.self.old.id ≡ now.args.self.old.id);
+  loop-self-measure = λ now. now.archetype + 1 - length now.self.sync_slots;
+}
+
+-- The archetypes before `i` are watched; in the one at `i`, the tags before `tag` and then the components before
+-- `component`.
+abbrev pub changes-impl-Watch-new {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → changes-impl-Watch-new-given {𝓁, _} generics
+changes-impl-Watch-new generics = record {
+  loop-i = λ now. WatchesUpTo now.watch.watched now.args.schema.now.archetypes now.i;
+  loop-tag = λ now.
+    WatchesUpTo now.watch.watched now.args.schema.now.archetypes now.i
+    × ((archetype : _) → get_elem? now.args.schema.now.archetypes now.i ≡ Some archetype
+        → TagsWatched now.watch.watched archetype.tags now.i now.tag);
+  loop-component = λ now.
+    WatchesUpTo now.watch.watched now.args.schema.now.archetypes now.i
+    × ((archetype : _) → get_elem? now.args.schema.now.archetypes now.i ≡ Some archetype
+        → TagsWatched now.watch.watched archetype.tags now.i (length archetype.tags)
+          × ComponentsWatched now.watch.watched archetype.components now.i now.component);
+}
+
+-- The removals before `i` are in `gone`, and the members' loop leaves `gone` as the removals' loop left it.
+abbrev pub changes-impl-Arrivals-collect {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → changes-impl-Arrivals-collect-given {𝓁, _} generics
+changes-impl-Arrivals-collect generics = record {
+  loop-i = λ now.
+    (k : ℕ) (removal : _) → k < now.i → get_elem? now.removals.now k ≡ Some removal
+    → IsListed now.self.old.gone removal.entity.index;
+  loop-position = λ now.
+    ((k : ℕ) (removal : _) → get_elem? now.removals.now k ≡ Some removal → IsListed now.self.old.gone removal.entity.index)
+    × ((place index : ℕ) → place < now.position → get_elem? now.members.now place ≡ Some index
+        → (now.args.all || is_dirty_at now.entities.now place) ≡ true
+        → (entity : Entity) → entity.index ≡ index
+        → (replicated : _) → value_of now.args.schema.now.replicated now.this-call.ends now.args.registry.now entity
+            ≡ Some replicated
+        → Holds now.self.old.marked (entity, replicated))
+    × Distinct (marked_indices now.self.old.marked)
+    × ((k : ℕ) (marked : _) → get_elem? now.self.old.marked k ≡ Some marked
+        → (place : ℕ) × (place < now.position) × (get_elem? now.members.now place ≡ Some marked.0.index));
+}
+
+-- Growing the index of entities gives no index a slot.
+abbrev pub slots-impl-Slots-add {𝓁} : slots-impl-Slots-add-given {𝓁, _}
+slots-impl-Slots-add = record {
+  loop-self = λ now. (other : ℕ)
+    → slot_of_index now.self.old.by_entity_index other ≡ slot_of_index now.args.self.old.by_entity_index other;
+}
+
+-- Every entity that was replicated when `take_arrivals` began still is, in the same slot, or is announced.
+abbrev pub server-impl-Server-C-Q-T-take_arrivals {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → server-impl-Server-C-Q-T-take_arrivals-given {𝓁, _} generics
+server-impl-Server-C-Q-T-take_arrivals generics = record {
+  loop-i = λ now. Announced now.args.self.old.world.slots now.self.old.world.slots now.self.old.destroyed
+    × (now.self.old.arrivals ≡ now.args.self.old.arrivals) × (now.self.old.schema ≡ now.args.self.old.schema)
+    × Released now.args.self.old.arrivals.gone now.args.self.old.arrivals.marked now.self.old.world.slots now.i
+    × (now.self.old.subscribers ≡ now.args.self.old.subscribers);
+  loop-i-2 = λ now. Announced now.args.self.old.world.slots now.self.old.world.slots now.self.old.destroyed
+    × (now.self.old.arrivals ≡ now.args.self.old.arrivals) × (now.self.old.schema ≡ now.args.self.old.schema)
+    × ArrivedUpTo now.args.self.old.arrivals.marked now.args.self.old.schema.archetypes now.self.old.world.slots
+        now.self.old.changed.listed now.i
+    × Released now.args.self.old.arrivals.gone now.args.self.old.arrivals.marked now.self.old.world.slots
+        (length now.args.self.old.arrivals.gone)
+    × (now.self.old.subscribers ≡ now.args.self.old.subscribers);
+}

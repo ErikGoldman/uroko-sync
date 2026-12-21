@@ -1,0 +1,48 @@
+-- The bits that start a record, and those of a cue.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+pub from Rattle.component.specs use AreSized, IfSome, IsSize, Laid
+pub from Rattle.wire.specs use Any, Buffer, ReadsBack, append, earlier_frame, low_bits, network_id
+from Rattle.record.types use cues-ReceivedCue as ReceivedCue, start-RecordKind as RecordKind, start-StateKind as StateKind, DeltaFrom, Full
+
+abbrev pub record_kind : (short_bits : ℕ) → RecordKind → List Bool
+record_kind short_bits kind = kind.destroys ∷ network_id short_bits kind.network_id
+
+abbrev pub RecordKindFits : RecordKind → Type 0
+RecordKindFits kind = (kind.network_id < 2 ^ 32) × ((kind.network_id ≡ 0) → ⊥)
+
+abbrev pub state_kind : (frame : ℕ) → StateKind → List Bool
+state_kind frame = elim [
+  | Full archetype ↦ true ∷ low_bits 32 archetype.field-0
+  | DeltaFrom baseline ↦ false ∷ earlier_frame 5 frame baseline
+  ]
+
+abbrev pub StateKindFits : StateKind → Type 0
+StateKindFits = elim [
+  | Full archetype ↦ archetype.field-0 < 2 ^ 32
+  | DeltaFrom baseline ↦ baseline < 2 ^ 32
+  ]
+
+abbrev pub destroy : (short_bits id : ℕ) → List Bool
+destroy short_bits id = true ∷ network_id short_bits id
+
+abbrev pub update_start : (short_bits id frame : ℕ) → StateKind → List Bool
+update_start short_bits id frame kind = (false ∷ network_id short_bits id) ++ state_kind frame kind
+
+-- A cue's header, and then its value as its codec wrote it.
+abbrev pub cue : (sent_frame cue_frame kind : ℕ) (value : List Bool) → List Bool
+cue sent_frame cue_frame kind value = true ∷ (earlier_frame 7 sent_frame cue_frame ++ (low_bits 16 kind ++ value))
+
+abbrev pub no_more_cues : List Bool
+no_more_cues = [ false ]
+
+abbrev pub cue_or_end : {V : Type 0} (sent_frame : ℕ) (kind_of : V → ℕ) (encoded : V → List Bool)
+    → Option (ReceivedCue V) → List Bool
+cue_or_end _ _ _ None = no_more_cues
+cue_or_end sent_frame kind_of encoded (Some received) =
+    cue sent_frame received.frame (kind_of received.value) (encoded received.value)
+
+abbrev pub CueFits : {V : Type 0} (kind_of : V → ℕ) (portable : V → Bool) → Option (ReceivedCue V) → Type 0
+CueFits _ _ None = record {}
+CueFits kind_of portable (Some received) =
+    (received.frame < 2 ^ 32) × (kind_of received.value < 2 ^ 16) × (portable received.value ≡ true)

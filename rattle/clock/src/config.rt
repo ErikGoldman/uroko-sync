@@ -1,0 +1,148 @@
+use std::num::MaybeNan;
+
+use crate::float::is_finite;
+
+/// How far one of the client's frames is kept from the server's.
+#[derive(Clone, Copy)]
+pub struct OffsetConfig {
+    /// Follow the measured latency and jitter, and don't just stay at `frames`.
+    pub auto: bool,
+    /// The offset until there are measurements to go by.
+    pub frames: u32,
+    /// How many frames are buffered, which has to be a power of two. The offset stays below it.
+    pub capacity: usize,
+    pub auto_min_frames: u32,
+    pub auto_jitter_multiplier: MaybeNan<f32>,
+    pub dilation: DilationConfig,
+}
+
+/// How much faster or slower than the server a clock may run to get to its target.
+#[derive(Clone, Copy)]
+pub struct DilationConfig {
+    pub min: MaybeNan<f32>,
+    pub max: MaybeNan<f32>,
+    /// The change of speed for each frame that the clock is off by.
+    pub gain: MaybeNan<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ClockConfig {
+    pub fixed_dt_seconds: MaybeNan<f64>,
+    pub buffered_lag: OffsetConfig,
+    pub prediction_lead: OffsetConfig,
+    /// How much of the way to each new sample the averages of latency, jitter and server time move.
+    pub smoothing: MaybeNan<f32>,
+    pub prediction_safety_frames: u32,
+    /// How many round trips are measured before the automatic targets are used.
+    pub warmup_samples: u32,
+    /// Jump to a target that is `fast_recovery_min_gap` frames away or more, and don't wait for the warm-up.
+    pub fast_recovery: bool,
+    pub fast_recovery_min_gap: u32,
+    /// How many frames are predicted in one tick at most. The rest is dropped. 0 is no limit.
+    pub max_fixed_steps_per_tick: u32,
+}
+
+impl Default for ClockConfig {
+    fn default() -> ClockConfig {
+        ClockConfig {
+            fixed_dt_seconds: MaybeNan::<f64>::new(1.0) / 60.0,
+            buffered_lag: OffsetConfig {
+                auto: true,
+                frames: 2,
+                capacity: 64,
+                auto_min_frames: 2,
+                auto_jitter_multiplier: 2.0,
+                dilation: DilationConfig { min: 0.95, max: 1.05, gain: 0.05 },
+            },
+            prediction_lead: OffsetConfig {
+                auto: true,
+                frames: 2,
+                capacity: 64,
+                auto_min_frames: 1,
+                auto_jitter_multiplier: 2.0,
+                dilation: DilationConfig { min: 0.95, max: 1.10, gain: 0.05 },
+            },
+            smoothing: 0.1,
+            prediction_safety_frames: 1,
+            warmup_samples: 3,
+            fast_recovery: true,
+            fast_recovery_min_gap: 4,
+            max_fixed_steps_per_tick: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClockConfigError {
+    InvalidFixedDt,
+    InvalidSmoothing,
+    InvalidFastRecoveryGap,
+    InvalidBufferedLag(OffsetConfigError),
+    InvalidPredictionLead(OffsetConfigError),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OffsetConfigError {
+    CapacityIsNoPowerOfTwo,
+    FramesExceedCapacity,
+    MinimumExceedsCapacity,
+    InvalidJitterMultiplier,
+    /// The minimum has to be in (0, 1], the maximum finite and at least 1, and the gain finite and not negative.
+    InvalidDilation,
+}
+
+pub(crate) fn validate(config: &ClockConfig) -> Result<(), ClockConfigError>
+    ensures { result ≡ Ok tt → specs.IsValidConfig config.now }
+{
+    if !(config.fixed_dt_seconds > 0.0 && is_finite(config.fixed_dt_seconds)) {
+        return Err(ClockConfigError::InvalidFixedDt);
+    }
+    if !(config.smoothing > 0.0 && config.smoothing <= 1.0) {
+        return Err(ClockConfigError::InvalidSmoothing);
+    }
+    if config.fast_recovery_min_gap == 0 {
+        return Err(ClockConfigError::InvalidFastRecoveryGap);
+    }
+    if let Err(error) = validate_offset(&config.buffered_lag) {
+        return Err(ClockConfigError::InvalidBufferedLag(error));
+    }
+    if let Err(error) = validate_offset(&config.prediction_lead) {
+        return Err(ClockConfigError::InvalidPredictionLead(error));
+    }
+    Ok(())
+}
+
+fn validate_offset(config: &OffsetConfig) -> Result<(), OffsetConfigError>
+    ensures { result ≡ Ok tt → specs.IsValidOffset config.now }
+{
+    if !config.capacity.is_power_of_two() {
+        return Err(OffsetConfigError::CapacityIsNoPowerOfTwo);
+    }
+    if config.frames as usize >= config.capacity {
+        return Err(OffsetConfigError::FramesExceedCapacity);
+    }
+    if config.auto_min_frames as usize >= config.capacity {
+        return Err(OffsetConfigError::MinimumExceedsCapacity);
+    }
+    if !is_finite_and_not_negative(config.auto_jitter_multiplier) {
+        return Err(OffsetConfigError::InvalidJitterMultiplier);
+    }
+    if !is_valid_dilation(&config.dilation) {
+        return Err(OffsetConfigError::InvalidDilation);
+    }
+    Ok(())
+}
+
+fn is_valid_dilation(config: &DilationConfig) -> bool
+    ensures { result ≡ true → specs.IsWithin config.now.min config.now.max specs.one }
+{
+    config.min > 0.0
+        && config.min <= 1.0
+        && config.max >= 1.0
+        && is_finite(config.max.into())
+        && is_finite_and_not_negative(config.gain)
+}
+
+fn is_finite_and_not_negative(value: MaybeNan<f32>) -> bool {
+    value >= 0.0 && is_finite(value.into())
+}

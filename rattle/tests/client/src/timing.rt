@@ -1,0 +1,244 @@
+use std::num::MaybeNan;
+
+use bit_buffer::BitBuffer;
+use clock::{ClockConfig, ClockStats, OffsetConfig};
+use client::{ClientOptions, Mode};
+use wire::{Message, Moment, Pong, read_message, read_number, write_message, write_number, write_pong};
+
+use crate::fixtures::{Match, Player, ROCK, SECONDS_PER_FRAME, connected_options, input_packets};
+
+/// A client alone, whose pings are answered by hand, as if by a server whose clock agrees with the client's.
+struct Pinged {
+    player: Player,
+}
+
+struct Ping {
+    sequence: u32,
+    /// The client's frame when it sent the ping.
+    frame: u32,
+}
+
+impl Pinged {
+    fn new<F: Fn(&mut ClientOptions) + Drop>(change: F) -> Pinged {
+        let mut options = connected_options(1);
+        change(&mut options);
+        Pinged { player: Player::new(options) }
+    }
+
+    fn local_frame(&self) -> u32 {
+        (plain(self.player.client.clock().local_time_seconds()) / SECONDS_PER_FRAME).floor() as u32
+    }
+
+    /// Lets time pass, and takes the first ping that has been sent since the last one was taken.
+    #[unconfined]
+    fn ping_after(&mut self, seconds: f64) -> Option<Ping> {
+        assert!(self.player.tick(seconds));
+        let frame = self.local_frame();
+        let sent = std::mem::take(&mut self.player.side.sent);
+        sent.iter().find_map(|packet| {
+            let mut packet = packet.clone();
+            if read_message(&mut packet) != Ok(Message::Ping) {
+                return None;
+            }
+            Some(Ping { sequence: read_number(&mut packet, 32).unwrap(), frame })
+        })
+    }
+
+    /// Ticks frame by frame until the client's frame is `frame`, then gives it the pong. The server is taken to have
+    /// answered halfway.
+    fn pong_at(&mut self, ping: &Ping, frame: u32) -> bool {
+        self.tick_to(frame);
+        let server = Moment { frame: (ping.frame + frame) / 2, subframe: 0 };
+        let mut pong = BitBuffer::new();
+        write_message(&mut pong, Message::Pong);
+        write_pong(&mut pong, Pong { sequence: ping.sequence, received: server, sent: server });
+        self.player.process(&pong)
+    }
+
+    fn tick_to(&mut self, frame: u32) {
+        while plain(self.player.client.clock().local_time_seconds()) < frame as f64 * SECONDS_PER_FRAME {
+            assert!(self.player.tick(SECONDS_PER_FRAME));
+        }
+    }
+
+    fn stats(&self) -> ClockStats {
+        self.player.client.clock_stats()
+    }
+}
+
+fn plain(value: MaybeNan<f64>) -> f64 {
+    f64::from_bits(value.to_bits())
+}
+
+fn plain_single(value: MaybeNan<f32>) -> f32 {
+    f32::from_bits(value.to_bits())
+}
+
+fn adaptive_pings(settled_ping_samples: u32) -> Pinged {
+    Pinged::new(|options| {
+        options.ping_seconds = 3.0;
+        options.fast_ping_seconds = 0.25;
+        options.settled_ping_samples = settled_ping_samples;
+        options.settled_ping_frames = 0.5;
+        options.ping_jump_frames = 3.0;
+    })
+}
+
+#[test]
+fn pings_are_fast_until_the_latency_settles() {
+    let mut client = adaptive_pings(3);
+    for after in [0.0, 0.25, 0.25] {
+        let ping = client.ping_after(after).unwrap();
+        assert!(client.pong_at(&ping, ping.frame + 8));
+    }
+    assert!(client.ping_after(0.25).is_none());
+    assert!(client.ping_after(2.5).is_none());
+    assert!(client.ping_after(0.25).is_some());
+}
+
+#[test]
+fn pings_are_fast_again_after_the_latency_jumps() {
+    let mut client = adaptive_pings(2);
+    for after in [0.0, 0.25] {
+        let ping = client.ping_after(after).unwrap();
+        assert!(client.pong_at(&ping, ping.frame + 8));
+    }
+    assert!(client.ping_after(0.25).is_none());
+    let ping = client.ping_after(2.75).unwrap();
+    assert!(client.pong_at(&ping, ping.frame + 20));
+    let ping = client.ping_after(0.25).unwrap();
+    assert!(client.pong_at(&ping, ping.frame + 20));
+    assert!(client.ping_after(0.25).is_some());
+}
+
+#[test]
+fn a_fast_ping_interval_as_long_as_the_usual_one_keeps_pings_steady() {
+    let mut client = Pinged::new(|options| options.fast_ping_seconds = options.ping_seconds);
+    assert!(client.ping_after(0.0).is_some());
+    assert!(client.ping_after(0.25).is_none());
+    assert!(client.ping_after(2.75).is_some());
+}
+
+#[test]
+fn after_an_update_the_client_knows_how_far_it_is_from_the_server() {
+    let mut client = Pinged::new(|_| {});
+    let player = &client.player.client;
+    assert_eq!((player.last_server_frame(), player.frames_ahead(), player.frames_behind()), (None, 0.0, 0.0));
+    client.tick_to(10);
+    assert!(client.player.process(&first_update_of_a_rock()));
+
+    let player = &client.player.client;
+    assert_eq!(player.last_server_frame(), Some(1));
+    assert!((plain(player.clock().estimated_server_frame()) - 10.0).abs() < 1e-9);
+    assert_eq!(player.frames_ahead(), 0.0, "a client that the server added starts predicting at the server's frame");
+    assert!((player.frames_behind() - 2.0).abs() < 1e-9, "{}", player.frames_behind());
+}
+
+/// The first update of a server with a rock at x = 1, for any client to take in.
+fn first_update_of_a_rock() -> BitBuffer {
+    let mut game = Match::new(1);
+    game.spawn(ROCK, 1);
+    game.server_frame();
+    game.player(1).inbox.remove(0)
+}
+
+fn auto_timing(options: &mut ClientOptions) {
+    options.clock = ClockConfig {
+        prediction_lead: OffsetConfig { capacity: 32, ..ClockConfig::default().prediction_lead },
+        warmup_samples: 3,
+        ..ClockConfig::default()
+    };
+}
+
+#[test]
+fn an_update_that_comes_late_raises_the_lead_and_prefills_the_inputs_at_once() {
+    let mut client = Pinged::new(auto_timing);
+    client.player.set_walk(1);
+    let update = first_update_of_a_rock();
+    client.tick_to(8);
+    let before = client.player.client.clock().predicted_frame();
+    assert!(client.player.process(&update));
+
+    let lead = client.stats().prediction_lead;
+    assert_eq!((lead.target, lead.current), (15, 15));
+    assert_eq!(plain_single(lead.measured), 15.0);
+    assert_eq!(client.player.client.clock().predicted_frame(), 1 + 15);
+    assert!(before < 1 + 15);
+    client.player.side.sent.clear();
+    client.player.tick(SECONDS_PER_FRAME);
+    let packet = input_packets(&client.player.side.sent).pop().unwrap();
+    assert_eq!((packet.acknowledged, packet.first, packet.first_is_full), (0, 2, true));
+    assert!(packet.last() >= 1 + 15);
+}
+
+/// The timing that an update moves.
+fn update_timing(stats: &ClockStats) -> (u64, u32, u32, u32, u32) {
+    let lag = stats.buffered_lag;
+    let (measured, dilation) = (plain_single(lag.measured).to_bits(), plain_single(lag.time_dilation).to_bits());
+    (stats.sample_count, measured, lag.target, lag.current, dilation)
+}
+
+#[test]
+fn refused_updates_leave_the_timing_alone() {
+    let mut client = Pinged::new(|options| {
+        auto_timing(options);
+        options.default_mode = Mode::Buffered;
+    });
+    let update = first_update_of_a_rock();
+    client.tick_to(3);
+    assert!(client.player.process(&update));
+    assert_eq!(client.stats().sample_count, 0, "an update isn't a round trip");
+
+    let mut cut_header = BitBuffer::new();
+    write_message(&mut cut_header, Message::ServerUpdate);
+    write_number(&mut cut_header, 2, 32);
+    client.tick_to(4);
+    let after_tick = update_timing(&client.stats());
+    assert!(!client.player.process(&cut_header));
+    assert!(!client.player.process(&update));
+    assert_eq!(update_timing(&client.stats()), after_tick);
+}
+
+#[test]
+fn without_buffered_entities_buffered_time_keeps_its_speed() {
+    let mut client = Pinged::new(|options| {
+        auto_timing(options);
+        options.clock.buffered_lag.dilation = clock::DilationConfig { min: 0.9, max: 1.1, gain: 0.1 };
+        options.clock.buffered_lag.auto_jitter_multiplier = 2.0;
+        options.clock.smoothing = 1.0;
+        options.default_mode = Mode::Snap;
+    });
+    let ping = client.ping_after(0.0).unwrap();
+    assert!(client.pong_at(&ping, 8));
+    assert!(client.player.process(&first_update_of_a_rock()));
+
+    let stats = client.stats();
+    assert_eq!(stats.sample_count, 1);
+    assert_eq!(plain_single(stats.latency_frames), 4.0);
+    assert_eq!(stats.buffered_lag.desired, 4);
+    assert_eq!(plain_single(stats.buffered_lag.time_dilation), 1.0);
+    assert_eq!(client.player.client.clock().buffered_frame_lag(), 2);
+    let rock = client.player.world.positioned()[0];
+    assert_eq!(client.player.world.pos(rock).unwrap().x, 1);
+}
+
+#[test]
+fn a_capped_tick_enters_only_so_many_predicted_frames_and_counts_the_rest() {
+    let mut game = Match::connecting(1, |options| options.clock.max_fixed_steps_per_tick = 2);
+    game.until_ready();
+    let walker = game.spawn_walking(0, 1);
+    game.frames(2);
+    game.set_mode_on(1, walker, Mode::Predicted).unwrap();
+    game.frame();
+    let player = game.player(1);
+    let clock = player.client.clock();
+    let (buffered, predicted) = (plain(clock.continuous_buffered_frame()), clock.predicted_frame());
+    player.side.simulated.clear();
+    assert!(player.tick(5.5 * SECONDS_PER_FRAME));
+
+    let clock = player.client.clock();
+    assert!((plain(clock.continuous_buffered_frame()) - buffered - 5.5).abs() < 1e-9);
+    assert_eq!(clock.predicted_frame(), predicted + 2);
+    assert_eq!(clock.stats().dropped_input_frames, 3);
+    assert_eq!(player.side.simulated, vec![predicted + 1, predicted + 2]);
+}

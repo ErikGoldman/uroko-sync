@@ -1,0 +1,61 @@
+-- Sums over a list that changes in one place.
+
+mod Sums where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.bandwidth.specs use sum_of
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.List use drop, get_elem?, length, set, take, take-append-drop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+next : (i : ℕ) → i + 1 ≡ suc i
+next _ = omega
+
+mod _ {A : Type 0} (part : A → ℕ) where
+  pub sum-append : (one other : List A) → sum_of part (one ++ other) ≡ sum_of part one + sum_of part other
+  sum-append [] other = omega
+  sum-append (x ∷ rest) other = omega (sum-append rest other)
+
+  pub sum-insert : (place : ℕ) (list : List A) (x : A)
+      → sum_of part (take place list ++ (x ∷ drop place list)) ≡ sum_of part list + part x
+  sum-insert place list x =
+      let split = ap (sum_of part) (take-append-drop place list) in
+      omega (sum-append (take place list) (x ∷ drop place list), sum-append (take place list) (drop place list), split)
+
+  pub sum-drop_next : (list : List A) (i : ℕ) {x : A} → get_elem? list i ≡ some x
+      → sum_of part (drop i list) ≡ part x + sum_of part (drop (i + 1) list)
+  sum-drop_next list i found = ap (sum_of part) (drop_next list i found)
+
+  pub sum-set : (list : List A) (i : ℕ) (new : A) {old : A} → get_elem? list i ≡ some old
+      → sum_of part (set list i new) + part old ≡ sum_of part list + part new
+  sum-set [] _ _ found = absurd (grind only found)
+  sum-set (_ ∷ rest) zero new {old} found = grind (found)
+  sum-set (_ ∷ rest) (suc i) new found = omega (sum-set rest i new found)
+
+  pub sum-has : (list : List A) (i : ℕ) {x : A} → get_elem? list i ≡ some x → part x ≤ sum_of part list
+  sum-has [] _ found = absurd (grind only found)
+  sum-has (x ∷ rest) zero found = grind (found)
+  sum-has (x ∷ rest) (suc i) found = omega (sum-has rest i found)
+
+  pub sum-take_set : (list : List A) (i : ℕ) (new : A) → i < length list
+      → sum_of part (take (i + 1) (set list i new)) ≡ sum_of part (take i list) + part new
+  sum-take_set list i new below =
+      ap (λ n. sum_of part (take n (set list i new))) (next i) ∙ taken list i new below
+    where
+    taken : (list : List A) (i : ℕ) (new : A) → i < length list
+        → sum_of part (take (suc i) (set list i new)) ≡ sum_of part (take i list) + part new
+    taken [] _ _ below = absurd (omega only below)
+    taken (_ ∷ rest) zero new below = omega
+    taken (x ∷ rest) (suc i) new below = omega (taken rest i new omega)
+
+mod _ {A : Type 0} where
+  pub drop_set : (list : List A) (i : ℕ) (new : A) → drop (i + 1) (set list i new) ≡ drop (i + 1) list
+  drop_set list i new =
+      ap (λ n. drop n (set list i new)) (next i) ∙ dropped list i new ∙ ap (λ n. drop n list) (sym (next i))
+    where
+    dropped : (list : List A) (i : ℕ) (new : A) → drop (suc i) (set list i new) ≡ drop (suc i) list
+    dropped [] _ _ = refl
+    dropped (_ ∷ _) zero _ = refl
+    dropped (_ ∷ rest) (suc i) new = dropped rest i new

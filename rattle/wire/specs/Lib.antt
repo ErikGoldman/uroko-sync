@@ -1,0 +1,84 @@
+-- The bits of each field of a packet, and what it means to read them.
+
+pub mod Lemmas
+
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Result, cond, drop, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+pub from Rattle.bit_buffer.specs use Buffer, append, low_bits
+from Rattle.bit_buffer.specs use bits_of
+from Rattle.wire.types use
+    messages-Message as Message, messages-Moment as Moment, messages-Pong as Pong, messages-UpdateHeader as UpdateHeader
+from Rattle.wire.types use
+    ConnectAck, ConnectRequest, ConnectResponse, ClientAck, Input, Ping, ServerUpdate, Pong as Answer
+from native.List use get_or
+
+abbrev pub unread : Buffer → List Bool
+unread buffer = drop buffer.cursor buffer.bits
+
+abbrev pub Any : {A : Type 0} → A → Type 0
+Any _ = record {}
+
+-- Reading gives back any value that `Fits`, wherever its bits come next, and leaves what follows them.
+-- Fields that are written one after another are thus read one after another.
+abbrev pub ReadsBack : {A E : Type 0} (encoded : A → List Bool) (Fits : A → Type 0) (old new : Buffer)
+    → Result A E → Type 0
+ReadsBack {A = A} encoded Fits old new result =
+    (value : A) (rest : List Bool) → Fits value → unread old ≡ encoded value ++ rest
+    → (result ≡ Ok value) × (unread new ≡ rest)
+
+-- One bit says which of two widths a number has.
+unfoldable pub either_width : (narrow wide value : ℕ) → List Bool
+either_width narrow wide value =
+    cond (ltb value (2 ^ narrow)) (false ∷ low_bits narrow value) (true ∷ low_bits wide value)
+
+-- One bit says whether an id is short. If it isn't, it has one of the two longer widths.
+abbrev pub network_id : (short_bits id : ℕ) → List Bool
+network_id short_bits id = cond (ltb id (2 ^ short_bits)) (false ∷ low_bits short_bits id) (true ∷ either_width 23 32 id)
+
+-- A frame that is less than 2 ^ `delta_bits` before the current one is sent as how far back it is, and any other whole.
+abbrev pub earlier_frame : (delta_bits current frame : ℕ) → List Bool
+earlier_frame delta_bits current frame =
+    cond (leb frame current && ltb (current - frame) (2 ^ delta_bits))
+      (false ∷ low_bits delta_bits (current - frame)) (true ∷ low_bits 32 frame)
+
+abbrev pub message_number : Message → ℕ
+message_number = elim [
+  | ServerUpdate ↦ 0
+  | ClientAck ↦ 1
+  | ConnectRequest ↦ 2
+  | ConnectResponse ↦ 3
+  | ConnectAck ↦ 4
+  | Ping ↦ 5
+  | Answer ↦ 6
+  | Input ↦ 7
+  ]
+
+abbrev pub message : Message → List Bool
+message it = low_bits 3 (message_number it)
+
+abbrev pub update_header : (id_bits : ℕ) → UpdateHeader → List Bool
+update_header id_bits header =
+    low_bits 32 header.frame ++ (low_bits id_bits header.packet_id ++ (low_bits 32 header.input_ack
+      ++ low_bits 16 header.records))
+
+abbrev pub HeaderFits : (id_bits : ℕ) → UpdateHeader → Type 0
+HeaderFits id_bits header =
+    (header.frame < 2 ^ 32) × (header.packet_id < 2 ^ id_bits) × (header.input_ack < 2 ^ 32) × (header.records < 2 ^ 16)
+
+abbrev pub moment : Moment → List Bool
+moment at = low_bits 32 at.frame ++ low_bits 16 at.subframe
+
+abbrev pub MomentFits : Moment → Type 0
+MomentFits at = (at.frame < 2 ^ 32) × (at.subframe < 2 ^ 16)
+
+abbrev pub pong : Pong → List Bool
+pong it = low_bits 32 it.sequence ++ (moment it.received ++ moment it.sent)
+
+abbrev pub PongFits : Pong → Type 0
+PongFits it = (it.sequence < 2 ^ 32) × MomentFits it.received × MomentFits it.sent
+
+abbrev pub text : List ℕ → List Bool
+text bytes = low_bits 16 (length bytes) ++ bits_of bytes
+
+abbrev pub TextFits : List ℕ → Type 0
+TextFits bytes = (length bytes < 2 ^ 16) × ((i : ℕ) → get_or bytes i 0 < 2 ^ 8)

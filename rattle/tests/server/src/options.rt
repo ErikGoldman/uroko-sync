@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use bandwidth::BandwidthOptions;
+use server::ServerOptions;
+use wire::{NetworkIdWidth, Protocol};
+
+use crate::fixtures::{moving_server, options};
+
+#[test]
+fn options_without_a_sensible_value_are_invalid() {
+    let invalid: [(&str, ServerOptions); 11] = [
+        ("no bytes per tick", ServerOptions { bytes_per_tick: 0, ..options() }),
+        ("no mtu", ServerOptions { mtu_bytes: 0, ..options() }),
+        ("no refusals", ServerOptions { max_budget_refusals: 0, ..options() }),
+        ("input capacity not a power of two", ServerOptions { input_capacity_frames: 48, ..options() }),
+        ("no input capacity", ServerOptions { input_capacity_frames: 0, ..options() }),
+        ("resend time not a number", ServerOptions { connect_resend_seconds: f64::NAN, ..options() }),
+        ("negative resend time", ServerOptions { connect_resend_seconds: -1.0, ..options() }),
+        ("idle time not a number", ServerOptions { idle_timeout_seconds: f64::NAN, ..options() }),
+        ("endless idle time", ServerOptions { idle_timeout_seconds: f64::INFINITY, ..options() }),
+        (
+            "invalid bandwidth",
+            ServerOptions {
+                bandwidth: Some(BandwidthOptions { min_bytes_per_second: 0, ..BandwidthOptions::default() }),
+                ..options()
+            },
+        ),
+        (
+            "bandwidth that starts below its minimum",
+            ServerOptions {
+                bandwidth: Some(BandwidthOptions { initial_bytes_per_second: 1, ..BandwidthOptions::default() }),
+                ..options()
+            },
+        ),
+    ];
+    for (name, options) in invalid {
+        assert!(!options.is_valid(), "{}", name);
+    }
+    assert!(Protocol::new(NetworkIdWidth::standard(), 0).is_none());
+}
+
+#[test]
+fn zero_means_no_limit_for_the_options_that_say_so() {
+    let unlimited = ServerOptions {
+        idle_timeout_seconds: 0.0,
+        connect_resend_seconds: 0.0,
+        decision_interval_frames: 0,
+        max_steps_per_tick: 0,
+        max_warnings_per_peer: 0,
+        ..options()
+    };
+    assert!(unlimited.is_valid());
+    assert!(ServerOptions { bandwidth: Some(BandwidthOptions::default()), ..options() }.is_valid());
+}
+
+#[test]
+#[should_panic]
+fn a_server_is_not_made_with_invalid_options() {
+    moving_server(ServerOptions { mtu_bytes: 0, ..options() });
+}

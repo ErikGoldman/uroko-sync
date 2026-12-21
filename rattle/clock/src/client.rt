@@ -1,0 +1,567 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use crate::config::validate;
+use crate::float::{
+    as_double, as_single, clamped, dilation_for_error, frames_to_cover, is_finite, rounded_frames,
+};
+use crate::position::{Position, frames_between};
+use crate::{ClockConfig, ClockConfigError, ClockStats, FrameRange, OffsetConfig, OffsetStats};
+
+/// The frames that a tick has to work through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AdvancedFrames {
+    pub buffered: Option<FrameRange>,
+    pub predicted: Option<FrameRange>,
+}
+
+/// When a ping was sent and received, and when its pong was. The server's times are by its own clock.
+#[derive(Clone, Copy)]
+pub struct TimeSyncSample {
+    pub client_send_seconds: MaybeNan<f64>,
+    pub server_receive_seconds: MaybeNan<f64>,
+    pub server_send_seconds: MaybeNan<f64>,
+    pub client_receive_seconds: MaybeNan<f64>,
+}
+
+/// An update from the server, and where the client was when it came.
+#[derive(Clone, Copy)]
+pub struct ServerUpdate {
+    pub server_frame: u32,
+    pub estimated_server_frame: MaybeNan<f64>,
+    pub buffered_frame: MaybeNan<f64>,
+    pub predicted_frame: MaybeNan<f64>,
+    pub last_recorded_input_frame: u32,
+    pub has_buffered_entities: bool,
+}
+
+#[derive(Clone, Drop)]
+pub struct ClientClock {
+    config: ClockConfig,
+    stats: ClockStats,
+    local_time_seconds: MaybeNan<f64>,
+    /// How far the server's clock is ahead of this one.
+    server_offset_seconds: MaybeNan<f64>,
+    has_time_sync_sample: bool,
+    buffered: Position,
+    predicted: Position,
+    undisplayed_seconds: MaybeNan<f64>,
+    display_target_frame: MaybeNan<f64>,
+    warmup_samples: u32,
+    bootstrapped: bool,
+
+    ghost valid: { specs.IsValidConfig config },
+    ghost within: { specs.AreWithinLimits config stats },
+}
+
+impl ClientClock {
+    pub fn new(config: ClockConfig) -> Result<ClientClock, ClockConfigError>
+        ensures {
+            (clock : _) → result ≡ Ok clock
+            → (clock.config ≡ config) × (clock.bootstrapped ≡ false)
+              × (clock.buffered.frame ≡ 0) × (clock.predicted.frame ≡ 0)
+        }
+    {
+        validate(&config)?;
+        Ok(ClientClock {
+            config,
+            stats: ClockStats::at_start(&config),
+            local_time_seconds: 0.0,
+            server_offset_seconds: 0.0,
+            has_time_sync_sample: false,
+            buffered: Position::start_of(0),
+            predicted: Position::start_of(0),
+            undisplayed_seconds: 0.0,
+            display_target_frame: 0.0,
+            warmup_samples: 0,
+            bootstrapped: false,
+        })
+    }
+
+    pub fn config(&self) -> &ClockConfig
+        ensures value { result.now ≡ self.now.config }
+        ensures valid { specs.IsValidConfig result.now }
+    {
+        &self.config
+    }
+
+    pub fn stats(&self) -> &ClockStats
+        ensures value { result.now ≡ self.now.stats }
+        ensures within { specs.AreWithinLimits self.now.config result.now }
+    {
+        &self.stats
+    }
+
+    /// Whether the clock has been set by an update from the server. Its frames don't move before that.
+    pub fn is_bootstrapped(&self) -> bool
+        ensures { result ≡ self.now.bootstrapped }
+    {
+        self.bootstrapped
+    }
+
+    pub fn buffered_frame(&self) -> u32
+        ensures { result ≡ self.now.buffered.frame }
+    {
+        self.buffered.frame
+    }
+
+    pub fn predicted_frame(&self) -> u32
+        ensures { result ≡ self.now.predicted.frame }
+    {
+        self.predicted.frame
+    }
+
+    pub fn buffered_frame_lag(&self) -> u32
+        ensures value { result ≡ self.now.stats.buffered_lag.current }
+        ensures below_capacity { result < self.now.config.buffered_lag.capacity }
+    {
+        self.stats.buffered_lag.current
+    }
+
+    pub fn local_time_seconds(&self) -> MaybeNan<f64> {
+        self.local_time_seconds
+    }
+
+    pub fn estimated_server_time_seconds(&self) -> MaybeNan<f64> {
+        self.local_time_seconds + self.server_offset_seconds
+    }
+
+    pub fn estimated_server_frame(&self) -> MaybeNan<f64> {
+        self.estimated_server_time_seconds() / self.config.fixed_dt_seconds
+    }
+
+    pub fn buffered_subframe(&self) -> MaybeNan<f64> {
+        self.buffered.subframe(self.config.fixed_dt_seconds)
+    }
+
+    pub fn predicted_subframe(&self) -> MaybeNan<f64> {
+        self.predicted.subframe(self.config.fixed_dt_seconds)
+    }
+
+    pub fn continuous_buffered_frame(&self) -> MaybeNan<f64> {
+        self.buffered.continuous_frame(self.config.fixed_dt_seconds)
+    }
+
+    pub fn continuous_predicted_frame(&self) -> MaybeNan<f64> {
+        self.predicted.continuous_frame(self.config.fixed_dt_seconds)
+    }
+
+    /// The buffered frame to show, with its fraction.
+    pub fn display_target_frame(&self) -> MaybeNan<f64> {
+        self.display_target_frame
+    }
+
+    /// The local time that has passed since this was last called, or since the clock last jumped.
+    pub fn take_undisplayed_seconds(&mut self) -> MaybeNan<f64>
+        ensures { specs.KeepsFrames self.old self.new }
+    {
+        let seconds = self.undisplayed_seconds;
+        self.undisplayed_seconds = 0.0;
+        seconds
+    }
+
+    pub fn update_display_target(&mut self)
+        ensures { specs.KeepsFrames self.old self.new }
+    {
+        if self.bootstrapped {
+            self.display_target_frame = self.continuous_buffered_frame();
+        }
+    }
+
+    /// Ignores a time that is negative or not finite, as `advance_frames` does.
+    pub fn advance_local_time(&mut self, elapsed_seconds: MaybeNan<f64>)
+        ensures { specs.KeepsFrames self.old self.new }
+    {
+        if is_elapsed_time(elapsed_seconds) {
+            self.local_time_seconds += elapsed_seconds;
+            self.undisplayed_seconds += elapsed_seconds;
+        }
+    }
+
+    /// Moves the buffered frame to where the server's estimated time puts it, and the predicted frame by the steps that
+    /// have come due. The buffered frame goes back if the lag has grown by more than the time that passed. The
+    /// predicted frame only moves on, and wraps around after the last `u32`.
+    pub fn advance_frames(&mut self, elapsed_seconds: MaybeNan<f64>) -> AdvancedFrames
+        ensures buffered { specs.CoversRise self.old.buffered.frame self.new.buffered.frame result.buffered }
+        ensures predicted { specs.CoversSteps self.old.predicted.frame self.new.predicted.frame result.predicted }
+        ensures steps {
+            specs.StepsAtMost self.old.config.max_fixed_steps_per_tick self.old.predicted.frame self.new.predicted.frame
+        }
+        ensures waits { self.old.bootstrapped ≡ false → self.new ≡ self.old }
+        ensures kept { specs.KeepsSetup self.old self.new }
+    {
+        if !self.bootstrapped || !is_elapsed_time(elapsed_seconds) {
+            return AdvancedFrames { buffered: None, predicted: None };
+        }
+        let old_buffered = self.buffered.frame;
+        self.buffered = Position::at(self.lagged_frame(self.estimated_server_frame()), self.config.fixed_dt_seconds);
+
+        let old_predicted = self.predicted.frame;
+        let dilation: MaybeNan<f64> = self.stats.prediction_lead.time_dilation.into();
+        let dropped = self.predicted.step(
+            elapsed_seconds * dilation,
+            self.config.fixed_dt_seconds,
+            self.config.max_fixed_steps_per_tick,
+        );
+        self.add_dropped_input_frames(dropped);
+        AdvancedFrames {
+            buffered: frames_risen(old_buffered, self.buffered.frame),
+            predicted: frames_between(old_predicted, self.predicted.frame),
+        }
+    }
+
+    /// Counts frames whose input was never sampled, because the client fell too far behind.
+    pub fn add_dropped_input_frames(&mut self, count: u64)
+        ensures { specs.KeepsFrames self.old self.new }
+    {
+        self.stats.dropped_input_frames = self.stats.dropped_input_frames.wrapping_add(count);
+    }
+
+    /// Moves the predicted frame forward to this one, and never back.
+    pub fn advance_predicted_frame_to(&mut self, frame: u32)
+        ensures moves { self.new.predicted.frame ≡ max self.old.predicted.frame frame }
+        ensures kept { specs.KeepsSetup self.old self.new }
+    {
+        if frame > self.predicted.frame {
+            self.predicted = Position::start_of(frame);
+        }
+    }
+
+    /// Sets the clock by the first update from the server, unless it has been set. Without `seed_prediction_lead`,
+    /// prediction starts at the server's own frame, and the automatic targets don't wait for a warm-up.
+    pub fn bootstrap(&mut self, server_frame: u32, seed_prediction_lead: bool, complete_warmup: bool) -> bool
+        ensures once { result ≡ not self.old.bootstrapped }
+        ensures set { self.new.bootstrapped ≡ true }
+        ensures predicted {
+            result ≡ true
+            → self.new.predicted.frame
+              ≡ cond seed_prediction_lead ((server_frame + self.old.config.prediction_lead.frames) % 2 ^ 32) server_frame
+        }
+        ensures kept { result ≡ false → self.new ≡ self.old }
+    {
+        if self.bootstrapped {
+            return false;
+        }
+        if !self.has_time_sync_sample || self.is_far_from_estimate(as_double(server_frame)) {
+            let server_seconds = as_double(server_frame) * self.config.fixed_dt_seconds;
+            self.server_offset_seconds = server_seconds - self.local_time_seconds;
+        }
+        let lead = if seed_prediction_lead { self.config.prediction_lead.frames } else { 0 };
+        self.jump_to(self.lagged_frame(self.estimated_server_frame()), server_frame.wrapping_add(lead));
+        self.stats.prediction_lead.current = self.config.prediction_lead.frames;
+        if complete_warmup || !seed_prediction_lead {
+            self.warmup_samples = self.config.warmup_samples;
+        }
+        self.bootstrapped = true;
+        true
+    }
+
+    /// Takes in a round trip. Ignores one whose times aren't finite or can't be right.
+    pub fn record_time_sync(&mut self, sample: &TimeSyncSample)
+        ensures { specs.KeepsSetup self.old self.new }
+    {
+        let Some(round_trip) = sample.round_trip_seconds() else { return };
+        let fixed_dt = self.config.fixed_dt_seconds;
+        let sample_offset = sample.server_offset_seconds();
+        let sample_frame = (sample.client_receive_seconds + sample_offset) / fixed_dt;
+        // The threshold depends on the averages, so this sample is part of what it is compared to.
+        self.record_latency((round_trip * 0.5 / fixed_dt).cast());
+        let jumps = self.bootstrapped && self.is_far_from_estimate(sample_frame);
+        if jumps || !self.has_time_sync_sample {
+            self.server_offset_seconds = sample_offset;
+            self.has_time_sync_sample = true;
+        } else {
+            let smoothing: MaybeNan<f64> = self.config.smoothing.into();
+            self.server_offset_seconds += (sample_offset - self.server_offset_seconds) * smoothing;
+        }
+        if jumps {
+            self.jump_to_estimated_server_frame();
+        }
+    }
+
+    /// Moves the targets and speeds by how late an update came and how far ahead of it the client was. If input has to
+    /// be recorded further ahead at once, returns the frame through which.
+    pub fn record_server_update(&mut self, update: &ServerUpdate) -> Option<u32>
+        ensures kept { specs.KeepsFrames self.old self.new }
+        ensures prefill {
+            (frame : _) → result ≡ Some frame
+            → specs.IsPrefill update.now.server_frame update.now.last_recorded_input_frame
+              self.old.config.prediction_lead.capacity frame
+        }
+    {
+        if !self.bootstrapped
+            || !is_finite(update.estimated_server_frame)
+            || !is_finite(update.buffered_frame)
+            || !is_finite(update.predicted_frame)
+        {
+            return None;
+        }
+        let server_frame = as_double(update.server_frame);
+        // How many frames ago the server sent this, as far as the client can tell.
+        let downstream = (update.estimated_server_frame - server_frame).max(0.0);
+        let input_lead = update.last_recorded_input_frame.saturating_sub(update.server_frame);
+        let measured_lag = (server_frame - update.buffered_frame).max(0.0);
+        self.record_buffered_lag(downstream, measured_lag.cast(), update.has_buffered_entities);
+        let measured_lead = (update.predicted_frame - server_frame).max(0.0);
+        self.record_measured_lead(downstream, measured_lead, input_lead);
+
+        if !self.config.fast_recovery
+            || !self.config.prediction_lead.auto
+            || !(downstream > 0.0)
+            || downstream < as_double(self.config.fast_recovery_min_gap)
+        {
+            return None;
+        }
+        let target = self.lead_for_downstream(downstream);
+        if target > input_lead { Some(update.server_frame.wrapping_add(target)) } else { None }
+    }
+
+    /// Says how far ahead the client's input now is, after it was recorded ahead at once.
+    pub fn record_prediction_lead(&mut self, server_frame: u32, predicted_frame: u32)
+        ensures kept { specs.KeepsFrames self.old self.new }
+        ensures lead { self.new.stats.prediction_lead.current ≡ predicted_frame - server_frame }
+    {
+        let config = self.config.prediction_lead;
+        let measured = predicted_frame.saturating_sub(server_frame);
+        self.stats.prediction_lead.measured = as_single(measured);
+        self.stats.prediction_lead.current = measured;
+        let target = self.prediction_target();
+        if config.auto && self.is_warmed_up() {
+            let error = as_single(target) - as_single(measured);
+            self.stats.prediction_lead.time_dilation =
+                clamped(error * config.dilation.gain + 1.0, config.dilation.min, config.dilation.max);
+        } else if measured == target {
+            self.stats.prediction_lead.time_dilation = 1.0;
+        }
+    }
+
+    /// Sets the lag by hand. An automatic lag goes on from there. Refuses one that isn't below the capacity.
+    pub fn set_buffered_frame_lag(&mut self, frames: u32) -> bool
+        ensures accepted { result ≡ ltb frames self.old.config.buffered_lag.capacity }
+        ensures set { result ≡ true → self.new.stats.buffered_lag.current ≡ frames }
+        ensures kept { result ≡ false → self.new ≡ self.old }
+    {
+        if frames as usize >= self.config.buffered_lag.capacity {
+            return false;
+        }
+        self.config.buffered_lag.frames = frames;
+        self.stats.buffered_lag = OffsetStats::fixed_at(frames, self.stats.buffered_lag.measured);
+        true
+    }
+
+    fn is_warmed_up(&self) -> bool {
+        self.warmup_samples >= self.config.warmup_samples
+    }
+
+    fn lagged_frame(&self, server_frame: MaybeNan<f64>) -> MaybeNan<f64> {
+        if is_finite(server_frame) {
+            (server_frame - as_double(self.stats.buffered_lag.current)).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether the estimate is so far from this frame of the server that it should jump there, and not drift.
+    fn is_far_from_estimate(&self, server_frame: MaybeNan<f64>) -> bool {
+        let estimated = self.estimated_server_frame();
+        let threshold: MaybeNan<f64> = (self.stats.latency_frames
+            + self.stats.jitter_frames * 2.0
+            + as_single(self.config.fast_recovery_min_gap))
+        .into();
+        !is_finite(estimated) || (server_frame - estimated).abs() >= threshold
+    }
+
+    fn jump_to(&mut self, continuous_buffered_frame: MaybeNan<f64>, predicted_frame: u32)
+        ensures kept { specs.KeepsSetup self.old self.new }
+        ensures predicted { self.new.predicted.frame ≡ predicted_frame }
+    {
+        self.buffered = Position::at(continuous_buffered_frame, self.config.fixed_dt_seconds);
+        self.predicted = Position::start_of(predicted_frame);
+        self.undisplayed_seconds = 0.0;
+        self.display_target_frame = continuous_buffered_frame;
+    }
+
+    fn jump_to_estimated_server_frame(&mut self)
+        ensures { specs.KeepsSetup self.old self.new }
+    {
+        let estimated = self.estimated_server_frame();
+        if is_finite(estimated) {
+            let lead = self.prediction_target();
+            self.jump_to(self.lagged_frame(estimated), rounded_frames(estimated.max(0.0)).wrapping_add(lead));
+            self.stats.prediction_lead.current = lead;
+        }
+    }
+
+    fn record_latency(&mut self, sample_frames: MaybeNan<f32>)
+        ensures { specs.KeepsSetup self.old self.new }
+    {
+        if self.stats.sample_count == 0 {
+            self.stats.latency_frames = sample_frames;
+            self.stats.jitter_frames = 0.0;
+        } else {
+            let smoothing = self.config.smoothing;
+            let change = sample_frames - self.stats.latency_frames;
+            self.stats.latency_frames += change * smoothing;
+            self.stats.jitter_frames += (change.abs() - self.stats.jitter_frames) * smoothing;
+        }
+        self.stats.sample_count = self.stats.sample_count.wrapping_add(1);
+        if self.warmup_samples < self.config.warmup_samples {
+            self.warmup_samples += 1;
+        }
+        if self.is_warmed_up() {
+            self.set_targets_from_latency();
+        }
+    }
+
+    fn set_targets_from_latency(&mut self)
+        ensures { specs.KeepsSetup self.old self.new }
+    {
+        let lag = self.config.buffered_lag;
+        let lag_target = lag.clamped_target(frames_to_cover(self.latency_with_jitter(&lag)));
+        self.stats.buffered_lag.desired = lag_target;
+        self.stats.buffered_lag.target = lag_target;
+
+        let lead = self.config.prediction_lead;
+        let both_ways = self.latency_with_jitter(&lead) * 2.0;
+        let safety = as_single(self.config.prediction_safety_frames);
+        let lead_target = lead.clamped_target(frames_to_cover(both_ways + safety));
+        self.stats.prediction_lead.desired = lead_target;
+        self.stats.prediction_lead.target = lead_target;
+    }
+
+    fn latency_with_jitter(&self, config: &OffsetConfig) -> MaybeNan<f32> {
+        self.stats.latency_frames + config.auto_jitter_multiplier * self.stats.jitter_frames
+    }
+
+    fn prediction_target(&self) -> u32 {
+        if self.config.prediction_lead.auto {
+            self.stats.prediction_lead.target
+        } else {
+            self.config.prediction_lead.frames
+        }
+    }
+
+    /// The lead that gets input to the server in time, if it takes at least as long there as this update took here.
+    fn lead_for_downstream(&self, downstream: MaybeNan<f64>) -> u32
+        ensures { result < self.now.config.prediction_lead.capacity }
+    {
+        let config = &self.config.prediction_lead;
+        let expected_upstream =
+            if self.is_warmed_up() { self.latency_with_jitter(config) } else { as_single(config.frames) };
+        let downstream: MaybeNan<f32> = downstream.cast();
+        let both_ways = downstream + expected_upstream.max(downstream);
+        config.clamped_target(frames_to_cover(both_ways + as_single(self.config.prediction_safety_frames)))
+    }
+
+    fn record_buffered_lag(
+        &mut self,
+        downstream: MaybeNan<f64>,
+        measured: MaybeNan<f32>,
+        has_buffered_entities: bool,
+    )
+        ensures { specs.KeepsFrames self.old self.new }
+    {
+        let config = self.config.buffered_lag;
+        let is_late = downstream > 0.0;
+        let recovers = self.config.fast_recovery && is_late;
+        if config.auto {
+            self.stats.buffered_lag.target = self.lag_target(downstream);
+        }
+        self.stats.buffered_lag.measured = measured;
+        if has_buffered_entities && config.auto && (self.is_warmed_up() || recovers) {
+            let target = self.stats.buffered_lag.target;
+            self.stats.buffered_lag.time_dilation = dilation_for_error(measured - as_single(target), config.dilation);
+            self.stats.buffered_lag.current = self.next_lag(target, measured, is_late);
+        } else {
+            self.stats.buffered_lag.time_dilation = 1.0;
+        }
+    }
+
+    fn lag_target(&self, downstream: MaybeNan<f64>) -> u32
+        ensures { result < self.now.config.buffered_lag.capacity }
+    {
+        let lag = &self.stats.buffered_lag;
+        if downstream > 0.0 && (self.config.fast_recovery || self.is_warmed_up()) {
+            let observed = self.config.buffered_lag.clamped_target(rounded_frames(downstream));
+            observed.max(if self.config.fast_recovery { lag.desired } else { lag.target })
+        } else {
+            lag.desired
+        }
+    }
+
+    /// The lag moves by one frame for each update, or all the way if fast recovery is on and the target is far off.
+    fn next_lag(&self, target: u32, measured: MaybeNan<f32>, is_late: bool) -> u32
+        ensures { specs.IsBetween self.now.stats.buffered_lag.current target result }
+    {
+        let current = self.stats.buffered_lag.current;
+        if self.config.fast_recovery && current.abs_diff(target) >= self.config.fast_recovery_min_gap {
+            target
+        } else if current < target && (is_late || measured >= as_single(current)) {
+            current + 1
+        } else if current > target && measured <= as_single(current) {
+            current - 1
+        } else {
+            current
+        }
+    }
+
+    fn record_measured_lead(&mut self, downstream: MaybeNan<f64>, measured: MaybeNan<f64>, input_lead: u32)
+        ensures { specs.KeepsFrames self.old self.new }
+    {
+        let config = self.config.prediction_lead;
+        self.stats.prediction_lead.measured = measured.cast();
+        self.stats.prediction_lead.current = rounded_frames(measured).max(input_lead);
+        if config.auto && self.config.fast_recovery {
+            self.stats.prediction_lead.target = self.lead_target(downstream);
+        }
+        if !self.is_warmed_up() {
+            self.stats.prediction_lead.time_dilation = 1.0;
+        } else if config.auto {
+            let error = as_single(self.stats.prediction_lead.target) - self.stats.prediction_lead.measured;
+            self.stats.prediction_lead.time_dilation = dilation_for_error(error, config.dilation);
+        } else {
+            let OffsetStats { measured, current, .. } = self.stats.prediction_lead;
+            self.stats.prediction_lead = OffsetStats { current, ..OffsetStats::fixed_at(config.frames, measured) };
+        }
+    }
+
+    fn lead_target(&self, downstream: MaybeNan<f64>) -> u32
+        ensures { result < self.now.config.prediction_lead.capacity }
+    {
+        let desired = self.stats.prediction_lead.desired;
+        if downstream > 0.0 { self.lead_for_downstream(downstream).max(desired) } else { desired }
+    }
+}
+
+impl TimeSyncSample {
+    /// The time that the ping and the pong took to travel, unless the times can't be right.
+    fn round_trip_seconds(&self) -> Option<MaybeNan<f64>> {
+        let are_plausible = is_finite(self.client_send_seconds)
+            && is_finite(self.server_receive_seconds)
+            && is_finite(self.server_send_seconds)
+            && is_finite(self.client_receive_seconds)
+            && self.client_receive_seconds >= self.client_send_seconds
+            && self.server_send_seconds >= self.server_receive_seconds;
+        let round_trip = (self.client_receive_seconds - self.client_send_seconds)
+            - (self.server_send_seconds - self.server_receive_seconds);
+        if are_plausible && !(round_trip < 0.0) { Some(round_trip) } else { None }
+    }
+
+    /// How far the server's clock is ahead, if both ways took as long.
+    fn server_offset_seconds(&self) -> MaybeNan<f64> {
+        ((self.server_receive_seconds - self.client_send_seconds)
+            + (self.server_send_seconds - self.client_receive_seconds))
+            * 0.5
+    }
+}
+
+fn is_elapsed_time(seconds: MaybeNan<f64>) -> bool {
+    seconds >= 0.0 && is_finite(seconds)
+}
+
+/// The frames after `old`, up to `new`, if that is a later one.
+fn frames_risen(old: u32, new: u32) -> Option<FrameRange>
+    ensures { specs.CoversRise old new result }
+{
+    if new > old { frames_between(old, new) } else { None }
+}

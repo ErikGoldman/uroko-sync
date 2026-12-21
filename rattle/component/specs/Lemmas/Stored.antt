@@ -1,0 +1,23 @@
+-- When words are those of a value, as a `Bool`.
+
+from RattleGenerated.Prelude use List, eqb, true, ℕ, ◌≡◌
+from Rattle.component.specs.Codecs use is_stored
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use list_eq
+from std.Path use ap, sym, ◌∙◌
+
+pub same_words : (one other : List ℕ) → list_eq eqb one other ≡ true → one ≡ other
+same_words one other same = same_if_list_eq eqb one other same λ x y equal. grind_qf only equal
+
+mod _ {A : Type 0} (stored : A → List ℕ) (loaded : List ℕ → A) where
+  pub stored_is : (value : A) → loaded (stored value) ≡ value → is_stored stored loaded (stored value) ≡ true
+  stored_is value back =
+      ap (λ it. list_eq eqb (stored value) (stored it)) back
+      ∙ list_eq_itself eqb (stored value) λ x. grind_qf
+
+  pub holds_value : (value : A) (words : List ℕ) → loaded (stored value) ≡ value → words ≡ stored value
+      → is_stored stored loaded words ≡ true
+  holds_value value words back is = ap (is_stored stored loaded) is ∙ stored_is value back
+
+  pub is_what_it_stores : (words : List ℕ) → is_stored stored loaded words ≡ true → stored (loaded words) ≡ words
+  is_what_it_stores words is = sym (same_words words (stored (loaded words)) is)

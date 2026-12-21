@@ -1,0 +1,74 @@
+use component::NetworkId;
+
+/// What an entity is called on the wire, and how often that number was used before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct WireId {
+    pub number: u32,
+    pub version: u32,
+}
+
+const MAX_NUMBERS: usize = NetworkId::MAX_WIRE_ID as usize;
+
+#[derive(Clone, Copy)]
+enum Entry {
+    /// Names an entity, or one whose destruction the client hasn't acknowledged yet.
+    Used,
+    /// The next free number, or 0.
+    Free(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Number {
+    version: u32,
+    entry: Entry,
+}
+
+/// One client's names for entities. A number isn't used again until the client knows that its entity is gone.
+#[derive(Drop)]
+pub(crate) struct NetworkIds {
+    /// The first one, whose number is 1, is at 0.
+    numbers: Vec<Number>,
+    first_free: u32,
+}
+
+impl NetworkIds {
+    pub fn new() -> NetworkIds {
+        NetworkIds { numbers: Vec::new(), first_free: 0 }
+    }
+
+    /// None if more entities are replicated to the client than there are numbers.
+    pub fn allocate(&mut self) -> Option<WireId> {
+        if let Some(reused) = self.reuse() {
+            return Some(reused);
+        }
+        let count = self.numbers.len();
+        if count >= MAX_NUMBERS {
+            return None;
+        }
+        self.numbers.push(Number { version: 1, entry: Entry::Used });
+        Some(WireId { number: count as u32 + 1, version: 1 })
+    }
+
+    fn reuse(&mut self) -> Option<WireId> {
+        let number = self.first_free;
+        let taken = self.numbers.get_mut((number as usize).checked_sub(1)?)?;
+        if let Entry::Free(next) = taken.entry {
+            self.first_free = next;
+        }
+        taken.entry = Entry::Used;
+        Some(WireId { number, version: taken.version })
+    }
+
+    /// Does nothing for a number that was never given out.
+    pub fn free(&mut self, number: u32) {
+        let Some(index) = (number as usize).checked_sub(1) else {
+            return;
+        };
+        let Some(freed) = self.numbers.get_mut(index) else {
+            return;
+        };
+        freed.version = if freed.version == u32::MAX { 1 } else { freed.version + 1 };
+        freed.entry = Entry::Free(self.first_free);
+        self.first_free = number;
+    }
+}

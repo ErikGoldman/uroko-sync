@@ -1,0 +1,17 @@
+//! One-off effects, such as a sound or a muzzle flash, that are sent beside the state of the entity that they are of.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod codec;
+mod cues;
+mod queue;
+#[cfg(test)]
+mod tests;
+
+pub use codec::{CueCodec, Played};
+pub use cues::{CueValue, Cues, NoCue};
+pub use queue::{CueError, CueQueue, Emitted, expiry};
+
+/// The most bits that a cue may take, without its frame and its type.
+pub const MAX_CUE_BITS: usize = 512;

@@ -1,0 +1,87 @@
+//! The cases of the C++ `ashiato_sync_memory_benchmark`: what a server's first tick and a client's first packets
+//! allocate. Each prints the counters that the C++ cases report, with the same names.
+//!
+//!     memory_benchmark [PART_OF_A_NAME...]
+
+#![targets("x86_64-linux")]
+
+mod client_cases;
+mod counting;
+mod fixtures;
+mod timer;
+
+use client::Mode;
+use component::Interpolation;
+use std::hint::black_box;
+
+use crate::client_cases::{Follower, PLAIN, Setup, moving, options as client_options};
+use crate::counting::{Counts, Tracking};
+use crate::fixtures::{Kind, fixture, options as server_options};
+
+const SERVER_SIZE: (usize, usize) = (16384, 8);
+const CLIENT_SIZE: (usize, usize) = (4096, 16);
+
+#[unconfined]
+fn report(name: &str, counts: Counts, entities: usize) {
+    println!(
+        "{name} allocation_calls={} allocated_bytes={} peak_live_allocations={} peak_live_bytes={} \
+         retained_allocations={} retained_bytes={} retained_bytes/entity={:.2}",
+        counts.allocations,
+        counts.allocated_bytes,
+        counts.peak_live_allocations,
+        counts.peak_live_bytes,
+        counts.live_allocations,
+        counts.live_bytes,
+        counts.live_bytes as f64 / entities as f64,
+    );
+}
+
+/// A server with so many entities and clients, after its first tick.
+#[unconfined]
+fn server_steady_state() -> Counts {
+    let (entities, clients) = SERVER_SIZE;
+    let tracking = Tracking::start();
+    let mut server = fixture(Kind::Delta, entities, clients, server_options(entities * 128), false);
+    server.tick();
+    let counts = tracking.counts();
+    black_box(server.server.replicated_count());
+    counts
+}
+
+/// A client after it took in what a server sent of so many frames.
+#[unconfined]
+fn client_steady_state(setup: Setup, mode: Mode) -> Counts {
+    let (entities, frames) = CLIENT_SIZE;
+    let packets = moving(Kind::Delta, entities, frames);
+    let tracking = Tracking::start();
+    let mut follower = Follower::new(setup, client_options(mode));
+    follower.receive_all(&packets);
+    let counts = tracking.counts();
+    black_box(follower.client.entity_count());
+    counts
+}
+
+#[unconfined]
+fn main() {
+    let parts: Vec<String> = std::env::args().skip(1).collect();
+    let wanted = |name: &str| parts.is_empty() || parts.iter().any(|part| name.contains(part.as_str()));
+    let interpolated = Setup { interpolation: Interpolation::Interpolate, ..PLAIN };
+    let (server_entities, clients) = SERVER_SIZE;
+    let (client_entities, frames) = CLIENT_SIZE;
+
+    let name = format!("BM_MemoryServerSteadyState/{server_entities}/{clients}");
+    if wanted(&name) {
+        report(&name, server_steady_state(), server_entities);
+    }
+    let cases = [
+        ("BM_MemoryClientSnapSteadyState", PLAIN, Mode::Snap),
+        ("BM_MemoryClientBufferedSteadyState", interpolated, Mode::Buffered),
+        ("BM_MemoryClientPredictSteadyState", PLAIN, Mode::Predicted),
+    ];
+    for (case, setup, mode) in cases {
+        let name = format!("{case}/{client_entities}/{frames}");
+        if wanted(&name) {
+            report(&name, client_steady_state(setup, mode), client_entities);
+        }
+    }
+}

@@ -1,0 +1,89 @@
+use std::collections::VecDeque;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sample {
+    pub(crate) frame: u32,
+    pub(crate) bytes: usize,
+    pub(crate) lost: bool,
+}
+
+/// What became of the packets of the last few frames. The sums wrap around, as the samples could in theory exceed them.
+#[derive(Drop)]
+pub(crate) struct DeliveryWindow {
+    samples: VecDeque<Sample>,
+    delivered_bytes: u64,
+    delivered_packets: u32,
+    lost_packets: u32,
+
+    ghost sums: {
+        (delivered_bytes ≡ specs.sum_of specs.bytes_in samples % 2 ^ 64)
+          × (delivered_packets ≡ specs.sum_of specs.delivered_in samples % 2 ^ 32)
+          × (lost_packets ≡ specs.sum_of specs.lost_in samples % 2 ^ 32)
+    },
+}
+
+impl DeliveryWindow {
+    pub(crate) fn new() -> DeliveryWindow {
+        DeliveryWindow { samples: VecDeque::new(), delivered_bytes: 0, delivered_packets: 0, lost_packets: 0 }
+    }
+
+    pub(crate) fn has_deliveries(&self) -> bool {
+        self.delivered_packets > 0
+    }
+
+    pub(crate) fn delivered_bytes(&self) -> u64
+        ensures { result ≡ specs.sum_of specs.bytes_in self.now.samples % 2 ^ 64 }
+    {
+        self.delivered_bytes
+    }
+
+    pub(crate) fn loss_rate(&self) -> MaybeNan<f32> {
+        let total = self.delivered_packets.wrapping_add(self.lost_packets);
+        if total == 0 {
+            return 0.0;
+        }
+        let (lost, total): (MaybeNan<f32>, MaybeNan<f32>) = (self.lost_packets.cast(), total.cast());
+        lost / total
+    }
+
+    /// Adds a sample, and forgets those from more than `kept_frames` before it.
+    pub(crate) fn push(&mut self, sample: Sample, kept_frames: u32) {
+        self.samples.push_back(sample);
+        self.delivered_bytes = self.delivered_bytes.wrapping_add(sample.bytes as u64);
+        if sample.lost {
+            self.lost_packets = self.lost_packets.wrapping_add(1);
+        } else {
+            self.delivered_packets = self.delivered_packets.wrapping_add(1);
+        }
+        self.forget_before(sample.frame.saturating_sub(kept_frames));
+    }
+
+    fn forget_before(&mut self, first_kept_frame: u32) {
+        while self.starts_before(first_kept_frame) {
+            self.pop();
+        }
+    }
+
+    fn starts_before(&self, frame: u32) -> bool
+        ensures { result ≡ true → 0 < length self.now.samples }
+    {
+        match self.samples.front() {
+            Some(oldest) => oldest.frame < frame,
+            None => false,
+        }
+    }
+
+    fn pop(&mut self)
+        ensures { self.new.samples ≡ drop 1 self.old.samples }
+    {
+        let Some(oldest) = self.samples.pop_front() else { return };
+        self.delivered_bytes = self.delivered_bytes.wrapping_sub(oldest.bytes as u64);
+        if oldest.lost {
+            self.lost_packets = self.lost_packets.wrapping_sub(1);
+        } else {
+            self.delivered_packets = self.delivered_packets.wrapping_sub(1);
+        }
+    }
+}

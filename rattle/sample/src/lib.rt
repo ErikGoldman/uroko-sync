@@ -1,0 +1,597 @@
+//! Components for benchmarks and differential tests, with the same encodings as those of the C++ benchmarks.
+
+#![targets("x86_64-linux")]
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    ArchetypeId, Audience, Entry, EntityReference, Frames, Interpolation, NetworkOwner, References, Replicate,
+    ReplicateTag, SyncCodec, read_reference, write_reference,
+};
+use cue::{CueCodec, CueQueue, CueValue, Played};
+use registry::{Key, Registry};
+use schema::Schema;
+use storage::Entity;
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+pub const PAYLOAD_VALUES: usize = 24;
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Position {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Health {
+    pub value: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct DeltaPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct LargePayload {
+    pub values: [i32; PAYLOAD_VALUES],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct TinyFlags {
+    pub bits: u8,
+}
+
+/// Refers to another entity.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Target {
+    pub target: EntityReference,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Ping {
+    pub id: u32,
+}
+
+pub const POSITION: usize = 0;
+pub const HEALTH: usize = 1;
+pub const DELTA: usize = 2;
+pub const LARGE: usize = 3;
+pub const TINY: usize = 4;
+pub const TARGET: usize = 5;
+
+pub type All = (
+    Entry<PositionCodec>,
+    (
+        Entry<HealthCodec>,
+        (Entry<DeltaCodec>, (Entry<LargeCodec>, (Entry<TinyCodec>, (Entry<TargetCodec>, ())))),
+    ),
+);
+pub type AllCues = (PingCodec, ());
+pub type SampleSchema = Schema<All, AllCues>;
+
+/// The keys of the sample components.
+#[derive(Clone, Drop)]
+pub struct Keys {
+    pub position: Key<Position>,
+    pub health: Key<Health>,
+    pub delta: Key<DeltaPosition>,
+    pub large: Key<LargePayload>,
+    pub tiny: Key<TinyFlags>,
+    pub target: Key<Target>,
+    pub owner: Key<NetworkOwner>,
+}
+
+#[unconfined]
+fn registered<T: std::any::Any + Drop>(registry: &mut Registry, name: &str) -> Key<T> {
+    match registry.register::<T>(name) {
+        Ok(key) => key,
+        Err(_) => panic!("taken"),
+    }
+}
+
+/// A schema without archetypes.
+#[unconfined]
+pub fn new_schema(registry: &mut Registry) -> (SampleSchema, Keys) {
+    let keys = Keys {
+        position: registered(registry, "Position"),
+        health: registered(registry, "Health"),
+        delta: registered(registry, "DeltaPosition"),
+        large: registered(registry, "LargePayload"),
+        tiny: registered(registry, "TinyFlags"),
+        target: registered(registry, "Target"),
+        owner: registered(registry, "NetworkOwner"),
+    };
+    let components = (
+        Entry { key: keys.position.clone(), codec: PositionCodec },
+        (
+            Entry { key: keys.health.clone(), codec: HealthCodec },
+            (
+                Entry { key: keys.delta.clone(), codec: DeltaCodec },
+                (
+                    Entry { key: keys.large.clone(), codec: LargeCodec },
+                    (
+                        Entry { key: keys.tiny.clone(), codec: TinyCodec },
+                        (Entry { key: keys.target.clone(), codec: TargetCodec }, ()),
+                    ),
+                ),
+            ),
+        ),
+    );
+    match Schema::new(registry, keys.owner.clone(), components, (PingCodec, ()), SECONDS_PER_FRAME) {
+        Ok(schema) => (schema, keys),
+        Err(_) => panic!("taken"),
+    }
+}
+
+/// Positions for all, health for the owner.
+#[unconfined]
+pub fn define_actor(registry: &Registry, schema: &mut SampleSchema) -> ArchetypeId {
+    let health = Replicate { audience: Audience::Owner, ..Replicate::to_all(HEALTH) };
+    schema.define(registry, "Actor", &[], &[Replicate::to_all(POSITION), health]).unwrap()
+}
+
+#[unconfined]
+pub fn define_delta(
+    registry: &Registry,
+    schema: &mut SampleSchema,
+    interpolation: Interpolation,
+    is_displayed: bool,
+) -> ArchetypeId {
+    let delta = Replicate { interpolation, ..Replicate::to_all(DELTA) };
+    schema.define(registry, "DeltaActor", &[], &[if is_displayed { delta.displayed() } else { delta }]).unwrap()
+}
+
+#[unconfined]
+pub fn define_large(registry: &Registry, schema: &mut SampleSchema) -> ArchetypeId {
+    let large = Replicate::to_all(LARGE).interpolated().displayed();
+    schema.define(registry, "LargePayloadActor", &[], &[large]).unwrap()
+}
+
+#[unconfined]
+pub fn register_tags(registry: &mut Registry, count: usize) -> Vec<Entity> {
+    let mut tags = Vec::new();
+    for i in 0..count {
+        tags.push(registry.register_tag(&format!("BenchTag{i}")).unwrap());
+    }
+    tags
+}
+
+/// Positions with these tags, of which every fourth is only for the owner.
+#[unconfined]
+pub fn define_tagged(registry: &Registry, schema: &mut SampleSchema, tags: &[Entity]) -> ArchetypeId {
+    let mut replicated = Vec::new();
+    for i in 0..tags.len() {
+        let audience = if i % 4 == 0 { Audience::Owner } else { Audience::All };
+        replicated.push(ReplicateTag { tag: tags[i], audience });
+    }
+    schema.define(registry, "TaggedActor", &replicated, &[Replicate::to_all(POSITION)]).unwrap()
+}
+
+#[unconfined]
+pub fn define_diverse(registry: &Registry, schema: &mut SampleSchema) -> Vec<ArchetypeId> {
+    let health = Replicate { audience: Audience::Owner, ..Replicate::to_all(HEALTH) };
+    vec![
+        schema.define(registry, "DiversePosition", &[], &[Replicate::to_all(POSITION)]).unwrap(),
+        schema
+            .define(registry, "DiverseDeltaTiny", &[], &[Replicate::to_all(DELTA), Replicate::to_all(TINY)])
+            .unwrap(),
+        schema.define(registry, "DiverseLargeOwner", &[], &[Replicate::to_all(LARGE), health]).unwrap(),
+    ]
+}
+
+/// Emits a ping, as a job would. False if the entity can't have one.
+#[unconfined]
+pub fn emit_ping(
+    registry: &mut Registry,
+    schema: &SampleSchema,
+    frame: u32,
+    entity: Entity,
+    id: u32,
+    seconds: f32,
+    only_to_owner: bool,
+) -> bool {
+    let queue: &mut CueQueue = registry.write_singleton(&schema.emitted);
+    queue.emit::<AllCues>(frame, entity, CueValue::First(Ping { id }), seconds, only_to_owner).is_ok()
+}
+
+fn write_word(out: &mut BitBuffer, value: i32) {
+    out.write_unsigned_bits(value.cast_unsigned() as u64, 32);
+}
+
+fn read_word(input: &mut BitBuffer) -> Result<i32, DecodeError> {
+    Ok((input.read_unsigned_bits(32)? as u32).cast_signed())
+}
+
+/// The lowest 8 bits of the difference. As in C++, these read as a positive number, so this is for values that grow.
+#[inline(always)]
+fn write_step(out: &mut BitBuffer, from: i32, to: i32) {
+    out.write_unsigned_bits((to.wrapping_sub(from).cast_unsigned() & 0xff) as u64, 8);
+}
+
+#[inline(always)]
+fn read_step(input: &mut BitBuffer, from: i32) -> Result<i32, DecodeError> {
+    Ok(from.wrapping_add(input.read_unsigned_bits(8)? as i32))
+}
+
+#[inline(always)]
+fn between(from: i32, to: i32, alpha: f32) -> i32 {
+    from + ((to - from) as f32 * alpha) as i32
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PositionCodec;
+
+impl SyncCodec for PositionCodec {
+    type Value = Position;
+    type Quantized = (f32, f32);
+    type Error = ();
+
+    #[inline(always)]
+    fn quantize(&self, value: &Position) -> (f32, f32) {
+        (value.x, value.y)
+    }
+
+    #[inline(always)]
+    fn dequantize(&self, quantized: (f32, f32)) -> Position {
+        Position { x: quantized.0, y: quantized.1 }
+    }
+
+    #[inline(always)]
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, f32)>,
+        current: (f32, f32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        out.write_unsigned_bits(current.0.to_bits() as u64 | (current.1.to_bits() as u64) << 32, 64);
+    }
+
+    #[inline(always)]
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<(f32, f32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(f32, f32), DecodeError> {
+        let bits = input.read_unsigned_bits(64)?;
+        Ok((f32::from_bits((bits & 0xffff_ffff) as u32), f32::from_bits((bits >> 32) as u32)))
+    }
+
+    fn error_between(&self, _: (f32, f32), _: (f32, f32)) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct HealthCodec;
+
+impl SyncCodec for HealthCodec {
+    type Value = Health;
+    type Quantized = i32;
+    type Error = ();
+
+    #[inline(always)]
+    fn quantize(&self, value: &Health) -> i32 {
+        value.value
+    }
+
+    #[inline(always)]
+    fn dequantize(&self, quantized: i32) -> Health {
+        Health { value: quantized }
+    }
+
+    #[inline(always)]
+    fn serialize<R: References>(&self, _: Frames, _: Option<i32>, current: i32, _: &mut R, out: &mut BitBuffer) {
+        write_word(out, current);
+    }
+
+    #[inline(always)]
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<i32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<i32, DecodeError> {
+        read_word(input)
+    }
+
+    fn error_between(&self, _: i32, _: i32) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct DeltaCodec;
+
+impl SyncCodec for DeltaCodec {
+    type Value = DeltaPosition;
+    type Quantized = (i32, i32);
+    type Error = (i32, i32);
+
+    const INTERPOLATES: bool = true;
+    const BLENDS_ERRORS: bool = true;
+    const ROLLS_BACK: bool = true;
+
+    #[inline(always)]
+    fn quantize(&self, value: &DeltaPosition) -> (i32, i32) {
+        (value.x, value.y)
+    }
+
+    #[inline(always)]
+    fn dequantize(&self, quantized: (i32, i32)) -> DeltaPosition {
+        DeltaPosition { x: quantized.0, y: quantized.1 }
+    }
+
+    #[inline(always)]
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(i32, i32)>,
+        current: (i32, i32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        match baseline {
+            Some(baseline) => {
+                write_step(out, baseline.0, current.0);
+                write_step(out, baseline.1, current.1);
+            }
+            None => {
+                write_word(out, current.0);
+                write_word(out, current.1);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(i32, i32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(i32, i32), DecodeError> {
+        match baseline {
+            Some(baseline) => Ok((read_step(input, baseline.0)?, read_step(input, baseline.1)?)),
+            None => Ok((read_word(input)?, read_word(input)?)),
+        }
+    }
+
+    #[inline(always)]
+    fn interpolate(&self, from: (i32, i32), to: (i32, i32), alpha: f32) -> (i32, i32) {
+        (between(from.0, to.0, alpha), between(from.1, to.1, alpha))
+    }
+
+    fn should_roll_back(&self, predicted: (i32, i32), authoritative: (i32, i32)) -> bool {
+        predicted.0 != authoritative.0 || predicted.1 != authoritative.1
+    }
+
+    fn error_between(&self, shown: (i32, i32), actual: (i32, i32)) -> (i32, i32) {
+        (shown.0 - actual.0, shown.1 - actual.1)
+    }
+
+    fn with_error(&self, actual: (i32, i32), error: (i32, i32)) -> (i32, i32) {
+        (actual.0 + error.0, actual.1 + error.1)
+    }
+
+    fn blend_out(&self, _: (i32, i32), _: f32) -> (i32, i32) {
+        (0, 0)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct LargeCodec;
+
+impl SyncCodec for LargeCodec {
+    type Value = LargePayload;
+    type Quantized = [i32; PAYLOAD_VALUES];
+    type Error = [i32; PAYLOAD_VALUES];
+
+    const INTERPOLATES: bool = true;
+    const BLENDS_ERRORS: bool = true;
+
+    #[inline(always)]
+    fn quantize(&self, value: &LargePayload) -> [i32; PAYLOAD_VALUES] {
+        value.values
+    }
+
+    #[inline(always)]
+    fn dequantize(&self, quantized: [i32; PAYLOAD_VALUES]) -> LargePayload {
+        LargePayload { values: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<[i32; PAYLOAD_VALUES]>,
+        current: [i32; PAYLOAD_VALUES],
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        match baseline {
+            Some(baseline) => {
+                for i in 0..PAYLOAD_VALUES {
+                    write_step(out, baseline[i], current[i]);
+                }
+            }
+            None => {
+                for i in 0..PAYLOAD_VALUES {
+                    write_word(out, current[i]);
+                }
+            }
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<[i32; PAYLOAD_VALUES]>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<[i32; PAYLOAD_VALUES], DecodeError> {
+        let mut values = [0; PAYLOAD_VALUES];
+        match baseline {
+            Some(baseline) => {
+                for i in 0..PAYLOAD_VALUES {
+                    values[i] = read_step(input, baseline[i])?;
+                }
+            }
+            None => {
+                for i in 0..PAYLOAD_VALUES {
+                    values[i] = read_word(input)?;
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    fn interpolate(
+        &self,
+        from: [i32; PAYLOAD_VALUES],
+        to: [i32; PAYLOAD_VALUES],
+        alpha: f32,
+    ) -> [i32; PAYLOAD_VALUES] {
+        let mut values = [0; PAYLOAD_VALUES];
+        for i in 0..PAYLOAD_VALUES {
+            values[i] = between(from[i], to[i], alpha);
+        }
+        values
+    }
+
+    fn error_between(&self, shown: [i32; PAYLOAD_VALUES], actual: [i32; PAYLOAD_VALUES]) -> [i32; PAYLOAD_VALUES] {
+        let mut error = [0; PAYLOAD_VALUES];
+        for i in 0..PAYLOAD_VALUES {
+            error[i] = shown[i] - actual[i];
+        }
+        error
+    }
+
+    fn with_error(&self, actual: [i32; PAYLOAD_VALUES], error: [i32; PAYLOAD_VALUES]) -> [i32; PAYLOAD_VALUES] {
+        let mut shown = [0; PAYLOAD_VALUES];
+        for i in 0..PAYLOAD_VALUES {
+            shown[i] = actual[i] + error[i];
+        }
+        shown
+    }
+
+    fn blend_out(&self, _: [i32; PAYLOAD_VALUES], _: f32) -> [i32; PAYLOAD_VALUES] {
+        [0; PAYLOAD_VALUES]
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct TinyCodec;
+
+impl SyncCodec for TinyCodec {
+    type Value = TinyFlags;
+    type Quantized = u8;
+    type Error = ();
+
+    fn quantize(&self, value: &TinyFlags) -> u8 {
+        value.bits
+    }
+
+    fn dequantize(&self, quantized: u8) -> TinyFlags {
+        TinyFlags { bits: quantized }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, baseline: Option<u8>, current: u8, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(((current ^ baseline.unwrap_or(0)) & 0xf) as u64, 4);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<u8>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u8, DecodeError> {
+        Ok(baseline.unwrap_or(0) ^ input.read_unsigned_bits(4)? as u8)
+    }
+
+    fn error_between(&self, _: u8, _: u8) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct TargetCodec;
+
+impl SyncCodec for TargetCodec {
+    type Value = Target;
+    type Quantized = EntityReference;
+    type Error = ();
+
+    const HAS_REFERENCES: bool = true;
+
+    fn quantize(&self, value: &Target) -> EntityReference {
+        value.target
+    }
+
+    fn dequantize(&self, quantized: EntityReference) -> Target {
+        Target { target: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        current: EntityReference,
+        references: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        write_reference(out, current.entity, references);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<EntityReference, DecodeError> {
+        read_reference(input, references)
+    }
+
+    fn error_between(&self, _: EntityReference, _: EntityReference) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PingCodec;
+
+impl CueCodec for PingCodec {
+    type Value = Ping;
+    type Stored = u32;
+
+    ghost stored = { λ ping. ping.id };
+    ghost restored = { λ id. record { id = id } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Ping";
+
+    fn serialize<R: References>(&self, value: &Ping, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits((value.id & 0xffff) as u64, 16);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Ping, DecodeError> {
+        Ok(Ping { id: input.read_unsigned_bits(16)? as u32 })
+    }
+
+    fn play(&self, _: &mut Registry, _: Entity, _: &Ping, _: Played) -> bool {
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Ping) {}
+
+    fn same(&self, left: &Ping, right: &Ping) -> bool {
+        left.id == right.id
+    }
+
+    fn store(value: &Ping) -> u32 {
+        value.id
+    }
+
+    fn restore(id: u32) -> Ping {
+        Ping { id }
+    }
+}

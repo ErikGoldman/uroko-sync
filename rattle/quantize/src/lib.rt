@@ -1,0 +1,26 @@
+//! Numbers in fewer bits, bit for bit as the C++ library has them.
+//!
+//! Each kind of field is a type that is checked once, when it is made. Its `write` says which bits it appends, and its
+//! `read` says what comes back when those bits are next. What is read may come from anyone, so reading anything else is
+//! an error or some other value of the field, and never a panic.
+//!
+//! For a float, `specs/Lib.antt` says which IEEE operations give its step, and which give the step's float: those of
+//! C++, in the same order. It isn't proved how near the float that comes back is to the one that was sent.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod bits;
+mod delta;
+mod float;
+mod int;
+#[cfg(test)]
+mod tests;
+mod varint;
+mod vectors;
+
+pub use delta::{DeltaFloat, DeltaInt, zigzag_decode, zigzag_encode};
+pub use float::{QuantizedFloat, VariableFloat};
+pub use int::QuantizedInt;
+pub use varint::{VarInt2, VarInt3};
+pub use vectors::{Quaternion, Vec2, Vec3};

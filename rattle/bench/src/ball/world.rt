@@ -1,0 +1,247 @@
+//! The server's game: balls appear at a steady rate, fly in a box, bounce off its walls, are poisoned by each bounce,
+//! and die when poison has taken their health. Draws its random numbers as the C++ program does.
+
+use cue::CueValue;
+use link::Mt19937;
+use registry::Registry;
+use storage::Entity;
+
+use crate::ball::codecs::{Bounce, Cues, Health, Keys, Poison, Position, Visual};
+use crate::ball::config::Config;
+use crate::random::{bernoulli, uniform_f32, uniform_i32};
+
+const MIN: Position = Position { x: -10.0, y: -5.0, z: -5.0 };
+const MAX: Position = Position { x: 10.0, y: 5.0, z: 5.0 };
+const POISON_SECONDS_PER_TICK: f32 = 0.25;
+const BOUNCE_RELEVANCE_SECONDS: f32 = 0.25;
+const BOUNCE_ENERGY: u8 = 255;
+const SPAWN_TAG_CHANCE: f64 = 0.35;
+
+#[derive(Clone, Copy)]
+struct Ball {
+    entity: Entity,
+    velocity: Position,
+}
+
+/// What happened in the game, for the report.
+#[derive(Clone, Copy, Default)]
+pub struct Happenings {
+    pub spawned: u64,
+    pub despawned: u64,
+    pub poison_components_added: u64,
+    pub poison_components_removed: u64,
+    pub poison_ticks: u64,
+    pub spawn_tags_added: u64,
+    pub bounce_tags_added: u64,
+    pub bounce_cues_emitted: u64,
+}
+
+/// Where the balls are, by entity index, for the host to decide who sees what.
+#[derive(Drop)]
+pub struct Sightings {
+    at: Vec<Option<(Entity, Position)>>,
+}
+
+impl Sightings {
+    pub fn new() -> Sightings {
+        Sightings { at: Vec::new() }
+    }
+
+    fn note(&mut self, entity: Entity, position: Position) {
+        let index = entity.index() as usize;
+        if index >= self.at.len() {
+            self.at.resize(index + 1, None);
+        }
+        self.at[index] = Some((entity, position));
+    }
+
+    pub fn position_of(&self, entity: Entity) -> Option<Position> {
+        let (seen, position) = (*self.at.get(entity.index() as usize)?)?;
+        if seen == entity { Some(position) } else { None }
+    }
+}
+
+#[derive(Drop)]
+pub struct World {
+    pub registry: Registry,
+    pub keys: Keys,
+    balls: Vec<Ball>,
+    random: Mt19937,
+    spawn_accumulator: f64,
+    pub happenings: Happenings,
+}
+
+/// A velocity of at least 1 either way, as the C++ program's `non_zero_velocity`.
+fn non_zero(value: f32) -> f32 {
+    if value >= 0.0 && value < 1.0 {
+        1.0
+    } else if value < 0.0 && value > -1.0 {
+        -1.0
+    } else {
+        value
+    }
+}
+
+/// Keeps one coordinate in the box. True if it bounced.
+fn bounce(position: &mut f32, velocity: &mut f32, min: f32, max: f32) -> bool {
+    if *position < min || *position > max {
+        *position = position.min(max).max(min);
+        *velocity = -*velocity;
+        true
+    } else {
+        false
+    }
+}
+
+impl World {
+    pub fn new(registry: Registry, keys: Keys, config: &Config) -> World {
+        World {
+            registry,
+            keys,
+            balls: Vec::with_capacity(config.max_balls as usize),
+            random: Mt19937::new(config.seed),
+            spawn_accumulator: config.spawn_interval_ms / 1000.0,
+            happenings: Happenings::default(),
+        }
+    }
+
+    pub fn live_balls(&self) -> usize {
+        self.balls.len()
+    }
+
+    /// One tick of the game, ahead of the server's frame `frame`.
+    pub fn update(&mut self, config: &Config, frame: u32, sightings: &mut Sightings) {
+        let seconds = config.seconds_per_tick();
+        self.spawn_accumulator += seconds;
+        let spawn_interval_seconds = config.spawn_interval_ms / 1000.0;
+        while self.spawn_accumulator >= spawn_interval_seconds && self.balls.len() < config.max_balls as usize {
+            self.spawn_accumulator -= spawn_interval_seconds;
+            self.spawn(config);
+        }
+        for i in 0..self.balls.len() {
+            let position = self.fly(i, seconds as f32, frame, config);
+            sightings.note(self.balls[i].entity, position);
+            self.suffer(self.balls[i].entity, seconds as f32);
+        }
+        self.bury_dead();
+    }
+
+    fn spawn(&mut self, config: &Config) {
+        let random = &mut self.random;
+        let entity = self.registry.create();
+        let position = Position {
+            x: uniform_f32(random, -9.0, 9.0),
+            y: uniform_f32(random, -4.5, 4.5),
+            z: uniform_f32(random, -4.5, 4.5),
+        };
+        let _ = self.registry.add(&self.keys.position, entity, position);
+        let visual = Visual {
+            radius: uniform_f32(random, 0.12, 0.35),
+            r: uniform_i32(random, 64, 255) as u8,
+            g: uniform_i32(random, 64, 255) as u8,
+            b: uniform_i32(random, 64, 255) as u8,
+            a: 255,
+        };
+        let _ = self.registry.add(&self.keys.visual, entity, visual);
+        let health = Health { value: uniform_i32(random, config.health_min, config.health_max) };
+        let _ = self.registry.add(&self.keys.health, entity, health);
+        if bernoulli(random, SPAWN_TAG_CHANCE) {
+            self.registry.add_tag(self.keys.spawn_tagged, entity);
+            self.happenings.spawn_tags_added += 1;
+        }
+        let _ = self.registry.add(&self.keys.replicated, entity, component::Replicated { archetype: self.keys.ball });
+        let velocity = Position {
+            x: non_zero(uniform_f32(random, -8.0, 8.0)),
+            y: non_zero(uniform_f32(random, -8.0, 8.0)),
+            z: non_zero(uniform_f32(random, -8.0, 8.0)),
+        };
+        self.balls.push(Ball { entity, velocity });
+        self.happenings.spawned += 1;
+    }
+
+    /// Moves a ball, and bounces it off the walls that it went through. Gives where it is now.
+    fn fly(&mut self, i: usize, seconds: f32, frame: u32, config: &Config) -> Position {
+        let Ball { entity, mut velocity } = self.balls[i];
+        let position = self.registry.write(&self.keys.position, entity).unwrap();
+        position.x += velocity.x * seconds;
+        position.y += velocity.y * seconds;
+        position.z += velocity.z * seconds;
+        let bounced_x = bounce(&mut position.x, &mut velocity.x, MIN.x, MAX.x);
+        let bounced_y = bounce(&mut position.y, &mut velocity.y, MIN.y, MAX.y);
+        let bounced_z = bounce(&mut position.z, &mut velocity.z, MIN.z, MAX.z);
+        let now = *position;
+        self.balls[i].velocity = velocity;
+        if bounced_x || bounced_y || bounced_z {
+            self.bounced(entity, frame, config);
+        }
+        now
+    }
+
+    fn bounced(&mut self, entity: Entity, frame: u32, config: &Config) {
+        if !self.registry.contains(self.keys.bounced, entity) {
+            self.registry.add_tag(self.keys.bounced, entity);
+            self.happenings.bounce_tags_added += 1;
+        }
+        self.happenings.bounce_cues_emitted += 1;
+        let cue = Bounce { sequence: self.happenings.bounce_cues_emitted as u32, energy: BOUNCE_ENERGY };
+        let queue = self.registry.write_singleton(&self.keys.emitted);
+        let _ = queue.emit::<Cues>(frame, entity, CueValue::First(cue), BOUNCE_RELEVANCE_SECONDS, false);
+        self.poison(entity, config);
+    }
+
+    fn poison(&mut self, entity: Entity, config: &Config) {
+        if config.poison_max == 0 {
+            return;
+        }
+        let amount = uniform_i32(&mut self.random, config.poison_min, config.poison_max);
+        if amount <= 0 {
+            return;
+        }
+        if let Some(existing) = self.registry.write(&self.keys.poison, entity) {
+            existing.remaining += amount;
+            return;
+        }
+        let _ = self.registry.add(&self.keys.poison, entity, Poison { remaining: amount, tick_accumulator: 0.0 });
+        self.happenings.poison_components_added += 1;
+    }
+
+    /// Poison takes a point of health every quarter of a second, until it runs out.
+    fn suffer(&mut self, entity: Entity, seconds: f32) {
+        let Some(poison) = self.registry.get(&self.keys.poison, entity).copied() else {
+            return;
+        };
+        let mut next = Poison { tick_accumulator: poison.tick_accumulator + seconds, ..poison };
+        let health = self.registry.write(&self.keys.health, entity).unwrap();
+        while next.remaining > 0 && next.tick_accumulator >= POISON_SECONDS_PER_TICK {
+            next.tick_accumulator -= POISON_SECONDS_PER_TICK;
+            next.remaining -= 1;
+            health.value -= 1;
+            self.happenings.poison_ticks += 1;
+        }
+        if next.remaining <= 0 {
+            let _ = self.registry.remove(&self.keys.poison, entity);
+            self.happenings.poison_components_removed += 1;
+        } else {
+            *self.registry.write(&self.keys.poison, entity).unwrap() = next;
+        }
+    }
+
+    /// Destroys the balls without health, and keeps the others in their order.
+    fn bury_dead(&mut self) {
+        let mut kept = 0;
+        for i in 0..self.balls.len() {
+            let ball = self.balls[i];
+            let is_alive = match self.registry.get(&self.keys.health, ball.entity) {
+                Some(health) => health.value > 0,
+                None => false,
+            };
+            if is_alive {
+                self.balls[kept] = ball;
+                kept += 1;
+            } else if self.registry.destroy(ball.entity) {
+                self.happenings.despawned += 1;
+            }
+        }
+        self.balls.truncate(kept);
+    }
+}

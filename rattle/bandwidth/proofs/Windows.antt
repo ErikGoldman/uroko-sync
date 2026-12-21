@@ -1,0 +1,15 @@
+-- The sums over a window's samples.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Windows ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use inl, inr, [], ◌∷◌
+use Rattle.bandwidth.crate.needs as needs
+from Rattle.bandwidth.crate.proofs.Sums use sum-append
+from Rattle.bandwidth.specs use bytes_in, delivered_in, lost_in, sum_of
+
+pub window-impl-DeliveryWindow-push-invariant_of-self {𝓁} : needs.window-impl-DeliveryWindow-push-invariant_of-self-goal {𝓁}
+window-impl-DeliveryWindow-push-invariant_of-self known =
+    let old = known.args.self.old.samples in
+    let new = [ known.args.sample ] in
+    grind (sum-append bytes_in old new, sum-append delivered_in old new, sum-append lost_in old new, known.if-lost.branch)

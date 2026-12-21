@@ -1,0 +1,91 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use registry::Registry;
+
+use super::{HEALTH, Health, NO_BASELINE, POINT, POINT_X_ONLY, Point, all_components};
+use crate::{Components, NoReferences};
+
+#[test]
+#[partial]
+fn components_are_quantized_sent_and_applied_by_index() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let entity = registry.create();
+    assert!(registry.owns(&all.0.key));
+    assert!(registry.add(&all.0.key, entity, Point { x: 10, y: 20 }).is_ok());
+    let mut quantized = [0; 2];
+    assert!(all.quantize(POINT, &registry, entity, &mut quantized));
+    assert!(quantized == [10, 20]);
+
+    let mut bits = BitBuffer::new();
+    all.serialize(POINT, NO_BASELINE, None, &quantized, &mut NoReferences, &mut bits);
+    let mut read = [0; 2];
+    assert!(all.deserialize(POINT, NO_BASELINE, None, &NoReferences, &mut bits, &mut read).is_ok());
+    assert!(read == quantized);
+
+    let other = registry.create();
+    assert!(!all.quantize(POINT, &registry, other, &mut quantized));
+    assert!(all.apply(POINT, &mut registry, other, &read));
+    assert!(registry.owns(&all.0.key));
+    assert!(registry.get(&all.0.key, other) == Some(&Point { x: 10, y: 20 }));
+    assert!(all.remove(POINT, &mut registry, other));
+    assert!(!all.remove(POINT, &mut registry, other));
+    assert!(registry.owns(&all.0.key));
+    assert!(registry.get(&all.0.key, other).is_none());
+}
+
+#[test]
+#[partial]
+fn a_component_can_have_several_encodings() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    assert!(all.id(POINT) == all.id(POINT_X_ONLY));
+    let words = [3, 9];
+    let mut whole = BitBuffer::new();
+    all.serialize(POINT, NO_BASELINE, None, &words, &mut NoReferences, &mut whole);
+    assert!(whole.bit_size() == 16);
+    let mut only_x = BitBuffer::new();
+    all.serialize(POINT_X_ONLY, NO_BASELINE, None, &words, &mut NoReferences, &mut only_x);
+    assert!(only_x.bit_size() == 8);
+    let mut read = [0; 2];
+    assert!(all.deserialize(POINT_X_ONLY, NO_BASELINE, None, &NoReferences, &mut only_x, &mut read).is_ok());
+    assert!(read == [3, 0]);
+}
+
+#[test]
+#[partial]
+fn a_value_that_is_cut_short_is_refused() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let mut bits = BitBuffer::new();
+    all.serialize(POINT_X_ONLY, NO_BASELINE, None, &[3, 9], &mut NoReferences, &mut bits);
+    let mut read = [0; 2];
+    let result = all.deserialize(POINT, NO_BASELINE, None, &NoReferences, &mut bits, &mut read);
+    assert!(result == Err(DecodeError::Truncated));
+}
+
+#[test]
+#[partial]
+fn traits_say_what_each_codec_can_do() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let point = all.traits(POINT);
+    assert!(point.words == 2 && point.error_words == 0);
+    assert!(point.interpolates && point.rolls_back && !point.blends_errors && !point.has_references);
+    let health = all.traits(HEALTH);
+    assert!(health.words == 1);
+    assert!(!health.interpolates && !health.rolls_back);
+}
+
+#[test]
+#[partial]
+fn negative_values_survive_quantizing() {
+    let mut registry = Registry::new();
+    let all = all_components(&mut registry);
+    let entity = registry.create();
+    let mut words = [Health(-5).0.cast_unsigned()];
+    assert!(all.apply(HEALTH, &mut registry, entity, &words));
+    words = [0];
+    assert!(all.quantize(HEALTH, &registry, entity, &mut words));
+    assert!(words[0].cast_signed() == -5);
+}

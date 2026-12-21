@@ -1,0 +1,53 @@
+-- The primitive reads, from the bit buffer's contracts.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Bits ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Ok, refl, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.bit_buffer.specs use low_bits, number
+use Rattle.wire.crate.needs as needs
+from Rattle.codec.specs.Lemmas.Reading use number_fits, same_ok
+from Rattle.wire.specs.Lemmas.Stream use read_number_unread, read_unread
+from native.Nat use le_trans, pow-le-pow_right
+from std.List use [], ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub bits-read_flag-returns-clause-reads_back {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_flag-returns-clause-reads_back-goal {𝓁}
+bits-read_flag-returns-clause-reads_back known value rest _ is =
+    let (flag, is_ok, gives, left) =
+      read_unread (λ value bits. [ value ] ≡ bits) [ value ] rest 1 known.args.input.old known.args.input.new
+        known.read_bool.result is refl omega known.read_bool.ensures.value in
+    (grind only (same_ok known.in_ok-read_bool.field-0 flag known.in_ok-read_bool.is is_ok, gives), left)
+
+pub bits-read_number-returns-in_err-read_unsigned_bits-clause-reads_back {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_number-returns-in_err-read_unsigned_bits-clause-reads_back-goal {𝓁}
+bits-read_number-returns-in_err-read_unsigned_bits-clause-reads_back known value rest small is =
+    let (is_ok, _) = read_number_unread known.args.bits value rest known.args.input.old known.args.input.new
+          known.read_unsigned_bits.result small known.requires.0 is known.read_unsigned_bits.ensures.reads in
+    absurd (grind only (is_ok, known.in_err-read_unsigned_bits.is))
+
+small_enough {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → (known : needs.bits-read_number-at-cast-result {𝓁}) → known.in_ok-read_unsigned_bits.field-0 < 2 ^ known.args.bits
+small_enough known =
+    number_fits known.args.bits known.in_ok-read_unsigned_bits.field-0 known.args.input.old known.args.input.new
+      known.read_unsigned_bits.result known.read_unsigned_bits.ensures.reads known.in_ok-read_unsigned_bits.is
+
+pub bits-read_number-cast-result {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_number-cast-result-goal {𝓁}
+bits-read_number-cast-result known = le_trans (small_enough known) (pow-le-pow_right omega known.requires.1)
+
+pub bits-read_number-returns-clause-fits {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_number-returns-clause-fits-goal {𝓁}
+bits-read_number-returns-clause-fits known value is =
+    subst (λ it. it < 2 ^ known.args.bits) (same_ok known.in_ok-read_unsigned_bits.field-0 value refl is)
+      (number_fits known.args.bits known.in_ok-read_unsigned_bits.field-0 known.args.input.old known.args.input.new
+        known.read_unsigned_bits.result known.read_unsigned_bits.ensures.reads known.in_ok-read_unsigned_bits.is)
+
+pub bits-read_number-returns-clause-reads_back {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.bits-read_number-returns-clause-reads_back-goal {𝓁}
+bits-read_number-returns-clause-reads_back known value rest small is =
+    let (is_ok, left) = read_number_unread known.args.bits value rest known.args.input.old known.args.input.new
+          known.read_unsigned_bits.result small known.requires.0 is known.read_unsigned_bits.ensures.reads in
+    (ap Ok (same_ok known.in_ok-read_unsigned_bits.field-0 value known.in_ok-read_unsigned_bits.is is_ok), left)

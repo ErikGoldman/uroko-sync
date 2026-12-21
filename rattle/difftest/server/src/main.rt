@@ -1,0 +1,418 @@
+//! The Rattle side of the server's differential test against C++:
+//!
+//!     server_difftest SEED STEPS
+//!
+//! Each step is chosen by the same xorshift64 generator and the same rules as in `cpp/driver.cpp`, so the two print
+//! the same lines exactly when the two servers send the same packets, bit for bit.
+
+#![targets("x86_64-linux")]
+
+use bandwidth::BandwidthOptions;
+use bit_buffer::BitBuffer;
+use component::{ArchetypeId, Audience, ClientId, EntityReference, Interpolation, NetworkId, Replicate, ReplicateTag};
+use registry::Registry;
+use sample::{
+    DELTA, DeltaPosition, HEALTH, Health, Keys, LARGE, LargePayload, PAYLOAD_VALUES, POSITION, Position,
+    SECONDS_PER_FRAME, SampleSchema, TARGET, TINY, Target, TinyFlags,
+};
+use server::{Decision, Host, PeerId, Server, ServerOptions};
+use storage::Entity;
+use wire::Protocol;
+
+#[derive(Drop)]
+struct Steps {
+    state: u64,
+}
+
+impl Steps {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    fn below(&mut self, count: u64) -> u64 {
+        self.next() % count
+    }
+}
+
+#[derive(Drop)]
+struct Printing {
+    sent: Vec<(PeerId, BitBuffer)>,
+    decides: bool,
+    /// The index of the first entity, which isn't the same in C++.
+    first_index: u32,
+}
+
+impl Host for Printing {
+    #[unconfined]
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        println!("  to {peer}: {}", hex(packet));
+        self.sent.push((peer, packet.clone()));
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn decide(&mut self, client: ClientId, entity: Entity) -> Decision {
+        if !self.decides {
+            return Decision::ALWAYS;
+        }
+        let chosen = (entity.index() - self.first_index + client as u32) % 7;
+        Decision {
+            priority: if chosen == 0 { 0.0 } else { chosen as f32 },
+            components: if chosen == 3 { 1 } else { u64::MAX },
+        }
+    }
+}
+
+#[unconfined]
+fn hex(packet: &BitBuffer) -> String {
+    let mut copy = packet.clone();
+    let mut text = format!("{}:", copy.bit_size());
+    while copy.remaining_bits() >= 8 {
+        text.push_str(&format!("{:02x}", copy.read_unsigned_bits(8).unwrap()));
+    }
+    let rest = copy.remaining_bits();
+    if rest > 0 {
+        text.push_str(&format!("{:02x}", copy.read_unsigned_bits(rest).unwrap()));
+    }
+    text
+}
+
+#[derive(Drop)]
+struct World {
+    registry: Registry,
+    keys: Keys,
+    archetypes: Vec<ArchetypeId>,
+    tags: Vec<Entity>,
+    made: Vec<Entity>,
+    /// What each entity is, as `fill` says. It only gets components that its archetype sends, since C++ sends an empty
+    /// update when another one changes. For the same reason, only client 3 has inputs, and entities whose archetype
+    /// hasn't the input component don't belong to it.
+    kinds: Vec<usize>,
+}
+
+#[unconfined]
+fn fill(world: &mut World, entity: Entity, kind: usize, value: i32) {
+    let World { registry, keys, .. } = world;
+    match kind {
+        0 | 1 => {
+            let _ = registry.add(&keys.position, entity, Position { x: value as f32, y: value as f32 + 1.0 });
+            if kind == 0 {
+                let _ = registry.add(&keys.health, entity, Health { value });
+            }
+        }
+        2 => {
+            let _ = registry.add(&keys.delta, entity, DeltaPosition { x: value, y: value + 1 });
+            let _ = registry.add(&keys.tiny, entity, TinyFlags { bits: (value & 15) as u8 });
+        }
+        3 => {
+            let mut values = [0; PAYLOAD_VALUES];
+            for i in 0..PAYLOAD_VALUES {
+                values[i] = value + i as i32;
+            }
+            let _ = registry.add(&keys.large, entity, LargePayload { values });
+            let _ = registry.add(&keys.health, entity, Health { value });
+        }
+        _ => {
+            let entity_count = world.made.len();
+            let target = world.made[value as usize % entity_count];
+            let target = Target { target: EntityReference { entity: target, network_id: NetworkId::NONE } };
+            let _ = registry.add(&keys.target, entity, target);
+        }
+    }
+}
+
+fn owner_from(kind: usize, value: i32) -> ClientId {
+    if kind == 2 { (value % 4) as u8 } else { (value % 3) as u8 }
+}
+
+#[unconfined]
+fn input_packet(steps: &mut Steps, frame: u32) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    packet.write_unsigned_bits(7, 3);
+    packet.write_unsigned_bits(0, 5);
+    let is_full = steps.below(3) != 0;
+    let baseline = frame.saturating_sub(steps.below(3) as u32);
+    packet.write_unsigned_bits(baseline as u64, 32);
+    packet.write_bool(is_full);
+    if is_full {
+        packet.write_unsigned_bits(baseline as u64 + 1, 32);
+    }
+    let count = steps.below(4);
+    packet.write_unsigned_bits(count, 5);
+    for i in 0..count {
+        if i == 0 && is_full {
+            packet.write_unsigned_bits(steps.below(1000), 32);
+            packet.write_unsigned_bits(steps.below(1000), 32);
+        } else {
+            packet.write_unsigned_bits(steps.below(256), 8);
+            packet.write_unsigned_bits(steps.below(256), 8);
+        }
+    }
+    packet
+}
+
+#[unconfined]
+fn ack_of(packet: &BitBuffer, protocol: Protocol) -> Option<BitBuffer> {
+    let mut packet = packet.clone();
+    if packet.read_unsigned_bits(3).unwrap() != 0 {
+        return None;
+    }
+    let _ = packet.read_unsigned_bits(32).unwrap();
+    let id = packet.read_unsigned_bits(protocol.packet_id_bits()).unwrap();
+    let mut ack = BitBuffer::new();
+    ack.write_unsigned_bits(1, 3);
+    ack.write_unsigned_bits(1, 5);
+    ack.write_unsigned_bits(id, protocol.packet_id_bits());
+    Some(ack)
+}
+
+#[unconfined]
+fn connect_packet(token: &str) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    packet.write_unsigned_bits(2, 3);
+    packet.write_unsigned_bits(token.len() as u64, 16);
+    for byte in token.bytes() {
+        packet.write_unsigned_bits(byte as u64, 8);
+    }
+    packet
+}
+
+/// Entities that changed in the same frame wait in the order in which the server finds them. C++ finds them in the order
+/// of a hash map, which happens to be the reverse of how the components are registered. This archetype, which no entity
+/// has, makes the Rattle server look at them in that order too.
+#[unconfined]
+fn define_looking_order(registry: &Registry, schema: &mut SampleSchema, tags: &[Entity]) {
+    let mut all_tags = Vec::new();
+    for tag in tags {
+        all_tags.push(ReplicateTag { tag: *tag, audience: Audience::All });
+    }
+    let mut components = Vec::new();
+    for component in [TARGET, TINY, LARGE, DELTA, HEALTH, POSITION] {
+        components.push(Replicate::to_all(component));
+    }
+    schema.define(registry, "LookingOrder", &all_tags, &components).unwrap();
+}
+
+/// Half of the time none.
+fn adaptive_bandwidth(steps: &mut Steps) -> Option<BandwidthOptions> {
+    if steps.below(2) == 0 {
+        return None;
+    }
+    let initial = [6000, 30_000, 200_000][steps.below(3) as usize];
+    Some(BandwidthOptions {
+        min_bytes_per_second: initial / 4,
+        initial_bytes_per_second: initial,
+        max_bytes_per_second: initial * 3,
+        max_burst_bytes: [0, 400, 5000][steps.below(3) as usize],
+        transport_overhead_bytes_per_packet: [0, 28][steps.below(2) as usize],
+        sample_window_frames: [1, 10, 60][steps.below(3) as usize],
+        loss_decrease_threshold: [0.02, 0.3][steps.below(2) as usize],
+        rtt_inflation_decrease_threshold: [1.0, 1.5, 4.0][steps.below(3) as usize],
+        ..BandwidthOptions::default()
+    })
+}
+
+#[unconfined]
+fn main() {
+    let seed: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
+    let count: usize = std::env::args().nth(2).unwrap().parse().unwrap();
+    let mut steps = Steps { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 };
+    let mut registry = Registry::new();
+    let (mut schema, keys): (SampleSchema, Keys) = sample::new_schema(&mut registry);
+    let tags = sample::register_tags(&mut registry, 5);
+    define_looking_order(&registry, &mut schema, &tags);
+    let tagged = sample::define_tagged(&registry, &mut schema, &tags);
+    let mut archetypes = vec![sample::define_actor(&registry, &mut schema)];
+    archetypes.push(tagged);
+    let diverse = sample::define_diverse(&registry, &mut schema);
+    archetypes.push(diverse[1]);
+    archetypes.push(diverse[2]);
+    archetypes.push(schema.define(&registry, "TargetActor", &[], &[Replicate::to_all(TARGET)]).unwrap());
+    archetypes.push(sample::define_delta(&registry, &mut schema, Interpolation::Step, false));
+    schema.set_input(DELTA);
+
+    let mut options = ServerOptions::new(Protocol::default());
+    options.bytes_per_tick = [200, 600, 2000, 100_000][steps.below(4) as usize];
+    options.mtu_bytes = [150, 500, 1200][steps.below(3) as usize];
+    options.decision_interval_frames = steps.below(5) as u32;
+    options.max_budget_refusals = 1 + steps.below(4) as usize;
+    options.idle_timeout_seconds = if steps.below(4) == 0 { 1.0 } else { 0.0 };
+    options.max_steps_per_tick = if steps.below(2) == 0 { 2 } else { 0 };
+    options.bandwidth = adaptive_bandwidth(&mut steps);
+    let protocol = options.protocol;
+    let first_index = registry.create().index();
+    let mut host = Printing { first_index,  sent: Vec::new(), decides: steps.below(2) == 0 };
+    let mut server = Server::new(&mut registry, schema, options);
+    let mut world = World { registry, keys, archetypes, tags, made: Vec::new(), kinds: Vec::new() };
+    server.add_client(1, &mut host);
+    server.add_client(2, &mut host);
+    server.add_client(3, &mut host);
+
+    for step in 0..count {
+        let op = if world.made.is_empty() { 0 } else { steps.below(24) };
+        let value = steps.below(2000) as i32;
+        let place = if world.made.is_empty() { 0 } else { steps.below(world.made.len() as u64) as usize };
+        match op {
+            0 | 1 | 2 => {
+                let kind = value as usize % 5;
+                let entity = world.registry.create();
+                world.made.push(entity);
+                world.kinds.push(kind);
+                fill(&mut world, entity, kind, value);
+                let owner = owner_from(kind, value / 5);
+                if owner != 0 {
+                    server.schema().set_owner(&mut world.registry, entity, owner);
+                }
+                server.schema().replicate(&mut world.registry, entity, world.archetypes[kind]);
+            }
+            3 => {
+                world.registry.destroy(world.made[place]);
+            }
+            4 | 5 | 6 | 7 | 8 => {
+                let entity = world.made[place];
+                if world.registry.is_alive(entity) {
+                    let kind = world.kinds[place];
+                    fill(&mut world, entity, kind, value);
+                }
+            }
+            9 => {
+                if world.registry.is_alive(world.made[place]) {
+                    server.schema().set_owner(&mut world.registry, world.made[place], owner_from(world.kinds[place], value));
+                }
+            }
+            10 | 11 => {
+                let tag = world.tags[value as usize % world.tags.len()];
+                let entity = world.made[place];
+                if world.registry.is_alive(entity) && world.kinds[place] == 1 {
+                    if op == 10 {
+                        world.registry.add_tag(tag, entity);
+                    } else {
+                        world.registry.remove_by_id(tag, entity);
+                    }
+                }
+            }
+            12 => {
+                let entity = world.made[place];
+                if world.registry.is_alive(entity) {
+                    let only_to_owner = value % 3 == 0;
+                    sample::emit_ping(
+                        &mut world.registry,
+                        server.schema(),
+                        server.frame() + 1,
+                        entity,
+                        value as u32,
+                        0.1,
+                        only_to_owner,
+                    );
+                }
+            }
+            13 => {
+                if world.registry.is_alive(world.made[place]) {
+                    let _ = world.registry.remove(&server.schema().replicated, world.made[place]);
+                }
+            }
+            14 => {
+                let packet = input_packet(&mut steps, server.frame());
+                server.receive(3, packet);
+            }
+            15 => {
+                let token = if value % 2 == 0 { "hello" } else { "" };
+                server.receive(30 + (value % 3) as u64, connect_packet(token));
+            }
+            16 => {
+                let mut packet = BitBuffer::new();
+                packet.write_unsigned_bits(4, 3);
+                packet.write_unsigned_bits(4 + (value % 3) as u64, 8);
+                server.receive(30 + steps.below(3), packet);
+            }
+            17 => {
+                let mut packet = BitBuffer::new();
+                packet.write_unsigned_bits(5, 3);
+                packet.write_unsigned_bits(value as u64, 32);
+                server.receive(1 + steps.below(2), packet);
+            }
+            18 => {
+                let mut packet = BitBuffer::new();
+                for _ in 0..steps.below(12) {
+                    packet.write_unsigned_bits(steps.below(256), 8);
+                }
+                server.receive(1 + steps.below(3), packet);
+            }
+            19 => {
+                if value % 20 == 0 {
+                    println!("remove {}", server.remove_client((value / 20 % 4) as u8, &mut host));
+                } else if value % 20 == 1 {
+                    println!("add {}", server.add_client((value / 20 % 5) as u8, &mut host));
+                }
+            }
+            _ => {
+                let mut sent = std::mem::take(&mut host.sent);
+                // The two servers flush their clients in different orders.
+                sent.sort_by_key(|sent| sent.0);
+                for (peer, packet) in sent.iter() {
+                    if steps.below(4) != 0 {
+                        if let Some(mut ack) = ack_of(packet, protocol) {
+                            if steps.below(4) == 0 {
+                                server.receive(*peer, ack);
+                            } else {
+                                server.process(*peer, &mut ack, &mut host);
+                            }
+                        }
+                    }
+                }
+                println!("tick {step}");
+                let frames = [1.0, 1.0, 1.0, 0.5, 3.25][steps.below(5) as usize];
+                server.tick(&mut world.registry, SECONDS_PER_FRAME * frames, &mut host);
+                print_state(&server, &world);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn print_state(server: &Server<sample::All, sample::AllCues>, world: &World) {
+    let stats = server.stats();
+    println!(
+        "frame={} entities={} clients={} retained={} bad={} accepted={} ready={} removed={} timed_out={} dropped={}",
+        server.frame(),
+        server.replicated_count(),
+        server.client_count(),
+        server.retained_frames(),
+        stats.bad_packets,
+        stats.accepted,
+        stats.ready,
+        stats.removed,
+        stats.timed_out,
+        stats.dropped_frames,
+    );
+    for client in 1..4 {
+        let input = server.input_stats(client);
+        println!(
+            "  input {client}: {} {} {} {} {}",
+            input.applied,
+            input.starved,
+            input.reused,
+            input.latest_received,
+            input.latest_applied,
+        );
+        let bandwidth = server.bandwidth_stats(client);
+        println!(
+            "  bandwidth {client}: {} {} {} {} {}",
+            bandwidth.target_bytes_per_second.to_bits(),
+            bandwidth.available_bytes.to_bits(),
+            bandwidth.in_flight_bytes,
+            bandwidth.delivered_bytes,
+            bandwidth.loss_rate.to_bits(),
+        );
+    }
+    let mut moved = 0;
+    for entity in world.made.iter() {
+        if let Some(value) = world.registry.get(&world.keys.delta, *entity) {
+            moved += value.x as i64 + value.y as i64;
+        }
+    }
+    println!("  moved {moved}");
+}

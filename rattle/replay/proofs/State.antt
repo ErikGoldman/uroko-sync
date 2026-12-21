@@ -1,0 +1,116 @@
+-- One entity's state: its tags, then its components, then the removal of those it lacks.
+
+from RattleGenerated.Prelude use ThisTarget
+mod State ⦃this_target : ThisTarget⦄ where
+
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.component.specs use test_bit
+from Rattle.component.specs.Lemmas.Slots use shifted_down
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from std.Path use ap, sym, ◌∙◌
+from RattleGenerated.Prelude use ◌%◌, ◌+◌, false, true, Bool, List, None, Some, [], drop, length, refl, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from std.List use append_assoc
+from Rattle.wire.specs use low_bits, unread
+from Rattle.replay.specs use Entry, entries_bits
+from Rattle.wire.specs use Buffer
+from Prim.Native.Nat use pred, suc, zero
+from native.List use get_elem?
+use Rattle.replay.crate.needs as needs
+from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+from Rattle.registry.specs use World, alive, contains
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.types use archetype-ReplicateTag as ReplicateTag
+from Rattle.replay.crate.proofs.Entries use inside
+
+from Rattle.replay.specs use PlacesApart, Readable, words_at
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
+from std.Path use subst
+from RattleGenerated.Prelude use Option, cond, eqb
+from Rattle.replay.crate.proofs.Tags use contains_kept
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+-- The entry at a place is the one that `words_at` finds there, since no other has that place.
+pub words_at_found : (entries : List Entry) → PlacesApart entries → (k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry
+    → words_at entries entry.0 ≡ Some entry.2
+words_at_found [] _ k entry found = absurd (grind only found)
+words_at_found (first ∷ rest) apart zero entry found =
+    let same : first ≡ entry = grind only found in
+    grind (same)
+words_at_found (first ∷ rest) apart (suc k) entry found =
+    let apart_rest : PlacesApart rest = λ i j one other at_i at_j same. ap pred (apart (suc i) (suc j) one other at_i at_j same) in
+    let apart_first : first.0 ≡ entry.0 → ⊥ = λ same. absurd {A = ⊥} (omega only (apart zero (suc k) first entry refl found same)) in
+    let not_first : eqb first.0 entry.0 ≡ false = grind (apart_first) in
+    grind (not_first, words_at_found rest apart_rest k entry found)
+
+-- No entry has this place, so `words_at` finds nothing.
+pub words_at_none : (entries : List Entry) (place : ℕ)
+    → ((k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry → entry.0 ≡ place → ⊥) → words_at entries place ≡ None
+words_at_none [] _ _ = refl
+words_at_none (first ∷ rest) place none =
+    let apart_first : first.0 ≡ place → ⊥ = λ same. none zero first refl same in
+    let not_first : eqb first.0 place ≡ false = grind (apart_first) in
+    grind (not_first, words_at_none rest place (λ k entry at same. none (suc k) entry at same))
+
+pub replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back generics known
+    archetype replayed entries rest at_archetype at_replayed not_default was_alive length_is readable apart covers initial =
+  let codecs = known.args.schema.now.components in
+  let chosen = known.in-Some.field-0 in
+  let chosen_is : chosen.now ≡ archetype = grind (known.in-Some.is, known.archetype-archetype.ensures.value, at_archetype) in
+  let entity_is : known.in-Some-entity.field-0 ≡ replayed.entity =
+        grind (known.in-Some-entity.is, known.entity-entity.ensures.found replayed at_replayed not_default) in
+  let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+  let readable_here : Readable encoded (generics.C-Components.portable codecs) chosen.now.components entries =
+        subst (λ (it : Archetype). Readable encoded (generics.C-Components.portable codecs) it.components entries)
+          (sym chosen_is) readable in
+  let (ok, left, applied) = known.apply_components.ensures.reads_back entries rest length_is readable_here apart initial in
+  let entity = known.in-Some-entity.field-0 in
+  let invariant = known.ranges-archetype.archetype-invariant in
+  let after_tags = known.borrow-apply_tags.new in
+  let after_components = known.borrow-apply_components-3.new in
+  let alive_here : alive known.args.registry.old entity ≡ true = grind (was_alive, entity_is) in
+  (refl,
+   grind (left),
+   λ place tag at_tag.
+     let at_chosen : get_elem? chosen.now.tags place ≡ Some tag = grind (at_tag, chosen_is) in
+     let outside : (p : ℕ) (one : ArchetypeComponent) → get_elem? chosen.now.components p ≡ Some one
+           → tag.tag.index ≡ one.id.index → ⊥ =
+           λ p one at_one same. invariant.tags_not_components place p tag one at_chosen at_one same in
+     let set_now = known.apply_tags.ensures.sets place tag at_chosen alive_here in
+     let kept_components = contains_kept after_tags after_components tag.tag entity
+           (known.apply_components.ensures.storage tag.tag.index outside) known.apply_components.ensures.entities in
+     let kept_removal = contains_kept after_components known.args.registry.new tag.tag entity
+           (known.remove_absent.ensures.storage tag.tag.index outside) known.remove_absent.ensures.entities in
+     grind (kept_removal, kept_components, set_now, entity_is),
+   λ place component at_component.
+     let at_chosen : get_elem? chosen.now.components place ≡ Some component = grind (at_component, chosen_is) in
+     let requantized = generics.C-Components.requantized codecs in
+     let words_final : ℕ → Option (List ℕ) = λ index.
+           generics.C-Components.words_in codecs known.this-call.ends known.args.registry.new index entity in
+     elim (bool_cases (test_bit known.args.state.present place)) [
+       | inl set ↦
+           let (k, entry, at_k, is_place) = covers.1 place component at_component set in
+           let (at_place, _, _, _) = readable k entry at_k in
+           let same : entry.1 ≡ component = grind (at_place, is_place, at_component) in
+           let below : k < length entries = inside entries k entry at_k in
+           let applied_k = applied k entry below at_k in
+           let kept = known.remove_absent.ensures.kept place component at_chosen set in
+           let found = words_at_found entries apart k entry at_k in
+           grind (kept, applied_k, same, found, is_place, entity_is)
+       | inr clear ↦
+           let removed = known.remove_absent.ensures.absent place component at_chosen clear in
+           let none = words_at_none entries place (λ k entry at_k same.
+                 let both : true ≡ false = grind (covers.0 k entry at_k, same, clear) in absurd (cc both)) in
+           grind (removed, none, entity_is)
+     ])

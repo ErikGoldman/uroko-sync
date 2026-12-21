@@ -1,0 +1,277 @@
+//! How the game's components and cues are written, each in a way that shows when the two sides disagree.
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{EntityReference, Frames, References, SyncCodec, read_reference, write_reference};
+use cue::{CueCodec, Played};
+use registry::Registry;
+use storage::Entity;
+
+use super::*;
+
+fn write_word(out: &mut BitBuffer, value: i32) {
+    out.write_unsigned_bits(value.cast_unsigned() as u64, 32);
+}
+
+fn read_word(input: &mut BitBuffer) -> Result<i32, DecodeError> {
+    Ok((input.read_unsigned_bits(32)? as u32).cast_signed())
+}
+
+fn toward_zero(error: i32, units: i32) -> i32 {
+    if error > 0 { (error - units).max(0) } else { (error + units).min(0) }
+}
+
+/// Sends a change from the baseline in 16 bits, so a delta against the wrong baseline gives a wrong value.
+#[derive(Clone, Copy, Drop)]
+pub struct PosCodec;
+
+impl SyncCodec for PosCodec {
+    type Value = Pos;
+    type Quantized = [i32; 2];
+    type Error = [i32; 2];
+
+    const INTERPOLATES: bool = true;
+    const BLENDS_ERRORS: bool = true;
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Pos) -> [i32; 2] {
+        [value.x, value.y]
+    }
+
+    fn dequantize(&self, quantized: [i32; 2]) -> Pos {
+        Pos { x: quantized[0], y: quantized[1] }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<[i32; 2]>,
+        current: [i32; 2],
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        for i in 0..2 {
+            match baseline {
+                Some(baseline) => {
+                    let change = current[i].wrapping_sub(baseline[i]).cast_unsigned();
+                    out.write_unsigned_bits((change & 0xffff) as u64, 16);
+                }
+                None => write_word(out, current[i]),
+            }
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<[i32; 2]>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<[i32; 2], DecodeError> {
+        let mut values = [0; 2];
+        for i in 0..2 {
+            values[i] = match baseline {
+                Some(baseline) => baseline[i].wrapping_add((input.read_unsigned_bits(16)? as u16).cast_signed() as i32),
+                None => read_word(input)?,
+            };
+        }
+        Ok(values)
+    }
+
+    fn interpolate(&self, from: [i32; 2], to: [i32; 2], alpha: f32) -> [i32; 2] {
+        let between = |i: usize| from[i] + ((to[i] - from[i]) as f32 * alpha).round() as i32;
+        [between(0), between(1)]
+    }
+
+    fn should_roll_back(&self, predicted: [i32; 2], authoritative: [i32; 2]) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, shown: [i32; 2], actual: [i32; 2]) -> [i32; 2] {
+        [shown[0] - actual[0], shown[1] - actual[1]]
+    }
+
+    fn with_error(&self, actual: [i32; 2], error: [i32; 2]) -> [i32; 2] {
+        [actual[0] + error[0], actual[1] + error[1]]
+    }
+
+    fn blend_out(&self, error: [i32; 2], seconds: f32) -> [i32; 2] {
+        let units = (seconds * ERROR_UNITS_PER_SECOND).round() as i32;
+        [toward_zero(error[0], units), toward_zero(error[1], units)]
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct HpCodec;
+
+impl SyncCodec for HpCodec {
+    type Value = Hp;
+    type Quantized = u32;
+    type Error = ();
+
+    fn quantize(&self, value: &Hp) -> u32 {
+        value.value
+    }
+
+    fn dequantize(&self, quantized: u32) -> Hp {
+        Hp { value: quantized }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<u32>, current: u32, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(current as u64, 32);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<u32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u32, DecodeError> {
+        Ok(input.read_unsigned_bits(32)? as u32)
+    }
+
+    fn error_between(&self, _: u32, _: u32) {}
+}
+
+/// Its bits carry the frames that the writer was given, and the reader refuses them unless it was given the same, so
+/// that every test that sends inputs or walkers checks that both sides agree on the frames of a value.
+#[derive(Clone, Copy, Drop)]
+pub struct WalkCodec;
+
+impl SyncCodec for WalkCodec {
+    type Value = Walk;
+    type Quantized = i32;
+    type Error = ();
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Walk) -> i32 {
+        value.dx
+    }
+
+    fn dequantize(&self, quantized: i32) -> Walk {
+        Walk { dx: quantized }
+    }
+
+    fn serialize<R: References>(&self, frames: Frames, _: Option<i32>, current: i32, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(frames.current as u64, 32);
+        out.write_unsigned_bits(frames.baseline as u64, 32);
+        write_word(out, current);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        frames: Frames,
+        _: Option<i32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<i32, DecodeError> {
+        let current = input.read_unsigned_bits(32)? as u32;
+        let written = Frames { current, baseline: input.read_unsigned_bits(32)? as u32 };
+        if written != frames {
+            return Err(DecodeError::Invalid);
+        }
+        read_word(input)
+    }
+
+    fn should_roll_back(&self, predicted: i32, authoritative: i32) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: i32, _: i32) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct LinkCodec;
+
+impl SyncCodec for LinkCodec {
+    type Value = Link;
+    type Quantized = EntityReference;
+    type Error = ();
+
+    const HAS_REFERENCES: bool = true;
+
+    fn quantize(&self, value: &Link) -> EntityReference {
+        value.to
+    }
+
+    fn dequantize(&self, quantized: EntityReference) -> Link {
+        Link { to: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        current: EntityReference,
+        references: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        write_reference(out, current.entity, references);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<EntityReference, DecodeError> {
+        read_reference(input, references)
+    }
+
+    fn error_between(&self, _: EntityReference, _: EntityReference) {}
+}
+
+#[derive(Clone, Drop)]
+pub struct BangCodec {
+    pub log: CueLog,
+}
+
+impl CueCodec for BangCodec {
+    type Value = Bang;
+    type Stored = (u32, EntityReference);
+
+    ghost stored = { λ bang. (bang.id, bang.at) };
+    ghost restored = { λ words. record { id = words.0; at = words.1 } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Bang";
+    const HAS_REFERENCES: bool = true;
+
+    fn serialize<R: References>(&self, value: &Bang, references: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(value.id as u64, 16);
+        write_reference(out, value.at.entity, references);
+    }
+
+    fn deserialize<R: References>(&self, references: &R, input: &mut BitBuffer) -> Result<Bang, DecodeError> {
+        let id = input.read_unsigned_bits(16)? as u32;
+        Ok(Bang { id, at: read_reference(input, references)? })
+    }
+
+    #[unconfined]
+    fn play(&self, _: &mut Registry, entity: Entity, value: &Bang, played: Played) -> bool {
+        let late_frames = (played.late_seconds as f64 / SECONDS_PER_FRAME).round() as u32;
+        let at = value.at.entity;
+        self.log.borrow_mut().push(CueDone::Played { entity, id: value.id, frame: played.frame, late_frames, at });
+        true
+    }
+
+    #[unconfined]
+    fn roll_back(&self, _: &mut Registry, entity: Entity, value: &Bang) {
+        self.log.borrow_mut().push(CueDone::TakenBack { entity, id: value.id });
+    }
+
+    fn same(&self, one: &Bang, other: &Bang) -> bool {
+        one.id == other.id
+    }
+
+    fn store(value: &Bang) -> (u32, EntityReference) {
+        (value.id, value.at)
+    }
+
+    fn restore((id, at): (u32, EntityReference)) -> Bang {
+        Bang { id, at }
+    }
+}

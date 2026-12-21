@@ -1,0 +1,30 @@
+//! How component values are quantized, stored, sent and compared, and which of them an archetype has.
+//!
+//! Nothing here knows of a server or a client. Quantized values are kept as words, so that values of any type share
+//! one buffer, and frames are compared and copied without knowing what is in them.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod archetype;
+mod builtin;
+mod codec;
+mod components;
+mod frame;
+mod ids;
+mod references;
+#[cfg(test)]
+mod tests;
+mod words;
+
+pub use archetype::{
+    Archetype, ArchetypeComponent, ArchetypeError, ArchetypeId, Audience, Interpolation, MAX_ARCHETYPE_COMPONENTS,
+    MAX_ARCHETYPE_TAGS, Replicate, ReplicateTag,
+};
+pub use builtin::{NetworkOwner, OwnerCodec, Replicated};
+pub use codec::{Frames, SyncCodec};
+pub use components::{Components, Entry, Traits};
+pub use frame::{FrameData, FrameView, changed_components};
+pub use ids::{ClientId, NO_CLIENT, NetworkId, audience_includes};
+pub use references::{EntityReference, NoReferences, References, read_reference, write_reference};
+pub use words::Words;

@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "schema",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//component",
+        "//cue",
+        "@uroko//bit_buffer",
+        "@rattle//library/std",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "schema_test",
+    size = "small",
+    crate = ":schema",
+)

@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Words ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌
+from Rattle.component.crate.needs use
+    words-impl-Words-for-i32-N-load-loop-i-preserved-goal, words-impl-Words-for-i32-N-load-returns-goal,
+    words-impl-Words-for-i32-N-store-loop-i-preserved-goal, words-impl-Words-for-i32-N-store-returns-goal
+from Rattle.component.specs use FilledTo, fill_next, filled, signed, unsigned
+from RattleLanguage.Target use address_space
+from native.List use set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub words-impl-Words-for-i32-N-store-loop-i-preserved {𝓁} : words-impl-Words-for-i32-N-store-loop-i-preserved-goal {𝓁}
+words-impl-Words-for-i32-N-store-loop-i-preserved g known =
+    let i = known.loop-i.i in
+    let item = known.element-self.value in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+      mod-eq_of_lt (omega only (known.loop-i-test.is, known.ranges.generics-N)) in
+    let below : i < length known.loop-i.out =
+      omega only (known.loop-i-test.is, known.loop-i.out-keeps_length, known.requires) in
+    let step = fill_next (unsigned 32) known.args.self known.loop-i.out i item below known.element-self.is
+      known.loop-i.invariant in
+    subst (FilledTo (unsigned 32) known.args.self (set known.loop-i.out i known.cast_unsigned-out.result))
+      {x = i + 1} {y = (i + 1) % address_space known.target} (sym next)
+      (subst (λ it. FilledTo (unsigned 32) known.args.self (set known.loop-i.out i it) (i + 1))
+        {x = unsigned 32 item} {y = known.cast_unsigned-out.result} (sym known.cast_unsigned-out.ensures.value) step)
+
+pub words-impl-Words-for-i32-N-store-returns {𝓁} : words-impl-Words-for-i32-N-store-returns-goal {𝓁}
+words-impl-Words-for-i32-N-store-returns g known =
+    let done : known.loop-i.i ≡ g.N = omega only (known.loop-i-test.is, known.loop-i.is-between) in
+    record {
+      value = known.end-out
+        ∙ filled (unsigned 32) known.args.self known.loop-i.out g.N
+            (known.loop-i.out-keeps_length ∙ known.requires) known.ranges.self-length
+            (subst (FilledTo (unsigned 32) known.args.self known.loop-i.out) done known.loop-i.invariant);
+      fits = (known.ranges.self-length, λ i value found. known.ranges.self-items i value found);
+    }
+
+pub words-impl-Words-for-i32-N-load-loop-i-preserved {𝓁} : words-impl-Words-for-i32-N-load-loop-i-preserved-goal {𝓁}
+words-impl-Words-for-i32-N-load-loop-i-preserved g known =
+    let i = known.loop-i.i in
+    let item = known.element-words.value in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+      mod-eq_of_lt (omega only (known.loop-i-test.is, known.ranges.generics-N)) in
+    let below : i < length known.loop-i.values =
+      omega only (known.loop-i-test.is, known.ranges-loop-i.values-length) in
+    let step = fill_next (signed 32) known.args.words.now known.loop-i.values i item below known.element-words.is
+      known.loop-i.invariant in
+    subst (FilledTo (signed 32) known.args.words.now (set known.loop-i.values i known.cast_signed-values.result))
+      {x = i + 1} {y = (i + 1) % address_space known.target} (sym next)
+      (subst (λ it. FilledTo (signed 32) known.args.words.now (set known.loop-i.values i it) (i + 1))
+        {x = signed 32 item} {y = known.cast_signed-values.result} (sym known.cast_signed-values.ensures.value) step)
+
+pub words-impl-Words-for-i32-N-load-returns {𝓁} : words-impl-Words-for-i32-N-load-returns-goal {𝓁}
+words-impl-Words-for-i32-N-load-returns g known =
+    let done : known.loop-i.i ≡ g.N = omega only (known.loop-i-test.is, known.loop-i.is-between) in
+    filled (signed 32) known.args.words.now known.loop-i.values g.N known.ranges-loop-i.values-length known.requires
+      (subst (FilledTo (signed 32) known.args.words.now known.loop-i.values) done known.loop-i.invariant)

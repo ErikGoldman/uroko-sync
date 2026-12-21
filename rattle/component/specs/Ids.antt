@@ -1,0 +1,29 @@
+-- The parts of a network id, and who may see what.
+
+from RattleGenerated.Prelude use Bool, cond, eqb, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌
+from Rattle.component.types use
+    All, EveryoneExceptOwner, Owner, archetype-Audience as Audience
+
+-- A client's own number, a wire id in 20 bits and a version in 32, from the highest bits down.
+abbrev pub network_id : (client wire_id version : ℕ) → ℕ
+network_id client wire_id version = (client * 2 ^ 20 + wire_id % 2 ^ 20) * 2 ^ 32 + version
+
+abbrev pub client_of : ℕ → ℕ
+client_of id = id / 2 ^ 32 / 2 ^ 20 % 2 ^ 8
+
+abbrev pub wire_id_of : ℕ → ℕ
+wire_id_of id = id / 2 ^ 32 % 2 ^ 20
+
+abbrev pub version_of : ℕ → ℕ
+version_of id = id % 2 ^ 32
+
+pub parts_of_network_id : (client wire_id version : ℕ) → client < 2 ^ 8 → wire_id < 2 ^ 20 → version < 2 ^ 32
+    → (client_of (network_id client wire_id version) ≡ client) × (wire_id_of (network_id client wire_id version) ≡ wire_id)
+      × (version_of (network_id client wire_id version) ≡ version)
+parts_of_network_id client wire_id version client_fits wire_id_fits version_fits = (omega, omega, omega)
+
+-- An owner of 255 is none.
+abbrev pub sees : Audience → (owner client : ℕ) → Bool
+sees All _ _ = true
+sees Owner owner client = not (eqb owner 255) && eqb owner client
+sees EveryoneExceptOwner owner client = eqb owner 255 || not (eqb owner client)

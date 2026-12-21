@@ -1,0 +1,31 @@
+-- What kind a cue is of, and what it means to emit one.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.cue.types use
+    First, Rest, cues-CueValue as CueValue, cues-NoCue as NoCue, queue-CueQueue as CueQueue
+from Rattle.storage.types use entity-Entity as Entity
+from RattleIeee.Float use Float
+pub from Rattle.component.specs use Appends, Holds, IsCount, IsSize, ReadsBack, append, counted, first_or
+
+abbrev pub either_cue {ℓ} : {One Other : Type 0} {A : Type ℓ} → (One → A) → (Other → A) → CueValue One Other → A
+either_cue of_one _ (First value) = of_one value
+either_cue _ of_other (Rest value) = of_other value
+
+abbrev pub as_rest : {One Other : Type 0} → Option Other → Option (CueValue One Other)
+as_rest None = None
+as_rest (Some value) = Some (Rest value)
+
+-- The cue comes after those that are there, with its value's words after theirs, and expires in its own frame or later.
+abbrev pub Emits : (old new : CueQueue) (entity : Entity) (frame : ℕ) (relevance_seconds : Float) (only_to_owner : Bool)
+    (kind : ℕ) (words : List ℕ) → Type 0
+Emits old new entity frame relevance_seconds only_to_owner kind words =
+    (expires : ℕ) × (frame ≤ expires)
+    × (new ≡ record {
+        seconds_per_frame = old.seconds_per_frame;
+        cues = old.cues ++ (record {
+          entity = entity; frame = frame; expires = expires; relevance_seconds = relevance_seconds;
+          only_to_owner = only_to_owner; kind = kind;
+        } ∷ []);
+        words = old.words ++ words;
+      })

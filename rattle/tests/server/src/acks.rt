@@ -1,0 +1,338 @@
+#![dialect(Rust)]
+
+use server::{Decision, Event, ServerOptions};
+use storage::Entity;
+use wire::{BASELINE_RETENTION, NetworkIdWidth, Protocol};
+
+use crate::fixtures::{GameServer, Net, World, moving_server, options, step};
+use crate::packets::{ack, delta_moving_bits, one_moving_bytes, update_bytes};
+
+/// Options that let one record of a moving entity through per tick.
+fn one_record_per_tick() -> ServerOptions {
+    ServerOptions { bytes_per_tick: one_moving_bytes(), mtu_bytes: one_moving_bytes(), ..options() }
+}
+
+#[test]
+fn a_destroy_goes_before_updates_that_the_budget_has_no_room_for() {
+    let (mut world, mut server, moving) = moving_server(one_record_per_tick());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    net.decider.usual.priority = 1.0;
+    let destroyed = world.spawn(server.schema(), moving, 1, 1);
+    net.decider.choose(destroyed, 100.0);
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    step(&mut server, &mut world, &mut net);
+    for (client, update) in net.updates(server.schema()) {
+        assert_eq!(update.network_ids(), [1]);
+        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+    }
+
+    assert!(world.registry.destroy(destroyed));
+    world.spawn(server.schema(), moving, 2, 2);
+    step(&mut server, &mut world, &mut net);
+    let updates = net.updates(server.schema());
+    assert_eq!(updates.len(), 2);
+    for (client, update) in updates {
+        assert_eq!(update.records.len(), 1);
+        assert!(update.records[0].destroys);
+        assert_eq!(update.records[0].network_id, 1);
+        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+    }
+
+    step(&mut server, &mut world, &mut net);
+    let updates = net.updates(server.schema());
+    assert_eq!(updates.len(), 2);
+    for (_, update) in updates {
+        assert_eq!(update.records.len(), 1);
+        assert!(!update.records[0].destroys);
+        assert_eq!(update.records[0].delta(server.schema()), (2, 2));
+    }
+}
+
+#[test]
+fn a_destroy_is_sent_again_until_it_is_acknowledged() {
+    let (mut world, mut server, moving) = moving_server(one_record_per_tick());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+    net.sent.clear();
+
+    assert!(world.registry.destroy(entity));
+    step(&mut server, &mut world, &mut net);
+    let first = net.update(server.schema());
+    step(&mut server, &mut world, &mut net);
+    let again = net.update(server.schema());
+    for update in [&first, &again] {
+        assert_eq!(update.records.len(), 1);
+        assert!(update.records[0].destroys);
+        assert_eq!(update.records[0].network_id, 1);
+    }
+    assert!(again.frame > first.frame);
+
+    assert!(server.process(1, &mut again.ack(server.options().protocol), &mut net));
+    step(&mut server, &mut world, &mut net);
+    assert!(net.sent.is_empty());
+}
+
+#[test]
+fn a_network_id_is_not_given_again_before_the_client_acknowledges_its_destroy() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let first = world.spawn(server.schema(), moving, 1, 1);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.update(server.schema()).network_ids(), [1]);
+
+    assert!(world.registry.destroy(first));
+    step(&mut server, &mut world, &mut net);
+    net.sent.clear();
+    world.spawn(server.schema(), moving, 2, 2);
+    step(&mut server, &mut world, &mut net);
+    let update = net.update(server.schema());
+    let destroys: Vec<bool> = update.records.iter().map(|record| record.destroys).collect();
+    assert_eq!(destroys, [true, false]);
+    assert_eq!(update.network_ids(), [1, 2]);
+}
+
+#[test]
+fn each_client_gets_a_network_id_again_once_it_has_acknowledged_its_destroy() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    let first = world.spawn(server.schema(), moving, 1, 1);
+    step(&mut server, &mut world, &mut net);
+    net.sent.clear();
+
+    assert!(world.registry.destroy(first));
+    step(&mut server, &mut world, &mut net);
+    let updates = net.updates(server.schema());
+    let destroy = Net::update_to(&updates, 1);
+    assert!(destroy.records[0].destroys);
+    assert!(server.process(1, &mut destroy.ack(protocol), &mut net));
+
+    world.spawn(server.schema(), moving, 2, 2);
+    step(&mut server, &mut world, &mut net);
+    let updates = net.updates(server.schema());
+    assert_eq!(Net::update_to(&updates, 1).network_ids(), [1]);
+    assert_eq!(Net::update_to(&updates, 2).network_ids(), [1, 2]);
+
+    for (client, update) in updates.iter() {
+        assert!(server.process(*client, &mut update.ack(protocol), &mut net));
+    }
+    world.spawn(server.schema(), moving, 3, 3);
+    step(&mut server, &mut world, &mut net);
+    let updates = net.updates(server.schema());
+    assert_eq!(Net::update_to(&updates, 2).network_ids(), [1]);
+}
+
+#[test]
+fn a_client_that_comes_later_gets_network_ids_from_1() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    let first = world.spawn(server.schema(), moving, 1, 1);
+    step(&mut server, &mut world, &mut net);
+    assert!(world.registry.destroy(first));
+    step(&mut server, &mut world, &mut net);
+
+    world.spawn(server.schema(), moving, 2, 2);
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.update(server.schema()).network_ids(), [1]);
+}
+
+#[test]
+fn a_late_acknowledgement_still_makes_its_frame_a_baseline() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+    let first = net.update(server.schema());
+    world.move_to(entity, 2, 3);
+    step(&mut server, &mut world, &mut net);
+    let second = net.update(server.schema());
+    assert!(second.records[0].is_full());
+
+    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+    assert!(!server.process(1, &mut first.ack(protocol), &mut net));
+    assert!(server.process(1, &mut second.ack(protocol), &mut net));
+    assert!(!server.process(1, &mut second.ack(protocol), &mut net));
+
+    world.move_to(entity, 3, 4);
+    step(&mut server, &mut world, &mut net);
+    let third = net.update(server.schema());
+    assert_eq!(third.records[0].baseline(), Some(second.frame));
+    assert_eq!(third.records[0].delta(server.schema()), (3, 4));
+}
+
+#[test]
+fn clients_share_the_frame_that_they_acknowledged_until_both_are_gone() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(server.retained_frames(), 1);
+    assert_eq!(server.retained_frame_bytes(), 8);
+
+    for (client, update) in net.updates(server.schema()) {
+        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+    }
+    assert_eq!(server.retained_frames(), 1);
+    assert!(server.remove_client(1, &mut net));
+    assert_eq!(server.retained_frames(), 1);
+    assert!(server.remove_client(2, &mut net));
+    assert_eq!(server.retained_frames(), 0);
+    assert_eq!(server.retained_frame_bytes(), 0);
+}
+
+#[test]
+fn no_more_unacknowledged_frames_of_an_entity_are_kept_than_can_be_baselines() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 0, 0);
+    for i in 0..70 {
+        world.move_to(entity, i, i);
+        step(&mut server, &mut world, &mut net);
+    }
+    assert_eq!(net.sent.len(), 70);
+    assert_eq!(server.retained_frames(), BASELINE_RETENTION);
+}
+
+#[test]
+fn a_client_can_still_acknowledge_after_another_is_removed() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+    let updates = net.updates(server.schema());
+
+    assert!(server.remove_client(1, &mut net));
+    assert!(server.has_client(2));
+    let mut acknowledgement = Net::update_to(&updates, 2).ack(server.options().protocol);
+    assert!(server.process(2, &mut acknowledgement, &mut net));
+}
+
+#[test]
+fn an_acknowledged_state_makes_the_next_update_a_small_delta() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 100, 100);
+    step(&mut server, &mut world, &mut net);
+    let first = net.update(server.schema());
+    assert_eq!(first.bytes, one_moving_bytes());
+    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+
+    world.move_to(entity, 105, 100);
+    step(&mut server, &mut world, &mut net);
+    let delta = net.update(server.schema());
+    assert_eq!(delta.bytes, update_bytes(protocol, delta_moving_bits(1)));
+    assert_eq!(delta.records[0].delta(server.schema()), (105, 100));
+}
+
+#[test]
+fn a_frame_that_one_client_sent_is_kept_when_another_refuses_it_for_budget() {
+    let (mut world, mut server, moving) =
+        moving_server(ServerOptions { mtu_bytes: 4096, decision_interval_frames: 0, ..one_record_per_tick() });
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    let shared = world.spawn(server.schema(), moving, 1, 1);
+    let filler = world.spawn(server.schema(), moving, 2, 2);
+    let first = Decision { priority: 100.0, ..Decision::ALWAYS };
+    net.decider.chosen.push((Some(1), shared, first));
+    net.decider.chosen.push((Some(2), filler, first));
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    let updates = net.updates(server.schema());
+    let sent: Vec<(u64, usize, (i32, i32))> = updates
+        .iter()
+        .map(|(client, update)| (*client, update.records.len(), update.records[0].delta(server.schema())))
+        .collect();
+    assert_eq!(sent, [(1, 1, (1, 1)), (2, 1, (2, 2))]);
+    assert_eq!(server.retained_frames(), 2);
+    assert!(server.process(1, &mut Net::update_to(&updates, 1).ack(protocol), &mut net));
+}
+
+#[test]
+fn an_update_too_big_for_any_packet_is_reported_and_its_frame_given_up() {
+    let mtu_bytes = one_moving_bytes() - 1;
+    let (mut world, mut server, moving) = moving_server(ServerOptions { mtu_bytes, ..options() });
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 1, 1);
+    net.events.clear();
+    step(&mut server, &mut world, &mut net);
+
+    assert!(net.sent.is_empty());
+    assert_eq!(server.retained_frames(), 0);
+    assert_eq!(server.retained_frame_bytes(), 0);
+    let too_big = Event::UpdateExceedsMtu { client: 1, entity, archetype: moving, packet_bytes: one_moving_bytes() };
+    assert_eq!(net.events, [too_big]);
+}
+
+fn protocol_with_pending_acks(count: u32) -> Protocol {
+    Protocol::new(NetworkIdWidth::standard(), count).unwrap()
+}
+
+/// A server whose entity moves in every tick, and whose client remembers this many packets.
+fn moving_with_pending_acks(count: u32) -> (World, GameServer, Net, Entity) {
+    let protocol = protocol_with_pending_acks(count);
+    let (mut world, mut server, moving) = moving_server(ServerOptions::new(protocol));
+    let mut net = Net::with_protocol(protocol);
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 0, 0);
+    (world, server, net, entity)
+}
+
+#[test]
+fn packet_ids_start_again_at_1_after_the_largest_that_the_protocol_has() {
+    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(3);
+    let mut ids = Vec::new();
+    for i in 1..=5 {
+        world.move_to(entity, i, i);
+        step(&mut server, &mut world, &mut net);
+        ids.push(net.update(server.schema()).packet_id);
+    }
+    assert_eq!(ids, [1, 2, 3, 1, 2]);
+}
+
+#[test]
+fn an_acknowledged_packet_id_means_the_last_packet_that_had_it() {
+    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(3);
+    for i in 1..=4 {
+        world.move_to(entity, i, i);
+        step(&mut server, &mut world, &mut net);
+    }
+    assert_eq!(net.updates(server.schema()).last().unwrap().1.frame, 4);
+    assert!(server.process(1, &mut ack(&[1], server.options().protocol), &mut net));
+
+    world.move_to(entity, 9, 9);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.update(server.schema()).records[0].baseline(), Some(4));
+}
+
+#[test]
+fn only_the_newest_packets_that_a_client_may_leave_unacknowledged_can_be_acknowledged() {
+    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(4);
+    for i in 1..=6 {
+        world.move_to(entity, i, i);
+        step(&mut server, &mut world, &mut net);
+    }
+    let protocol = server.options().protocol;
+    assert!(!server.process(1, &mut ack(&[2], protocol), &mut net));
+    assert!(server.process(1, &mut ack(&[3], protocol), &mut net));
+}

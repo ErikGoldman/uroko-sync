@@ -1,0 +1,64 @@
+const NO_PLACE: u32 = u32::MAX;
+
+/// A set of small numbers that can be listed. Removing one moves the last into its place.
+#[derive(Drop)]
+pub(crate) struct Members {
+    members: Vec<u32>,
+    /// Where each number is in `members`.
+    places: Vec<u32>,
+}
+
+impl Members {
+    pub fn new() -> Members {
+        Members { members: Vec::new(), places: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// None past the last place.
+    pub fn get(&self, place: usize) -> Option<u32>
+        ensures { (member : _) → result ≡ Some member → place < length self.now.members }
+    {
+        if place < self.members.len() { Some(self.members[place]) } else { None }
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.members
+    }
+
+    /// Does nothing once there are 2^32 - 1 members, which is more than there can be entities.
+    pub fn insert(&mut self, member: u32) {
+        let index = member as usize;
+        if index >= self.places.len() {
+            self.places.resize(index + 1, NO_PLACE);
+        }
+        let place = self.members.len();
+        if self.places[index] == NO_PLACE && place < NO_PLACE as usize {
+            self.places[index] = place as u32;
+            self.members.push(member);
+        }
+    }
+
+    pub fn remove(&mut self, member: u32) {
+        let Some(&place) = self.places.get(member as usize) else {
+            return;
+        };
+        let place = place as usize;
+        if place >= self.members.len() {
+            return;
+        }
+        self.members.swap_remove(place);
+        if let Some(&moved) = self.members.get(place) {
+            if let Some(moved_place) = self.places.get_mut(moved as usize) {
+                *moved_place = place as u32;
+            }
+        }
+        self.places[member as usize] = NO_PLACE;
+    }
+}

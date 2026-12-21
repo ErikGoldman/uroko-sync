@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Archetypes
+pub mod Components
+pub mod Frames
+pub mod References
+pub mod Words
+
+pub from Archetypes use
+    archetype-impl-Archetype-add_component-invariant_of-self,
+    archetype-impl-Archetype-add_component-overflow_add-error_words,
+    archetype-impl-Archetype-add_component-overflow_add-words,
+    archetype-impl-Archetype-add_component-returns-clause-are_of,
+    archetype-impl-Archetype-add_tag-returns-clause-are_tags, archetype-impl-Archetype-add_tag-invariant_of-self,
+    archetype-impl-Archetype-is_predictable-loop-i-preserved,
+    archetype-impl-Archetype-is_predictable-returns,
+    archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back
+pub from Components use
+    components-impl-Components-for-Entry-C-Rest-quantize-returns,
+    components-impl-Components-for-Entry-C-Rest-deserialize-returns,
+    components-impl-Components-for-Entry-C-Rest-interpolate-returns,
+    components-impl-Components-for-Entry-C-Rest-add_error-returns
+pub from Frames use
+    frame-changed_components-loop-i-preserved, frame-changed_components-returns,
+    frame-impl-FrameData-component_mut-index-requires,
+    frame-impl-FrameData-component_mut-overflow_add-result,
+    frame-impl-FrameData-component_mut-returns-clause-marks,
+    frame-impl-FrameData-component_mut-returns-clause-size,
+    frame-impl-FrameView-a-component-index-requires,
+    frame-impl-FrameView-a-component-overflow_add-result,
+    frame-impl-FrameView-a-component-returns-clause-size,
+    frame-impl-FrameView-a-has-returns
+pub from References use
+    references-write_reference-returns
+pub from Words use
+    words-impl-Words-for-i32-N-load-loop-i-preserved, words-impl-Words-for-i32-N-load-returns,
+    words-impl-Words-for-i32-N-store-loop-i-preserved, words-impl-Words-for-i32-N-store-returns
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

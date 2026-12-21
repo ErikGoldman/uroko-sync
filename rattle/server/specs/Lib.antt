@@ -1,0 +1,189 @@
+-- What the server's contracts say of the schema's archetypes and components.
+
+pub from Rattle.component.specs use AreSized, IsSize
+pub from Rattle.schema.specs use IsInput
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, ◌⊎◌, eqb, false, length, not, true, ℕ, ◌≡◌, ◌-◌, ◌<◌, ◌^◌
+from native.List use get_elem?, get_or
+from Rattle.storage.specs.Lists use is_some, place_of
+from Rattle.storage.specs.Sets use is_dirty
+from Rattle.registry.specs use World, members_at
+pub from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.types use builtin-Replicated as Replicated, archetype-ArchetypeId as ArchetypeId, archetype-Archetype as Archetype,
+    archetype-ReplicateTag as ReplicateTag, archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.server.types use slots-Slot as Slot, slots-Slots as Slots, subscribers-Subscribers as Subscribers, subscribers-Changes as Changes,
+    host-Destroyed as Destroyed, changes-Watched as Watched
+from std.List use map
+
+-- The entity in a slot and its archetype, if the slot is in use.
+abbrev pub occupant : List Slot → ℕ → Option (Entity × ArchetypeId)
+occupant slots place = elim (get_elem? slots place) [
+  | Some slot ↦ cond slot.active (Some (slot.entity, slot.archetype)) None
+  | None ↦ None
+  ]
+
+-- The archetype of each slot, by slot.
+abbrev pub Archetypes : Type 0
+Archetypes = List ArchetypeId
+
+abbrev pub entities_of : List Slot → List Entity
+entities_of = map (λ slot. slot.entity)
+
+abbrev pub archetypes_of : List Slot → Archetypes
+archetypes_of = map (λ slot. slot.archetype)
+
+-- The slot of an entity index, as `by_entity_index` keeps it: none past its end, or where it has the most a `u32` holds.
+abbrev pub slot_of_index : List ℕ → ℕ → Option ℕ
+slot_of_index by_index index = elim (get_elem? by_index index) [
+  | None ↦ None
+  | Some slot ↦ cond (eqb slot (2 ^ 32 - 1)) None (Some slot)
+  ]
+
+-- Whether the slot's archetype sends the component or tag that `sync_slots` are of: those that don't have the most a
+-- `u8` holds.
+-- Past the end of `sync_slots` is the same as `NOT_SENT`.
+abbrev pub sends_place : List ℕ → ℕ → Bool
+sends_place sync_slots archetype = not (eqb (get_or sync_slots archetype (2 ^ 8 - 1)) (2 ^ 8 - 1))
+
+abbrev pub sends_in : List ℕ → Option ArchetypeId → Bool
+sends_in _ None = false
+sends_in sync_slots (Some archetype) = sends_place sync_slots archetype.field-0
+
+abbrev pub sends : List ℕ → Archetypes → ℕ → Bool
+sends sync_slots archetypes slot = sends_in sync_slots (get_elem? archetypes slot)
+
+abbrev pub has_slot : Archetypes → ℕ → Bool
+has_slot archetypes slot = is_some (get_elem? archetypes slot)
+
+abbrev pub IsListed : List ℕ → ℕ → Type 0
+IsListed listed slot = is_some (place_of listed slot) ≡ true
+
+-- What was listed stays listed.
+abbrev pub Keeps : (old new : List ℕ) → Type 0
+Keeps old new = (slot : ℕ) → IsListed old slot → IsListed new slot
+
+-- Which entity index has which slot, and which archetype each slot is of, are the same.
+abbrev pub SameShape : (old new : Slots) → Type 0
+SameShape old new = (new.by_entity_index ≡ old.by_entity_index) × (archetypes_of new.slots ≡ archetypes_of old.slots)
+    × (entities_of new.slots ≡ entities_of old.slots)
+
+-- A change of the entity with this index has been counted: in its slot, if it has one and the change counts there.
+abbrev pub Counted : (counts : ℕ → Bool) (by_index : List ℕ) (listed : List ℕ) (index : ℕ) → Type 0
+Counted counts by_index listed index =
+    (slot : ℕ) → slot_of_index by_index index ≡ Some slot → counts slot ≡ true → IsListed listed slot
+
+-- Every entity index that the component or tag has as dirty in the registry has been counted.
+abbrev pub CountsDirty : World → (id : Entity) → (counts : ℕ → Bool) (by_index listed : List ℕ) → Type 0
+CountsDirty world id counts by_index listed =
+    (set : _) → members_at world id ≡ Some set → (index : ℕ) → is_dirty set index ≡ true
+    → Counted counts by_index listed index
+
+-- A subscriber's changes, from `old` to `new`, keep what they had and gain the frame's destroyed and changed slots.
+abbrev pub Notes : (old new : Changes) (destroyed : List Destroyed) (changed : List ℕ) → Type 0
+Notes old new destroyed changed =
+    Keeps old.destroyed.listed new.destroyed.listed × Keeps old.changed.listed new.changed.listed
+    × ((k : ℕ) (gone : Destroyed) → get_elem? destroyed k ≡ Some gone → IsListed new.destroyed.listed gone.slot)
+    × ((k slot : ℕ) → get_elem? changed k ≡ Some slot → IsListed new.changed.listed slot)
+
+-- The component or tag is watched, and a change of it counts in the archetype.
+abbrev pub IsWatched : List Watched → Entity → (archetype : ℕ) → Type 0
+IsWatched watched id archetype =
+    (place : ℕ) × (entry : Watched) × (get_elem? watched place ≡ Some entry) × (entry.id ≡ id)
+    × (sends_place entry.sync_slots archetype ≡ true)
+
+-- The archetype's tags before `count` are watched, as in the archetype at `index`.
+abbrev pub TagsWatched : List Watched → List ReplicateTag → (index count : ℕ) → Type 0
+TagsWatched watched tags index count =
+    (place : ℕ) (tag : ReplicateTag) → place < count → get_elem? tags place ≡ Some tag → IsWatched watched tag.tag index
+
+-- The same of its components.
+abbrev pub ComponentsWatched : List Watched → List ArchetypeComponent → (index count : ℕ) → Type 0
+ComponentsWatched watched components index count =
+    (place : ℕ) (component : ArchetypeComponent) → place < count → get_elem? components place ≡ Some component
+    → IsWatched watched component.id index
+
+-- Every tag and component of the archetypes before `count` is watched, and counts in its archetype.
+abbrev pub WatchesUpTo : List Watched → List Archetype → (count : ℕ) → Type 0
+WatchesUpTo watched archetypes count =
+    (index : ℕ) (archetype : Archetype) → index < count → get_elem? archetypes index ≡ Some archetype
+    → TagsWatched watched archetype.tags index (length archetype.tags)
+      × ComponentsWatched watched archetype.components index (length archetype.components)
+
+-- The list has the value somewhere.
+abbrev pub Holds : {A : Type 0} → List A → A → Type 0
+Holds xs x = (place : ℕ) × (get_elem? xs place ≡ Some x)
+
+-- ---- How the slots and the index of entities agree
+
+-- No item is in two places.
+abbrev pub Distinct : List ℕ → Type 0
+Distinct items = (place other item : ℕ) → get_elem? items place ≡ Some item → get_elem? items other ≡ Some item
+    → place ≡ other
+
+abbrev pub entity_indices : List Slot → List ℕ
+entity_indices = map (λ slot. slot.entity.index)
+
+abbrev pub actives : List Slot → List Bool
+actives = map (λ slot. slot.active)
+
+-- An index points at an active slot of an entity with that index; each active slot is pointed at by its entity's
+-- index; and the free slots are inactive, each once.
+abbrev pub Indexed : (indices : List ℕ) (active : List Bool) (by_index free : List ℕ) → Type 0
+Indexed indices active by_index free =
+    ((index slot : ℕ) → slot_of_index by_index index ≡ Some slot
+      → (get_elem? indices slot ≡ Some index) × (get_elem? active slot ≡ Some true))
+    × ((slot index : ℕ) → get_elem? indices slot ≡ Some index → get_elem? active slot ≡ Some true
+      → slot_of_index by_index index ≡ Some slot)
+    × ((place slot : ℕ) → get_elem? free place ≡ Some slot → get_elem? active slot ≡ Some false)
+    × Distinct free
+
+-- ---- What the server replicates
+
+-- The slot that the entity index is replicated in, and the entity in it.
+abbrev pub replica : (slots : List Slot) (by_index : List ℕ) (index : ℕ) → Option (ℕ × Entity)
+replica slots by_index index = elim (slot_of_index by_index index) [
+  | None ↦ None
+  | Some slot ↦ elim (get_elem? (entities_of slots) slot) [
+      | None ↦ None
+      | Some entity ↦ Some (slot, entity)
+    ]
+  ]
+
+-- Each entity that was replicated still is, in the same slot, or its slot is announced as destroyed.
+abbrev pub Announced : (old new : Slots) (destroyed : List Destroyed) → Type 0
+Announced old new destroyed =
+    (index slot : ℕ) (entity : Entity) → replica old.slots old.by_entity_index index ≡ Some (slot, entity)
+    → (replica new.slots new.by_entity_index index ≡ Some (slot, entity))
+      ⊎ Holds destroyed (record { slot = slot; entity = entity })
+
+-- The entity indices of the marked arrivals.
+abbrev pub marked_indices : List (Entity × Replicated) → List ℕ
+marked_indices = map (λ marked. marked.0.index)
+
+-- The marked arrivals before `count` whose archetype is known are replicated as themselves, in slots that are listed.
+abbrev pub ArrivedUpTo : (marked : List (Entity × Replicated)) (archetypes : List Archetype) (slots : Slots)
+    (listed : List ℕ) (count : ℕ) → Type 0
+ArrivedUpTo marked archetypes slots listed count =
+    (k : ℕ) (it : Entity × Replicated) → k < count → get_elem? marked k ≡ Some it
+    → is_some (get_elem? archetypes it.1.archetype.field-0) ≡ true
+    → (slot : ℕ) × (replica slots.slots slots.by_entity_index it.0.index ≡ Some (slot, it.0)) × IsListed listed slot
+
+-- The departed indices before `count` that aren't marked again have no replica.
+abbrev pub Released : (gone : List ℕ) (marked : List (Entity × Replicated)) (slots : Slots) (count : ℕ) → Type 0
+Released gone marked slots count =
+    (k index : ℕ) → k < count → get_elem? gone k ≡ Some index
+    → ((place : ℕ) (it : Entity × Replicated) → get_elem? marked place ≡ Some it → it.0.index ≡ index → ⊥)
+    → replica slots.slots slots.by_entity_index index ≡ None
+
+-- Every subscriber that there was is still there, and its changes now have the property.
+abbrev pub Heard : (old new : Subscribers) (Has : Changes → Type 0) → Type 0
+Heard old new Has =
+    (id : ℕ) (before : Changes) → get_elem? old.all id ≡ Some (Some before)
+    → (after : Changes) × (get_elem? new.all id ≡ Some (Some after)) × Has after
+
+-- Each dirty member of the component whose slot counts is heard of as changed by every subscriber.
+abbrev pub HeardDirty : World → (id : Entity) → (counts : ℕ → Bool) (by_index : List ℕ) (old new : Subscribers) → Type 0
+HeardDirty world id counts by_index old new =
+    (set : _) → members_at world id ≡ Some set → (index : ℕ) → is_dirty set index ≡ true
+    → (slot : ℕ) → slot_of_index by_index index ≡ Some slot → counts slot ≡ true
+    → Heard old new (λ changes. IsListed changes.changed.listed slot)

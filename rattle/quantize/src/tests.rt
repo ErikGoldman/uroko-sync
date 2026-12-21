@@ -1,0 +1,236 @@
+use bit_buffer::BitBuffer;
+
+use crate::{
+    DeltaFloat, DeltaInt, QuantizedFloat, QuantizedInt, Quaternion, VarInt2, VarInt3, VariableFloat, Vec3,
+    zigzag_decode, zigzag_encode,
+};
+
+#[partial]
+fn floats(min: f32, max: f32, resolution: f32) -> QuantizedFloat {
+    QuantizedFloat::new(min, max, resolution).unwrap()
+}
+
+#[partial]
+fn ints(min: i64, max: i64) -> QuantizedInt {
+    QuantizedInt::new(min, max).unwrap()
+}
+
+#[test]
+#[partial]
+fn delta_floats_and_vectors_send_only_what_has_changed() {
+    let config = DeltaFloat::new(-10.0, 10.0, 0.25).unwrap();
+    let mut scalar = BitBuffer::new();
+    config.write(&mut scalar, 1.12);
+    assert!(scalar.bit_size() == config.bits());
+    assert!(config.read(&mut scalar) == Ok(1.0));
+
+    let previous = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
+    let current = Vec3 { x: 1.0, y: 2.5, z: 3.0 };
+    let mut delta = BitBuffer::new();
+    config.write_vec3_delta(&mut delta, previous, current);
+    assert!(delta.bit_size() == 3 + config.bits());
+    assert!(config.read_vec3_delta(&mut delta, previous) == Ok(current));
+}
+
+#[test]
+#[partial]
+fn integer_and_quaternion_deltas_read_back() {
+    let byte = DeltaInt::new(8).unwrap();
+    let mut ints = BitBuffer::new();
+    byte.write(&mut ints, 100, 93);
+    assert!(ints.bit_size() == 9);
+    assert!(byte.read(&mut ints, 100) == Ok(93));
+
+    let config = DeltaFloat::new(-1.0, 1.0, 0.01).unwrap();
+    let previous = Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+    let current = Quaternion { x: 0.0, y: 0.25, z: 0.0, w: 0.97 };
+    let mut buffer = BitBuffer::new();
+    config.write_quaternion_delta(&mut buffer, previous, current);
+    let out = config.read_quaternion_delta(&mut buffer, previous).unwrap();
+    assert!(out.x.abs() < 0.00001 && out.z.abs() < 0.00001);
+    assert!(out.y > 0.24999 && out.y < 0.25001);
+    assert!(out.w > 0.96999 && out.w < 0.97001);
+}
+
+#[test]
+#[partial]
+fn an_integer_delta_that_does_not_fit_loses_its_high_bits() {
+    let byte = DeltaInt::new(8).unwrap();
+    let mut buffer = BitBuffer::new();
+    byte.write(&mut buffer, 0, 128);
+    assert!(byte.read(&mut buffer, 0) == Ok(0));
+}
+
+#[test]
+#[partial]
+fn bounded_floats_and_integers_are_quantized() {
+    let config = floats(-2.0, 2.0, 0.25);
+    assert!(config.bits() == 5);
+    let mut buffer = BitBuffer::new();
+    config.write(&mut buffer, 1.12);
+    assert!(buffer.bit_size() == 5);
+    assert!(config.read(&mut buffer) == Ok(1.0));
+
+    let config = ints(-5, 10);
+    assert!(config.bits() == 4);
+    let mut buffer = BitBuffer::new();
+    config.write(&mut buffer, -3);
+    config.write(&mut buffer, 99);
+    assert!(buffer.bit_size() == 8);
+    assert!(config.read(&mut buffer) == Ok(-3));
+    assert!(config.read(&mut buffer) == Ok(10));
+}
+
+#[test]
+#[partial]
+fn a_difference_from_a_baseline_can_be_quantized() {
+    let config = floats(-20.0, 20.0, 0.5);
+    let mut buffer = BitBuffer::new();
+    config.write(&mut buffer, 5.25);
+    assert!(config.read(&mut buffer) == Ok(5.5));
+
+    let config = ints(-16, 16);
+    let mut buffer = BitBuffer::new();
+    config.write(&mut buffer, 42 - 50);
+    assert!(config.read(&mut buffer) == Ok(-8));
+}
+
+#[test]
+#[partial]
+fn variable_floats_use_short_and_long_ranges() {
+    let config = VariableFloat::new(floats(-1.0, 1.0, 0.25), floats(-10.0, 10.0, 0.25)).unwrap();
+    for (value, bits, is_long) in [(0.5, 5, false), (5.5, 8, true)] {
+        let mut buffer = BitBuffer::new();
+        config.write(&mut buffer, value);
+        assert!(buffer.bit_size() == bits);
+        assert!(buffer.read_bool() == Ok(is_long));
+        buffer.reset_read();
+        assert!(config.read(&mut buffer) == Ok(value));
+    }
+}
+
+#[test]
+#[partial]
+fn varint2_uses_short_and_full_prefix_forms() {
+    let config = VarInt2::new(ints(-3, 3), ints(-100, 100)).unwrap();
+    for (value, bits, is_full) in [(2, 4, false), (42, 9, true)] {
+        let mut buffer = BitBuffer::new();
+        config.write(&mut buffer, value);
+        assert!(buffer.bit_size() == bits);
+        assert!(buffer.read_bool() == Ok(is_full));
+        buffer.reset_read();
+        assert!(config.read(&mut buffer) == Ok(value));
+    }
+}
+
+#[test]
+#[partial]
+fn varint3_uses_short_medium_and_full_prefix_forms() {
+    let config = VarInt3::new(ints(0, 3), ints(0, 31), ints(0, 255)).unwrap();
+    for (value, bits, prefix) in [(2, 3, 0b00), (17, 7, 0b01), (200, 10, 0b11)] {
+        let mut buffer = BitBuffer::new();
+        config.write(&mut buffer, value);
+        assert!(buffer.bit_size() == bits);
+        assert!(buffer.read_unsigned_bits(if prefix == 0 { 1 } else { 2 }) == Ok(prefix));
+        buffer.reset_read();
+        assert!(config.read(&mut buffer) == Ok(value));
+    }
+}
+
+#[test]
+#[partial]
+fn or_zero_forms_reserve_the_zero_prefix() {
+    let two = VarInt2::new(ints(1, 3), ints(1, 15)).unwrap();
+    for (value, bits, prefix) in [(0, 1, 0b0), (2, 4, 0b01)] {
+        let mut buffer = BitBuffer::new();
+        two.write_or_zero(&mut buffer, value);
+        assert!(buffer.bit_size() == bits);
+        assert!(buffer.read_unsigned_bits(if value == 0 { 1 } else { 2 }) == Ok(prefix));
+        buffer.reset_read();
+        assert!(two.read_or_zero(&mut buffer) == Ok(value));
+    }
+
+    let three = VarInt3::new(ints(1, 3), ints(1, 15), ints(1, 255)).unwrap();
+    let mut buffer = BitBuffer::new();
+    three.write_or_zero(&mut buffer, 9);
+    assert!(buffer.bit_size() == 7);
+    assert!(buffer.read_unsigned_bits(3) == Ok(0b011));
+    buffer.reset_read();
+    assert!(three.read_or_zero(&mut buffer) == Ok(9));
+}
+
+#[test]
+#[partial]
+fn invalid_ranges_are_refused() {
+    assert!(QuantizedFloat::new(1.0, 1.0, 0.1).is_none());
+    assert!(QuantizedFloat::new(0.0, 1.0, 0.0).is_none());
+    assert!(QuantizedFloat::new(0.0, f32::INFINITY, 0.1).is_none());
+    assert!(QuantizedFloat::new(0.0, 1.0, f32::NAN).is_none());
+    assert!(QuantizedFloat::new(0.0, 1e30, 1e-10).is_none());
+    assert!(DeltaFloat::new(0.0, 4294967296.0, 1.0).is_none());
+    assert!(DeltaFloat::new(0.0, 4294967040.0, 1.0).is_some());
+    assert!(QuantizedInt::new(1, 0).is_none());
+    assert!(VariableFloat::new(floats(0.0, 1.0, 0.5), floats(0.0, 2.0, 0.25)).is_none());
+    assert!(VariableFloat::new(floats(-1.0, 1.0, 0.5), floats(0.0, 2.0, 0.5)).is_none());
+    assert!(VarInt2::new(ints(0, 9), ints(1, 9)).is_none());
+    assert!(VarInt3::new(ints(0, 3), ints(0, 2), ints(0, 9)).is_none());
+    assert!(VarInt3::new(ints(0, 3), ints(0, 10), ints(0, 9)).is_none());
+    assert!(DeltaInt::new(0).is_none() && DeltaInt::new(65).is_none());
+}
+
+#[test]
+#[partial]
+fn a_nan_is_sent_as_the_least_value() {
+    let config = floats(-2.0, 2.0, 0.25);
+    assert!(config.quantize(f32::NAN) == 0);
+    assert!(config.quantize(f32::INFINITY) == 16);
+    assert!(config.quantize(f32::NEG_INFINITY) == 0);
+}
+
+#[test]
+#[partial]
+fn the_whole_range_of_an_i64_takes_64_bits() {
+    let config = ints(i64::MIN, i64::MAX);
+    assert!(config.bits() == 64);
+    let mut buffer = BitBuffer::new();
+    config.write(&mut buffer, i64::MIN);
+    config.write(&mut buffer, -1);
+    config.write(&mut buffer, i64::MAX);
+    assert!(config.read(&mut buffer) == Ok(i64::MIN));
+    assert!(config.read(&mut buffer) == Ok(-1));
+    assert!(config.read(&mut buffer) == Ok(i64::MAX));
+}
+
+#[test]
+#[partial]
+fn what_is_past_the_range_is_read_as_its_end() {
+    let mut buffer = BitBuffer::new();
+    buffer.write_unsigned_bits(0b1111, 4);
+    assert!(ints(0, 9).read(&mut buffer) == Ok(9));
+    buffer.reset_read();
+    assert!(floats(0.0, 9.0, 1.0).read(&mut buffer) == Ok(9.0));
+}
+
+#[test]
+#[partial]
+fn cut_off_fields_are_refused() {
+    let config = VarInt3::new(ints(0, 3), ints(0, 31), ints(0, 255)).unwrap();
+    let mut buffer = BitBuffer::new();
+    config.write(&mut buffer, 200);
+    for bits in [9, 2, 1, 0] {
+        buffer.truncate_bits(bits);
+        buffer.reset_read();
+        assert!(config.read(&mut buffer).is_err());
+    }
+    assert!(DeltaInt::new(8).unwrap().read(&mut BitBuffer::new(), 5).is_err());
+    assert!(floats(0.0, 1.0, 0.5).read(&mut BitBuffer::new()).is_err());
+}
+
+#[test]
+#[partial]
+fn zigzag_alternates_between_signs() {
+    for (value, encoded) in [(0, 0), (-1, 1), (1, 2), (-2, 3), (i64::MAX, u64::MAX - 1), (i64::MIN, u64::MAX)] {
+        assert!(zigzag_encode(value) == encoded);
+        assert!(zigzag_decode(encoded) == value);
+    }
+}

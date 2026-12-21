@@ -1,0 +1,53 @@
+-- The bits of a recorded frame's records.
+
+pub mod View
+pub mod Entries
+pub from Entries use *
+
+from RattleGenerated.Prelude use Bool, List, None, Some, false, true, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌
+from native.List use get_elem?
+from Rattle.storage.types use entity-Entity as Entity
+pub from Rattle.bit_buffer.specs use low_bits
+from Rattle.replay.types use replayed-Replayed as Replayed, format-ComponentHead as ComponentHead, format-Record as Record, format-StateHead as StateHead
+pub from Rattle.replay.types use Destroyed, State
+
+abbrev pub IsId : ℕ → Type 0
+IsId id = (0 < id) × (id < 2 ^ 20)
+
+abbrev pub state_bits : StateHead → List Bool
+state_bits it =
+    low_bits 32 it.id ++ (low_bits 32 it.archetype ++ (low_bits 64 it.tags ++ (low_bits 64 it.present
+      ++ low_bits 16 it.components)))
+
+abbrev pub StateFits : StateHead → Type 0
+StateFits it =
+    IsId it.id × (it.archetype < 2 ^ 32) × (it.tags < 2 ^ 64) × (it.present < 2 ^ 64) × (it.components < 2 ^ 16)
+
+abbrev pub record_bits : Record → List Bool
+record_bits = elim [
+  | Destroyed id ↦ true ∷ low_bits 32 id
+  | State it ↦ false ∷ state_bits it
+  ]
+
+abbrev pub RecordFits : Record → Type 0
+RecordFits = elim [
+  | Destroyed id ↦ IsId id
+  | State it ↦ StateFits it
+  ]
+
+abbrev pub component_head_bits : ComponentHead → List Bool
+component_head_bits head = low_bits 16 head.index ++ low_bits 16 head.bits
+
+abbrev pub ComponentHeadFits : ComponentHead → Type 0
+ComponentHeadFits head = (head.index < 2 ^ 16) × (head.bits < 2 ^ 16)
+
+-- What `Entity::default()` is: no entity is ever made with it.
+abbrev pub default_entity : Entity
+default_entity = record { version = 0; index = 0 }
+
+-- The entity that stands for the one with this id, or the default entity if there is none.
+abbrev pub entity_at : List Replayed → ℕ → Entity
+entity_at entities id = elim (get_elem? entities id) [
+  | Some replayed ↦ replayed.entity
+  | None ↦ record { version = 0; index = 0 }
+  ]

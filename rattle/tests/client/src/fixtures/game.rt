@@ -1,0 +1,258 @@
+//! A server and its clients, connected without loss or delay.
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Connection, Mode};
+use component::{ArchetypeId, ClientId, EntityReference, NetworkId};
+use server::{PeerId, Server, ServerOptions};
+use storage::Entity;
+use wire::{ACK_COUNT_BITS, Message, Protocol, write_message, write_number};
+
+use super::*;
+
+/// Options for a client that the server adds itself, with fixed timing so that tests can count frames.
+#[unconfined]
+pub fn connected_options(client: ClientId) -> ClientOptions {
+    with_fixed_timing(ClientOptions::connected(Protocol::default(), client))
+}
+
+pub fn with_fixed_timing(options: ClientOptions) -> ClientOptions {
+    let mut options = options;
+    options.clock.buffered_lag.auto = false;
+    options.clock.buffered_lag.frames = 2;
+    options.clock.prediction_lead.auto = false;
+    options.clock.prediction_lead.frames = 2;
+    options
+}
+
+/// A server and its clients, connected without loss or delay. Client i has the id and the peer i + 1.
+#[derive(Drop)]
+pub struct Match {
+    pub server: GameServer,
+    pub world: World,
+    pub hosting: Hosting,
+    pub players: Vec<Player>,
+}
+
+impl Match {
+    #[unconfined]
+    pub fn new(players: usize) -> Match {
+        Match::with_options(players, |_| {})
+    }
+
+    #[unconfined]
+    pub fn with_options<F: Fn(&mut ClientOptions) + Drop>(players: usize, change: F) -> Match {
+        let (mut world, schema) = new_world();
+        let mut options = ServerOptions::new(Protocol::default());
+        options.bytes_per_tick = 64 * 1024;
+        options.decision_interval_frames = 0;
+        let server = Server::new(&mut world.registry, schema, options);
+        let rules = Rules { keys: world.keys.clone(), bang_frames: Vec::new() };
+        let hosting = Hosting { rules, sent: Vec::new(), decisions: Vec::new() };
+        let mut game = Match { server, world, hosting, players: Vec::new() };
+        for _ in 0..players {
+            let mut options = connected_options(game.players.len() as ClientId + 1);
+            change(&mut options);
+            game.join_with(options);
+        }
+        game
+    }
+
+    /// Clients that connect with a handshake, as clients over a network do, and so get their clocks from the server's
+    /// first update. Their ids are the server's choice.
+    #[unconfined]
+    pub fn connecting<F: Fn(&mut ClientOptions) + Drop>(players: usize, change: F) -> Match {
+        let mut game = Match::with_options(0, |_| {});
+        for _ in 0..players {
+            let mut options = with_fixed_timing(ClientOptions::connecting(Protocol::default(), b"let me in"));
+            change(&mut options);
+            game.players.push(Player::new(options));
+        }
+        game
+    }
+
+    /// Runs frames until every client is ready, which takes an update from the server, so it makes a rock first.
+    #[unconfined]
+    pub fn until_ready(&mut self) {
+        self.spawn(ROCK, 0);
+        for _ in 0..100 {
+            if self.players.iter().all(|player| player.client.connection() == Connection::Ready) {
+                return;
+            }
+            self.frame();
+        }
+        panic!("the clients never got ready");
+    }
+
+    /// Adds a client whose id is the next one.
+    #[unconfined]
+    pub fn join(&mut self) {
+        self.join_with(connected_options(self.players.len() as ClientId + 1));
+    }
+
+    #[unconfined]
+    pub fn join_with(&mut self, options: ClientOptions) {
+        let id = self.players.len() as ClientId + 1;
+        self.players.push(Player::new(options));
+        assert!(self.server.add_client(id, &mut self.hosting));
+    }
+
+    pub fn player(&mut self, client: ClientId) -> &mut Player {
+        &mut self.players[client as usize - 1]
+    }
+
+    /// Makes a replicated entity on the server: a walker owned by a client, or a rock or a pointer that nobody owns.
+    #[unconfined]
+    pub fn spawn(&mut self, archetype: ArchetypeId, x: i32) -> Entity {
+        let registry = &mut self.world.registry;
+        let keys = &self.world.keys;
+        let entity = registry.create();
+        if archetype == POINTER {
+            let to = EntityReference { entity: Entity::default(), network_id: NetworkId::NONE };
+            let _ = registry.add(&keys.link, entity, Link { to });
+        } else {
+            let _ = registry.add(&keys.pos, entity, Pos { x, y: 0 });
+        }
+        if archetype == WALKER || archetype == SECRET {
+            let _ = registry.add(&keys.walk, entity, Walk { dx: 0 });
+        }
+        if archetype != WALKER {
+            let _ = registry.add(&keys.hp, entity, Hp { value: 100 });
+        }
+        assert!(self.server.schema().replicate(registry, entity, archetype));
+        entity
+    }
+
+    /// A walker that nobody owns, which moves by `dx` each frame.
+    #[unconfined]
+    pub fn spawn_walking(&mut self, x: i32, dx: i32) -> Entity {
+        let walker = self.spawn(WALKER, x);
+        *self.world.registry.write(&self.world.keys.walk, walker).unwrap() = Walk { dx };
+        walker
+    }
+
+    #[unconfined]
+    pub fn spawn_owned(&mut self, archetype: ArchetypeId, owner: ClientId, x: i32) -> Entity {
+        let entity = self.spawn(archetype, x);
+        assert!(self.server.schema().set_owner(&mut self.world.registry, entity, owner));
+        entity
+    }
+
+    #[unconfined]
+    pub fn point(&mut self, from: Entity, to: Entity) {
+        let to = EntityReference { entity: to, network_id: NetworkId::NONE };
+        *self.world.registry.write(&self.world.keys.link, from).unwrap() = Link { to };
+    }
+
+    /// Runs the server for a frame, and puts what it sends in the clients' inboxes.
+    #[unconfined]
+    pub fn server_frame(&mut self) {
+        assert!(self.server.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.hosting));
+        for (peer, packet) in std::mem::take(&mut self.hosting.sent) {
+            self.players[peer as usize - 1].inbox.push(packet);
+        }
+    }
+
+    /// Gives a client its mail, ticks it by a frame, and gives the server what it sends.
+    pub fn client_frame(&mut self, client: ClientId) {
+        self.client_frame_keeping_sent(client);
+        self.players[client as usize - 1].side.sent.clear();
+    }
+
+    /// The same, but the client's host keeps copies of what was sent.
+    #[unconfined]
+    pub fn client_frame_keeping_sent(&mut self, client: ClientId) {
+        let player = &mut self.players[client as usize - 1];
+        player.take_mail_and_tick();
+        for packet in player.side.sent.iter() {
+            assert!(self.server.process(client as PeerId, &mut packet.clone(), &mut self.hosting));
+        }
+    }
+
+    /// Has a client take in what it was sent at once, without ticking it, and acknowledges that to the server, so that
+    /// tests can choose which frames the client shows.
+    #[unconfined]
+    pub fn deliver(&mut self, client: ClientId) {
+        let player = &mut self.players[client as usize - 1];
+        let mut ids = Vec::new();
+        for packet in std::mem::take(&mut player.inbox) {
+            assert!(player.process(&packet));
+            ids.push(packet_id_of(&packet));
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let mut ack = BitBuffer::new();
+        write_message(&mut ack, Message::ClientAck);
+        write_number(&mut ack, ids.len() as u32, ACK_COUNT_BITS);
+        for id in ids {
+            write_number(&mut ack, id, Protocol::default().packet_id_bits());
+        }
+        assert!(self.server.process(client as PeerId, &mut ack, &mut self.hosting));
+    }
+
+    /// Runs the server for a frame, has the client take it in, and returns the frame.
+    pub fn send_frame(&mut self, client: ClientId) -> u32 {
+        self.server_frame();
+        self.deliver(client);
+        self.server.frame()
+    }
+
+    /// A frame of the server and of the client, but the client doesn't get what the server sent until later.
+    #[unconfined]
+    pub fn frame_held_back(&mut self, client: ClientId) {
+        self.server_frame();
+        let player = &mut self.players[client as usize - 1];
+        player.tick(SECONDS_PER_FRAME);
+        for mut packet in std::mem::take(&mut player.side.sent) {
+            assert!(self.server.process(client as PeerId, &mut packet, &mut self.hosting));
+        }
+    }
+
+    /// A frame of the server, and then of each client.
+    #[unconfined]
+    pub fn frame(&mut self) {
+        self.server_frame();
+        for i in 0..self.players.len() {
+            self.client_frame(i as ClientId + 1);
+        }
+    }
+
+    pub fn frames(&mut self, count: u32) {
+        for _ in 0..count {
+            self.frame();
+        }
+    }
+
+    /// What the client calls a server entity, if the server has told it of the entity.
+    pub fn id_on(&self, client: ClientId, entity: Entity) -> NetworkId {
+        self.server.network_id_of(client, entity)
+    }
+
+    /// The client's entity for a server entity, if it has one.
+    pub fn on(&self, client: ClientId, entity: Entity) -> Option<Entity> {
+        let id = self.id_on(client, entity);
+        if !id.is_some() {
+            return None;
+        }
+        self.players[client as usize - 1].client.local_entity(id)
+    }
+
+    pub fn set_mode_on(&mut self, client: ClientId, entity: Entity, mode: Mode) -> Result<(), client::ModeError> {
+        let id = self.id_on(client, entity);
+        self.player(client).set_mode(id, mode)
+    }
+
+    pub fn mode_on(&self, client: ClientId, entity: Entity) -> Option<Mode> {
+        self.players[client as usize - 1].client.mode_of(self.id_on(client, entity))
+    }
+
+    pub fn pos_on(&self, client: ClientId, entity: Entity) -> Option<Pos> {
+        let local = self.on(client, entity)?;
+        self.players[client as usize - 1].world.pos(local)
+    }
+
+    pub fn hp_on(&self, client: ClientId, entity: Entity) -> Option<u32> {
+        let local = self.on(client, entity)?;
+        self.players[client as usize - 1].world.hp(local)
+    }
+}

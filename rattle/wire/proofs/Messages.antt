@@ -1,0 +1,231 @@
+-- The fields of each message, one after another.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Messages ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use log2, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Result, Some, inl, inr, length, refl, ◌≤◌, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.bit_buffer.specs use bits_of, low_bits
+from Rattle.codec.specs.Lemmas.Reading use never_both, same_ok
+use Rattle.wire.crate.needs as needs
+from Rattle.wire.specs use Buffer, HeaderFits, ReadsBack, TextFits, append, message_number, text as text_bits, unread, update_header
+from Rattle.wire.types use messages-UpdateHeader as UpdateHeader
+from Rattle.wire.specs.Lemmas.Stream use append_then, read_number_field, read_unread_within
+from Rattle.bit_buffer.specs.Lemmas.Bits use length-bits_of, length-low_bits
+from Rattle.bit_buffer.specs.Lemmas.RoundTrip use bytes_back
+from native.List use
+    get_elem?, get_or, length-append, length-drop, length-replicate, length-take_of_le, replicate, take, take_of_length-le
+from native.Nat use div-lt_iff_lt-mul, le-div_iff_mul-le, one-le-pow, pow-add
+from native.Bits use lt-log2_self
+from std.List use [], ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub messages-write_moment-returns {𝓁} : needs.messages-write_moment-returns-goal {𝓁}
+messages-write_moment-returns known =
+    append_then known.args.out.old _ _ known.write_number.ensures.value known.write_number-2.ensures.value
+
+pub messages-write_pong-returns {𝓁} : needs.messages-write_pong-returns-goal {𝓁}
+messages-write_pong-returns known =
+    append_then known.args.out.old _ _ known.write_number.ensures.value
+      (append_then known.borrow-write_number.new _ _ known.write_moment.ensures.value known.write_moment-2.ensures.value)
+
+pub messages-write_update_header-returns {𝓁} : needs.messages-write_update_header-returns-goal {𝓁}
+messages-write_update_header-returns known =
+    append_then known.args.out.old _ _ known.write_number.ensures.value
+      (append_then known.borrow-write_number.new _ _ known.write_number-2.ensures.value
+        (append_then known.borrow-write_number-2.new _ _ known.write_number-3.ensures.value known.write_number-4.ensures.value))
+
+-- ---- Widths
+
+pub messages-bits_for-returns-clause-holds {𝓁} : needs.messages-bits_for-returns-clause-holds-goal {𝓁}
+messages-bits_for-returns-clause-holds known = elim known.if-max-eq0.branch [
+  | inl way ↦ omega only (way.if-max-eq0.is, way.value-is)
+  | inr way ↦
+    let count = way.leading_zeros.ensures.value.above_one (omega only way.if-max-eq0.is) in
+    subst (λ width. known.args.max < 2 ^ width) {x = suc (log2 known.args.max)} (omega only (count, way.value-is))
+      (lt-log2_self known.args.max)
+]
+
+-- What is left of a word of ones after a shift is ones too.
+ones : (all part most : ℕ) → 0 < part → 0 < most → most * part ≡ all → (all - 1) / part + 1 ≡ most
+ones all part zero _ some _ = absurd (omega only some)
+ones all part (suc most) some _ is =
+    let split : most * part + part ≡ all = omega only is in
+    let at_least = (le-div_iff_mul-le {x = most} {y = all - 1} some).1 (omega only (split, some)) in
+    let below : (all - 1) / part < suc most = (div-lt_iff_lt-mul {x = all - 1} {y = suc most} some).1 (omega only (is, split, some)) in
+    omega only (at_least, below)
+
+pub messages-impl-Protocol-max_packet_id-returns {𝓁} : needs.messages-impl-Protocol-max_packet_id-returns-goal {𝓁}
+messages-impl-Protocol-max_packet_id-returns known =
+    let bits = known.args.self.packet_id_bits in
+    ones (2 ^ 32) (2 ^ (32 - bits)) (2 ^ bits) (one-le-pow (32 - bits) 2 omega) (one-le-pow bits 2 omega)
+      (sym (pow-add 2 bits (32 - bits)) ∙ ap (λ it. 2 ^ it) {y = 32} (omega only known.ranges.self-invariant.fits))
+
+fields_length : (a b c d e message : ℕ) (header : UpdateHeader)
+    → length (low_bits a message ++ (low_bits b header.frame ++ (low_bits c header.packet_id
+        ++ (low_bits d header.input_ack ++ low_bits e header.records)))) ≡ a + b + c + d + e
+fields_length a b c d e message header = simp (length-append, length-low_bits) (omega)
+
+pub messages-impl-Protocol-update_header_bits-returns {𝓁} : needs.messages-impl-Protocol-update_header_bits-returns-goal {𝓁}
+messages-impl-Protocol-update_header_bits-returns known message header =
+    sym (fields_length 3 32 known.args.self.packet_id_bits 32 16 (message_number message) header)
+
+-- ---- Reading an update's header
+
+ReadsNumber : {E : Type 0} (bits : ℕ) (old new : Buffer) → Result ℕ E → Type 0
+ReadsNumber bits = ReadsBack (low_bits bits) (λ value. value < 2 ^ bits)
+
+-- What each of its reads gives and leaves, if a header comes next.
+mod _ (id_bits : ℕ) (header : UpdateHeader) (rest : List Bool) (fits : HeaderFits id_bits header) where
+  abbrev after_packet_id : List Bool
+  after_packet_id = low_bits 32 header.input_ack ++ low_bits 16 header.records
+
+  abbrev after_frame : List Bool
+  after_frame = low_bits id_bits header.packet_id ++ after_packet_id
+
+  mod _ {E : Type 0} (old new : Buffer) (result : Result ℕ E) where
+    frame_read : ReadsNumber 32 old new result → unread old ≡ update_header id_bits header ++ rest
+        → (result ≡ Ok header.frame) × (unread new ≡ after_frame ++ rest)
+    unfolding ReadsNumber
+    frame_read reads = read_number_field 32 old new result reads header.frame after_frame rest fits.0
+
+    packet_id_read : ReadsNumber id_bits old new result → unread old ≡ after_frame ++ rest
+        → (result ≡ Ok header.packet_id) × (unread new ≡ after_packet_id ++ rest)
+    unfolding ReadsNumber
+    packet_id_read reads = read_number_field id_bits old new result reads header.packet_id after_packet_id rest fits.1
+
+    input_ack_read : ReadsNumber 32 old new result → unread old ≡ after_packet_id ++ rest
+        → (result ≡ Ok header.input_ack) × (unread new ≡ low_bits 16 header.records ++ rest)
+    unfolding ReadsNumber
+    input_ack_read reads = read_number_field 32 old new result reads header.input_ack (low_bits 16 header.records) rest fits.2
+
+pub messages-read_update_header-returns-in_err-packet_id-clause-reads_back {𝓁} :
+    needs.messages-read_update_header-returns-in_err-packet_id-clause-reads_back-goal {𝓁}
+unfolding ReadsNumber
+messages-read_update_header-returns-in_err-packet_id-clause-reads_back known header rest fits is =
+    let id_bits = known.args.protocol.packet_id_bits in
+    let (_, after_frame) = frame_read id_bits header rest fits known.args.input.old known.borrow-read_number.new
+          known.read_number-frame.result known.read_number-frame.ensures.reads_back is in
+    let (packet_id_ok, _) = packet_id_read id_bits header rest fits known.borrow-read_number.new known.borrow-read_number-2.new
+          known.read_number-packet_id.result known.read_number-packet_id.ensures.reads_back after_frame in
+    absurd (never_both header.packet_id known.in_err-packet_id.field-0 packet_id_ok known.in_err-packet_id.is)
+
+pub messages-read_update_header-returns-in_err-input_ack-clause-reads_back {𝓁} :
+    needs.messages-read_update_header-returns-in_err-input_ack-clause-reads_back-goal {𝓁}
+unfolding ReadsNumber
+messages-read_update_header-returns-in_err-input_ack-clause-reads_back known header rest fits is =
+    let id_bits = known.args.protocol.packet_id_bits in
+    let (_, after_frame) = frame_read id_bits header rest fits known.args.input.old known.borrow-read_number.new
+          known.read_number-frame.result known.read_number-frame.ensures.reads_back is in
+    let (_, after_packet_id) = packet_id_read id_bits header rest fits known.borrow-read_number.new known.borrow-read_number-2.new
+          known.read_number-packet_id.result known.read_number-packet_id.ensures.reads_back after_frame in
+    let (input_ack_ok, _) = input_ack_read id_bits header rest fits known.borrow-read_number-2.new known.borrow-read_number-3.new
+          known.read_number-input_ack.result known.read_number-input_ack.ensures.reads_back after_packet_id in
+    absurd (never_both header.input_ack known.in_err-input_ack.field-0 input_ack_ok known.in_err-input_ack.is)
+
+pub messages-read_update_header-returns-in_err-read_number-clause-reads_back {𝓁} :
+    needs.messages-read_update_header-returns-in_err-read_number-clause-reads_back-goal {𝓁}
+unfolding ReadsNumber
+messages-read_update_header-returns-in_err-read_number-clause-reads_back known header rest fits is =
+    let id_bits = known.args.protocol.packet_id_bits in
+    let (_, after_frame) = frame_read id_bits header rest fits known.args.input.old known.borrow-read_number.new
+          known.read_number-frame.result known.read_number-frame.ensures.reads_back is in
+    let (_, after_packet_id) = packet_id_read id_bits header rest fits known.borrow-read_number.new known.borrow-read_number-2.new
+          known.read_number-packet_id.result known.read_number-packet_id.ensures.reads_back after_frame in
+    let (_, after_input_ack) = input_ack_read id_bits header rest fits known.borrow-read_number-2.new known.borrow-read_number-3.new
+          known.read_number-input_ack.result known.read_number-input_ack.ensures.reads_back after_packet_id in
+    let (records_ok, _) = known.read_number.ensures.reads_back header.records rest fits.3 after_input_ack in
+    absurd (never_both header.records known.in_err-read_number.field-0 records_ok known.in_err-read_number.is)
+
+pub messages-read_update_header-returns-clause-reads_back {𝓁} :
+    needs.messages-read_update_header-returns-clause-reads_back-goal {𝓁}
+unfolding ReadsNumber
+messages-read_update_header-returns-clause-reads_back known header rest fits is =
+    let id_bits = known.args.protocol.packet_id_bits in
+    let (frame_ok, after_frame) = frame_read id_bits header rest fits known.args.input.old known.borrow-read_number.new
+          known.read_number-frame.result known.read_number-frame.ensures.reads_back is in
+    let (packet_id_ok, after_packet_id) = packet_id_read id_bits header rest fits known.borrow-read_number.new known.borrow-read_number-2.new
+          known.read_number-packet_id.result known.read_number-packet_id.ensures.reads_back after_frame in
+    let (input_ack_ok, after_input_ack) = input_ack_read id_bits header rest fits known.borrow-read_number-2.new known.borrow-read_number-3.new
+          known.read_number-input_ack.result known.read_number-input_ack.ensures.reads_back after_packet_id in
+    let (records_ok, left) = known.read_number.ensures.reads_back header.records rest fits.3 after_input_ack in
+    let frame = same_ok known.in_ok-frame.field-0 header.frame known.in_ok-frame.is frame_ok in
+    let packet_id = same_ok known.in_ok-packet_id.field-0 header.packet_id known.in_ok-packet_id.is packet_id_ok in
+    let input_ack = same_ok known.in_ok-input_ack.field-0 header.input_ack known.in_ok-input_ack.is input_ack_ok in
+    let records = known.records.is ∙ same_ok known.in_ok-read_number.field-0 header.records known.in_ok-read_number.is records_ok in
+    (λ i. Ok (record { frame = frame i; packet_id = packet_id i; input_ack = input_ack i; records = records i }), left)
+
+-- ---- Text
+
+pub messages-write_text-returns {𝓁} : needs.messages-write_text-returns-goal {𝓁}
+messages-write_text-returns known =
+    let text = known.args.text.now in
+    let count = known.if-len-gt65535.count in
+    let kept : take count text ≡ take 65535 text = elim known.if-len-gt65535.branch [
+      | inl way ↦ ap (λ n. take n text) way.count-is
+      | inr way ↦
+        let all = way.len-count.ensures.value in
+        take_of_length-le text (omega only (way.count-is, all))
+          ∙ sym (take_of_length-le text {i = 65535} (omega only (way.if-len-gt65535.is, known.len.ensures.value)))
+    ] in
+    let within : count ≤ length text = elim known.if-len-gt65535.branch [
+      | inl way ↦ omega only (way.count-is, way.if-len-gt65535.is, known.len.ensures.value)
+      | inr way ↦ omega only (way.count-is, way.len-count.ensures.value)
+    ] in
+    let size : count ≡ length (take 65535 text) = sym (length-take_of_le count text within) ∙ ap length kept in
+    append_then known.args.out.old (low_bits 16 (length (take 65535 text))) (bits_of (take 65535 text))
+      (known.write_number.ensures.value ∙ ap (λ n. append known.args.out.old (low_bits 16 n)) size)
+      (known.write_bytes.ensures.value
+        ∙ ap (λ part. append known.borrow-write_number.new (bits_of part)) (known.index.ensures.value ∙ kept))
+
+-- What reading the count gives and leaves, if a text comes next.
+count_read : {E : Type 0} (text : List ℕ) (rest : List Bool) (old new : Buffer) (result : Result ℕ E)
+    → ReadsNumber 16 old new result → TextFits text → unread old ≡ text_bits text ++ rest
+    → (result ≡ Ok (length text)) × (unread new ≡ bits_of text ++ rest)
+unfolding ReadsNumber
+count_read text rest old new result reads fits =
+    read_number_field 16 old new result reads (length text) (bits_of text) rest fits.0
+
+bytes_left : (text : List ℕ) (rest : List Bool) (buffer : Buffer) → unread buffer ≡ bits_of text ++ rest
+    → 8 * length text ≤ length buffer.bits - buffer.cursor
+bytes_left text rest buffer is =
+    omega only (length-drop buffer.cursor buffer.bits, ap length is, length-append (bits_of text) rest, length-bits_of text)
+
+pub messages-read_text-returns-then-remaining_bits-count-clause-reads_back {𝓁} :
+    needs.messages-read_text-returns-then-remaining_bits-count-clause-reads_back-goal {𝓁}
+unfolding ReadsNumber
+messages-read_text-returns-then-remaining_bits-count-clause-reads_back known text rest fits is =
+    let (is_ok, left) = count_read text rest known.args.input.old known.borrow-read_number.new known.read_number.result
+          known.read_number.ensures.reads_back fits is in
+    absurd (omega only (known.if-remaining_bits-count.is, known.count.is, known.remaining_bits.ensures.left,
+      same_ok known.in_ok-read_number.field-0 (length text) known.in_ok-read_number.is is_ok,
+      bytes_left text rest known.borrow-read_number.new left))
+
+-- The bytes of a `Vec<u8>` are below 256, as `bytes_back` asks.
+bounded : (bytes : List ℕ) → ((index x : ℕ) → get_elem? bytes index ≡ Some x → x < 2 ^ 8) → (k : ℕ) → get_or bytes k 0 < 2 ^ 8
+bounded [] _ _ = omega
+bounded (x ∷ _) each zero = each 0 x refl
+bounded (_ ∷ rest) each (suc k) = bounded rest (λ index y found. each (suc index) y found) k
+
+pub messages-read_text-returns-clause-reads_back {𝓁} : needs.messages-read_text-returns-clause-reads_back-goal {𝓁}
+unfolding ReadsNumber
+messages-read_text-returns-clause-reads_back known text rest fits is =
+    let middle = known.borrow-read_number.new in
+    let out = known.deref_mut.result in
+    let (is_ok, left) = count_read text rest known.args.input.old middle known.read_number.result
+          known.read_number.ensures.reads_back fits is in
+    let count : known.count.result ≡ length text =
+      known.count.is ∙ same_ok known.in_ok-read_number.field-0 (length text) known.in_ok-read_number.is is_ok in
+    let size : length out.old ≡ length text =
+      ap length (known.deref_mut.ensures.before ∙ known.extend_with_copies.ensures.value
+        ∙ ap (λ it. it ++ replicate known.count.result 0) known.new-text.ensures.value)
+      ∙ length-replicate known.count.result 0 ∙ count in
+    let (_, _, gives, left_after) =
+      read_unread_within (λ _ bits. bits_of out.new ≡ bits) (bits_of text) rest (8 * length out.old) middle
+        known.args.input.new known.read_bytes.result left (length-bits_of text ∙ ap (λ n. 8 * n) (sym size))
+        known.remaining_bits.ensures.within known.read_bytes.ensures.value in
+    let small = subst (λ it. (k : ℕ) → get_or it k 0 < 2 ^ 8) (sym known.deref_mut.ensures.after)
+          (bounded known.borrow-deref_mut.new known.ranges-returned-text-2.text-facts.1) in
+    (ap Ok (sym known.deref_mut.ensures.after
+      ∙ bytes_back out.new text (known.read_bytes.ensures.size ∙ size) small fits.1 gives), left_after)

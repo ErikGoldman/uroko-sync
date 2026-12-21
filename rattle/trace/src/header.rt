@@ -1,0 +1,121 @@
+//! What a `.ktrace` file starts with.
+
+use crate::{DecodeError, EventKind, Role, Unread};
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
+const MAGIC: [u8; 8] = *b"KTRACE03";
+pub const FORMAT_VERSION: u16 = 8;
+
+/// The bits of `Header::flags`: which kinds of events the file may have besides the usual ones.
+pub const HAS_PACKET_LOGS: u32 = 1;
+pub const HAS_PAYLOADS: u32 = 2;
+
+/// How many bytes of a file `read_header` needs to see, if the file has that many.
+pub const HEADER_VIEW_BYTES: usize = 32;
+const HEADER_BYTES: usize = 31;
+/// Captures from before clients' ids took 64 bits have 8 bits for one.
+const SHORT_HEADER_BYTES: usize = 24;
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Header {
+    pub role: Role,
+    /// The client that wrote the file, or `NO_CLIENT` in the server's.
+    pub client: u8,
+    /// When the file's source started, in nanoseconds since 1970.
+    pub recorded_unix_ns: u64,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub enum HeaderError {
+    Truncated,
+    /// The file isn't a trace, or is one of another major version.
+    BadMagic([u8; 8]),
+    BadVersion(u16),
+    UnknownRole(u8),
+}
+
+impl From<DecodeError> for HeaderError {
+    fn from(_error: DecodeError) -> HeaderError {
+        HeaderError::Truncated
+    }
+}
+
+pub fn write_header(out: &mut Vec<u8>, header: Header)
+    ensures { out.new ≡ out.old ++ specs.header_bytes header }
+{
+    out.extend_from_bytes(&MAGIC);
+    out.extend_from_bytes(&FORMAT_VERSION.to_le_bytes());
+    out.push(header.role.to_byte());
+    out.extend_from_bytes(&header.recorded_unix_ns.to_le_bytes());
+    out.extend_from_bytes(&(header.client as u64).to_le_bytes());
+    out.extend_from_bytes(&header.flags.to_le_bytes());
+}
+
+/// Reads the header at the front of a file, and says how many bytes it has. `bytes` may be the whole file, or just
+/// its first `HEADER_VIEW_BYTES`.
+pub fn read_header(bytes: &[u8]) -> Result<(Header, usize), HeaderError>
+    ensures reads_back {
+        (it : _) (rest : List ℕ) → specs.HeaderFits it → bytes.now ≡ specs.header_bytes it ++ rest → result ≡ Ok (it, 31)
+    }
+{
+    let mut input = Unread::new(bytes);
+    read_magic(&mut input)?;
+    let role_byte = input.read_u8()?;
+    let recorded_unix_ns = input.read_u64()?;
+    let short_input = input;
+    let client = input.read_u64()?;
+    let flags = input.read_u32()?;
+    let Some(role) = Role::from_byte(role_byte) else { return Err(HeaderError::UnknownRole(role_byte)) };
+    let is_long = client <= u8::MAX as u64 && are_known(flags) && starts_record(input);
+    if !is_long {
+        if let Some((client, flags)) = read_short(short_input) {
+            return Ok((Header { role, client, recorded_unix_ns, flags }, SHORT_HEADER_BYTES));
+        }
+    }
+    Ok((Header { role, client: (client % 256) as u8, recorded_unix_ns, flags }, HEADER_BYTES))
+}
+
+/// Reads what every trace of this version starts with.
+fn read_magic(input: &mut Unread<'_>) -> Result<(), HeaderError>
+    ensures {
+        (rest : List ℕ) → input.old ≡ specs.magic ++ (little_endian 2 8 ++ rest) → (result ≡ Ok tt) × (input.new ≡ rest)
+    }
+{
+    let magic = input.read_array8()?;
+    if magic != MAGIC {
+        return Err(HeaderError::BadMagic(magic));
+    }
+    let version = input.read_u16()?;
+    if version != FORMAT_VERSION {
+        return Err(HeaderError::BadVersion(version));
+    }
+    Ok(())
+}
+
+/// The client and the flags of a short header, if that is what the bytes look like.
+///
+/// They never do in a long header, where the bytes after a client's first are 0, and no kind of event is.
+fn read_short(mut input: Unread<'_>) -> Option<(u8, u32)>
+    ensures { (client : ℕ) (rest : List ℕ) → client < 2 ^ 8 → input ≡ little_endian 8 client ++ rest → result ≡ None }
+{
+    let client = input.read_u8().ok()?;
+    let flags = input.read_u32().ok()?;
+    if are_known(flags) && starts_record(input) { Some((client, flags)) } else { None }
+}
+
+fn are_known(flags: u32) -> bool
+    ensures { result ≡ ltb flags 4 }
+{
+    flags <= HAS_PACKET_LOGS + HAS_PAYLOADS
+}
+
+fn starts_record(mut input: Unread<'_>) -> bool
+    ensures { (rest : List ℕ) → input ≡ 0 ∷ rest → result ≡ false }
+{
+    match input.read_u8() {
+        Ok(byte) => EventKind::from_byte(byte).is_some(),
+        Err(_) => false,
+    }
+}

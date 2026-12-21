@@ -1,0 +1,104 @@
+-- Playing an entity's components one after another gives it each one's words.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Entries ⦃this_target : ThisTarget⦄ where
+
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.component.specs use test_bit
+from Rattle.component.specs.Lemmas.Slots use shifted_down
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from std.Path use sym, ◌∙◌
+from RattleGenerated.Prelude use ◌%◌, ◌+◌, false, true, Bool, List, None, Some, [], drop, length, refl, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from std.List use append_assoc
+from Rattle.wire.specs use low_bits, unread
+from Rattle.replay.specs use Entry, entries_bits
+from Rattle.wire.specs use Buffer
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+use Rattle.replay.crate.needs as needs
+from Rattle.replay.crate.proofs.Frame use kept_then
+from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+-- A place below the length has something.
+pub at_some : {A : Type 0} (list : List A) (k : ℕ) → k < length list → (it : A) × (get_elem? list k ≡ Some it)
+at_some [] k below = absurd (omega only below)
+at_some (first ∷ _) zero _ = (first, refl)
+at_some (_ ∷ rest) (suc k) below = at_some rest k (omega only below)
+
+-- A place that has something is below the length.
+pub inside : {A : Type 0} (list : List A) (k : ℕ) (it : A) → get_elem? list k ≡ Some it → k < length list
+inside [] k it found = absurd (grind only found)
+inside (_ ∷ _) zero _ _ = omega
+inside (_ ∷ rest) (suc k) it found = omega only (inside rest k it found)
+
+-- What is left after `k` starts with what is at `k`.
+pub drop_at : {A : Type 0} (list : List A) (k : ℕ) (it : A) → get_elem? list k ≡ Some it
+    → drop k list ≡ it ∷ drop (suc k) list
+drop_at [] k it found = absurd (grind only found)
+drop_at (first ∷ _) zero it found = grind only found
+drop_at (_ ∷ rest) (suc k) it found = drop_at rest k it found
+
+-- The bits left at the `k`th entry are that entry's, and then the rest.
+next_entry : (encoded : ℕ → List ℕ → List Bool) (entries : List Entry) (rest : List Bool) (k : ℕ) (input : Buffer)
+    → k < length entries → unread input ≡ entries_bits encoded (drop k entries) ++ rest
+    → (entry : Entry) × (get_elem? entries k ≡ Some entry)
+      × (unread input ≡ low_bits 16 entry.0 ++ low_bits 16 (length (encoded entry.1.index entry.2))
+          ++ encoded entry.1.index entry.2 ++ (entries_bits encoded (drop (suc k) entries) ++ rest))
+next_entry encoded entries rest k input below unread_now =
+    let (entry, at) = at_some entries k below in
+    (entry, at, grind (unread_now, drop_at entries k entry at, append_assoc))
+
+pub replayed-impl-ReplayedEntities-2-apply_components-loop-_done-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-impl-ReplayedEntities-2-apply_components-loop-_done-preserved-goal {𝓁}
+replayed-impl-ReplayedEntities-2-apply_components-loop-_done-preserved generics known =
+ (λ entries rest length_is readable apart initial.
+  let (unread_now, applied) = known.loop-_done.invariant.0 entries rest length_is readable apart initial in
+  let k = known.loop-_done._done in
+  let codecs = known.args.schema.now.components in
+  let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+  let below : k < length entries = omega (known.loop-_done-test.is, length_is) in
+  let (entry, at, split) = next_entry encoded entries rest k known.loop-_done.input below unread_now in
+  let (at_place, portable, small, short) = readable k entry at in
+  let after = entries_bits encoded (drop (suc k) entries) ++ rest in
+  let (ok, left, own, others) = known.apply_component.ensures.reads_back entry.0 entry.1 entry.2 after
+        at_place portable small short split in
+  let wrap : (k + 1) % 4294967296 ≡ suc k = omega (below, length_is, known.ranges.count) in
+  (grind (left, wrap),
+   λ k' entry' up_to found.
+     let cases : (k' < k) ⊎ (k' ≡ k) = omega (up_to, wrap) in
+     elim cases [
+       | inl before ↦
+           let apart_place : entry'.0 ≡ entry.0 → ⊥ = λ same. absurd (omega (before, apart k' k entry' entry found at same)) in
+           others entry'.0 entry'.1 (readable k' entry' found).0 apart_place ∙ applied k' entry' before found
+       | inr here ↦
+           let same : entry' ≡ entry = grind (found, at, here) in
+           grind (own, same)
+     ]),
+  kept_then known.args.archetype.now.components known.args.registry.old known.loop-_done.registry
+    known.borrow-apply_component-3.new known.loop-_done.invariant.1
+    (known.apply_component.ensures.storage, known.apply_component.ensures.entities))
+
+pub replayed-impl-ReplayedEntities-2-apply_components-returns-in_err-apply_component-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-impl-ReplayedEntities-2-apply_components-returns-in_err-apply_component-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-2-apply_components-returns-in_err-apply_component-clause-reads_back generics known
+    entries rest length_is readable apart initial =
+  let (unread_now, _) = known.loop-_done.invariant.0 entries rest length_is readable apart initial in
+  let k = known.loop-_done._done in
+  let codecs = known.args.schema.now.components in
+  let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+  let below : k < length entries = omega (known.loop-_done-test.is, length_is) in
+  let (entry, at, split) = next_entry encoded entries rest k known.loop-_done.input below unread_now in
+  let (at_place, portable, small, short) = readable k entry at in
+  let after = entries_bits encoded (drop (suc k) entries) ++ rest in
+  let (ok, _, _, _) = known.apply_component.ensures.reads_back entry.0 entry.1 entry.2 after
+        at_place portable small short split in
+  absurd (cc (sym known.in_err-apply_component.is ∙ ok))

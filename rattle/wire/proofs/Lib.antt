@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bits
+pub mod Fields
+pub mod Messages
+
+pub from Bits use
+    bits-read_flag-returns-clause-reads_back, bits-read_number-cast-result, bits-read_number-returns-clause-fits,
+    bits-read_number-returns-clause-reads_back, bits-read_number-returns-in_err-read_unsigned_bits-clause-reads_back
+pub from Fields use
+    bits-fits_in-returns, frames-write_earlier_frame-returns, network_id-impl-NetworkIdWidth-encoded_bits-returns,
+    network_id-read_either_width-returns-clause-reads_back,
+    network_id-read_either_width-returns-in_err-read_flag-clause-reads_back, network_id-write_either_width-returns,
+    network_id-write_network_id-returns
+pub from Messages use
+    messages-bits_for-returns-clause-holds,
+    messages-impl-Protocol-max_packet_id-returns,
+    messages-impl-Protocol-update_header_bits-returns,
+    messages-read_text-returns-clause-reads_back,
+    messages-read_text-returns-then-remaining_bits-count-clause-reads_back,
+    messages-read_update_header-returns-clause-reads_back,
+    messages-read_update_header-returns-in_err-input_ack-clause-reads_back,
+    messages-read_update_header-returns-in_err-packet_id-clause-reads_back,
+    messages-read_update_header-returns-in_err-read_number-clause-reads_back,
+    messages-write_moment-returns,
+    messages-write_pong-returns,
+    messages-write_text-returns,
+    messages-write_update_header-returns
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

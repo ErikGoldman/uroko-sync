@@ -1,0 +1,73 @@
+//! Names go into a file once, before the first event that needs them.
+
+use std::collections::HashSet;
+
+use crate::{Event, EventKind, OUTGOING, Payload, is_some};
+
+/// Which names a file has.
+#[derive(Drop)]
+pub(crate) struct Names {
+    components: HashSet<u64>,
+    cues: HashSet<u16>,
+    payload_tags: u8,
+}
+
+impl Names {
+    pub fn new() -> Names {
+        Names { components: HashSet::new(), cues: HashSet::new(), payload_tags: 0 }
+    }
+
+    /// Whether the file has yet to name the event's component. It counts as named from now on.
+    pub fn is_new_component(&mut self, event: &Event<'_>) -> bool {
+        is_some(event.component) && !event.name.is_empty() && self.components.insert(event.component.to_bits())
+    }
+
+    pub fn is_new_cue(&mut self, event: &Event<'_>) -> bool {
+        names_cue(event) && self.cues.insert(event.cue_type)
+    }
+
+    /// `tag` is `OUTGOING` or `INCOMING`.
+    pub fn is_new_payload_tag(&mut self, event: &Event<'_>, tag: u8) -> bool {
+        let is_new = event.kind == EventKind::SerializationPayload
+            && event.payload.tags & tag != 0
+            && self.payload_tags & tag == 0;
+        if is_new {
+            self.payload_tags |= tag;
+        }
+        is_new
+    }
+}
+
+fn names_cue(event: &Event<'_>) -> bool {
+    event.kind.is_about_cue() && !event.name.is_empty()
+}
+
+pub(crate) fn component_name_event<'a>(event: &Event<'a>) -> Event<'a> {
+    Event {
+        component: event.component,
+        text: event.name,
+        name: event.name,
+        ..Event::new(EventKind::ComponentName, event.role, event.client, event.frame)
+    }
+}
+
+pub(crate) fn cue_name_event<'a>(event: &Event<'a>) -> Event<'a> {
+    Event {
+        cue_type: event.cue_type,
+        text: event.name,
+        ..Event::new(EventKind::CueName, event.role, event.client, event.frame)
+    }
+}
+
+pub(crate) fn payload_tag_name_event<'a>(event: &Event<'a>, tag: u8) -> Event<'a> {
+    Event {
+        text: if tag == OUTGOING { b"outgoing" } else { b"incoming" },
+        payload: Payload { source: event.payload.source, tags: tag, ..Payload::none() },
+        ..Event::new(EventKind::SerializationPayloadTagName, event.role, event.client, event.frame)
+    }
+}
+
+/// The event as files have it: a cue's name isn't repeated.
+pub(crate) fn without_cue_name<'a>(event: &Event<'a>) -> Event<'a> {
+    if names_cue(event) { Event { name: &[], ..*event } } else { *event }
+}

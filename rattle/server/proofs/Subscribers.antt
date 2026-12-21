@@ -1,0 +1,137 @@
+-- What a subscriber's changes keep and gain as a frame's changes are noted.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Subscribers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use inl, inr, refl, ℕ, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.server.crate.needs use
+    subscribers-impl-Changes-note-loop-i-preserved-goal, subscribers-impl-Changes-note-loop-i-2-init-goal,
+    subscribers-impl-Changes-note-loop-i-2-preserved-goal, subscribers-impl-Changes-note-returns-clause-changed-goal,
+    subscribers-impl-Subscribers-note-loop-place-preserved-goal, subscribers-impl-Subscribers-note-returns-clause-noted-goal
+from Rattle.server.crate.proofs.Changes use listed_after_add
+from Rattle.server.crate.proofs.Lists use below_or_at, found_inside, get_set_elsewhere, get_set_here, length_set
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, ◌∷◌, ◌≤◌, ◌+◌, ◌%◌
+from native.List use get_elem?, set
+from std.Path use ap, subst, ◌∙◌
+from RattleLanguage.Target use address_space
+from Rattle.server.specs use Notes
+from Rattle.core.specs.Lemmas.Auto use with_elements
+
+pub subscribers-impl-Changes-note-loop-i-preserved {𝓁} : subscribers-impl-Changes-note-loop-i-preserved-goal {𝓁}
+subscribers-impl-Changes-note-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let old = known.loop-i.self-destroyed.listed in
+    let slot = known.element-destroyed.value.slot in
+    let i = known.loop-i.i in
+    (λ other was. grind (listed_after_add old slot other (grind (inv.0 other was)), known.add.ensures.value),
+      refl,
+      λ k gone below at.
+        let step : k < suc i = omega (below, known.loop-i-test.is, known.loop-i.is-between, known.wide_words.address_space, known.ranges-loop-i) in
+        elim (below_or_at k i step) [
+          | inl before ↦ grind (listed_after_add old slot gone.slot (grind (inv.2 k gone before at)), known.add.ensures.value)
+          | inr here ↦
+              let same : gone ≡ known.element-destroyed.value = grind (here, at, known.element-destroyed.is) in
+              grind (listed_after_add old slot gone.slot (grind (same)), known.add.ensures.value)
+        ])
+
+pub subscribers-impl-Changes-note-loop-i-2-init {𝓁} : subscribers-impl-Changes-note-loop-i-2-init-goal {𝓁}
+subscribers-impl-Changes-note-loop-i-2-init known =
+    let inv = known.loop-i.invariant in
+    (inv.0, λ slot was. grind (inv.1, was),
+      λ k gone at.
+        let inside = found_inside known.args.destroyed.now k gone at in
+        inv.2 k gone (omega (inside, known.loop-i-test.is, known.len.ensures.value)) at,
+      λ _ _ below _. absurd (omega (below)))
+
+pub subscribers-impl-Changes-note-loop-i-2-preserved {𝓁} : subscribers-impl-Changes-note-loop-i-2-preserved-goal {𝓁}
+subscribers-impl-Changes-note-loop-i-2-preserved known =
+    let inv = known.loop-i-2.invariant in
+    let old = known.loop-i-2.self-changed.listed in
+    let slot = known.element-changed.value in
+    let i = known.loop-i-2.i in
+    (inv.0,
+      λ other was. grind (listed_after_add old slot other (grind (inv.1 other was)), known.add-2.ensures.value),
+      inv.2,
+      λ k changed below at.
+        let step : k < suc i = omega (below, known.loop-i-2-test.is, known.loop-i-2.is-between,
+          known.wide_words.address_space, known.ranges-loop-i-2) in
+        elim (below_or_at k i step) [
+          | inl before ↦ grind (listed_after_add old slot changed (grind (inv.3 k changed before at)),
+              known.add-2.ensures.value)
+          | inr here ↦
+              let same : changed ≡ slot = grind (here, at, known.element-changed.is) in
+              grind (listed_after_add old slot changed (grind (same)), known.add-2.ensures.value)
+        ])
+
+pub subscribers-impl-Changes-note-returns-clause-changed {𝓁} : subscribers-impl-Changes-note-returns-clause-changed-goal {𝓁}
+subscribers-impl-Changes-note-returns-clause-changed known = λ k slot at.
+    let inside = found_inside known.args.changed.now k slot at in
+    grind (known.loop-i-2.invariant.3 k slot (omega (inside, known.loop-i-2-test.is, known.len-2.ensures.value)) at,
+      known.end-self)
+
+-- Putting what the subscriber at `place` noted there carries the loop's invariant one place further. `start` and
+-- `after` are the list as the loop has it before and after, and `next` is `place + 1` as the loop counts.
+pub noted_one_more : {C : Type 0} (Noted : C → C → Type 0) (orig start after : List (Option C)) (place next : ℕ)
+    (value : Option C) → after ≡ set start place value → next ≡ suc place
+    → place < length start → length start ≡ length orig
+    → ((p : ℕ) → place ≤ p → get_elem? start p ≡ get_elem? orig p)
+    → ((p : ℕ) (old : C) → p < place → get_elem? orig p ≡ Some (Some old)
+        → (new : C) × (get_elem? start p ≡ Some (Some new)) × Noted old new)
+    → ((old : C) → get_elem? orig place ≡ Some (Some old) → (new : C) × (value ≡ Some new) × Noted old new)
+    → (length after ≡ length orig)
+      × ((p : ℕ) → next ≤ p → get_elem? after p ≡ get_elem? orig p)
+      × ((p : ℕ) (old : C) → p < next → get_elem? orig p ≡ Some (Some old)
+          → (new : C) × (get_elem? after p ≡ Some (Some new)) × Noted old new)
+noted_one_more Noted orig start after place next value is_after is_next inside same_length later before here =
+    let at : (p : ℕ) → get_elem? after p ≡ get_elem? (set start place value) p = λ p. ap (λ list. get_elem? list p) is_after in
+    (ap length is_after ∙ length_set start place value ∙ same_length,
+      λ p beyond.
+        at p ∙ get_set_elsewhere start place p value (λ same. absurd (omega (beyond, same, is_next)))
+          ∙ later p (omega (beyond, is_next)),
+      λ p old below found. elim (below_or_at p place (omega (below, is_next))) [
+        | inl earlier ↦
+            let (new, there, noted) = before p old earlier found in
+            (new, at p ∙ get_set_elsewhere start place p value (λ same. absurd (omega (earlier, same))) ∙ there, noted)
+        | inr this ↦
+            let (new, is, noted) = here old (grind (this, found)) in
+            (new, at p ∙ grind (this, is, get_set_here start place value inside), noted)
+      ])
+
+pub subscribers-impl-Subscribers-note-loop-place-preserved {𝓁} : subscribers-impl-Subscribers-note-loop-place-preserved-goal {𝓁}
+subscribers-impl-Subscribers-note-loop-place-preserved known =
+    let inv = known.loop-place.invariant in
+    let place = known.loop-place.place in
+    let start = known.loop-place.self-all in
+    let orig = known.args.self.old.all in
+    let value = known.borrow-deref_mut-2.new in
+    let destroyed = known.args.destroyed.now in
+    let changed = known.args.changed.now in
+    let slice_was : known.deref_mut.result.old ≡ start = grind (with_elements, known.deref_mut.ensures.before) in
+    let inside : place < length start = omega (known.loop-place-test.is, known.len.ensures.value, inv.0) in
+    let is_next : (place + 1) % address_space known.target ≡ suc place =
+      ap (λ space. (place + 1) % space) known.wide_words.address_space
+        ∙ omega (inside, known.wide_words.address_space, known.ranges-loop-place) in
+    let item : get_elem? start place ≡ Some known.element-value.value = grind (known.element-value.is, slice_was) in
+    let unchanged : get_elem? start place ≡ get_elem? orig place = inv.1 place omega in
+    let branch : (known.deref_mut.result.new ≡ set known.deref_mut.result.old place value)
+        × ((old : _) → get_elem? orig place ≡ Some (Some old) → (new : _) × (value ≡ Some new) × Notes old new destroyed changed) =
+      elim known.after-match-deref_mut.branch [
+        | inl way ↦ (way.end-value-2, λ old found.
+            let same : way.in-Some.field-0 ≡ old = grind (found, unchanged, item, way.in-Some.is) in
+            let noted : Notes way.in-Some.field-0 way.borrow-changes.new destroyed changed =
+              (way.note.ensures.kept.0, way.note.ensures.kept.1, way.note.ensures.destroyed, way.note.ensures.changed) in
+            (way.borrow-changes.new, way.end-value, subst (λ it. Notes it way.borrow-changes.new destroyed changed) same noted))
+        | inr way ↦ (way.end-value-2, λ old found. absurd (grind (found, unchanged, item, way.in-None.is)))
+      ] in
+    let is_after : known.borrow-deref_mut.new ≡ set start place value =
+      grind (with_elements, known.deref_mut.ensures.after, branch.0, slice_was) in
+    noted_one_more (λ old new. Notes old new destroyed changed) orig start known.borrow-deref_mut.new place
+      ((place + 1) % address_space known.target) value is_after is_next inside inv.0 inv.1 inv.2 branch.1
+
+pub subscribers-impl-Subscribers-note-returns-clause-noted {𝓁} : subscribers-impl-Subscribers-note-returns-clause-noted-goal {𝓁}
+subscribers-impl-Subscribers-note-returns-clause-noted known = λ id old found.
+    let inside = found_inside known.args.self.old.all id (Some old) found in
+    let (new, there, noted) =
+      known.loop-place.invariant.2 id old (omega (inside, known.loop-place-test.is, known.len.ensures.value)) found in
+    (new, grind (there, known.end-self), noted)

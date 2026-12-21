@@ -1,0 +1,133 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{Archetype, Components, FrameData, Frames, FrameView, References};
+use wire::{bits_for, read_flag, read_number};
+
+ghost { from native.List use length };
+
+const COUNT_BITS: usize = 16;
+
+/// Reads a whole state into `out`, and returns which slots it had. Slot 0 is the tags.
+pub fn read_full<C: Components, R: References>(
+    input: &mut BitBuffer,
+    components: &C,
+    archetype: &Archetype,
+    frame: u32,
+    references: &R,
+    out: &mut FrameData,
+) -> Result<u64, DecodeError>
+    requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+{
+    out.reset(archetype);
+    let mut reader = StateReader {
+        components,
+        archetype,
+        frames: Frames { current: frame, baseline: 0 },
+        references,
+        slots: 0,
+    };
+    if read_flag(input)? {
+        let slots = input.read_unsigned_bits(archetype.slots())?;
+        for slot in 0..archetype.slots() {
+            if slots >> slot & 1 != 0 {
+                reader.read_slot(input, slot, None, out)?;
+            }
+        }
+    } else {
+        let slot_bits = bits_for(archetype.slots() as u32 - 1);
+        for _ in 0..read_number(input, COUNT_BITS)? {
+            let slot = read_number(input, slot_bits)? as usize;
+            reader.read_slot(input, slot, None, out)?;
+        }
+    }
+    Ok(reader.slots)
+}
+
+/// Reads what changed since the baseline into `out`, which is otherwise the same as it. Returns which slots changed.
+pub fn read_delta<C: Components, R: References>(
+    input: &mut BitBuffer,
+    components: &C,
+    archetype: &Archetype,
+    frames: Frames,
+    baseline: FrameView<'_>,
+    references: &R,
+    out: &mut FrameData,
+) -> Result<u64, DecodeError>
+    requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires fits { length baseline.words.now ≡ archetype.now.words }
+{
+    out.copy_from(baseline);
+    let changed = input.read_unsigned_bits(archetype.slots())?;
+    let mut reader = StateReader { components, archetype, frames, references, slots: 0 };
+    for slot in 0..archetype.slots() {
+        if changed >> slot & 1 != 0 {
+            reader.read_slot(input, slot, Some(baseline), out)?;
+        }
+    }
+    Ok(changed)
+}
+
+#[derive_where(Drop)]
+#[keyed_by(Components)]
+struct StateReader<'a, C: Components, R> {
+    components: &'a C,
+    archetype: &'a Archetype,
+    frames: Frames,
+    references: &'a R,
+    slots: u64,
+    ghost sized: { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components },
+}
+
+impl<'a, C: Components, R: References> StateReader<'a, C, R> {
+    fn read_slot(
+        &mut self,
+        input: &mut BitBuffer,
+        slot: usize,
+        baseline: Option<FrameView<'_>>,
+        out: &mut FrameData,
+    ) -> Result<(), DecodeError>
+        requires fits { length out.old.words ≡ self.old.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.old.archetype.now.words) baseline }
+        ensures fits { length out.new.words ≡ self.new.archetype.now.words }
+        ensures same_archetype { self.new.archetype ≡ self.old.archetype }
+    {
+        if slot >= self.archetype.slots() {
+            return Err(DecodeError::Invalid);
+        }
+        if slot == 0 {
+            if self.archetype.tags().is_empty() {
+                return Err(DecodeError::Invalid);
+            }
+            out.tags = input.read_unsigned_bits(self.archetype.tags().len())?;
+        } else {
+            self.read_component(input, slot - 1, baseline, out)?;
+        }
+        self.slots |= 1 << slot;
+        Ok(())
+    }
+
+    fn read_component(
+        &mut self,
+        input: &mut BitBuffer,
+        component: usize,
+        baseline: Option<FrameView<'_>>,
+        out: &mut FrameData,
+    ) -> Result<(), DecodeError>
+        requires within { component < length self.old.archetype.now.components }
+        requires fits { length out.old.words ≡ self.old.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.old.archetype.now.words) baseline }
+        ensures fits { length out.new.words ≡ self.new.archetype.now.words }
+        ensures same_archetype { self.new.archetype ≡ self.old.archetype }
+    {
+        let previous = match baseline {
+            None => None,
+            Some(baseline) => match baseline.component(self.archetype, component) {
+                Some(words) => Some(words),
+                None => return Err(DecodeError::Invalid),
+            },
+        };
+        let index = self.archetype.components()[component].index;
+        let words = out.component_mut(self.archetype, component);
+        self.components.deserialize(index, self.frames, previous, self.references, input, words)
+    }
+}

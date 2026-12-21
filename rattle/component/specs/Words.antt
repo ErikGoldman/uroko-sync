@@ -1,0 +1,147 @@
+-- How values are laid out in words, and why loading them gives them back.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, length, min, not, refl, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.bit_buffer.specs.Lemmas.RoundTrip use signed_scalar
+from Rattle.bit_buffer.specs use f32_of_bits, f32_to_bits, signed, unsigned
+from Rattle.core.specs.Numbers.Int use Fits
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.types use references-EntityReference
+from RattleIeee.Float use Float, binary32
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from native.List use drop, drop_left, get_elem?, get_or, length-append, length-map, set, take, take_left, take_of_length-le
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+-- A count of words as a `usize`, or the most that one can hold.
+abbrev pub counted : ℕ → ℕ
+counted size = min size (2 ^ 64 - 1)
+
+abbrev pub first : List ℕ → ℕ
+first words = get_or words 0 0
+
+abbrev pub halves : ℕ → List ℕ
+halves n = [ n % 2 ^ 32, n / 2 ^ 32 ]
+
+abbrev pub whole : List ℕ → ℕ
+whole words = get_or words 0 0 + get_or words 1 0 * 2 ^ 32
+
+pub whole_back : (n : ℕ) → whole (halves n) ≡ n
+whole_back n = omega
+
+pub small_back : (n : ℕ) → n < 2 ^ 8 → n % 256 ≡ n
+small_back n small = omega
+
+pub bool_back : (value : Bool) → not (eqb (cond value 1 0) 0) ≡ value
+bool_back true = refl
+bool_back false = refl
+
+pub signed_back : (bits : ℕ) (value : ℤ) → 0 < bits → Fits bits value → signed bits (unsigned bits value) ≡ value
+signed_back bits value some fits = signed_scalar bits value some fits
+
+pub i32_back : (value : ℤ) → Fits 32 value → signed 32 (unsigned 32 value) ≡ value
+i32_back value fits = signed_back 32 value omega fits
+
+abbrev pub IsF32 : Float → Type 0
+IsF32 value = T (fits binary32 value)
+
+pub f32_back : (value : Float) → IsF32 value → f32_of_bits (f32_to_bits value) ≡ value
+f32_back = of_bits-to_bits binary32
+
+abbrev pub EntityFits : Entity → Type 0
+EntityFits entity = (entity.version < 2 ^ 32) × (entity.index < 2 ^ 32)
+
+-- The halves of the bits that `Entity::to_bits` gives.
+abbrev pub entity_words : Entity → List ℕ
+entity_words entity = [ entity.index, entity.version ]
+
+abbrev pub entity_of : List ℕ → Entity
+entity_of words = record { version = whole words / 2 ^ 32; index = whole words % 2 ^ 32 }
+
+upper_of : (index version : ℕ) → index < 2 ^ 32 → (index + version * 2 ^ 32) / 2 ^ 32 ≡ version
+upper_of index version small = omega
+
+lower_of : (index version : ℕ) → index < 2 ^ 32 → (index + version * 2 ^ 32) % 2 ^ 32 ≡ index
+lower_of index version small = omega
+
+pub entity_back : (entity : Entity) → EntityFits entity → entity_of (entity_words entity) ≡ entity
+entity_back entity (_, small) i =
+    record { version = upper_of entity.index entity.version small i; index = lower_of entity.index entity.version small i }
+
+-- ---- Values that are stored one after another
+
+mod _ {A : Type 0} (front back : List A) where
+  pub both_sizes : {one other : ℕ} → length front ≡ one → length back ≡ other → length (front ++ back) ≡ one + other
+  both_sizes is is' = omega only (length-append front back, is, is')
+
+  pub front_of : {size : ℕ} → length front ≡ size → take size (front ++ back) ≡ front
+  front_of is = ap (λ n. take n (front ++ back)) (sym is) ∙ take_left front back
+
+  pub back_of : {size : ℕ} → length front ≡ size → drop size (front ++ back) ≡ back
+  back_of is = ap (λ n. drop n (front ++ back)) (sym is) ∙ drop_left front back
+
+-- What two values are loaded as from the words that hold both.
+abbrev pub both_loaded : {A B : Type 0} → (size : ℕ) → (List ℕ → A) → (List ℕ → B) → List ℕ → A × B
+both_loaded size one other words = (one (take size words), other (drop size words))
+
+pub both_back : {A B : Type 0} (size : ℕ) (one : List ℕ → A) (other : List ℕ → B) (front back : List ℕ) (a : A) (b : B)
+    → length front ≡ size → one front ≡ a → other back ≡ b → both_loaded size one other (front ++ back) ≡ (a, b)
+both_back size one other front back a b is front_is back_is =
+    λ i. ((ap one (front_of front back is) ∙ front_is) i, (ap other (back_of front back is) ∙ back_is) i)
+
+-- ---- Arrays
+
+abbrev pub AllFit : List ℤ → Type 0
+AllFit values = (i : ℕ) (value : ℤ) → get_elem? values i ≡ Some value → Fits 32 value
+
+abbrev pub AreI32s : (count : ℕ) → List ℤ → Type 0
+AreI32s count values = (length values ≡ count) × AllFit values
+
+pub i32s_size : (count : ℕ) (values : List ℤ) → AreI32s count values → length (map (unsigned 32) values) ≡ count
+i32s_size count values (size, _) = length-map values (unsigned 32) ∙ size
+
+pub i32s_back : (values : List ℤ) → AllFit values → map (signed 32) (map (unsigned 32) values) ≡ values
+i32s_back [] _ = refl
+i32s_back (value ∷ rest) fits = λ i. i32_back value (fits 0 value refl) i ∷ i32s_back rest (λ at. fits (suc at)) i
+
+-- A loop has put the images of a list's first elements in a place.
+abbrev pub FilledTo : {A B : Type 0} (image : A → B) (list : List A) (place : List B) (count : ℕ) → Type 0
+FilledTo image list place count = take count place ≡ map image (take count list)
+
+pub fill_next : {A B : Type 0} (image : A → B) (list : List A) (place : List B) (count : ℕ) (item : A)
+    → count < length place → get_elem? list count ≡ Some item → FilledTo image list place count
+    → FilledTo image list (set place count (image item)) (count + 1)
+fill_next _ [] _ _ _ _ found _ = absurd (grind only found)
+fill_next _ (_ ∷ _) [] _ _ below _ _ = absurd (omega only below)
+fill_next image (_ ∷ _) (_ ∷ _) zero _ _ found _ = grind only found
+fill_next image (first ∷ list) (there ∷ place) (suc count) item below found filled =
+    grind only (filled, fill_next image list place count item (omega only below) found (grind only filled))
+
+pub filled : {A B : Type 0} (image : A → B) (list : List A) (place : List B) (count : ℕ)
+    → length place ≡ count → length list ≡ count → FilledTo image list place count → place ≡ map image list
+filled image list place count place_is list_is done =
+    sym (take_of_length-le place {i = count} (omega only place_is))
+    ∙ done ∙ ap (map image) (take_of_length-le list {i = count} (omega only list_is))
+
+-- ---- References
+
+abbrev pub EntityReference : Type 0
+EntityReference = references-EntityReference ℕ
+
+abbrev pub reference_words : EntityReference → List ℕ
+reference_words it = entity_words it.entity ++ halves it.network_id
+
+abbrev pub reference_of : List ℕ → EntityReference
+reference_of words =
+    record { entity = entity_of (take 2 words); network_id = whole (drop 2 words) }
+
+abbrev pub ReferenceFits : EntityReference → Type 0
+ReferenceFits it = EntityFits it.entity × (it.network_id < 2 ^ 64)
+
+pub reference_back : (it : EntityReference) → ReferenceFits it → reference_of (reference_words it) ≡ it
+reference_back it (fits, _) i =
+    record { entity = entity_back it.entity fits i; network_id = whole_back it.network_id i }

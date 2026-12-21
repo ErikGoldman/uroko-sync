@@ -1,0 +1,110 @@
+//! What a schema keeps. The C++ library has this in its serialization context, whose tests mostly drive a server.
+
+use component::{
+    ArchetypeError, ArchetypeId, Audience, Entry, NO_CLIENT, NetworkOwner, OwnerCodec, Replicate, ReplicateTag,
+};
+use registry::Registry;
+
+use crate::{FrameInfo, Input, Schema};
+
+const SECONDS_PER_FRAME: f64 = 1.0 / 30.0;
+const OWNER: usize = 0;
+
+type Owners = (Entry<OwnerCodec>, ());
+
+#[partial]
+fn schema(registry: &mut Registry) -> Schema<Owners, ()> {
+    let owner = registry.register::<NetworkOwner>("uroko.sync.NetworkOwner").ok().unwrap();
+    let components: Owners = (Entry { key: owner.clone(), codec: OwnerCodec }, ());
+    Schema::new(registry, owner, components, (), SECONDS_PER_FRAME).ok().unwrap()
+}
+
+#[test]
+#[partial]
+fn a_schema_registers_what_replication_needs() {
+    let mut registry = Registry::new();
+    let schema = schema(&mut registry);
+    assert!(registry.register::<NetworkOwner>("uroko.sync.Replicated").is_err());
+    assert!(registry.register_tag("uroko.sync.FrameInfo").is_err());
+    assert!(registry.register_tag("uroko.sync.CueQueue").is_err());
+    assert!(registry.owns_singleton(&schema.frame) && registry.owns_singleton(&schema.emitted));
+    assert!(registry.singleton(&schema.frame).authoritative);
+    assert!(registry.singleton(&schema.emitted).is_empty());
+}
+
+#[test]
+#[partial]
+fn owners_and_replication_are_set_on_live_entities() {
+    let mut registry = Registry::new();
+    let mut schema = schema(&mut registry);
+    let plain = schema.define(&registry, "Plain", &[], &[]).unwrap();
+    let entity = registry.create();
+    assert!(schema.owner_of(&registry, entity) == NO_CLIENT);
+    assert!(schema.set_owner(&mut registry, entity, 3));
+    assert!(schema.owner_of(&registry, entity) == 3);
+    assert!(schema.replicate(&mut registry, entity, plain));
+    assert!(registry.owns(&schema.replicated));
+    assert!(registry.get(&schema.replicated, entity).unwrap().archetype == plain);
+    assert!(!registry.is_component(entity));
+    registry.destroy(entity);
+    assert!(!schema.set_owner(&mut registry, entity, 4));
+    assert!(!schema.replicate(&mut registry, entity, plain));
+}
+
+#[test]
+#[partial]
+fn the_frame_is_shared_with_jobs() {
+    let mut registry = Registry::new();
+    let schema = schema(&mut registry);
+    schema.set_frame(&mut registry, FrameInfo { frame: 12, authoritative: false });
+    assert!(registry.owns_singleton(&schema.frame));
+    assert!(*registry.singleton(&schema.frame) == FrameInfo { frame: 12, authoritative: false });
+}
+
+#[test]
+#[partial]
+fn archetypes_are_numbered_in_the_order_they_are_defined() {
+    let mut registry = Registry::new();
+    let mut schema = schema(&mut registry);
+    let flag = registry.register_tag("Flag").ok().unwrap();
+    let tags = [ReplicateTag { tag: flag, audience: Audience::All }];
+    let first = schema.define(&registry, "Plain", &[], &[]).unwrap();
+    let second = schema.define(&registry, "Owned", &tags, &[Replicate::to_all(OWNER)]).unwrap();
+    assert!(first == ArchetypeId(0) && second == ArchetypeId(1));
+    assert!(schema.archetypes().len() == 2);
+    let owned = schema.archetype(second).unwrap();
+    assert!(owned.name() == "Owned" && owned.components().len() == 1 && owned.tags().len() == 1);
+    assert!(schema.archetype(ArchetypeId(2)).is_none());
+}
+
+#[test]
+#[partial]
+fn a_refused_archetype_is_not_kept() {
+    let mut registry = Registry::new();
+    let mut schema = schema(&mut registry);
+    let unknown = [Replicate::to_all(1)];
+    assert!(schema.define(&registry, "Unknown", &[], &unknown).unwrap_err() == ArchetypeError::UnknownComponent);
+    assert!(schema.archetypes().is_empty());
+    assert!(schema.define(&registry, "Plain", &[], &[]).unwrap() == ArchetypeId(0));
+}
+
+#[test]
+#[partial]
+fn the_input_is_one_of_the_components() {
+    let mut registry = Registry::new();
+    let mut schema = schema(&mut registry);
+    assert!(schema.input().is_none());
+    schema.set_input(OWNER);
+    assert!(schema.input() == Some(Input { component: OWNER, words: 1 }));
+    assert!(schema.seconds_per_frame() == SECONDS_PER_FRAME);
+}
+
+#[test]
+#[partial]
+fn a_second_schema_in_one_registry_is_refused() {
+    let mut registry = Registry::new();
+    let first = schema(&mut registry);
+    let owner = first.owner.clone();
+    let components: Owners = (Entry { key: owner.clone(), codec: OwnerCodec }, ());
+    assert!(Schema::new(&mut registry, owner, components, (), SECONDS_PER_FRAME).is_err());
+}

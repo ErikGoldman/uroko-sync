@@ -1,0 +1,92 @@
+-- Taking away the components that a state lacks leaves the others as they were.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Removal ⦃this_target : ThisTarget⦄ where
+
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.component.specs use test_bit
+from Rattle.component.specs.Lemmas.Slots use shifted_down
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from std.Path use sym, ◌∙◌
+from RattleGenerated.Prelude use ◌%◌, ◌+◌, false, true, Bool, List, None, Some, [], drop, length, refl, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from std.List use append_assoc
+from Rattle.wire.specs use low_bits, unread
+from Rattle.replay.specs use Entry, entries_bits
+from Rattle.wire.specs use Buffer
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+use Rattle.replay.crate.needs as needs
+from Rattle.replay.crate.proofs.Frame use kept_then, others_kept
+from Rattle.replay.specs use KeptOutside
+from std.Path use subst
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+from Rattle.replay.crate.proofs.Entries use inside
+
+pub replayed-remove_absent-loop-i-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-remove_absent-loop-i-preserved-goal {𝓁}
+replayed-remove_absent-loop-i-preserved generics known = elim known.if-present-eq0.branch [
+  | inl way ↦
+      let i = known.loop-i.i in
+      let inv = known.loop-i.invariant in
+      let codecs = known.args.schema.now.components in
+      let removed = way.element-components.value in
+      let at_i : get_elem? known.args.archetype.now.components i ≡ Some removed =
+            grind (way.element-components.is, known.components-components.ensures.value) in
+      let clear : test_bit known.args.present i ≡ false =
+            grind (shifted_down known.args.present i, way.if-present-eq0.is) in
+      let are = known.requires.are_of in
+      let own_id = (are i removed at_i).0 in
+      let kept = others_kept (generics.C-Components.ids codecs) (generics.C-Components.words_in codecs)
+            (generics.C-Components.words_in_local codecs) known.args.archetype.now.components
+            known.ranges.archetype-invariant.apart (λ p one at. (are p one at).0) i removed at_i known.this-call.ends
+            known.loop-i.registry way.borrow-remove.new (way.remove.ensures.others removed.id own_id)
+            way.remove.ensures.entities known.args.entity in
+      ((λ place component found below bit.
+         let cases : (place < i) ⊎ (place ≡ i) = omega (below) in
+         elim cases [
+           | inl before ↦ grind (kept place component found (λ same. absurd (omega (before, same))), way.registry-is,
+               inv.0.0 place component found before bit)
+           | inr here ↦ grind (way.remove.ensures.removes, way.registry-is, here, found, at_i)
+         ],
+       λ place component found bit.
+         let apart_place : place ≡ i → ⊥ = λ same.
+               let both : true ≡ false = grind (bit, clear, same) in absurd (cc both) in
+         grind (kept place component found apart_place, way.registry-is, inv.0.1 place component found bit)),
+       subst (KeptOutside known.args.archetype.now.components known.args.registry.old) (sym way.registry-is)
+         (kept_then known.args.archetype.now.components known.args.registry.old known.loop-i.registry way.borrow-remove.new inv.1
+           (λ at outside. way.remove.ensures.others removed.id own_id at (λ same. outside i removed at_i same),
+            way.remove.ensures.entities)))
+  | inr way ↦
+      let i = known.loop-i.i in
+      let inv = known.loop-i.invariant in
+      let set : test_bit known.args.present i ≡ true =
+            grind (shifted_down known.args.present i, way.if-present-eq0.is) in
+      ((λ place component found below bit.
+         let cases : (place < i) ⊎ (place ≡ i) = omega (below, known.wide_words.address_space, known.loop-i-test.is,
+               known.len.ensures.value) in
+         elim cases [
+           | inl before ↦ grind (way.registry-is, inv.0.0 place component found before bit)
+           | inr here ↦ let both : true ≡ false = grind (set, bit, here) in absurd (cc both)
+         ],
+       λ place component found bit. grind (way.registry-is, inv.0.1 place component found bit)),
+       subst (KeptOutside known.args.archetype.now.components known.args.registry.old) (sym way.registry-is) inv.1)
+  ]
+
+pub replayed-remove_absent-returns-clause-absent {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ → ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replayed-remove_absent-returns-clause-absent-goal {𝓁}
+replayed-remove_absent-returns-clause-absent generics known place component found bit =
+    let same_length : length known.components-components.result.now ≡ length known.args.archetype.now.components =
+          grind (known.components-components.ensures.value) in
+    let below : place < known.loop-i.i =
+          omega (inside known.args.archetype.now.components place component found, known.loop-i-test.is,
+            known.len.ensures.value, same_length) in
+    grind (known.loop-i.invariant.0.0 place component found below bit, known.end-registry)

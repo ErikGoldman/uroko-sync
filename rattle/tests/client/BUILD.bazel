@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The client's behaviour, ported from the C++ client tests and driven through the public API.
+rattle_library(
+    name = "client_tests",
+    proved = False,
+    deps = [
+        "//client",
+        "//clock",
+        "//component",
+        "//cue",
+        "//link",
+        "//record",
+        "//schema",
+        "//server",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "client_test",
+    size = "small",
+    crate = ":client_tests",
+    proved = False,
+)

@@ -1,0 +1,38 @@
+-- The limits of a clock's speed.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Speeds ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, not, true, ◌≡◌
+use Rattle.clock.crate.needs as needs
+from Rattle.clock.specs use IsAtMost, IsWithin, one
+from RattleIeee.Compare use le, lt
+from RattleIeee.Float use Float
+from RattleSep.Proofs.Ieee.Chain use le_of_not-lt, le_right, lt_of_lt_of_le
+from RattleSep.Proofs.Ieee.Class use NotNan
+from RattleSep.Proofs.Ieee.Numbers use is_true, not_T
+from RattleTriples.Tests use T
+from std.Path use subst, sym
+
+holds : {b : Bool} → b ≡ true → T b
+holds is = subst T (sym is) tt
+
+le_left : (x y : Float) → T (le x y) → NotNan x
+le_left _ _ passes = grind_qf
+
+not_below_itself : (x : Float) → T (lt x x) → ⊥
+not_below_itself _ below = grind_qf
+
+in_order : (low high : Float) → IsWithin low high one → IsAtMost low high
+in_order low high around =
+    let first = holds around.0 in
+    let second = holds around.1 in
+    let crossed = λ (below : T (lt high low)).
+      not_below_itself high (lt_of_lt_of_le high one high (lt_of_lt_of_le high low one below first) second) in
+    is_true (le low high)
+      (le_of_not-lt high low (le_right one high second) (le_left low one first) (not_T (lt high low) crossed))
+
+pub client-impl-ClientClock-record_prediction_lead-clamped-time_dilation-requires {𝓁} : needs.client-impl-ClientClock-record_prediction_lead-clamped-time_dilation-requires-goal {𝓁}
+client-impl-ClientClock-record_prediction_lead-clamped-time_dilation-requires known =
+    let dilation = known.args.self.old.config.prediction_lead.dilation in
+    in_order dilation.min dilation.max known.ranges.self-invariant.valid.1.2

@@ -1,0 +1,152 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::DeltaFloat;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Quaternion {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+/// Vectors are sent a component at a time, all in the same range.
+impl DeltaFloat {
+    pub fn write_vec2(&self, out: &mut BitBuffer, value: Vec2)
+        ensures { out.new ≡ specs.append out.old (specs.vec2 self.now.range value) }
+    {
+        self.write(out, value.x);
+        self.write(out, value.y);
+    }
+
+    pub fn read_vec2(&self, input: &mut BitBuffer) -> Result<Vec2, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.vec2 self.now.range) (specs.settled_vec2 self.now.range) input.old input.new result
+        }
+    {
+        let x = self.read(input)?;
+        let y = self.read(input)?;
+        Ok(Vec2 { x, y })
+    }
+
+    pub fn write_vec2_delta(&self, out: &mut BitBuffer, previous: Vec2, current: Vec2)
+        ensures { out.new ≡ specs.append out.old (specs.vec2_delta self.now.range previous current) }
+    {
+        self.write_delta(out, previous.x, current.x);
+        self.write_delta(out, previous.y, current.y);
+    }
+
+    pub fn read_vec2_delta(&self, input: &mut BitBuffer, previous: Vec2) -> Result<Vec2, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.vec2_delta self.now.range previous) (specs.settled_vec2 self.now.range)
+              input.old input.new result
+        }
+    {
+        let x = self.read_delta(input, previous.x)?;
+        let y = self.read_delta(input, previous.y)?;
+        Ok(Vec2 { x, y })
+    }
+
+    pub fn write_vec3(&self, out: &mut BitBuffer, value: Vec3)
+        ensures { out.new ≡ specs.append out.old (specs.vec3 self.now.range value) }
+    {
+        self.write(out, value.x);
+        self.write(out, value.y);
+        self.write(out, value.z);
+    }
+
+    pub fn read_vec3(&self, input: &mut BitBuffer) -> Result<Vec3, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.vec3 self.now.range) (specs.settled_vec3 self.now.range) input.old input.new result
+        }
+    {
+        let x = self.read(input)?;
+        let y = self.read(input)?;
+        let z = self.read(input)?;
+        Ok(Vec3 { x, y, z })
+    }
+
+    pub fn write_vec3_delta(&self, out: &mut BitBuffer, previous: Vec3, current: Vec3)
+        ensures { out.new ≡ specs.append out.old (specs.vec3_delta self.now.range previous current) }
+    {
+        self.write_delta(out, previous.x, current.x);
+        self.write_delta(out, previous.y, current.y);
+        self.write_delta(out, previous.z, current.z);
+    }
+
+    pub fn read_vec3_delta(&self, input: &mut BitBuffer, previous: Vec3) -> Result<Vec3, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.vec3_delta self.now.range previous) (specs.settled_vec3 self.now.range)
+              input.old input.new result
+        }
+    {
+        let x = self.read_delta(input, previous.x)?;
+        let y = self.read_delta(input, previous.y)?;
+        let z = self.read_delta(input, previous.z)?;
+        Ok(Vec3 { x, y, z })
+    }
+
+    pub fn write_quaternion(&self, out: &mut BitBuffer, value: Quaternion)
+        ensures { out.new ≡ specs.append out.old (specs.quaternion self.now.range value) }
+    {
+        self.write(out, value.x);
+        self.write(out, value.y);
+        self.write(out, value.z);
+        self.write(out, value.w);
+    }
+
+    pub fn read_quaternion(&self, input: &mut BitBuffer) -> Result<Quaternion, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.quaternion self.now.range) (specs.settled_quaternion self.now.range)
+              input.old input.new result
+        }
+    {
+        let x = self.read(input)?;
+        let y = self.read(input)?;
+        let z = self.read(input)?;
+        let w = self.read(input)?;
+        Ok(Quaternion { x, y, z, w })
+    }
+
+    pub fn write_quaternion_delta(&self, out: &mut BitBuffer, previous: Quaternion, current: Quaternion)
+        ensures { out.new ≡ specs.append out.old (specs.quaternion_delta self.now.range previous current) }
+    {
+        self.write_delta(out, previous.x, current.x);
+        self.write_delta(out, previous.y, current.y);
+        self.write_delta(out, previous.z, current.z);
+        self.write_delta(out, previous.w, current.w);
+    }
+
+    pub fn read_quaternion_delta(&self, input: &mut BitBuffer, previous: Quaternion) -> Result<Quaternion, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.quaternion_delta self.now.range previous) (specs.settled_quaternion self.now.range)
+              input.old input.new result
+        }
+    {
+        let x = self.read_delta(input, previous.x)?;
+        let y = self.read_delta(input, previous.y)?;
+        let z = self.read_delta(input, previous.z)?;
+        let w = self.read_delta(input, previous.w)?;
+        Ok(Quaternion { x, y, z, w })
+    }
+}

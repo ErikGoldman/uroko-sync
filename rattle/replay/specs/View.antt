@@ -1,0 +1,94 @@
+-- What a recording can say of a registry: for each network id, the entity's archetype, which of its tags it has, and
+-- the quantized words of each of its components. The recorder writes the server's view, and playback rebuilds it.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, ℕ, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.List use map
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeId as ArchetypeId,
+    archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.registry.specs use World, contains
+from Rattle.component.specs use mapped_some
+from Rattle.server.specs use occupant
+from Rattle.server.types use slots-Slot as Slot
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.replay.types use replayed-Replayed as Replayed, recording-FrameKind as FrameKind, Full, Delta
+
+pub record Seen : Type 0 where
+  pub archetype : ℕ
+  -- By place in the archetype: whether the entity has the tag.
+  pub tags : List Bool
+  -- By place in the archetype: the component's words, if the entity has it.
+  pub components : List (Option (List ℕ))
+
+-- By network id, which is one more than the server's slot; 0 is no entity.
+abbrev pub View : Type 0
+View = ℕ → Option Seen
+
+-- `words_in` is the components' ghost of that name, at the registry and the end of the borrow that reads it.
+abbrev pub seen : World → (words_in : ℕ → Entity → Option (List ℕ)) → (id : ℕ) → Archetype → Entity → Seen
+seen world words_in id archetype entity = record {
+  archetype = id;
+  tags = map (λ tag. contains world tag.tag entity) archetype.tags;
+  components = map (λ component. words_in component.index entity) archetype.components;
+}
+
+abbrev pub seen_if_known : World → (ℕ → Entity → Option (List ℕ)) → List Archetype → Entity → ℕ → Option Seen
+seen_if_known world words_in archetypes entity id = elim (get_elem? archetypes id) [
+  | None ↦ None
+  | Some archetype ↦ Some (seen world words_in id archetype entity)
+  ]
+
+abbrev pub occupant_seen : World → (ℕ → Entity → Option (List ℕ)) → List Archetype → Option (Entity × ArchetypeId)
+    → Option Seen
+occupant_seen _ _ _ None = None
+occupant_seen world words_in archetypes (Some occupant) =
+    seen_if_known world words_in archetypes occupant.0 occupant.1.field-0
+
+abbrev pub server_view : World → (ℕ → Entity → Option (List ℕ)) → List Archetype → List Slot → View
+server_view _ _ _ _ zero = None
+server_view world words_in archetypes slots (suc slot) =
+    occupant_seen world words_in archetypes (occupant slots slot)
+
+-- The playback's view: its entity for each id, seen in its own registry. `archetype_of` reads the archetype that the
+-- entity was made with.
+abbrev pub played_view : World → (ℕ → Entity → Option (List ℕ)) → List Archetype → (archetype_of : Entity → Option ℕ)
+    → List Replayed → View
+played_view world words_in archetypes archetype_of entities id = elim (get_elem? entities id) [
+  | None ↦ None
+  | Some replayed ↦ elim (archetype_of replayed.entity) [
+      | None ↦ None
+      | Some archetype ↦ seen_if_known world words_in archetypes replayed.entity archetype
+      ]
+  ]
+
+-- What a frame says: for some ids, what is there now, or that nothing is.
+abbrev pub Said : Type 0
+Said = List (ℕ × Option Seen)
+
+abbrev pub applied : View → Said → View
+applied view [] = view
+applied view (said ∷ rest) = applied (λ id. cond (eqb id said.0) said.1 (view id)) rest
+
+-- A full frame says all there is, so what it leaves out isn't there.
+abbrev pub after_frame : FrameKind → View → Said → View
+after_frame Full _ said = applied (λ _. None) said
+after_frame Delta view said = applied view said
+
+abbrev pub requantized_components : (ℕ → List ℕ → List ℕ) → List ArchetypeComponent → List (Option (List ℕ))
+    → List (Option (List ℕ))
+requantized_components _ [] _ = []
+requantized_components _ (_ ∷ _) [] = []
+requantized_components requantized (component ∷ components) (words ∷ rest) =
+    mapped_some (requantized component.index) words ∷ requantized_components requantized components rest
+
+-- The same view, with each component's words quantized again after being restored: what playback stores. `requantized`
+-- is the components' ghost of that name.
+abbrev pub requantized_view : (requantized : ℕ → List ℕ → List ℕ) → List Archetype → View → View
+requantized_view requantized archetypes view id = elim (view id) [
+  | None ↦ None
+  | Some seen ↦ elim (get_elem? archetypes seen.archetype) [
+      | None ↦ Some seen
+      | Some archetype ↦ Some (record seen { components = requantized_components requantized archetype.components seen.components })
+      ]
+  ]

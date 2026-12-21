@@ -1,0 +1,52 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::References;
+use cue::Cues;
+use wire::{read_cue_frame, read_flag, read_number, write_cue_frame, write_flag, write_number};
+
+const KIND_BITS: usize = 16;
+
+#[derive(Clone, Debug, Drop)]
+pub struct ReceivedCue<V> {
+    pub frame: u32,
+    pub value: V,
+}
+
+/// Writes a cue whose value is serialized already. After an entity's last cue comes `write_no_more_cues`.
+pub fn write_cue(out: &mut BitBuffer, sent_frame: u32, cue_frame: u32, kind: usize, value: &BitBuffer)
+    requires { kind < 2 ^ 16 }
+    ensures { out.new ≡ specs.append out.old (specs.cue sent_frame cue_frame kind value.now.bits) }
+{
+    write_flag(out, true);
+    write_cue_frame(out, sent_frame, cue_frame);
+    write_number(out, kind as u32, KIND_BITS);
+    out.write_buffer_bits(value);
+}
+
+pub fn write_no_more_cues(out: &mut BitBuffer)
+    ensures { out.new ≡ specs.append out.old specs.no_more_cues }
+{
+    write_flag(out, false);
+}
+
+/// Reads the next cue. None if there are no more.
+pub fn read_cue<Q: Cues, R: References>(
+    input: &mut BitBuffer,
+    cues: &Q,
+    sent_frame: u32,
+    references: &R,
+) -> Result<Option<ReceivedCue<Q::Value>>, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.cue_or_end sent_frame Q-Cues.kind_of (Q-Cues.encoded cues.now))
+            (specs.CueFits Q-Cues.kind_of (Q-Cues.portable cues.now)) input.old input.new result
+    }
+{
+    if !read_flag(input)? {
+        return Ok(None);
+    }
+    let frame = read_cue_frame(input, sent_frame)?;
+    let kind = read_number(input, KIND_BITS)? as usize;
+    let value = cues.deserialize(kind, references, input)?;
+    Ok(Some(ReceivedCue { frame, value }))
+}

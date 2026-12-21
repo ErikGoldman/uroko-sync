@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "quantize",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+    ],
+)
+
+rattle_test(
+    name = "quantize_test",
+    size = "small",
+    crate = ":quantize",
+)

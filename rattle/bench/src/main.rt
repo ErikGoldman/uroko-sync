@@ -1,0 +1,21 @@
+//! The cases of the C++ `ashiato_sync_benchmark`, with the same names and sizes.
+//!
+//!     sync_benchmark [PART_OF_A_NAME...]
+
+#![targets("x86_64-linux")]
+
+mod bit_cases;
+mod client_cases;
+mod exchange_cases;
+mod fixtures;
+mod server_cases;
+mod timer;
+
+#[unconfined]
+fn main() {
+    let filter = timer::Filter { parts: std::env::args().skip(1).collect() };
+    server_cases::run(&filter);
+    exchange_cases::run(&filter);
+    bit_cases::run(&filter);
+    client_cases::run(&filter);
+}

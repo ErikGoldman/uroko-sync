@@ -1,0 +1,52 @@
+//! What a server or a client does, as events in a file for the trace viewer.
+//!
+//! A server or a client is generic over a `Tracer`. `NoTrace` costs nothing, `DirectoryWriter` writes `.ktrace`
+//! files, `MemoryTrace` keeps the events, and `Option<T>` is for a program that decides as it runs.
+//!
+//! A `.ktrace` file is a header and then records, one for each event, all in little endian. The C++ reads and writes
+//! the same. `write_record` and `write_header` are proved to be undone by `read_record` and `read_header`, which
+//! return an error for any bytes that aren't a trace.
+//!
+//! `histories` arranges the records of a directory by entity, component and frame.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod background;
+mod capture;
+mod codes;
+mod decode;
+mod encode;
+mod event;
+mod header;
+mod history;
+mod logging;
+mod memory;
+mod names;
+mod reader;
+#[cfg(test)]
+mod tests;
+mod tracer;
+mod unread;
+mod writer;
+
+pub use capture::Capture;
+pub use codes::{EventKind, Mode, PayloadSource, Role};
+pub use decode::{Record, read_record};
+pub use encode::{TooLong, write_record};
+pub use event::{
+    Event, INCOMING, NO_ARCHETYPE, NO_CLIENT, NO_NETWORK_ID, NO_PARENT, OUTGOING, Payload, Scope, Subject, is_some,
+};
+pub(crate) use event::to_u32;
+pub use header::{
+    FORMAT_VERSION, HAS_PACKET_LOGS, HAS_PAYLOADS, HEADER_VIEW_BYTES, Header, HeaderError, read_header, write_header,
+};
+pub use history::{
+    CUE_ROW_BITS, ComponentRow, EntityRow, FrameCell, FrameRun, Source, SourceHistory, histories, state,
+};
+pub use logging::{LogFormat, LogLevel, LoggingOptions, log_token, write_json_line};
+pub use memory::MemoryTrace;
+pub use reader::{ReadError, StreamReader, TraceFile, read_directory, read_records};
+pub use tracer::{NoTrace, Selection, Tracer};
+pub use unread::{DecodeError, Unread};
+pub use writer::{Clock, DirectoryWriter, WriterOptions};

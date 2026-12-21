@@ -1,0 +1,314 @@
+use std::marker::Unconditional;
+
+use storage::Entity;
+
+use super::{Replicated, check_histories};
+use crate::{
+    CUE_ROW_BITS, ComponentRow, EntityRow, Event, EventKind, FrameCell, NO_CLIENT, Role, SourceHistory, Subject, state,
+};
+
+const COMPONENT: u64 = 42;
+
+/// `check_histories` for events of one source about one entity.
+#[unconfined]
+#[partial]
+fn check_entity(
+    test: &str,
+    events: &[Event<'_>],
+    check: impl FnOnce(&SourceHistory<'_>, &EntityRow) + Unconditional + Drop,
+) {
+    check_histories(test, events, |histories| {
+        assert_eq!(histories.len(), 1);
+        assert_eq!(histories[0].entities.len(), 1);
+        check(&histories[0], &histories[0].entities[0])
+    })
+}
+
+#[partial]
+fn row(entity: &EntityRow, component: u64) -> &ComponentRow {
+    entity.find(Entity::from_bits(component)).unwrap()
+}
+
+/// What the event at this place in the cell says.
+#[partial]
+fn text<'a>(history: &SourceHistory<'a>, cell: &FrameCell, place: usize) -> &'a [u8] {
+    let record = *cell.events.get(place).unwrap() as usize;
+    history.source.records.get(record).unwrap().event.text
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_groups_server_input_events_with_server_entity_rows_and_visible_cells() {
+    let server_entity = Entity::from_bits(42);
+    let input_component = 7;
+    let transform = Event {
+        subject: Subject { server_entity, ..Subject::none() },
+        component: Entity::from_bits(5),
+        ..Event::new(EventKind::FrameComponent, Role::Server, NO_CLIENT, 10)
+    };
+    let subject = Subject { server_entity, local_entity: Entity::default(), ..Replicated::new(1, 3, 1, 0).subject };
+    let input = Event {
+        subject,
+        component: Entity::from_bits(input_component),
+        text: b"x=50,y=60",
+        ..Event::new(EventKind::FrameComponent, Role::Server, 1, 10)
+    };
+    let starved = Event { kind: EventKind::InputStarved, text: b"input_frame=8", ..input };
+    check_entity("server_input_grouping", &[transform, input, starved], |history, entity| {
+        assert!(entity.subject.server_entity == server_entity);
+        assert_eq!(entity.components.len(), 2);
+
+        let cells = &row(entity, input_component).runs[0].cells;
+        assert!(cells.len() == 1 && cells[0].frame == 10);
+        assert!(cells[0].has(state::INPUT_RECEIVED) && cells[0].has(state::STARVED));
+        assert_eq!(cells[0].events.len(), 2);
+        assert!(text(history, &cells[0], 0) == b"x=50,y=60");
+        assert!(text(history, &cells[0], 1) == b"input_frame=8");
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_groups_cue_lifecycle_events_on_cue_rows() {
+    let server_entity = Entity::from_bits(42);
+    let subject = Subject { server_entity, ..Replicated::new(1, 3, 1, 123).subject };
+    let cue = |kind| Event {
+        subject,
+        cue_type: 5,
+        name: b"TestCue",
+        ..Event::new(kind, Role::Client, 1, 10)
+    };
+    let events = [
+        cue(EventKind::CueEmitted),
+        cue(EventKind::CueSent),
+        cue(EventKind::CueReceived),
+        cue(EventKind::CuePlayed),
+        cue(EventKind::CueConfirmed),
+        cue(EventKind::CueRolledBack),
+    ];
+    check_entity("cue_rows", &events, |history, entity| {
+        assert!(entity.subject.server_entity == server_entity);
+        assert_eq!(entity.components.len(), 1);
+        assert!(history.cue_names.get(&5).is_some_and(|name| *name == b"TestCue"));
+        let records = &history.source.records;
+        assert_eq!(records.iter().filter(|it| it.event.kind == EventKind::CueName).count(), 1);
+        assert!(records.iter().all(|it| it.event.name.is_empty()));
+
+        let cells = &row(entity, CUE_ROW_BITS).runs[0].cells;
+        assert!(cells.len() == 1 && cells[0].frame == 10 && cells[0].events.len() == 6);
+        let expected = state::CUE_EMITTED + state::CUE_SENT + state::CUE_RECEIVED + state::CUE_PLAYED
+            + state::CUE_CONFIRMED + state::CUE_ROLLED_BACK;
+        assert_eq!(cells[0].states, expected);
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_starts_a_new_run_for_a_later_conflict_that_resimulates() {
+    let entity = Replicated::new(1, 3, 1, 123);
+    let event = |kind, frame| Event { name: b"PredictedTransform", ..entity.event(kind, frame, COMPONENT) };
+    let events = [
+        event(EventKind::PredictionRollbackConflict, 10),
+        event(EventKind::ResimulatedFrameComponent, 11),
+        event(EventKind::FrameComponent, 100),
+        event(EventKind::ComponentReceived, 100),
+        event(EventKind::RollbackReason, 100),
+        event(EventKind::PredictionRollbackConflict, 100),
+        event(EventKind::ResimulatedFrameComponent, 101),
+    ];
+    check_entity("later_rollback_run", &events, |_, entity| {
+        let row = row(entity, COMPONENT);
+        assert_eq!(row.runs.len(), 3);
+        assert!(row.runs[1].start_frame == 10 && row.runs[2].start_frame == 100);
+        assert!(row.runs[1].previous == Some(0) && row.runs[2].previous == Some(1));
+        assert!(row.runs[0].next == vec![1] && row.runs[1].next == vec![2]);
+        assert!(row.runs[1].cell(100).unwrap().has(state::MISPREDICTED));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_groups_resimulated_component_rows_under_rollback_trigger_component() {
+    let entity = Replicated::new(3, 5, 1, 321);
+    let events = [
+        entity.event(EventKind::PredictionRollbackConflict, 10, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 11, 77),
+    ];
+    check_entity("branch_trigger", &events, |_, entity| {
+        assert_eq!(row(entity, COMPONENT).runs.len(), 1);
+        let resimulated = row(entity, 77);
+        assert_eq!(resimulated.runs.len(), 1);
+        let cells = &resimulated.runs[0].cells;
+        assert!(cells.len() == 1 && cells[0].frame == 11 && cells[0].has(state::RESIMULATED));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_does_not_duplicate_detail_events_when_adding_predicted_correct_state() {
+    let received = Replicated::new(4, 8, 1, 777).event(EventKind::ComponentReceived, 12, COMPONENT);
+    check_entity("unique_detail_events", &[received], |_, entity| {
+        let cells = &row(entity, COMPONENT).runs[0].cells;
+        assert!(cells.len() == 1 && cells[0].frame == 12);
+        assert!(cells[0].has(state::RECEIVED_FROM_SERVER) && cells[0].has(state::PREDICTED_CORRECT));
+        assert_eq!(cells[0].events.len(), 1);
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_marks_predicted_correct_on_the_run_that_received_the_component() {
+    let entity = Replicated::new(5, 9, 1, 887);
+    let events = [
+        entity.event(EventKind::FrameComponent, 453, COMPONENT),
+        entity.event(EventKind::ComponentReceived, 453, COMPONENT),
+        entity.event(EventKind::PredictionRollbackConflict, 454, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 454, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 455, COMPONENT),
+    ];
+    check_entity("correct_receive_original_run", &events, |_, entity| {
+        let row = row(entity, COMPONENT);
+        assert_eq!(row.runs.len(), 2);
+        let cell = row.runs[0].cell(453).unwrap();
+        assert!(cell.has(state::RECEIVED_FROM_SERVER) && cell.has(state::PREDICTED_CORRECT));
+        assert!(row.runs[1].cell(453).is_none());
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_moves_conflicting_received_component_onto_carried_resim_cell() {
+    let entity = Replicated::new(5, 9, 1, 888);
+    let events = [
+        Event { text: b"original", ..entity.event(EventKind::FrameComponent, 10, COMPONENT) },
+        Event { text: b"first conflict", ..entity.event(EventKind::PredictionRollbackConflict, 9, COMPONENT) },
+        Event { text: b"resimulated", ..entity.event(EventKind::ResimulatedFrameComponent, 10, COMPONENT) },
+        Event { text: b"received", ..entity.event(EventKind::ComponentReceived, 10, COMPONENT) },
+        Event { text: b"second conflict", ..entity.event(EventKind::PredictionRollbackConflict, 10, COMPONENT) },
+    ];
+    check_entity("conflicting_receive_resim", &events, |history, entity| {
+        let row = row(entity, COMPONENT);
+        let first = row.runs[0].cell(10).unwrap();
+        assert!(!first.has(state::RECEIVED_FROM_SERVER) && first.events.len() == 1);
+        assert!(text(history, first, 0) == b"original");
+
+        assert!(row.runs.len() == 2 && row.runs[1].start_frame == 9);
+        let carried = row.runs[1].cell(10).unwrap();
+        assert!(carried.has(state::RESIMULATED) && carried.has(state::RECEIVED_FROM_SERVER));
+        assert!(carried.has(state::MISPREDICTED));
+        assert_eq!(carried.events.len(), 3);
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_keeps_correct_received_component_with_active_resim_cell() {
+    let entity = Replicated::new(5, 9, 1, 889);
+    let events = [
+        entity.event(EventKind::FrameComponent, 11, COMPONENT),
+        entity.event(EventKind::PredictionRollbackConflict, 10, COMPONENT),
+        entity.event(EventKind::ComponentReceived, 11, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 11, COMPONENT),
+    ];
+    check_entity("correct_receive_resim", &events, |_, entity| {
+        let row = row(entity, COMPONENT);
+        let first = row.runs[0].cell(11).unwrap();
+        assert!(first.has(state::RECEIVED_FROM_SERVER) && !first.has(state::PREDICTED_CORRECT));
+        assert_eq!(row.runs.len(), 2);
+        let resimulated = row.runs[1].cell(11).unwrap();
+        assert!(resimulated.has(state::RESIMULATED) && resimulated.has(state::RECEIVED_FROM_SERVER));
+        assert!(resimulated.has(state::PREDICTED_CORRECT));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_keeps_standalone_rollback_conflict_on_component_row() {
+    let entity = Replicated::new(5, 9, 1, 891);
+    let events = [
+        entity.event(EventKind::FrameComponent, 12, COMPONENT),
+        entity.event(EventKind::PredictionRollbackConflict, 12, COMPONENT),
+        entity.event(EventKind::ComponentReceived, 12, COMPONENT),
+    ];
+    check_entity("standalone_conflict_row", &events, |_, entity| {
+        let row = row(entity, COMPONENT);
+        assert!(row.runs.len() == 1 && row.runs[0].cells.len() == 1);
+        let cell = row.runs[0].cell(12).unwrap();
+        assert!(cell.has(state::MISPREDICTED) && cell.has(state::RECEIVED_FROM_SERVER));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_does_not_create_a_run_for_isolated_carried_rollback_conflict() {
+    let entity = Replicated::new(5, 9, 1, 892);
+    let events = [
+        entity.event(EventKind::PredictionRollbackConflict, 10, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 12, COMPONENT),
+        entity.event(EventKind::PredictionRollbackConflict, 12, COMPONENT),
+    ];
+    check_entity("isolated_carried_conflict", &events, |_, entity| {
+        let row = row(entity, COMPONENT);
+        assert_eq!(row.runs.len(), 2);
+        assert!(row.runs[1].cell(12).unwrap().has(state::MISPREDICTED));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn reader_preserves_superseded_resim_line_when_later_conflict_does_not_resimulate() {
+    let entity = Replicated::new(5, 9, 1, 890);
+    let events = [
+        entity.event(EventKind::PredictionRollbackConflict, 10, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 11, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 12, COMPONENT),
+        entity.event(EventKind::ResimulatedFrameComponent, 13, COMPONENT),
+        entity.event(EventKind::PredictionRollbackConflict, 12, COMPONENT),
+    ];
+    check_entity("preserve_superseded_resim", &events, |_, entity| {
+        let row = row(entity, COMPONENT);
+        assert!(row.runs.len() == 2 && row.runs[1].start_frame == 10);
+        for frame in 11..14 {
+            assert!(row.runs[1].cell(frame).unwrap().has(state::RESIMULATED));
+        }
+        assert!(row.runs[1].cell(12).unwrap().has(state::MISPREDICTED));
+    });
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn writer_creates_client_only_nested_rollback_resimulation_trace() {
+    let entity = Replicated::new(5, 9, 1, 444);
+    let mut events = vec![entity.event(EventKind::EntityReceived, 100, COMPONENT)];
+    for frame in 100..111 {
+        events.push(entity.event(EventKind::FrameComponent, frame, COMPONENT));
+    }
+    for (start, end) in [(102, 113), (104, 115), (106, 117)] {
+        events.push(entity.event(EventKind::PredictionRollbackConflict, start, COMPONENT));
+        for frame in start..end {
+            events.push(entity.event(EventKind::ResimulatedFrameComponent, frame, COMPONENT));
+        }
+    }
+    check_entity("nested_client_only", &events, |history, entity| {
+        let row = row(entity, COMPONENT);
+        assert!(history.source.header.role == Role::Client);
+        assert_eq!(row.runs.len(), 4);
+        assert!(row.runs[1].start_frame == 102 && row.runs[2].start_frame == 104 && row.runs[3].start_frame == 106);
+        for run in row.runs[1..].iter() {
+            assert!(run.cells.len() >= 11 && run.cells[0].has(state::RESIMULATED));
+        }
+        assert!(row.runs[1].cell(104).unwrap().has(state::MISPREDICTED));
+    });
+}

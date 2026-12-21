@@ -1,0 +1,37 @@
+//! The server: it runs the game in fixed frames, and tells each client what has changed since what the client is known
+//! to have, as far as the client may see it and the bandwidth allows.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod changes;
+mod clients;
+mod connection;
+mod destroys;
+mod display;
+mod dissect;
+mod flush;
+mod frames;
+mod host;
+mod inputs;
+mod network_ids;
+mod options;
+mod packets;
+mod replication;
+mod server;
+mod slots;
+mod subscribers;
+#[cfg(test)]
+mod tests;
+mod tracing;
+mod tracked;
+mod world;
+
+pub use changes::ChangedSlots;
+pub use display::{Display, Shown};
+pub use host::{Decision, Destroyed, Event, FrameBatch, Host, PacketProblem, PeerId, SimulatedFrame};
+pub use inputs::InputStats;
+pub use options::ServerOptions;
+pub use server::{BandwidthStats, Server, ServerStats};
+pub use slots::Slots;
+pub use subscribers::{Changes, SubscriberId};

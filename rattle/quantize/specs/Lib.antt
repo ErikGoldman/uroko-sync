@@ -1,0 +1,182 @@
+-- The bits of each kind of field, and what reading them gives.
+
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Result, [], cond, eqb, false, min, pos, true, ℕ, ℤ, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌%◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+pub from Rattle.bit_buffer.specs use Buffer, append, low_bits
+from Rattle.core.specs.Numbers.Int use Fits, wrapped
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+pub from Rattle.core.specs.Numbers.F64.Methods use zero
+pub from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.quantize.types use
+    float-QuantizedFloat as QuantizedFloat, float-VariableFloat as VariableFloat, int-QuantizedInt as QuantizedInt,
+    varint-VarInt2 as VarInt2, varint-VarInt3 as VarInt3, vectors-Quaternion as Quaternion, vectors-Vec2 as Vec2,
+    vectors-Vec3 as Vec3
+pub from Rattle.wire.specs use Any, ReadsBack, unread
+from RattleIeee.Arithmetic use add, div, mul, sub, ties_away, to_whole, toward_positive
+pub from RattleIeee.Compare use le, lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary32, binary64
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, negsuc, positive_part
+
+-- Reading gives what a value is `decoded` as, wherever its bits come next, and leaves what follows them.
+abbrev pub ReadsAs : {A B E : Type 0} (encoded : A → List Bool) (decoded : A → B) (old new : Buffer) → Result B E
+    → Type 0
+ReadsAs {A = A} encoded decoded old new result =
+    (value : A) (rest : List Bool) → unread old ≡ encoded value ++ rest
+    → (result ≡ Ok (decoded value)) × (unread new ≡ rest)
+
+-- `bits` is the least width above 0 that holds `most`.
+pub record IsWidthOf (most bits : ℕ) : Type 0 where
+  pub some : 0 < bits
+  pub within_word : bits ≤ 64
+  pub holds : most < 2 ^ bits
+  pub least : (bits ≡ 1) ⊎ (2 ^ (bits - 1) ≤ most)
+
+-- ---- Floats
+
+abbrev pub widened : Float → Float
+widened = rounded binary64
+
+abbrev pub clamped_float : (low high value : Float) → Float
+clamped_float low high value =
+    let raised = cond (lt value low) low value in cond (lt high raised) high raised
+
+abbrev pub IsBetween : (low high value : Float) → Type 0
+IsBetween low high value = (le low value ≡ true) × (le value high ≡ true)
+
+abbrev pub contains_float : QuantizedFloat → Float → Bool
+contains_float range value = le range.min value && le value range.max
+
+-- How many steps reach from one end of a range to the other. The last may be a short one.
+unfoldable pub step_count : (low high resolution : Float) → ℕ
+step_count low high resolution =
+    let steps = div binary64 (sub binary64 (widened high) (widened low)) (widened resolution) in
+    float_as_unsigned 64 (to_whole toward_positive binary64 steps)
+
+-- The step nearest to a value, computed in double precision.
+unfoldable pub step : QuantizedFloat → Float → ℕ
+step range value =
+    let above_min = sub binary64 (widened (clamped_float range.min range.max value)) (widened range.min) in
+    let nearest = to_whole ties_away binary64 (div binary64 above_min (widened range.resolution)) in
+    min (float_as_unsigned 64 nearest) range.steps
+
+-- The float at a step, computed in single precision.
+unfoldable pub unclamped_float_at : QuantizedFloat → ℕ → Float
+unclamped_float_at range at =
+    add binary32 range.min (mul binary32 (of_int binary32 (pos at)) range.resolution)
+
+abbrev pub float_at : QuantizedFloat → ℕ → Float
+float_at range at = clamped_float range.min range.max (unclamped_float_at range at)
+
+abbrev pub quantized_float : QuantizedFloat → Float → List Bool
+quantized_float range value = low_bits range.bits (step range value)
+
+-- What a float comes back as.
+abbrev pub settled_float : QuantizedFloat → Float → Float
+settled_float range value = float_at range (step range value)
+
+abbrev pub unclamped_float : QuantizedFloat → Float → Float
+unclamped_float range value = unclamped_float_at range (step range value)
+
+abbrev pub variable_float : VariableFloat → Float → List Bool
+variable_float ranges value =
+    cond (contains_float ranges.short value) (false ∷ quantized_float ranges.short value)
+      (true ∷ quantized_float ranges.long value)
+
+abbrev pub settled_variable_float : VariableFloat → Float → Float
+settled_variable_float ranges value =
+    cond (contains_float ranges.short value) (settled_float ranges.short value) (settled_float ranges.long value)
+
+abbrev pub float_delta : QuantizedFloat → (previous current : Float) → List Bool
+float_delta range previous current =
+    cond (eqb (step range previous) (step range current)) [ false ] (true ∷ quantized_float range current)
+
+-- ---- Integers
+
+abbrev pub clamped : QuantizedInt → ℤ → ℤ
+clamped range value =
+    let raised = cond (ltb_ℤ value range.min) range.min value in cond (ltb_ℤ range.max raised) range.max raised
+
+abbrev pub contains : QuantizedInt → ℤ → Bool
+contains range value = leb_ℤ range.min value && leb_ℤ value range.max
+
+abbrev pub IsWithin : (inner outer : QuantizedInt) → Type 0
+IsWithin inner outer = (outer.min ≤ℤ inner.min) × (inner.max ≤ℤ outer.max)
+
+abbrev pub offset : QuantizedInt → ℤ → ℕ
+offset range value = positive_part (clamped range value -ℤ range.min)
+
+abbrev pub quantized_int : QuantizedInt → ℤ → List Bool
+quantized_int range value = low_bits range.bits (offset range value)
+
+unfoldable pub varint2 : VarInt2 → ℤ → List Bool
+varint2 ranges value =
+    cond (contains ranges.short value) (false ∷ quantized_int ranges.short value)
+      (true ∷ quantized_int ranges.full value)
+
+unfoldable pub varint3 : VarInt3 → ℤ → List Bool
+varint3 ranges value =
+    cond (contains ranges.short value) (false ∷ quantized_int ranges.short value) (true ∷ varint2 ranges.wide value)
+
+abbrev pub or_zero : (ℤ → List Bool) → ℤ → List Bool
+or_zero encoded value = cond (eqb_ℤ value (pos 0)) [ false ] (true ∷ encoded value)
+
+abbrev pub clamped_or_zero : QuantizedInt → ℤ → ℤ
+clamped_or_zero range value = cond (eqb_ℤ value (pos 0)) (pos 0) (clamped range value)
+
+abbrev pub zigzag : ℤ → ℕ
+zigzag (pos n) = 2 * n
+zigzag (negsuc n) = 2 * n + 1
+
+abbrev pub unzigzag : ℕ → ℤ
+unzigzag n = cond (eqb (n % 2) 0) (pos (n / 2)) (negsuc (n / 2))
+
+abbrev pub change : (previous current : ℤ) → ℕ
+change previous current = zigzag (wrapped 64 (current -ℤ previous))
+
+abbrev pub int_delta : (bits : ℕ) (previous current : ℤ) → List Bool
+int_delta bits previous current =
+    cond (eqb_ℤ previous current) [ false ] (true ∷ low_bits bits (change previous current))
+
+abbrev pub DeltaFits : (bits : ℕ) (previous current : ℤ) → Type 0
+DeltaFits bits previous current = Fits 64 current × (change previous current < 2 ^ bits)
+
+-- ---- Vectors, whose components are sent in order
+
+mod _ (range : QuantizedFloat) where
+  abbrev bits_of : Float → List Bool
+  bits_of = quantized_float range
+
+  abbrev settled : Float → Float
+  settled = unclamped_float range
+
+  abbrev delta : (previous current : Float) → List Bool
+  delta = float_delta range
+
+  abbrev pub vec2 : Vec2 → List Bool
+  vec2 it = bits_of it.x ++ bits_of it.y
+
+  abbrev pub settled_vec2 : Vec2 → Vec2
+  settled_vec2 it = record { x = settled it.x; y = settled it.y }
+
+  abbrev pub vec2_delta : (previous current : Vec2) → List Bool
+  vec2_delta was is = delta was.x is.x ++ delta was.y is.y
+
+  abbrev pub vec3 : Vec3 → List Bool
+  vec3 it = bits_of it.x ++ (bits_of it.y ++ bits_of it.z)
+
+  abbrev pub settled_vec3 : Vec3 → Vec3
+  settled_vec3 it = record { x = settled it.x; y = settled it.y; z = settled it.z }
+
+  abbrev pub vec3_delta : (previous current : Vec3) → List Bool
+  vec3_delta was is = delta was.x is.x ++ (delta was.y is.y ++ delta was.z is.z)
+
+  abbrev pub quaternion : Quaternion → List Bool
+  quaternion it = bits_of it.x ++ (bits_of it.y ++ (bits_of it.z ++ bits_of it.w))
+
+  abbrev pub settled_quaternion : Quaternion → Quaternion
+  settled_quaternion it = record { x = settled it.x; y = settled it.y; z = settled it.z; w = settled it.w }
+
+  abbrev pub quaternion_delta : (previous current : Quaternion) → List Bool
+  quaternion_delta was is = delta was.x is.x ++ (delta was.y is.y ++ (delta was.z is.z ++ delta was.w is.w))

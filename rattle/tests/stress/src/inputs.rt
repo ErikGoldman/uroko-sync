@@ -1,0 +1,54 @@
+use bit_buffer::BitBuffer;
+use client::ClientOptions;
+use fixture::{
+    ClientHost, NETWORKED, NetworkedCodec, NetworkedPosition, PlainClient, SECONDS_PER_FRAME, World, define_networked_actor,
+    message_of,
+};
+use wire::{ACK_COUNT_BITS, INPUT_COUNT_BITS, Message, Protocol, read_flag, read_message, read_number};
+
+const CLIENT: u8 = 1;
+const MTU_BYTES: usize = 24;
+const FRAME_BITS: usize = 32;
+
+/// The frames that an input packet has, from the first to the last.
+fn input_frames(packet: &BitBuffer) -> (u32, u32) {
+    let mut input = packet.clone();
+    assert_eq!(read_message(&mut input).unwrap(), Message::Input);
+    let acks = read_number(&mut input, ACK_COUNT_BITS).unwrap();
+    assert_eq!(acks, 0);
+    let acknowledged = read_number(&mut input, FRAME_BITS).unwrap();
+    let first = if read_flag(&mut input).unwrap() { read_number(&mut input, FRAME_BITS).unwrap() } else { acknowledged + 1 };
+    let count = read_number(&mut input, INPUT_COUNT_BITS).unwrap();
+    assert!(count > 0);
+    (first, first + count - 1)
+}
+
+/// The server hears none of the inputs, so the client keeps sending them, the newest first when there is no room.
+#[test]
+fn the_newest_input_is_sent_whatever_the_server_has_not_heard() {
+    for frames in [31, 32, 63, 64, 65] {
+        let (mut world, mut schema) = World::new();
+        define_networked_actor(&world, &mut schema);
+        schema.set_input(NETWORKED);
+        let options = ClientOptions { mtu_bytes: MTU_BYTES, ..ClientOptions::connected(Protocol::default(), CLIENT) };
+        let mut client = PlainClient::new(&mut world.registry, schema, options).ok().unwrap();
+        let owned = world.registry.create();
+        assert!(client.schema().set_owner(&mut world.registry, owned, CLIENT));
+        let mut host = ClientHost::default();
+        let mut last = None;
+        for frame in 1..=frames {
+            let input = NetworkedPosition { x: frame as f32, y: 0.0 };
+            client.set_input(&mut world.registry, &NetworkedCodec, &input);
+            assert!(client.tick(&mut world.registry, SECONDS_PER_FRAME, &mut host));
+            for packet in std::mem::take(&mut host.sent) {
+                assert!(packet.bytes().len() <= MTU_BYTES, "{frames} frames");
+                if message_of(&packet) == Some(Message::Input) {
+                    last = Some(packet);
+                }
+            }
+        }
+        let (first, newest) = input_frames(&last.unwrap());
+        assert_eq!(newest, frames, "{frames} frames");
+        assert!(first <= newest);
+    }
+}

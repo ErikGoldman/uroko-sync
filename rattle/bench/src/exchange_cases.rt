@@ -1,0 +1,305 @@
+//! The C++ server cases that need clients, inputs, a tracer or a simulation.
+//!
+//! Rattle's server finds new and dropped replicated entities in a tick, not in a call of their own as C++'s
+//! `rediscover_all_replicated_entities`, so `BM_ServerRefreshReplicatedChanges` and `BM_ServerAddClientsAfterReplicated`
+//! time ticks in its place.
+
+use bit_buffer::BitBuffer;
+use client::Mode;
+use registry::{Key, Registry};
+use sample::{DELTA, DeltaPosition, Health, SECONDS_PER_FRAME};
+use server::{Host, PeerId, Server};
+use std::hint::black_box;
+use storage::Entity;
+use trace::{Event, EventKind, Tracer};
+use wire::{Message, read_message};
+
+use crate::client_cases::{DELTA_BYTES, Follower, MTU, PLAIN, Setup, options as client_options};
+use crate::fixtures::{Fixture, Kind, Sink, fixture, options, traced_fixture};
+use crate::server_cases::TICK_SIZES;
+use crate::timer::Filter;
+
+
+/// Counts the events, as the C++ tracing cases' callback does.
+#[derive(Drop)]
+struct Counter {
+    events: u64,
+    frame_data: bool,
+}
+
+impl Tracer for Counter {
+    const ENABLED: bool = true;
+
+    fn wants(&self, kind: EventKind, _: u8) -> bool {
+        kind != EventKind::PacketLog && kind != EventKind::SerializationPayload
+    }
+
+    fn wants_frame_data(&self) -> bool {
+        self.frame_data
+    }
+
+    fn trace(&mut self, _: &Event<'_>) {
+        self.events = black_box(self.events + 1);
+    }
+}
+
+/// Runs a frame by counting up every entity's health.
+#[derive(Drop)]
+struct Counting {
+    health: Key<Health>,
+    entities: Vec<Entity>,
+}
+
+impl Host for Counting {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        black_box(packet.byte_size());
+    }
+
+    #[unconfined]
+    fn simulate(&mut self, registry: &mut Registry, _: u32) {
+        for i in 0..self.entities.len() {
+            if let Some(health) = registry.write(&self.health, self.entities[i]) {
+                health.value += 1;
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn delta_options(entities: usize) -> server::ServerOptions {
+    let mut options = options(entities * DELTA_BYTES * 16);
+    options.mtu_bytes = MTU;
+    options
+}
+
+/// Gives each kept packet to the follower of its client.
+#[unconfined]
+fn deliver<T: Tracer>(fixture: &mut Fixture<T>, followers: &mut [Follower]) {
+    for (peer, packet) in std::mem::take(&mut fixture.host.packets) {
+        followers[peer as usize - 1].receive(&packet);
+    }
+}
+
+/// What a follower has to send.
+#[unconfined]
+fn drain(follower: &mut Follower) -> Vec<BitBuffer> {
+    follower.tick(0.0);
+    std::mem::take(&mut follower.host.sent)
+}
+
+/// The input packets that a client sends after so many frames.
+#[unconfined]
+fn input_packets(frames: i32) -> Vec<BitBuffer> {
+    let mut follower = Follower::new(Setup { has_input: true, ..PLAIN }, client_options(Mode::Snap));
+    let owned = follower.registry.create();
+    follower.client.schema().set_owner(&mut follower.registry, owned, 1);
+    follower.play(frames);
+    std::mem::take(&mut follower.host.sent)
+        .into_iter()
+        .filter(|packet| read_message(&mut packet.clone()) == Ok(Message::Input))
+        .collect()
+}
+
+/// A server whose clients send `DeltaPosition`s as their input, and so many entities owned by client 1.
+#[unconfined]
+fn input_server(owned: usize) -> (Registry, Server<sample::All, sample::AllCues>, Sink) {
+    let mut registry = Registry::new();
+    let (mut schema, _) = sample::new_schema(&mut registry);
+    schema.set_input(DELTA);
+    for _ in 0..owned {
+        let entity = registry.create();
+        schema.set_owner(&mut registry, entity, 1);
+    }
+    let mut host = Sink { sent: 0, keeps: false, packets: Vec::new() };
+    let mut server = Server::new(&mut registry, schema, options(1 << 20));
+    server.add_client(1, &mut host);
+    (registry, server, host)
+}
+
+#[unconfined]
+fn replication_cases(filter: &Filter) {
+    for entities in [1024, 16384, 65536] {
+        filter.measure(
+            &format!("BM_ServerRefreshReplicatedChanges/{entities}"),
+            entities * 2,
+            || fixture(Kind::Position, entities, 4, options(1), false),
+            |fixture, _| {
+                let replicated = fixture.server.schema().replicated.id();
+                for i in 0..fixture.entities.len() {
+                    fixture.registry.remove_by_id(replicated, fixture.entities[i]);
+                }
+                fixture.tick();
+                for i in 0..fixture.entities.len() {
+                    let archetype = component::ArchetypeId(0);
+                    fixture.server.schema().replicate(&mut fixture.registry, fixture.entities[i], archetype);
+                }
+                fixture.tick();
+            },
+        );
+    }
+    for (entities, clients) in [(1024, 8), (16384, 8), (65536, 8)] {
+        filter.measure(
+            &format!("BM_ServerAddClientsAfterReplicated/{entities}/{clients}"),
+            entities * clients,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut fixture = fixture(Kind::Position, entities, 0, options(1), false);
+                timer.resume();
+                fixture.tick();
+                for client in 1..=clients as u8 {
+                    black_box(fixture.server.add_client(client, &mut fixture.host));
+                }
+            },
+        );
+    }
+}
+
+#[unconfined]
+fn acknowledgement_cases(filter: &Filter) {
+    for entities in [128, 1024, 4096] {
+        filter.measure(
+            &format!("BM_ServerProcessAckPacket/{entities}"),
+            entities,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut fixture = fixture(Kind::Delta, entities, 1, delta_options(entities), true);
+                fixture.tick();
+                let mut follower = Follower::new(PLAIN, client_options(Mode::Snap));
+                deliver(&mut fixture, std::slice::from_mut(&mut follower));
+                let acks = drain(&mut follower);
+                timer.resume();
+                for mut ack in acks {
+                    black_box(fixture.server.process(1, &mut ack, &mut fixture.host));
+                }
+            },
+        );
+    }
+    for (entities, clients) in TICK_SIZES {
+        filter.measure(
+            &format!("BM_ServerTickMutatingAckedDelta/{entities}/{clients}"),
+            entities * clients,
+            || {
+                let fixture = fixture(Kind::Delta, entities, clients, delta_options(entities), true);
+                let followers: Vec<Follower> =
+                    (0..clients).map(|_| Follower::new(PLAIN, client_options(Mode::Snap))).collect();
+                (fixture, followers)
+            },
+            |(fixture, followers), _| {
+                let step = fixture.ticks;
+                for i in 0..fixture.entities.len() {
+                    let moved = DeltaPosition { x: i as i32 + step, y: i as i32 + step + 1 };
+                    if let Some(position) = fixture.registry.write(&fixture.keys.delta, fixture.entities[i]) {
+                        *position = moved;
+                    }
+                }
+                fixture.tick();
+                deliver(fixture, followers);
+                for client in 0..followers.len() {
+                    for mut ack in drain(&mut followers[client]) {
+                        black_box(fixture.server.process(client as PeerId + 1, &mut ack, &mut fixture.host));
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[unconfined]
+fn input_cases(filter: &Filter) {
+    for frames in [16, 64] {
+        let packets = input_packets(frames);
+        assert!(!packets.is_empty(), "the client sent no inputs");
+        let (_registry, mut server, mut host) = input_server(0);
+        assert!(server.process(1, &mut packets[0].clone(), &mut host), "the server refused the inputs");
+        filter.measure(
+            &format!("BM_ServerProcessInputPacket/{frames}"),
+            frames as usize,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let (_registry, mut server, mut host) = input_server(0);
+                let mut packet = packets[0].clone();
+                timer.resume();
+                black_box(server.process(1, &mut packet, &mut host));
+            },
+        );
+    }
+    for entities in [1024, 16384] {
+        filter.measure(
+            &format!("BM_ServerTickInputUpsert/{entities}"),
+            entities,
+            || {
+                let (registry, mut server, mut host) = input_server(entities);
+                for mut packet in input_packets(1) {
+                    assert!(server.process(1, &mut packet, &mut host), "the server refused the inputs");
+                }
+                (registry, server, host)
+            },
+            |(registry, server, host), _| {
+                black_box(server.tick(registry, SECONDS_PER_FRAME, host));
+            },
+        );
+    }
+}
+
+#[unconfined]
+fn capped_cases(filter: &Filter) {
+    for entities in [1024, 16384] {
+        let (backlog, cap) = (64, 4);
+        filter.measure(
+            &format!("BM_ServerTickCappedLargeDelta/{entities}/{backlog}/{cap}"),
+            entities * cap as usize,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut registry = Registry::new();
+                let (schema, keys) = sample::new_schema(&mut registry);
+                let mut host = Counting { health: keys.health, entities: Vec::new() };
+                for _ in 0..entities {
+                    let entity = registry.create();
+                    let _ = registry.add(&host.health, entity, Health { value: 0 });
+                    host.entities.push(entity);
+                }
+                let mut options = options(1 << 20);
+                options.max_steps_per_tick = cap;
+                let mut server = Server::new(&mut registry, schema, options);
+                timer.resume();
+                black_box(server.tick(&mut registry, backlog as f64 * SECONDS_PER_FRAME, &mut host));
+            },
+        );
+    }
+}
+
+#[unconfined]
+fn tracing_cases(filter: &Filter) {
+    let cases: [(&str, Option<Counter>); 3] = [
+        ("BM_ServerTickTracingRuntimeDisabled", None),
+        ("BM_ServerTickTracingCallbacks", Some(Counter { events: 0, frame_data: false })),
+        ("BM_ServerTickTracingFrameData", Some(Counter { events: 0, frame_data: true })),
+    ];
+    for (name, tracer) in cases {
+        for (entities, clients) in TICK_SIZES {
+            let tracer = match &tracer {
+                Some(counter) => Some(Counter { events: 0, frame_data: counter.frame_data }),
+                None => None,
+            };
+            filter.measure(
+                &format!("{name}/{entities}/{clients}"),
+                entities * clients,
+                || traced_fixture(Kind::Position, entities, clients, options(entities * DELTA_BYTES), false, tracer),
+                |fixture, _| fixture.tick(),
+            );
+        }
+    }
+}
+
+#[unconfined]
+pub fn run(filter: &Filter) {
+    replication_cases(filter);
+    acknowledgement_cases(filter);
+    input_cases(filter);
+    capped_cases(filter);
+    tracing_cases(filter);
+}

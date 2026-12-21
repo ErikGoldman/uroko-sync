@@ -1,0 +1,202 @@
+use client::{Mode, RollbackScope};
+
+use crate::fixtures::{Choice, Match, Pos, ROCK, SECONDS_PER_FRAME};
+
+const PREDICT_WALKERS: Choice = Choice::PerArchetype([Mode::Predicted, Mode::Snap, Mode::Snap, Mode::Snap]);
+
+fn predicting(scope: RollbackScope) -> Match {
+    let mut game = Match::with_options(1, |options| options.rollback_scope = scope);
+    game.player(1).side.choice = PREDICT_WALKERS;
+    game
+}
+
+fn predicted_frame(game: &Match) -> u32 {
+    game.players[0].client.predicted_frame().unwrap()
+}
+
+#[test]
+fn a_prediction_that_the_server_confirms_runs_each_frame_once_without_rollback() {
+    let mut game = predicting(RollbackScope::All);
+    let walker = game.spawn_walking(0, 1);
+    game.frames(10);
+    let player = game.player(1);
+    let stats = player.client.stats();
+    let counts = (stats.prediction_starts, stats.mispredictions, stats.rollbacks, stats.resimulated_frames);
+    assert_eq!(counts, (1, 0, 0, 0));
+    let predicted = player.client.predicted_frame().unwrap();
+    let simulated = player.side.simulated.clone();
+    assert_eq!(simulated, (predicted - 9..=predicted).collect::<Vec<_>>());
+    assert_eq!(game.pos_on(1, walker), Some(Pos { x: predicted as i32, y: 0 }));
+}
+
+#[test]
+fn a_misprediction_rolls_back_to_the_latest_server_frame_and_simulates_again_up_to_the_present() {
+    let mut game = predicting(RollbackScope::All);
+    let walker = game.spawn_walking(0, 1);
+    game.frames(3);
+    let pushed = game.server.frame() + 1;
+    game.world.set_pos(walker, 50, 0);
+    for _ in 0..3 {
+        game.frame_held_back(1);
+    }
+    let latest = game.server.frame();
+    let until = predicted_frame(&game);
+    let server_x = game.world.pos(walker).unwrap().x;
+    game.player(1).side.resimulated.clear();
+    game.client_frame(1);
+
+    let local = game.on(1, walker).unwrap();
+    let player = game.player(1);
+    assert!(pushed < latest);
+    assert_eq!(player.client.stats().rollbacks, 1);
+    assert_eq!(player.side.rollbacks, vec![(latest, until, vec![(local, Some(Pos { x: server_x, y: 0 }))])]);
+    let frames: Vec<u32> = player.side.resimulated.iter().map(|(frame, _)| *frame).collect();
+    assert_eq!(frames, (latest + 1..=until).collect::<Vec<_>>());
+    let now = predicted_frame(&game);
+    assert_eq!(game.pos_on(1, walker), Some(Pos { x: server_x + (now - latest) as i32, y: 0 }));
+}
+
+#[test]
+fn the_rollback_scope_says_which_entities_are_simulated_again() {
+    for scope in [RollbackScope::All, RollbackScope::Affected] {
+        let mut game = predicting(scope);
+        let pushed = game.spawn_walking(0, 1);
+        let other = game.spawn_walking(100, 2);
+        game.frames(3);
+        game.world.set_pos(pushed, 50, 0);
+        game.frame_held_back(1);
+        game.frame_held_back(1);
+        game.player(1).side.resimulated.clear();
+        game.client_frame(1);
+
+        let expected = match scope {
+            RollbackScope::All => None,
+            RollbackScope::Affected => Some(vec![game.on(1, pushed).unwrap()]),
+        };
+        let player = game.player(1);
+        assert!(!player.side.resimulated.is_empty());
+        for (_, entities) in player.side.resimulated.iter() {
+            assert_eq!(*entities, expected, "{scope:?}");
+        }
+        let rolled_back = player.side.rollbacks[0].2.len();
+        assert_eq!(rolled_back, if scope == RollbackScope::All { 2 } else { 1 });
+        let now = predicted_frame(&game) as i32;
+        let server_frame = game.server.frame() as i32;
+        let server_x = game.world.pos(pushed).unwrap().x;
+        assert_eq!(game.pos_on(1, pushed), Some(Pos { x: server_x + now - server_frame, y: 0 }));
+        assert_eq!(game.pos_on(1, other), Some(Pos { x: 100 + 2 * now, y: 0 }));
+    }
+}
+
+#[test]
+fn while_simulating_again_snapped_entities_are_where_the_server_had_them_and_buffered_ones_where_they_were_shown() {
+    for mode in [Mode::Snap, Mode::Buffered] {
+        let mut game = predicting(RollbackScope::All);
+        let walker = game.spawn_walking(0, 1);
+        let rock = game.spawn(ROCK, 0);
+        game.frames(1);
+        assert_eq!(game.set_mode_on(1, rock, mode), Ok(()));
+        game.player(1).side.watched = game.on(1, rock);
+        let rock_x = |frame: u32| 10 * frame as i32;
+        for _ in 0..6 {
+            game.world.set_pos(rock, rock_x(game.server.frame() + 1), 0);
+            game.frame();
+        }
+        game.world.set_pos(walker, 50, 0);
+        for _ in 0..3 {
+            game.world.set_pos(rock, rock_x(game.server.frame() + 1), 0);
+            game.frame_held_back(1);
+        }
+        let latest = game.server.frame();
+        game.client_frame(1);
+
+        let side = &game.player(1).side;
+        assert!(!side.watched_when_resimulated.is_empty());
+        for (frame, pos) in side.watched_when_resimulated.iter() {
+            let expected = match mode {
+                Mode::Buffered => {
+                    side.watched_when_simulated.iter().find(|(simulated, _)| simulated == frame).unwrap().1
+                }
+                _ => Some(Pos { x: rock_x((*frame).min(latest)), y: 0 }),
+            };
+            assert_eq!(*pos, expected, "{mode:?} in frame {frame}");
+        }
+        let shown = match mode {
+            Mode::Buffered => game.players[0].client.buffered_frame().unwrap(),
+            _ => latest,
+        };
+        assert_eq!(game.pos_on(1, rock), Some(Pos { x: rock_x(shown), y: 0 }));
+    }
+}
+
+#[test]
+fn a_buffered_entity_without_states_neither_stops_a_resimulation_nor_holds_back_the_others() {
+    let mut game = predicting(RollbackScope::All);
+    let walker = game.spawn_walking(0, 1);
+    let moving = game.spawn(ROCK, 0);
+    let still = game.spawn(ROCK, 2);
+    game.frames(1);
+    for rock in [moving, still] {
+        assert_eq!(game.set_mode_on(1, rock, Mode::Buffered), Ok(()));
+    }
+    game.player(1).side.watched = game.on(1, moving);
+    for _ in 0..6 {
+        game.world.set_pos(moving, 10 * (game.server.frame() as i32 + 1), 0);
+        game.frame();
+    }
+    game.world.set_pos(walker, 50, 0);
+    for _ in 0..3 {
+        game.world.set_pos(moving, 10 * (game.server.frame() as i32 + 1), 0);
+        game.frame_held_back(1);
+    }
+    game.client_frame(1);
+
+    let side = &game.players[0].side;
+    assert_eq!(side.rollbacks.len(), 1);
+    assert!(!side.watched_when_resimulated.is_empty());
+    for (frame, pos) in side.watched_when_resimulated.iter() {
+        let simulated = side.watched_when_simulated.iter().find(|(simulated, _)| simulated == frame).unwrap().1;
+        assert_eq!(*pos, simulated, "frame {frame}");
+    }
+    let server_x = game.world.pos(walker).unwrap().x;
+    let ahead = (predicted_frame(&game) - game.server.frame()) as i32;
+    assert_eq!(game.pos_on(1, walker), Some(Pos { x: server_x + ahead, y: 0 }));
+    assert_eq!(game.pos_on(1, still), Some(Pos { x: 2, y: 0 }));
+    let buffered = game.players[0].client.buffered_frame().unwrap() as i32;
+    assert_eq!(game.pos_on(1, moving), Some(Pos { x: 10 * buffered, y: 0 }));
+}
+
+#[test]
+fn server_frames_that_arrive_early_dont_move_the_predicted_frame() {
+    let mut game = predicting(RollbackScope::All);
+    let walker = game.spawn_walking(0, 1);
+    game.frames(3);
+    let predicted = predicted_frame(&game);
+    for _ in 0..3 {
+        game.server_frame();
+    }
+    let player = game.player(1);
+    for packet in std::mem::take(&mut player.inbox) {
+        player.client.receive(packet);
+    }
+    assert!(player.tick(SECONDS_PER_FRAME * 0.5));
+    assert_eq!(player.client.predicted_frame(), Some(predicted));
+    assert!(player.tick(SECONDS_PER_FRAME * 0.5));
+    assert_eq!(player.client.predicted_frame(), Some(predicted + 1));
+    assert_eq!(player.client.stats().rollbacks, 0);
+    assert_eq!(game.pos_on(1, walker), Some(Pos { x: predicted as i32 + 1, y: 0 }));
+}
+
+#[test]
+fn a_predicted_entity_that_the_server_destroys_is_removed_at_once() {
+    let mut game = predicting(RollbackScope::All);
+    let walker = game.spawn_walking(0, 1);
+    game.frames(3);
+    let local = game.on(1, walker).unwrap();
+    assert!(game.world.registry.destroy(walker));
+    game.server_frame();
+    game.deliver(1);
+    let player = game.player(1);
+    assert!(!player.world.registry.is_alive(local));
+    assert_eq!(player.client.entity_count(), 0);
+}

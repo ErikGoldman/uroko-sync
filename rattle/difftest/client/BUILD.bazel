@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Runs a server and a client over a bad connection by a seed and prints what they do, for `run.py` to compare with what
+# cpp/driver.cpp prints.
+rattle_binary(
+    name = "client_difftest",
+    proved = False,
+    deps = [
+        "//client",
+        "//component",
+        "//cue",
+        "//difftest/lines",
+        "//schema",
+        "//server",
+        "//trace",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

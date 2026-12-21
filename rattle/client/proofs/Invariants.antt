@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.contracts use inputs-Inputs-invariant-as-written
+from Rattle.client.crate.given use
+    inputs-impl-Inputs-C-record_through-given, inputs-impl-Inputs-C-serialize_from-given,
+    inputs-impl-Inputs-C-serialize_newest-given, ring-Ring-is_parametric-goal
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from native.List use length-map
+
+pub ring-Ring-is_parametric {𝓁} : ring-Ring-is_parametric-goal {𝓁}
+ring-Ring-is_parametric = grind length-map
+
+abbrev pub inputs-impl-Inputs-C-record_through {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → inputs-impl-Inputs-C-record_through-given {𝓁, _} generics
+inputs-impl-Inputs-C-record_through generics = record {
+  loop-i = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+}
+
+abbrev pub inputs-impl-Inputs-C-serialize_from {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → inputs-impl-Inputs-C-serialize_from-given {𝓁, _} generics
+inputs-impl-Inputs-C-serialize_from generics = record {
+  loop-i = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+}
+
+abbrev pub inputs-impl-Inputs-C-serialize_newest {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → inputs-impl-Inputs-C-serialize_newest-given {𝓁, _} generics
+inputs-impl-Inputs-C-serialize_newest generics = record {
+  loop-first = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+}

@@ -1,0 +1,309 @@
+//! A server and its clients, each with its own registry, behind two simulated links, run for so many ticks.
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions};
+use clock::DilationConfig;
+use component::ClientId;
+use registry::{Key, Registry};
+use server::{Decision, PeerId, Server, ServerOptions};
+use std::num::MaybeNan;
+use std::time::Instant;
+use storage::Entity;
+use wire::Protocol;
+
+use crate::ball::codecs::{Components, Cues, Position, new_schema};
+use crate::ball::config::Config;
+use crate::ball::report::{ClientTiming, Memory, Report, Timing};
+use crate::ball::traffic::Direction;
+use crate::ball::world::{Sightings, World};
+use crate::numbers::plain_single;
+use crate::stopwatch::add_since;
+
+const SERVER_TO_CLIENT_SEED: u32 = 0x5EED_1234;
+const CLIENT_TO_SERVER_SEED: u32 = 0x0A11_CE55;
+/// How long after the last tick the links get to deliver what is under way.
+const DRAIN_SECONDS: f64 = 60.0;
+/// The resident memory is sampled every so many ticks.
+const RSS_TICKS: u64 = 16;
+
+/// Balls this close to the middle aren't sent at all.
+const INNER_RADIUS_SQUARED: f32 = 0.75 * 0.75;
+/// Balls further out than this all have the lowest priority.
+const PRIORITY_RADIUS_SQUARED: f32 = 12.0 * 12.0;
+const PRIORITY_SCALE: f32 = 1000.0;
+
+/// The C++ program's sphere decider: the nearer a ball is to the middle, the sooner it is sent, but not the nearest.
+fn sphere_decision(position: Option<Position>) -> Decision {
+    let unsent = Decision { priority: 0.0, ..Decision::ALWAYS };
+    let Some(position) = position else {
+        return unsent;
+    };
+    let distance_squared = position.x * position.x + position.y * position.y + position.z * position.z;
+    if distance_squared <= INNER_RADIUS_SQUARED {
+        return unsent;
+    }
+    let clamped = if distance_squared < PRIORITY_RADIUS_SQUARED { distance_squared } else { PRIORITY_RADIUS_SQUARED };
+    let normalized = (PRIORITY_RADIUS_SQUARED - clamped) / (PRIORITY_RADIUS_SQUARED - INNER_RADIUS_SQUARED);
+    Decision { priority: 1.0 + normalized * PRIORITY_SCALE, ..Decision::ALWAYS }
+}
+
+/// The server's host: what it sends goes down the link, stamped with the tick's time.
+#[derive(Drop)]
+struct Downstream {
+    direction: Direction,
+    sightings: Sightings,
+    tick: u64,
+    tick_rate: f64,
+}
+
+impl server::Host for Downstream {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        let now = self.tick as f64 / self.tick_rate;
+        self.direction.send(peer as ClientId, packet, now);
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn decide(&mut self, _: ClientId, entity: Entity) -> Decision {
+        sphere_decision(self.sightings.position_of(entity))
+    }
+}
+
+/// A client's host, which only keeps what the client sends.
+#[derive(Drop)]
+struct Outbox {
+    sent: Vec<BitBuffer>,
+}
+
+impl client::Host for Outbox {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn resimulate(&mut self, _: &mut Registry, _: u32, _: Option<&[Entity]>) {}
+}
+
+/// A client with its own registry, and the buffered frame that it shows.
+#[derive(Drop)]
+struct Follower {
+    registry: Registry,
+    client: Client<Components, Cues>,
+    outbox: Outbox,
+    position: Key<Position>,
+    seconds_toward_frame: f64,
+    frame: u32,
+}
+
+impl Follower {
+    #[unconfined]
+    fn new(config: &Config, id: ClientId) -> Follower {
+        let mut registry = Registry::new();
+        let (schema, keys) = new_schema(&mut registry, config.seconds_per_tick(), config.is_buffered());
+        let Ok(client) = Client::new(&mut registry, schema, client_options(config, id)) else {
+            panic!("the client's options are refused");
+        };
+        Follower {
+            registry,
+            client,
+            outbox: Outbox { sent: Vec::new() },
+            position: keys.position,
+            seconds_toward_frame: 0.0,
+            frame: 0,
+        }
+    }
+
+    fn receive(&mut self, packet: &mut BitBuffer) {
+        self.client.process(&mut self.registry, packet, &mut self.outbox);
+    }
+
+    /// Shows the buffered frames that are due, at the pace that the client's clock asks for.
+    fn advance_buffered(&mut self, seconds: f64) {
+        let dilation = plain_single(self.client.clock_stats().buffered_lag.time_dilation) as f64;
+        self.seconds_toward_frame += seconds * dilation;
+        while self.seconds_toward_frame >= seconds {
+            self.seconds_toward_frame -= seconds;
+            self.frame += 1;
+            self.client.show_buffered_frame(&mut self.registry, self.frame);
+        }
+    }
+
+    /// What the client has to send, as C++'s `drain_packets`. Rattle's client sends in its tick, so this is a tick in
+    /// which no time passes.
+    fn drain(&mut self) -> Vec<BitBuffer> {
+        self.client.tick(&mut self.registry, 0.0, &mut self.outbox);
+        std::mem::take(&mut self.outbox.sent)
+    }
+
+    fn local_balls(&self) -> usize {
+        self.registry.entities_with(self.position.id()).len()
+    }
+}
+
+fn client_options(config: &Config, id: ClientId) -> ClientOptions {
+    let mut options = ClientOptions::connected(Protocol::default(), id);
+    options.mtu_bytes = config.mtu;
+    options.default_mode = config.client_mode;
+    options.ping_seconds = config.ping_interval_seconds;
+    options.clock.smoothing = MaybeNan::<f32>::new(0.1);
+    let lag = &mut options.clock.buffered_lag;
+    lag.frames = config.buffered_frame_lag;
+    lag.auto = true;
+    lag.auto_min_frames = 1;
+    lag.auto_jitter_multiplier = MaybeNan::<f32>::new(2.0);
+    lag.dilation = DilationConfig {
+        min: MaybeNan::<f32>::new(config.buffered_time_dilation_min as f32),
+        max: MaybeNan::<f32>::new(config.buffered_time_dilation_max as f32),
+        gain: MaybeNan::<f32>::new(config.buffered_time_dilation_gain as f32),
+    };
+    options
+}
+
+/// The resident set of the process, as the C++ program reads it.
+#[unconfined]
+fn rss_bytes() -> usize {
+    const PAGE_BYTES: usize = 4096;
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let resident = statm.split_whitespace().nth(1).and_then(|pages| pages.parse::<usize>().ok());
+    resident.unwrap_or(0) * PAGE_BYTES
+}
+
+/// Everything that runs, apart from the report.
+#[derive(Drop)]
+struct Session {
+    world: World,
+    server: Server<Components, Cues>,
+    downstream: Downstream,
+    upstream: Direction,
+    followers: Vec<Follower>,
+}
+
+impl Session {
+    #[unconfined]
+    fn new(config: &Config) -> Session {
+        let mut registry = Registry::new();
+        let (schema, keys) = new_schema(&mut registry, config.seconds_per_tick(), false);
+        let followers = (0..config.clients).map(|i| Follower::new(config, (i + 1) as ClientId)).collect();
+        let mut downstream = Downstream {
+            direction: Direction::new(config.server_to_client, config.seed ^ SERVER_TO_CLIENT_SEED),
+            sightings: Sightings::new(),
+            tick: 0,
+            tick_rate: config.tick_rate,
+        };
+        let mut options = ServerOptions::new(Protocol::default());
+        options.bytes_per_tick = config.bandwidth_limit;
+        options.mtu_bytes = config.mtu;
+        let mut server = Server::new(&mut registry, schema, options);
+        for i in 0..config.clients {
+            server.add_client((i + 1) as ClientId, &mut downstream);
+        }
+        Session {
+            world: World::new(registry, keys, config),
+            server,
+            downstream,
+            upstream: Direction::new(config.client_to_server, config.seed ^ CLIENT_TO_SERVER_SEED),
+            followers,
+        }
+    }
+
+    /// Gives each client what has come for it by now. A buffered client also shows the frame it is at after each
+    /// packet, if `shows` says so.
+    fn deliver_down(&mut self, now: f64, shows: bool) {
+        while let Some((client, mut packet)) = self.downstream.direction.receive(now) {
+            if let Some(follower) = self.followers.get_mut(client as usize - 1) {
+                follower.receive(&mut packet);
+                if shows {
+                    follower.client.show_buffered_frame(&mut follower.registry, follower.frame);
+                }
+            }
+        }
+    }
+
+    /// Sends up what the clients have to send.
+    fn send_up(&mut self, now: f64) {
+        for i in 0..self.followers.len() {
+            for packet in self.followers[i].drain() {
+                self.upstream.send((i + 1) as ClientId, &packet, now);
+            }
+        }
+    }
+
+    /// Gives the server what has come for it by now.
+    fn deliver_up(&mut self, now: f64) {
+        while let Some((client, mut packet)) = self.upstream.receive(now) {
+            self.server.process(client as PeerId, &mut packet, &mut self.downstream);
+        }
+    }
+}
+
+#[unconfined]
+pub fn run(config: &Config) -> Report {
+    let rss_start = rss_bytes();
+    let mut rss_peak = rss_start;
+    let mut session = Session::new(config);
+    let mut timing = Timing::default();
+    let seconds = config.seconds_per_tick();
+    let total_ticks = (config.duration_seconds * config.tick_rate) as u64;
+    let wall = Instant::now();
+    for tick in 0..total_ticks {
+        session.downstream.tick = tick;
+        let now = tick as f64 * seconds;
+
+        let started = Instant::now();
+        session.deliver_down(now, false);
+        if config.is_buffered() {
+            for follower in session.followers.iter_mut() {
+                follower.advance_buffered(seconds);
+            }
+        }
+        add_since(&mut timing.client_receive, started);
+
+        let started = Instant::now();
+        session.send_up(now);
+        session.deliver_up(now);
+        add_since(&mut timing.ack_processing, started);
+
+        let started = Instant::now();
+        session.world.update(config, tick as u32 + 1, &mut session.downstream.sightings);
+        add_since(&mut timing.server_simulation, started);
+
+        let started = Instant::now();
+        session.server.tick(&mut session.world.registry, seconds, &mut session.downstream);
+        add_since(&mut timing.server_replication, started);
+
+        if tick % RSS_TICKS == 0 {
+            rss_peak = rss_peak.max(rss_bytes());
+        }
+    }
+    let end = total_ticks as f64 * seconds + DRAIN_SECONDS;
+    session.deliver_down(end, config.is_buffered());
+    session.send_up(end);
+    session.deliver_up(end + DRAIN_SECONDS);
+    add_since(&mut timing.wall, wall);
+
+    let rss_end = rss_bytes();
+    let memory = Memory {
+        rss_start_bytes: rss_start,
+        rss_peak_bytes: rss_peak.max(rss_end),
+        rss_end_bytes: rss_end,
+        server_retained_frames: session.server.retained_frames(),
+        server_retained_frame_bytes: session.server.retained_frame_bytes(),
+        server_replicated_count: session.server.replicated_count(),
+        client_local_entities: session.followers.iter().map(|follower| follower.local_balls()).sum(),
+    };
+    let clients: Vec<&Client<Components, Cues>> = session.followers.iter().map(|follower| &follower.client).collect();
+    Report {
+        config: *config,
+        ticks: total_ticks,
+        timing,
+        memory,
+        client_timing: ClientTiming::of(&clients),
+        server_to_clients: session.downstream.direction.stats,
+        clients_to_server: session.upstream.stats,
+        happenings: session.world.happenings,
+        live_balls: session.world.live_balls() as u32,
+    }
+}

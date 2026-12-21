@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Format
+pub mod Replayed
+pub mod Apply
+pub mod Write
+pub mod Entries
+pub mod Frame
+pub mod Removal
+pub mod Tags
+pub mod State
+pub mod Create
+
+pub from Format use
+    format-read_mask-returns-clause-reads_back, format-write_destroyed-returns, format-write_state-returns, format-write_component-returns, format-read_component-returns-clause-reads_back,
+    format-read_component-returns-in_err-head-clause-reads_back,
+    format-read_component-returns-in_err-read_buffer_bits-clause-reads_back
+pub from Replayed use replayed-entity_at-returns, replayed-remove_absent-remove-requires
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Apply use replayed-impl-ReplayedEntities-2-apply_component-returns-clause-reads_back,
+    replayed-impl-ReplayedEntities-2-apply_component-returns-else-get-clause-reads_back,
+    replayed-impl-ReplayedEntities-2-apply_component-returns-in_err-deserialize-clause-reads_back
+pub from Write use recorder-impl-Recorder-T-write_entity-write_component_of-requires
+pub from Entries use replayed-impl-ReplayedEntities-2-apply_components-loop-_done-preserved,
+    replayed-impl-ReplayedEntities-2-apply_components-returns-in_err-apply_component-clause-reads_back
+pub from Replayed use replayed-set_tag-returns-clause-sets, replayed-impl-ReplayedEntities-entity-returns-clause-found
+pub from Removal use replayed-remove_absent-loop-i-preserved, replayed-remove_absent-returns-clause-absent
+pub from Tags use replayed-apply_tags-loop-i-preserved, replayed-apply_tags-returns-clause-sets
+pub from State use replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back
+pub from Create use created_apart

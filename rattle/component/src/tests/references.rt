@@ -1,0 +1,89 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use storage::Entity;
+use wire::NetworkIdWidth;
+
+use crate::{
+    Audience, EntityReference, NO_CLIENT, NetworkId, NoReferences, References, audience_includes, read_reference,
+    write_reference,
+};
+
+const KNOWN: u32 = 12;
+
+/// Knows entities by an id of `KNOWN` more than their index, if that is below 100.
+#[derive(Drop)]
+struct Known;
+
+impl References for Known {
+    ghost short_bits = { λ _. 11 };
+    ghost resolved = {
+        λ _ id. cond (ltb id 100)
+          (record { entity = record { version = 0; index = id }; network_id = specs.network_id 1 id 1 }) specs.no_reference
+    };
+
+    fn width(&self) -> NetworkIdWidth {
+        NetworkIdWidth::standard()
+    }
+
+    fn wire_id(&mut self, entity: Entity) -> u32 {
+        entity.index().saturating_add(KNOWN)
+    }
+
+    fn resolve(&self, wire_id: u32) -> EntityReference {
+        if wire_id >= 100 {
+            return EntityReference::default();
+        }
+        EntityReference { entity: Entity::from_bits(wire_id as u64), network_id: NetworkId::new(1, wire_id, 1) }
+    }
+}
+
+#[test]
+#[partial]
+fn references_are_read_as_what_the_reader_calls_the_entity() {
+    let mut bits = BitBuffer::new();
+    write_reference(&mut bits, Entity::from_bits(5), &mut Known);
+    assert!(bits.bit_size() == 13);
+    let reference = read_reference(&mut bits, &Known).unwrap();
+    assert!(reference.entity.index() == 17);
+    assert!(reference.network_id == NetworkId::new(1, 17, 1));
+    assert!(bits.remaining_bits() == 0);
+}
+
+#[test]
+#[partial]
+fn no_reference_takes_one_bit() {
+    let mut bits = BitBuffer::new();
+    write_reference(&mut bits, Entity::default(), &mut Known);
+    write_reference(&mut bits, Entity::from_bits(5), &mut NoReferences);
+    assert!(bits.bit_size() == 2);
+    assert!(read_reference(&mut bits, &Known) == Ok(EntityReference::default()));
+    assert!(read_reference(&mut bits, &NoReferences) == Ok(EntityReference::default()));
+}
+
+#[test]
+#[partial]
+fn a_reference_that_the_reader_does_not_know_is_refused() {
+    let mut bits = BitBuffer::new();
+    write_reference(&mut bits, Entity::from_bits(500), &mut Known);
+    assert!(read_reference(&mut bits, &Known) == Err(DecodeError::Invalid));
+    assert!(read_reference(&mut bits, &Known) == Err(DecodeError::Truncated));
+}
+
+#[test]
+#[partial]
+fn network_ids_have_their_parts() {
+    let id = NetworkId::new(200, 0xf_ffff, u32::MAX);
+    assert!(id.client() == 200 && id.wire_id() == 0xf_ffff && id.version() == u32::MAX);
+    assert!(NetworkId::from_bits(id.to_bits()) == id);
+    assert!(id.is_some() && !NetworkId::default().is_some());
+}
+
+#[test]
+#[partial]
+fn audiences_depend_on_the_owner() {
+    assert!(audience_includes(Audience::All, NO_CLIENT, 3));
+    assert!(audience_includes(Audience::Owner, 3, 3) && !audience_includes(Audience::Owner, 3, 4));
+    assert!(!audience_includes(Audience::Owner, NO_CLIENT, NO_CLIENT));
+    assert!(!audience_includes(Audience::EveryoneExceptOwner, 3, 3));
+    assert!(audience_includes(Audience::EveryoneExceptOwner, NO_CLIENT, 3));
+}

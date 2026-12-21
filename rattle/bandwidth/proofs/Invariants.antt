@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, drop, length, take, ◌*◌, ◌+◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.bandwidth.crate.given use
+    sharing-impl-Sharing-allot-given, sharing-impl-Sharing-line_up-given, sharing-impl-Sharing-place_for-given,
+    sharing-impl-Sharing-run_first_turns-given, sharing-impl-Sharing-run_second_turns-given,
+    window-impl-DeliveryWindow-forget_before-given
+from Rattle.bandwidth.specs use FitsWithin, Loan, Runs, allowance_of, lent_in, sum_of, used_in, weight_of
+
+abbrev pub window-impl-DeliveryWindow-forget_before {𝓁} : window-impl-DeliveryWindow-forget_before-given {𝓁, _}
+window-impl-DeliveryWindow-forget_before = record {
+  loop-self = λ now. record {};
+  loop-self-measure = λ now. length now.self.samples;
+}
+
+abbrev pub sharing-impl-Sharing-place_for {𝓁} : sharing-impl-Sharing-place_for-given {𝓁, _}
+sharing-impl-Sharing-place_for = record {
+  loop-place = λ now. now.place ≤ length now.self.now.turns;
+  loop-place-measure = λ now. now.place;
+}
+
+abbrev pub sharing-impl-Sharing-line_up {𝓁} : sharing-impl-Sharing-line_up-given {𝓁, _}
+sharing-impl-Sharing-line_up = record {
+  loop-sender = λ now.
+      (now.total_weight ≡ sum_of weight_of now.self.old.turns) × (now.total_weight ≤ now.sender * 2 ^ 64);
+}
+
+-- What is still unallotted is enough for the weights that are left.
+abbrev pub sharing-impl-Sharing-allot {𝓁} : sharing-impl-Sharing-allot-given {𝓁, _}
+sharing-impl-Sharing-allot = record {
+  loop-i = λ now.
+      (now.i-end ≡ length now.self.old.turns)
+      × (sum_of allowance_of (take now.i now.self.old.turns) + now.unallotted ≡ now.total_bytes)
+      × (sum_of weight_of (drop now.i now.self.old.turns) ≤ now.total_weight)
+      × (now.total_bytes * sum_of weight_of (drop now.i now.self.old.turns) ≤ now.unallotted * now.total_weight);
+  loop-i-2 = λ now.
+      (now.i-end ≡ length now.self.old.turns)
+      × (sum_of allowance_of now.self.old.turns + now.unallotted ≡ now.args.total_bytes);
+}
+
+abbrev pub sharing-impl-Sharing-run_first_turns {𝓁} : (generics : _) → sharing-impl-Sharing-run_first_turns-given {𝓁, _} generics
+sharing-impl-Sharing-run_first_turns generics = record {
+  loop-i = λ now.
+      (now.i-end ≡ length now.self.old.turns)
+      × (loans : List Loan)
+      × Runs generics.F-FnMut.post now.args.flush.old loans now.flush.old
+      × (sum_of lent_in loans + sum_of allowance_of (drop now.i now.self.old.turns) ≤ now.args.total_bytes)
+      × (now.all.charged_bytes ≡ sum_of used_in loans)
+      × (now.leftover + now.all.charged_bytes ≡ sum_of lent_in loans);
+}
+
+abbrev pub sharing-impl-Sharing-run_second_turns {𝓁} : (generics : _) → sharing-impl-Sharing-run_second_turns-given {𝓁, _} generics
+sharing-impl-Sharing-run_second_turns generics = record {
+  loop-i = λ now.
+      (loans : List Loan)
+      × Runs generics.F-FnMut.post now.args.flush.old loans now.flush.old
+      × FitsWithin now.args.leftover loans
+      × (now.all.charged_bytes ≡ sum_of used_in loans)
+      × (now.leftover + now.all.charged_bytes ≡ now.args.leftover);
+}

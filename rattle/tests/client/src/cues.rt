@@ -1,0 +1,247 @@
+use client::{Mode, RollbackScope};
+use component::{EntityReference, NetworkId};
+use storage::Entity;
+
+use crate::fixtures::{Bang, Choice, CueDone, Match, Relevance, ROCK, WALKER, emit_bang_to};
+
+/// The ids of the cues that were played, and of those that were taken back.
+fn plays_and_takebacks(cues: &[CueDone]) -> (Vec<u32>, Vec<u32>) {
+    let mut played = Vec::new();
+    let mut taken_back = Vec::new();
+    for cue in cues {
+        match cue {
+            CueDone::Played { id, .. } => played.push(*id),
+            CueDone::TakenBack { id, .. } => taken_back.push(*id),
+        }
+    }
+    (played, taken_back)
+}
+
+fn bang_next_frame(game: &mut Match, entity: Entity, bang: Bang, relevance: Relevance) -> u32 {
+    let frame = game.server.frame() + 1;
+    emit_bang_to(&mut game.world.registry, &game.world.keys, frame, entity, bang, relevance);
+    frame
+}
+
+const FOR_ALL: Relevance = Relevance { seconds: 1.0, only_to_owner: false };
+
+#[test]
+fn a_snapped_cue_plays_once_when_it_arrives_however_often_it_is_resent() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 0);
+    let frame = bang_next_frame(&mut game, rock, Bang::new(7), FOR_ALL);
+    game.server_frame();
+    let first = game.player(1).inbox.remove(0);
+    game.server_frame();
+    let resent = game.player(1).inbox.remove(0);
+    let player = game.player(1);
+    assert!(player.process(&first));
+    assert!(player.process(&resent));
+    game.frames(3);
+    let local = game.on(1, rock).unwrap();
+    let cues = game.player(1).world.take_cues();
+    assert_eq!(cues, vec![CueDone::Played { entity: local, id: 7, frame, late_frames: 0, at: Entity::default() }]);
+}
+
+#[test]
+fn every_cue_of_an_update_plays_in_order() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 0);
+    for id in 0..40 {
+        bang_next_frame(&mut game, rock, Bang::new(id), FOR_ALL);
+    }
+    game.frames(2);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), ((0..40).collect(), vec![]));
+}
+
+#[test]
+fn owner_only_cues_play_only_for_the_owner_and_others_for_everyone() {
+    for (only_to_owner, heard) in [(true, [true, false]), (false, [true, true])] {
+        let mut game = Match::new(2);
+        let walker = game.spawn_owned(WALKER, 1, 0);
+        bang_next_frame(&mut game, walker, Bang::new(11), Relevance { seconds: 1.0, only_to_owner });
+        game.frames(2);
+        for client in 1..=2u8 {
+            let played = plays_and_takebacks(&game.player(client).world.take_cues()).0;
+            assert_eq!(played == vec![11], heard[client as usize - 1], "{only_to_owner} {client}");
+        }
+    }
+}
+
+#[test]
+fn a_cue_aimed_at_another_entity_names_the_clients_entity() {
+    let mut game = Match::new(1);
+    let target = game.spawn(ROCK, 1);
+    let source = game.spawn(ROCK, 2);
+    let at = EntityReference { entity: target, network_id: NetworkId::NONE };
+    bang_next_frame(&mut game, source, Bang { id: 3, at }, FOR_ALL);
+    game.frames(2);
+    let local_target = game.on(1, target).unwrap();
+    let local_source = game.on(1, source).unwrap();
+    let cues = game.player(1).world.take_cues();
+    assert!(matches!(
+        cues[..],
+        [CueDone::Played { entity, id: 3, at, .. }] if entity == local_source && at == local_target
+    ));
+}
+
+#[test]
+fn a_buffered_cue_plays_once_when_its_frame_is_shown() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let rock = game.spawn(ROCK, 0);
+    let frame = bang_next_frame(&mut game, rock, Bang::new(21), FOR_ALL);
+    game.send_frame(1);
+    assert_eq!(game.player(1).world.take_cues(), vec![]);
+    game.player(1).show(frame);
+    game.player(1).show(frame);
+    let local = game.on(1, rock).unwrap();
+    let cues = game.player(1).world.take_cues();
+    assert!(matches!(cues[..], [CueDone::Played { entity, id: 21, .. }] if entity == local));
+}
+
+#[test]
+fn a_buffered_cue_that_arrives_after_its_frame_was_shown_plays_at_once() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let rock = game.spawn(ROCK, 0);
+    let shown = game.server.frame() + 5;
+    game.player(1).show(shown);
+    bang_next_frame(&mut game, rock, Bang::new(22), FOR_ALL);
+    game.send_frame(1);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()).0, vec![22]);
+    game.player(1).show(shown);
+    assert_eq!(game.player(1).world.take_cues(), vec![]);
+}
+
+#[test]
+fn waiting_buffered_cues_play_once_when_the_entity_switches_to_another_mode() {
+    for mode in [Mode::Snap, Mode::Predicted] {
+        let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+        let walker = game.spawn(WALKER, 0);
+        bang_next_frame(&mut game, walker, Bang::new(31), FOR_ALL);
+        game.send_frame(1);
+        let frame = bang_next_frame(&mut game, walker, Bang::new(32), FOR_ALL);
+        game.send_frame(1);
+        assert_eq!(game.set_mode_on(1, walker, mode), Ok(()));
+        assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![31, 32], vec![]), "{mode:?}");
+        game.player(1).show(frame);
+        assert_eq!(game.player(1).world.take_cues(), vec![], "{mode:?}");
+    }
+}
+
+#[test]
+fn a_cue_that_expired_before_the_client_heard_of_it_never_plays() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 0);
+    bang_next_frame(&mut game, rock, Bang::new(32), Relevance { seconds: 0.0, only_to_owner: false });
+    game.server_frame();
+    game.player(1).inbox.clear();
+    game.frames(3);
+    assert!(game.on(1, rock).is_some());
+    assert_eq!(game.player(1).world.take_cues(), vec![]);
+}
+
+/// A walker that client 1 predicts, after a few frames that the server confirms.
+fn predicted_walker(scope: RollbackScope) -> (Match, Entity) {
+    let mut game = Match::with_options(1, |options| options.rollback_scope = scope);
+    game.player(1).side.choice = Choice::PerArchetype([Mode::Predicted, Mode::Snap, Mode::Snap, Mode::Snap]);
+    let walker = game.spawn_walking(0, 1);
+    game.frames(3);
+    (game, walker)
+}
+
+fn next_predicted_frame(game: &Match) -> u32 {
+    game.players[0].client.predicted_frame().unwrap() + 1
+}
+
+#[test]
+fn a_predicted_cue_that_the_server_didnt_emit_is_taken_back_when_its_frame_arrives() {
+    let (mut game, _) = predicted_walker(RollbackScope::All);
+    let frame = next_predicted_frame(&game);
+    game.player(1).side.rules.bang_frames.push(frame);
+    game.frame();
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![frame], vec![]));
+    game.player(1).side.rules.bang_frames.clear();
+    game.frames(2);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![], vec![frame]));
+    assert_eq!(game.player(1).client.stats().rollbacks, 0);
+}
+
+#[test]
+fn a_predicted_cue_that_the_server_confirms_plays_once_and_stays() {
+    let (mut game, walker) = predicted_walker(RollbackScope::All);
+    let frame = next_predicted_frame(&game);
+    game.player(1).side.rules.bang_frames.push(frame);
+    game.hosting.rules.bang_frames.push(frame);
+    game.frame();
+    game.world.set_pos(walker, 50, 0);
+    game.frames(3);
+    assert_eq!(game.player(1).client.stats().rollbacks, 1);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![frame], vec![]));
+}
+
+#[test]
+fn a_predicted_cue_of_a_frame_whose_state_never_came_stays_after_a_later_rollback() {
+    let (mut game, walker) = predicted_walker(RollbackScope::All);
+    let frame = next_predicted_frame(&game);
+    game.player(1).side.rules.bang_frames.push(frame);
+    game.frame();
+    game.player(1).side.rules.bang_frames.clear();
+    game.server_frame();
+    assert_eq!(game.server.frame(), frame);
+    game.player(1).inbox.clear();
+    game.client_frame(1);
+    game.world.set_pos(walker, 50, 0);
+    game.frames(3);
+    assert_eq!(game.player(1).client.stats().rollbacks, 1);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![frame], vec![]));
+}
+
+/// Two walkers that client 1 predicts with a cue in the last predicted frame, and a correction of the second that
+/// arrives late, so that the frame of the cue is simulated again. Returns the client's walkers and the cue's frame.
+fn cue_in_corrected_frames(game: &mut Match, emits_again: bool) -> ([Entity; 2], u32) {
+    let walkers = [game.spawn_walking(0, 1), game.spawn_walking(100, 1)];
+    game.frames(3);
+    game.world.set_pos(walkers[1], 50, 0);
+    game.frame_held_back(1);
+    let frame = next_predicted_frame(game);
+    game.player(1).side.rules.bang_frames.push(frame);
+    game.frame_held_back(1);
+    if !emits_again {
+        game.player(1).side.rules.bang_frames.clear();
+    }
+    game.player(1).side.resimulated.clear();
+    game.client_frame(1);
+    assert!(game.player(1).side.resimulated.iter().any(|(resimulated, _)| *resimulated == frame));
+    ([game.on(1, walkers[0]).unwrap(), game.on(1, walkers[1]).unwrap()], frame)
+}
+
+#[test]
+fn a_predicted_cue_that_the_resimulation_emits_again_stays_and_plays_once() {
+    let mut game = Match::new(1);
+    game.player(1).side.choice = Choice::Always(Mode::Predicted);
+    let (_, frame) = cue_in_corrected_frames(&mut game, true);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![frame, frame], vec![]));
+}
+
+#[test]
+fn a_predicted_cue_that_the_resimulation_doesnt_emit_again_is_taken_back_unless_its_entity_wasnt_simulated_again() {
+    for (scope, both_are_taken_back) in [(RollbackScope::All, true), (RollbackScope::Affected, false)] {
+        let mut game = Match::with_options(1, |options| options.rollback_scope = scope);
+        game.player(1).side.choice = Choice::Always(Mode::Predicted);
+        let ([kept, corrected], _) = cue_in_corrected_frames(&mut game, false);
+        let mut taken_back: Vec<Entity> = game
+            .player(1)
+            .world
+            .take_cues()
+            .iter()
+            .filter_map(|cue| match cue {
+                CueDone::TakenBack { entity, .. } => Some(*entity),
+                CueDone::Played { .. } => None,
+            })
+            .collect();
+        taken_back.sort();
+        let mut expected = if both_are_taken_back { vec![kept, corrected] } else { vec![corrected] };
+        expected.sort();
+        assert_eq!(taken_back, expected, "{scope:?}");
+    }
+}

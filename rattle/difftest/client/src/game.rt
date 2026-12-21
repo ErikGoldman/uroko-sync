@@ -1,0 +1,440 @@
+//! The components, the cue and the rules of the game that both sides play.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{
+    Entry, EntityReference, Frames, NetworkOwner, OwnerCodec, References, Replicate, ReplicateTag, SyncCodec,
+    read_reference, write_reference,
+};
+use cue::{CueCodec, CueQueue, CueValue, Played};
+use registry::{Key, Registry, SingletonKey};
+use schema::Schema;
+use storage::Entity;
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Motion {
+    pub x: i32,
+    pub y: i32,
+    pub v: i32,
+}
+
+/// What a player does.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Push {
+    pub push: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Label {
+    pub value: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Link {
+    pub to: EntityReference,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct Boom {
+    pub id: u32,
+}
+
+pub const MOTION: usize = 0;
+pub const PUSH: usize = 1;
+pub const LABEL: usize = 2;
+pub const LINK: usize = 3;
+pub const OWNER: usize = 4;
+
+pub type All =
+    (Entry<MotionCodec>, (Entry<PushCodec>, (Entry<LabelCodec>, (Entry<LinkCodec>, (Entry<OwnerCodec>, ())))));
+pub type AllCues = (BoomCodec, ());
+pub type GameSchema = Schema<All, AllCues>;
+/// What happened to which entity.
+pub type CueLog = Rc<RefCell<Vec<(Entity, String)>>>;
+
+#[derive(Clone, Drop)]
+pub struct Keys {
+    pub motion: Key<Motion>,
+    pub push: Key<Push>,
+    pub label: Key<Label>,
+    pub link: Key<Link>,
+    pub owner: Key<NetworkOwner>,
+    pub tags: Vec<Entity>,
+}
+
+#[unconfined]
+fn registered<T: std::any::Any + Drop>(registry: &mut Registry, name: &str) -> Key<T> {
+    match registry.register::<T>(name) {
+        Ok(key) => key,
+        Err(_) => panic!("taken"),
+    }
+}
+
+/// The schema has the archetypes 0, a player's mover, 1, a drifter with a label, and 2, a pointer to another entity.
+#[unconfined]
+pub fn new_game(log: &CueLog) -> (Registry, GameSchema, Keys) {
+    let mut registry = Registry::new();
+    let tags = vec![registry.register_tag("Red").unwrap(), registry.register_tag("Blue").unwrap()];
+    let keys = Keys {
+        motion: registered(&mut registry, "Motion"),
+        push: registered(&mut registry, "Push"),
+        label: registered(&mut registry, "Label"),
+        link: registered(&mut registry, "Link"),
+        owner: registered(&mut registry, "NetworkOwner"),
+        tags,
+    };
+    let components = (
+        Entry { key: keys.motion.clone(), codec: MotionCodec },
+        (
+            Entry { key: keys.push.clone(), codec: PushCodec },
+            (
+                Entry { key: keys.label.clone(), codec: LabelCodec },
+                (
+                    Entry { key: keys.link.clone(), codec: LinkCodec },
+                    (Entry { key: keys.owner.clone(), codec: OwnerCodec }, ()),
+                ),
+            ),
+        ),
+    );
+    let cues = (BoomCodec { log: log.clone() }, ());
+    let schema = Schema::new(&mut registry, keys.owner.clone(), components, cues, SECONDS_PER_FRAME);
+    let Ok(mut schema) = schema else {
+        panic!("taken");
+    };
+    let mut replicated_tags = Vec::new();
+    for tag in keys.tags.iter() {
+        replicated_tags.push(ReplicateTag { tag: *tag, audience: component::Audience::All });
+    }
+    let mover =
+        [Replicate::to_all(MOTION).interpolated().displayed(), Replicate::to_all(PUSH), Replicate::to_all(OWNER)];
+    schema.define(&registry, "Mover", &replicated_tags, &mover).unwrap();
+    let drifter = [Replicate::to_all(MOTION).displayed(), Replicate::to_all(LABEL)];
+    schema.define(&registry, "Drifter", &[], &drifter).unwrap();
+    schema.define(&registry, "Pointer", &[], &[Replicate::to_all(LINK), Replicate::to_all(LABEL)]).unwrap();
+    schema.set_input(PUSH);
+    (registry, schema, keys)
+}
+
+/// Moves one entity by one frame.
+#[unconfined]
+pub fn step(registry: &mut Registry, emitted: &SingletonKey<CueQueue>, keys: &Keys, entity: Entity, frame: u32) {
+    let push = registry.get(&keys.push, entity).map(|push| push.push).unwrap_or(0);
+    let Some(motion) = registry.write(&keys.motion, entity) else {
+        return;
+    };
+    motion.v = (motion.v + push) % 50;
+    motion.x += motion.v;
+    if motion.x > 5000 {
+        motion.x -= 10000;
+    }
+    if motion.x < -5000 {
+        motion.x += 10000;
+    }
+    motion.y += 1;
+    let y = motion.y;
+    if (frame as i32 + y) % 17 == 0 {
+        let boom = CueValue::First(Boom { id: (y & 0xffff) as u32 });
+        registry.write_singleton(emitted).emit::<AllCues>(frame, entity, boom, 0.2, false).unwrap();
+    }
+}
+
+fn write_word(out: &mut BitBuffer, value: i32) {
+    out.write_unsigned_bits(value.cast_unsigned() as u64, 32);
+}
+
+fn read_word(input: &mut BitBuffer) -> Result<i32, DecodeError> {
+    Ok((input.read_unsigned_bits(32)? as u32).cast_signed())
+}
+
+fn between(from: i32, to: i32, alpha: f32) -> i32 {
+    from + ((to - from) as f32 * alpha) as i32
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct MotionCodec;
+
+impl SyncCodec for MotionCodec {
+    type Value = Motion;
+    type Quantized = [i32; 3];
+    type Error = [i32; 3];
+
+    const INTERPOLATES: bool = true;
+    const BLENDS_ERRORS: bool = true;
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Motion) -> [i32; 3] {
+        [value.x, value.y, value.v]
+    }
+
+    fn dequantize(&self, quantized: [i32; 3]) -> Motion {
+        Motion { x: quantized[0], y: quantized[1], v: quantized[2] }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<[i32; 3]>,
+        current: [i32; 3],
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        for i in 0..3 {
+            match baseline {
+                Some(baseline) => {
+                    let change = current[i].wrapping_sub(baseline[i]).cast_unsigned();
+                    out.write_unsigned_bits((change & 0xffff) as u64, 16);
+                }
+                None => write_word(out, current[i]),
+            }
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<[i32; 3]>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<[i32; 3], DecodeError> {
+        let mut values = [0; 3];
+        for i in 0..3 {
+            values[i] = match baseline {
+                Some(baseline) => {
+                    let change = (input.read_unsigned_bits(16)? as u16).cast_signed();
+                    baseline[i].wrapping_add(change as i32)
+                }
+                None => read_word(input)?,
+            };
+        }
+        Ok(values)
+    }
+
+    fn interpolate(&self, from: [i32; 3], to: [i32; 3], alpha: f32) -> [i32; 3] {
+        [between(from[0], to[0], alpha), between(from[1], to[1], alpha), between(from[2], to[2], alpha)]
+    }
+
+    fn should_roll_back(&self, predicted: [i32; 3], authoritative: [i32; 3]) -> bool {
+        predicted != authoritative
+    }
+
+    fn describe(&self, value: [i32; 3], out: &mut String) {
+        out.push_str(&format!("x={},y={},v={}", value[0], value[1], value[2]));
+    }
+
+    fn explain_roll_back(&self, predicted: [i32; 3], authoritative: [i32; 3], out: &mut String) {
+        out.push_str(&format!("x {} is {}", predicted[0], authoritative[0]));
+    }
+
+    fn error_between(&self, shown: [i32; 3], actual: [i32; 3]) -> [i32; 3] {
+        [shown[0] - actual[0], shown[1] - actual[1], shown[2] - actual[2]]
+    }
+
+    fn with_error(&self, actual: [i32; 3], error: [i32; 3]) -> [i32; 3] {
+        [actual[0] + error[0], actual[1] + error[1], actual[2] + error[2]]
+    }
+
+    fn blend_out(&self, error: [i32; 3], seconds: f32) -> [i32; 3] {
+        if seconds > 0.1 { [0; 3] } else { [error[0] * 3 / 4, error[1] * 3 / 4, error[2] * 3 / 4] }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct PushCodec;
+
+impl SyncCodec for PushCodec {
+    type Value = Push;
+    type Quantized = i32;
+    type Error = ();
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Push) -> i32 {
+        value.push
+    }
+
+    fn dequantize(&self, quantized: i32) -> Push {
+        Push { push: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<i32>,
+        current: i32,
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        if let Some(baseline) = baseline {
+            out.write_bool(baseline != current);
+            if baseline == current {
+                return;
+            }
+        }
+        write_word(out, current);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<i32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<i32, DecodeError> {
+        if let Some(baseline) = baseline {
+            if input.read_unsigned_bits(1)? == 0 {
+                return Ok(baseline);
+            }
+        }
+        read_word(input)
+    }
+
+    fn should_roll_back(&self, predicted: i32, authoritative: i32) -> bool {
+        predicted != authoritative
+    }
+
+    fn describe(&self, value: i32, out: &mut String) {
+        out.push_str(&format!("push={value}"));
+    }
+
+    fn error_between(&self, _: i32, _: i32) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct LabelCodec;
+
+impl SyncCodec for LabelCodec {
+    type Value = Label;
+    type Quantized = u32;
+    type Error = ();
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Label) -> u32 {
+        value.value
+    }
+
+    fn dequantize(&self, quantized: u32) -> Label {
+        Label { value: quantized }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<u32>, current: u32, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(current as u64, 32);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<u32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u32, DecodeError> {
+        Ok(input.read_unsigned_bits(32)? as u32)
+    }
+
+    fn should_roll_back(&self, predicted: u32, authoritative: u32) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: u32, _: u32) {}
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct LinkCodec;
+
+impl SyncCodec for LinkCodec {
+    type Value = Link;
+    type Quantized = EntityReference;
+    type Error = ();
+
+    const HAS_REFERENCES: bool = true;
+
+    fn quantize(&self, value: &Link) -> EntityReference {
+        value.to
+    }
+
+    fn dequantize(&self, quantized: EntityReference) -> Link {
+        Link { to: quantized }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        current: EntityReference,
+        references: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        write_reference(out, current.entity, references);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<EntityReference>,
+        references: &R,
+        input: &mut BitBuffer,
+    ) -> Result<EntityReference, DecodeError> {
+        read_reference(input, references)
+    }
+
+    fn error_between(&self, _: EntityReference, _: EntityReference) {}
+}
+
+/// Writes down what is shown and what is taken back.
+#[derive(Clone, Drop)]
+pub struct BoomCodec {
+    log: CueLog,
+}
+
+impl CueCodec for BoomCodec {
+    type Value = Boom;
+    type Stored = u32;
+
+    ghost stored = { λ boom. boom.id };
+    ghost restored = { λ id. record { id = id } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Boom";
+
+    fn serialize<R: References>(&self, value: &Boom, _: &mut R, out: &mut BitBuffer) {
+        out.write_unsigned_bits(value.id as u64, 16);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Boom, DecodeError> {
+        Ok(Boom { id: input.read_unsigned_bits(16)? as u32 })
+    }
+
+    #[unconfined]
+    fn play(&self, _: &mut Registry, entity: Entity, value: &Boom, played: Played) -> bool {
+        let can_play = value.id % 11 != 0;
+        let late = played.late_seconds.to_bits();
+        self.log.borrow_mut().push((entity, format!("play {} {} {late} {can_play}", value.id, played.frame)));
+        can_play
+    }
+
+    #[unconfined]
+    fn roll_back(&self, _: &mut Registry, entity: Entity, value: &Boom) {
+        self.log.borrow_mut().push((entity, format!("undo {}", value.id)));
+    }
+
+    fn describe(&self, value: &Boom, out: &mut String) {
+        out.push_str(&format!("id={}", value.id));
+    }
+
+    fn same(&self, one: &Boom, other: &Boom) -> bool {
+        one.id == other.id
+    }
+
+    fn store(value: &Boom) -> u32 {
+        value.id
+    }
+
+    fn restore(id: u32) -> Boom {
+        Boom { id }
+    }
+}

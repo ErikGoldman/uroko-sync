@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Records seeded random games and plays recordings, for `run.py` to compare with what cpp/driver.cpp does.
+rattle_binary(
+    name = "replay_difftest",
+    proved = False,
+    deps = [
+        "//component",
+        "//cue",
+        "//difftest/lines",
+        "//replay",
+        "//sample",
+        "//schema",
+        "//server",
+        "//trace",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

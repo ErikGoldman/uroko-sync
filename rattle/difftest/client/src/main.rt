@@ -1,0 +1,604 @@
+//! The Rattle side of the client's differential test against C++:
+//!
+//!     client_difftest SEED STEPS [trace]
+//!
+//! A server and a client play the same small game over a connection that loses, delays and reorders packets. Every step
+//! is chosen by the same generator and the same rules as in `cpp/driver.cpp`, so the two print the same exactly when the
+//! two clients do the same. With `trace` they also print what they report to their tracers.
+
+#![targets("x86_64-linux")]
+
+mod game;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use client::{
+    Client, ClientOptions, ClientStats, Event, Mode, NewEntity, Rollback, RollbackScope, SampleSource,
+};
+use component::{ArchetypeId, EntityReference, NetworkId};
+use cue::CueQueue;
+use registry::{Registry, SingletonKey};
+use server::{PeerId, Server, ServerOptions};
+use storage::Entity;
+use trace::{DirectoryWriter, Event as TraceEvent, EventKind, MemoryTrace, Selection, Tracer, WriterOptions};
+use wire::Protocol;
+
+use game::{
+    All, AllCues, CueLog, Keys, Label, Link, MOTION, Motion, MotionCodec, Push, PushCodec,
+    SECONDS_PER_FRAME, new_game, step,
+};
+
+const PEER: PeerId = 1;
+
+#[derive(Drop)]
+struct Steps {
+    state: u64,
+}
+
+impl Steps {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    fn below(&mut self, count: u64) -> u64 {
+        self.next() % count
+    }
+}
+
+#[unconfined]
+fn hex(packet: &BitBuffer) -> String {
+    let mut copy = packet.clone();
+    let mut text = format!("{}:", copy.bit_size());
+    while copy.remaining_bits() > 0 {
+        let bits = copy.remaining_bits().min(8);
+        text.push_str(&format!("{:02x}", copy.read_unsigned_bits(bits).unwrap()));
+    }
+    text
+}
+
+/// One direction of the connection.
+#[derive(Drop)]
+struct Wire {
+    waiting: Vec<(u64, BitBuffer)>,
+    loss_percent: u64,
+    max_delay: u64,
+}
+
+impl Wire {
+    fn send(&mut self, steps: &mut Steps, now: u64, packet: BitBuffer) {
+        let is_lost = steps.below(100) < self.loss_percent;
+        let due = now + steps.below(self.max_delay + 1);
+        if !is_lost {
+            self.waiting.push((due, packet));
+        }
+    }
+
+    fn receive(&mut self, now: u64) -> Vec<BitBuffer> {
+        let mut due = Vec::new();
+        let mut later = Vec::new();
+        for (time, packet) in std::mem::take(&mut self.waiting) {
+            if time <= now {
+                due.push(packet);
+            } else {
+                later.push((time, packet));
+            }
+        }
+        self.waiting = later;
+        due
+    }
+}
+
+#[derive(Drop)]
+struct Playing {
+    emitted: Rc<SingletonKey<CueQueue>>,
+    keys: Keys,
+    made: Vec<Entity>,
+    sent: Vec<BitBuffer>,
+}
+
+impl server::Host for Playing {
+    #[unconfined]
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    #[unconfined]
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        for entity in self.made.iter() {
+            step(registry, &self.emitted, &self.keys, *entity, frame);
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Following {
+    emitted: Rc<SingletonKey<CueQueue>>,
+    keys: Keys,
+    modes: u64,
+    sent: Vec<BitBuffer>,
+    rollbacks: Vec<(u32, u32, Vec<Entity>)>,
+}
+
+impl client::Host for Following {
+    #[unconfined]
+    fn send(&mut self, packet: &BitBuffer) {
+        println!("  sends {}", hex(packet));
+        self.sent.push(packet.clone());
+    }
+
+    #[unconfined]
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        self.move_all(registry, frame, None);
+    }
+
+    #[unconfined]
+    fn resimulate(&mut self, registry: &mut Registry, frame: u32, entities: Option<&[Entity]>) {
+        self.move_all(registry, frame, entities);
+    }
+
+    #[unconfined]
+    fn choose_mode(&mut self, entity: NewEntity<'_>) -> Option<Mode> {
+        let y = match entity.value(MOTION, &MotionCodec) {
+            Some(motion) => motion.y as u64,
+            None => 0,
+        };
+        let chosen = (y + entity.id.wire_id() as u64 + entity.has_tag(self.keys.tags[0]) as u64) % 3;
+        Some(mode_from(if self.modes < 3 { self.modes } else { chosen }, entity.archetype_id))
+    }
+
+    #[unconfined]
+    fn rolled_back(&mut self, _: &mut Registry, rollback: Rollback<'_>) {
+        self.rollbacks.push((rollback.to, rollback.until, rollback.entities.to_vec()));
+    }
+
+    #[unconfined]
+    fn event(&mut self, event: Event) {
+        if let Event::Connection { to, client, .. } = event {
+            println!("  now {to:?} as {client}");
+        }
+    }
+}
+
+impl Following {
+    #[unconfined]
+    fn move_all(&mut self, registry: &mut Registry, frame: u32, entities: Option<&[Entity]>) {
+        let mut moving = Vec::new();
+        let slots = registry.entities_with(self.keys.motion.id()).members().to_vec();
+        for index in slots {
+            let entity = registry.entity_slots()[index as usize];
+            if entities.is_none_or(|entities| entities.contains(&entity)) {
+                moving.push(entity);
+            }
+        }
+        for entity in moving {
+            step(registry, &self.emitted, &self.keys, entity, frame);
+        }
+    }
+}
+
+fn mode_from(choice: u64, archetype: ArchetypeId) -> Mode {
+    match choice {
+        0 => Mode::Snap,
+        1 => Mode::Buffered,
+        _ if archetype.0 == 2 => Mode::Snap,
+        _ => Mode::Predicted,
+    }
+}
+
+/// An entity that the client shows.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Drop)]
+struct Shown {
+    wire_id: u32,
+    version: u32,
+    entity: Entity,
+}
+
+#[derive(Drop)]
+struct Sides {
+    server: Server<All, AllCues, Option<Traced>>,
+    server_registry: Registry,
+    playing: Playing,
+    client: Client<All, AllCues, Option<Traced>>,
+    client_registry: Registry,
+    following: Following,
+    cues: CueLog,
+    /// The names of the client's entities, which outlive them. Their indices depend on the order in which entities that go
+    /// in the same frame make room for others.
+    names: HashMap<Entity, String>,
+}
+
+impl Sides {
+    #[unconfined]
+    fn shown(&self) -> Vec<Shown> {
+        let registry = &self.client_registry;
+        let mut shown = Vec::new();
+        for id in [self.following.keys.motion.id(), self.following.keys.label.id()] {
+            for index in registry.entities_with(id).members() {
+                let entity = registry.entity_slots()[*index as usize];
+                let id = self.client.network_id_of(entity);
+                shown.push(Shown { wire_id: id.wire_id(), version: id.version(), entity });
+            }
+        }
+        shown.sort();
+        shown.dedup();
+        shown
+    }
+
+    #[unconfined]
+    fn print_client(&self) {
+        let client = &self.client;
+        let clock = client.clock();
+        let ClientStats { bad_packets, cut_input_packets, cut_inputs, .. } = client.stats();
+        println!(
+            "client buffered={:?} predicted={} target={} lag={} lead={} bad={bad_packets} cut={cut_input_packets}/{cut_inputs} dropped={}",
+            client.buffered_frame(),
+            clock.predicted_frame(),
+            clock.display_target_frame().to_bits(),
+            clock.stats().buffered_lag.current,
+            clock.stats().prediction_lead.current,
+            clock.stats().dropped_input_frames,
+        );
+        let registry = &self.client_registry;
+        let keys = &self.following.keys;
+        for shown in self.shown() {
+            let Shown { wire_id, entity, .. } = shown;
+            let mode = client.mode_of(client.network_id_of(entity)).unwrap();
+            let mut text = format!("  {wire_id}: {mode:?}");
+            if let Some(motion) = registry.get(&keys.motion, entity) {
+                text.push_str(&format!(" at {} {} {}", motion.x, motion.y, motion.v));
+            }
+            if let Some(push) = registry.get(&keys.push, entity) {
+                text.push_str(&format!(" push {}", push.push));
+            }
+            if let Some(label) = registry.get(&keys.label, entity) {
+                text.push_str(&format!(" label {}", label.value));
+            }
+            if let Some(owner) = registry.get(&keys.owner, entity) {
+                text.push_str(&format!(" of {}", owner.client));
+            }
+            if let Some(link) = registry.get(&keys.link, entity) {
+                let named = link.to.network_id.wire_id();
+                let state = match client.refresh(link.to) {
+                    None => "gone",
+                    Some(link) if link.entity == Entity::default() => "pending",
+                    Some(_) => "alive",
+                };
+                text.push_str(&format!(" to {named} {}", if named == 0 { "nothing" } else { state }));
+            }
+            for tag in keys.tags.iter() {
+                text.push_str(if registry.contains(*tag, entity) { " +" } else { " -" });
+            }
+            println!("{text}");
+        }
+    }
+
+    #[unconfined]
+    fn print_display(&mut self) {
+        self.client.update_display(&self.client_registry);
+        let display = self.client.display();
+        let mut lines = Vec::new();
+        for sample in display.samples() {
+            let source = match sample.source {
+                SampleSource::Previous => "previous",
+                SampleSource::LatestBuffered => "latest",
+                SampleSource::Buffered => "buffered",
+                SampleSource::Predicted => "predicted",
+                SampleSource::Live => "live",
+            };
+            let value = match display.value(sample, MOTION, &MotionCodec) {
+                Some(motion) => format!("{} {} {}", motion.x, motion.y, motion.v),
+                None => "none".to_string(),
+            };
+            lines.push((
+                sample.id.wire_id(),
+                sample.id.version(),
+                format!("{source} {} {} {value}", sample.frame, sample.alpha.to_bits()),
+            ));
+        }
+        lines.sort();
+        for (wire_id, _, line) in lines.iter() {
+            println!("  shows {wire_id}: {line}");
+        }
+    }
+
+    #[unconfined]
+    fn print_happenings(&mut self) {
+        for shown in self.shown() {
+            self.names.insert(shown.entity, shown.wire_id.to_string());
+        }
+        let mut lines = Vec::new();
+        for (entity, text) in std::mem::take(&mut *self.cues.borrow_mut()) {
+            lines.push(format!("{} {text}", self.name_of(entity)));
+        }
+        lines.sort();
+        for line in lines.iter() {
+            println!("  cue {line}");
+        }
+        for (to, until, rolled) in std::mem::take(&mut self.following.rollbacks) {
+            let mut entities: Vec<String> = rolled.iter().map(|entity| self.name_of(*entity)).collect();
+            entities.sort();
+            let mut line = format!("  back to {to} until {until}:");
+            for entity in entities.iter() {
+                line.push_str(&format!(" {entity}"));
+            }
+            println!("{line}");
+        }
+    }
+
+    fn name_of(&self, entity: Entity) -> String {
+        match self.names.get(&entity) {
+            Some(name) => name.clone(),
+            None => "?".to_string(),
+        }
+    }
+}
+
+#[unconfined]
+fn make_entity(sides: &mut Sides, steps: &mut Steps, value: i32) {
+    let Sides { server, server_registry: registry, playing, .. } = sides;
+    let keys = &playing.keys;
+    let kind = value as u32 % 3;
+    let entity = registry.create();
+    playing.made.push(entity);
+    let motion = Motion { x: value, y: value % 7, v: value % 9 };
+    if kind != 2 {
+        let _ = registry.add(&keys.motion, entity, motion);
+    }
+    if kind != 0 {
+        let _ = registry.add(&keys.label, entity, Label { value: value as u32 });
+    }
+    if kind == 0 {
+        let _ = registry.add(&keys.push, entity, Push { push: 0 });
+        server.schema().set_owner(registry, entity, if steps.below(3) == 0 { 2 } else { 1 });
+    }
+    if kind == 2 {
+        let to = playing.made[steps.below(playing.made.len() as u64) as usize];
+        let _ = registry.add(&keys.link, entity, Link { to: EntityReference { entity: to, network_id: NetworkId::NONE } });
+    }
+    server.schema().replicate(registry, entity, ArchetypeId(kind));
+}
+
+/// Changes something on the server that the client can't have predicted.
+#[unconfined]
+fn disturb(sides: &mut Sides, steps: &mut Steps, value: i32) {
+    let Sides { server_registry: registry, playing, .. } = sides;
+    let entity = playing.made[steps.below(playing.made.len() as u64) as usize];
+    let keys = &playing.keys;
+    match steps.below(8) {
+        0 | 1 | 2 => {
+            if let Some(motion) = registry.write(&keys.motion, entity) {
+                motion.v += value % 40;
+            }
+        }
+        3 => {
+            if let Some(label) = registry.write(&keys.label, entity) {
+                label.value = value as u32;
+            }
+        }
+        4 => {
+            if registry.contains(keys.push.id(), entity) {
+                let tag = keys.tags[value as usize % 2];
+                if value % 3 == 0 {
+                    registry.remove_by_id(tag, entity);
+                } else {
+                    registry.add_tag(tag, entity);
+                }
+            }
+        }
+        5 => {
+            let to = playing.made[value as usize % playing.made.len()];
+            if let Some(link) = registry.write(&keys.link, entity) {
+                link.to.entity = to;
+            }
+        }
+        6 => {
+            if value % 2 == 0 {
+                registry.remove_by_id(keys.label.id(), entity);
+            } else if registry.contains(keys.link.id(), entity) {
+                let _ = registry.add(&keys.label, entity, Label { value: value as u32 });
+            }
+        }
+        _ => {
+            registry.destroy(entity);
+        }
+    }
+}
+
+#[unconfined]
+fn bad_packet(steps: &mut Steps, packets: &[BitBuffer]) -> BitBuffer {
+    let mut bad = BitBuffer::new();
+    if packets.is_empty() || steps.below(3) == 0 {
+        // An answer to a connection request would change the client's id.
+        bad.write_unsigned_bits([0, 1, 6, 7][steps.below(4) as usize], 3);
+        for _ in 0..steps.below(12) {
+            bad.write_unsigned_bits(steps.below(256), 8);
+        }
+        return bad;
+    }
+    let mut whole = packets[0].clone();
+    let count = steps.below(whole.bit_size() as u64);
+    for _ in 0..count {
+        bad.write_unsigned_bits(whole.read_unsigned_bits(1).unwrap(), 1);
+    }
+    bad
+}
+
+#[unconfined]
+fn main() {
+    let seed: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
+    let count: usize = std::env::args().nth(2).unwrap().parse().unwrap();
+    let traces = std::env::args().nth(3) == Some("trace".to_string());
+    let files = std::env::args().nth(4);
+    let mut steps = Steps { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 };
+
+    let mut options = ServerOptions::new(Protocol::default());
+    options.bytes_per_tick = [300, 2000, 100_000][steps.below(3) as usize];
+    options.mtu_bytes = [150, 1200][steps.below(2) as usize];
+    let server_mtu = options.mtu_bytes;
+    let connects = steps.below(2) == 0;
+    let mut client_options = if connects {
+        ClientOptions::connecting(Protocol::default(), b"hello")
+    } else {
+        ClientOptions::connected(Protocol::default(), 1)
+    };
+    client_options.mtu_bytes = [20, 60, 1200][steps.below(3) as usize];
+    client_options.rollback_scope = if steps.below(2) == 0 { RollbackScope::All } else { RollbackScope::Affected };
+    client_options.clock.buffered_lag.auto = steps.below(2) == 0;
+    client_options.clock.prediction_lead.auto = steps.below(2) == 0;
+    client_options.clock.buffered_lag.frames = 2 + steps.below(6) as u32;
+    client_options.clock.prediction_lead.frames = 1 + steps.below(6) as u32;
+    client_options.clock.prediction_lead.capacity = [32, 64][steps.below(2) as usize];
+    client_options.clock.max_fixed_steps_per_tick = [0, 0, 3][steps.below(3) as usize];
+    let modes = steps.below(5);
+    let loss_percent = [0, 5, 30][steps.below(3) as usize];
+    let max_delay = [0, 3, 12][steps.below(3) as usize];
+    println!("mtu={server_mtu}/{} modes={modes} loss={loss_percent} delay={max_delay}", client_options.mtu_bytes);
+
+    let (mut server_registry, server_schema, server_keys) = new_game(&Rc::new(RefCell::new(Vec::new())));
+    let cues = Rc::new(RefCell::new(Vec::new()));
+    let (mut client_registry, client_schema, client_keys) = new_game(&cues);
+    let playing = Playing {
+        emitted: server_schema.emitted.clone(),
+        keys: server_keys,
+        made: Vec::new(),
+        sent: Vec::new(),
+    };
+    let following = Following {
+        emitted: client_schema.emitted.clone(),
+        keys: client_keys,
+        modes,
+        sent: Vec::new(),
+        rollbacks: Vec::new(),
+    };
+    let server = Server::with_tracer(&mut server_registry, server_schema, options, traced(traces, &files, "server"));
+    let client = match Client::with_tracer(&mut client_registry, client_schema, client_options, traced(traces, &files, "client")) {
+        Ok(client) => client,
+        Err(error) => panic!("bad options: {error:?}"),
+    };
+    let mut sides = Sides { server, server_registry, playing, client, client_registry, following, cues, names: HashMap::new() };
+    if !connects {
+        sides.server.add_client(1, &mut sides.playing);
+    }
+    let mut down = Wire { waiting: Vec::new(), loss_percent, max_delay };
+    let mut up = Wire { waiting: Vec::new(), loss_percent, max_delay };
+
+    for now in 0..count as u64 {
+        println!("step {now}");
+        let value = steps.below(2000) as i32;
+        let op = if sides.playing.made.is_empty() { 0 } else { steps.below(40) };
+        match op {
+            0 | 1 | 2 => make_entity(&mut sides, &mut steps, value),
+            3 | 4 | 5 | 6 | 7 | 8 | 9 => disturb(&mut sides, &mut steps, value),
+            10 | 11 | 12 | 13 | 14 => {
+                let Sides { client, client_registry, .. } = &mut sides;
+                client.set_input(client_registry, &PushCodec, &Push { push: value % 7 - 3 });
+            }
+            15 | 16 => {
+                let shown = sides.shown();
+                if !shown.is_empty() {
+                    let picked = shown[steps.below(shown.len() as u64) as usize];
+                    let id = sides.client.network_id_of(picked.entity);
+                    let archetype = sides.client.archetype_of(id).unwrap();
+                    let mode = mode_from(value as u64 % 3, archetype);
+                    println!("  sets {} to {mode:?}", picked.wire_id);
+                    let _ = sides.client.set_mode(&mut sides.client_registry, id, mode);
+                }
+            }
+            _ => {}
+        }
+
+        for packet in up.receive(now) {
+            sides.server.receive(PEER, packet);
+        }
+        let frames = [1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 2.25][steps.below(7) as usize];
+        sides.server.tick(&mut sides.server_registry, SECONDS_PER_FRAME * frames, &mut sides.playing);
+        for packet in std::mem::take(&mut sides.playing.sent) {
+            println!("  server sends {}", hex(&packet));
+            down.send(&mut steps, now, packet);
+        }
+
+        let arrived = down.receive(now);
+        if steps.below(30) == 0 {
+            sides.client.receive(bad_packet(&mut steps, &arrived));
+        }
+        for packet in arrived {
+            sides.client.receive(packet);
+        }
+        let hitch = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.5, 4.0][steps.below(9) as usize];
+        let Sides { client, client_registry, following, .. } = &mut sides;
+        client.advance(client_registry, SECONDS_PER_FRAME * frames * hitch, following);
+        // Now and then the client's packets wait for the next step, so that some carry the inputs of several.
+        if steps.below(5) != 0 {
+            client.send(client_registry, following);
+        }
+        for packet in std::mem::take(&mut sides.following.sent) {
+            up.send(&mut steps, now, packet);
+        }
+        sides.print_happenings();
+        sides.print_client();
+        if steps.below(4) != 0 {
+            sides.print_display();
+        }
+        print_trace(sides.server.tracer());
+        print_trace(sides.client.tracer());
+    }
+}
+
+/// Keeps the events to print, and also writes them to trace files if a directory was given, so that what the C++ reader
+/// makes of the files can be compared with what was printed.
+#[derive(Drop)]
+struct Traced {
+    printed: MemoryTrace,
+    files: Option<DirectoryWriter>,
+}
+
+impl Tracer for Traced {
+    const ENABLED: bool = true;
+
+    fn wants(&self, kind: EventKind, client: u8) -> bool {
+        self.printed.wants(kind, client)
+    }
+
+    fn wants_frame_data(&self) -> bool {
+        self.printed.wants_frame_data()
+    }
+
+    #[partial]
+    fn trace(&mut self, event: &TraceEvent<'_>) {
+        self.printed.trace(event);
+        if let Some(files) = &mut self.files {
+            files.trace(event);
+        }
+    }
+}
+
+#[unconfined]
+fn traced(traces: bool, files: &Option<String>, side: &str) -> Option<Traced> {
+    if !traces {
+        return None;
+    }
+    let all = Selection { frame_data: true, packet_logs: true, payloads: true, payload_clients: Vec::new() };
+    let files = files.as_ref().map(|directory| {
+        let mut options = WriterOptions::new(std::path::Path::new(directory).join(side));
+        options.selection = all.clone();
+        DirectoryWriter::start(options).unwrap()
+    });
+    Some(Traced { printed: MemoryTrace::new(all), files })
+}
+
+#[unconfined]
+fn print_trace(tracer: &mut Option<Traced>) {
+    let Some(Traced { printed: trace, .. }) = tracer else {
+        return;
+    };
+    for record in trace.records().unwrap() {
+        println!("{}", lines::line_of(&record.event));
+    }
+    trace.clear();
+}

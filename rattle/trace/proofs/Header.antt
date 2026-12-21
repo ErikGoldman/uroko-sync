@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Header ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use refl, ◌++◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.trace.specs use magic
+use Rattle.trace.crate.needs as needs
+
+pub header-read_magic-returns-in_err-version {𝓁} : needs.header-read_magic-returns-in_err-version-goal {𝓁}
+header-read_magic-returns-in_err-version known rest is =
+    let (_, moved) = known.read_array8-magic.ensures.reads_back magic (little_endian 2 8 ++ rest) refl is in
+    let (is_version, _) = known.read_u16-version.ensures.reads_back 8 rest omega moved in
+    absurd (cc only (is_version, known.in_err-version.is))
+
+pub header-read_magic-returns-then-version-ne8 {𝓁} : needs.header-read_magic-returns-then-version-ne8-goal {𝓁}
+header-read_magic-returns-then-version-ne8 known rest is =
+    let (_, moved) = known.read_array8-magic.ensures.reads_back magic (little_endian 2 8 ++ rest) refl is in
+    let (is_version, _) = known.read_u16-version.ensures.reads_back 8 rest omega moved in
+    absurd (grind only (is_version, known.in_ok-version.is, known.if-version-ne8.is))
+
+pub header-read_magic-returns {𝓁} : needs.header-read_magic-returns-goal {𝓁}
+header-read_magic-returns known rest is =
+    let (_, moved) = known.read_array8-magic.ensures.reads_back magic (little_endian 2 8 ++ rest) refl is in
+    let (_, moved') = known.read_u16-version.ensures.reads_back 8 rest omega moved in
+    (refl, moved')

@@ -1,0 +1,275 @@
+use registry::Registry;
+use storage::Entity;
+
+use crate::{Components, Traits};
+
+pub const MAX_ARCHETYPE_TAGS: usize = 64;
+/// One less than the bits of a word, since the tags take the first slot of a mask.
+pub const MAX_ARCHETYPE_COMPONENTS: usize = 63;
+
+/// Which clients something is sent to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Audience {
+    Owner,
+    All,
+    EveryoneExceptOwner,
+}
+
+/// How a client in buffered mode shows a component between two frames.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interpolation {
+    Step,
+    Interpolate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ArchetypeId(pub u32);
+
+/// Asks for a component, by its index in the schema's `Components`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Replicate {
+    pub component: usize,
+    pub audience: Audience,
+    pub interpolation: Interpolation,
+    /// Whether clients sample it between frames, to show it smoothly.
+    pub displayed: bool,
+}
+
+impl Replicate {
+    pub fn to_all(component: usize) -> Replicate {
+        Replicate { component, audience: Audience::All, interpolation: Interpolation::Step, displayed: false }
+    }
+
+    pub fn to(self, audience: Audience) -> Replicate {
+        Replicate { audience, ..self }
+    }
+
+    pub fn interpolated(self) -> Replicate {
+        Replicate { interpolation: Interpolation::Interpolate, ..self }
+    }
+
+    pub fn displayed(self) -> Replicate {
+        Replicate { displayed: true, ..self }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReplicateTag {
+    pub tag: Entity,
+    pub audience: Audience,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArchetypeError {
+    /// A schema has as many as an id can tell apart.
+    TooManyArchetypes,
+    TooManyTags,
+    TooManyComponents,
+    NotATag,
+    DuplicateTag,
+    UnknownComponent,
+    /// Two of its entries are of the same component, even if they have different codecs.
+    DuplicateComponent,
+    /// The component has no words, or it or its error has more than fit in a packet.
+    BadSize,
+    /// It is to be interpolated, but its codec can't do that.
+    CannotInterpolate,
+}
+
+/// A component of an archetype. Its value is in a frame's words from `offset` on, and the error with which a client shows
+/// it is in the errors' words from `error_offset` on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ArchetypeComponent {
+    pub index: usize,
+    pub id: Entity,
+    pub audience: Audience,
+    pub interpolation: Interpolation,
+    pub offset: usize,
+    pub words: usize,
+    pub error_offset: usize,
+    pub traits: Traits,
+}
+
+/// What is sent of an entity. In masks of changes, slot 0 is all of its tags and slot i + 1 is its component i.
+#[derive(Clone, Debug, Drop)]
+pub struct Archetype {
+    name: String,
+    tags: Vec<ReplicateTag>,
+    components: Vec<ArchetypeComponent>,
+    words: usize,
+    error_words: usize,
+    displayed: u64,
+    ghost few_tags: { length tags ≤ 64 },
+    ghost few_components: { length components ≤ 63 },
+    ghost laid: { specs.Laid 0 0 components words error_words },
+    ghost apart: { specs.Apart components },
+    ghost tags_apart: { specs.TagsApart tags },
+    ghost tags_not_components: { specs.TagsNotComponents tags components },
+}
+
+const MAX_COMPONENT_WORDS: usize = 300;
+
+impl Archetype {
+    pub fn new<C: Components>(
+        registry: &Registry,
+        available: &C,
+        name: &str,
+        tags: &[ReplicateTag],
+        components: &[Replicate],
+    ) -> Result<Archetype, ArchetypeError>
+        ensures components {
+            (archetype : _) → result ≡ Ok archetype
+            → specs.AreOf (C-Components.ids available.now) C-Components.sizes C-Components.error_sizes
+                archetype.components
+        }
+        ensures sized {
+            (archetype : _) → result ≡ Ok archetype
+            → specs.AreSized C-Components.sizes C-Components.error_sizes archetype.components
+        }
+        ensures tags {
+            (archetype : _) → result ≡ Ok archetype → specs.AreTags registry.now archetype.tags
+        }
+    {
+        if tags.len() > MAX_ARCHETYPE_TAGS {
+            return Err(ArchetypeError::TooManyTags);
+        }
+        if components.len() > MAX_ARCHETYPE_COMPONENTS {
+            return Err(ArchetypeError::TooManyComponents);
+        }
+        let mut archetype =
+            Archetype { name: String::from(name), tags: Vec::new(), components: Vec::new(), words: 0, error_words: 0, displayed: 0 };
+        for i in 0..tags.len() {
+            archetype.add_tag(registry, tags[i])?;
+        }
+        for i in 0..components.len() {
+            archetype.add_component(available, components[i])?;
+        }
+        Ok(archetype)
+    }
+
+    fn add_tag(&mut self, registry: &Registry, tag: ReplicateTag) -> Result<(), ArchetypeError>
+        requires few { length self.old.tags < 64 }
+        requires are_tags { specs.AreTags registry.now self.old.tags }
+        requires no_components { self.old.components ≡ [] }
+        ensures { self.new.components ≡ self.old.components }
+        ensures are_tags { specs.AreTags registry.now self.new.tags }
+        ensures adds { length self.new.tags ≤ length self.old.tags + 1 }
+    {
+        if !registry.is_tag(tag.tag) {
+            return Err(ArchetypeError::NotATag);
+        }
+        for i in 0..self.tags.len() {
+            if self.tags[i].tag.index() == tag.tag.index() {
+                return Err(ArchetypeError::DuplicateTag);
+            }
+        }
+        self.tags.push(tag);
+        Ok(())
+    }
+
+    fn add_component<C: Components>(&mut self, available: &C, asked: Replicate) -> Result<(), ArchetypeError>
+        requires few { length self.old.components < 63 }
+        requires are_of { specs.AreOf (C-Components.ids available.now) C-Components.sizes C-Components.error_sizes self.old.components }
+        ensures { self.new.tags ≡ self.old.tags }
+        ensures adds { length self.new.components ≤ length self.old.components + 1 }
+        ensures are_of { specs.AreOf (C-Components.ids available.now) C-Components.sizes C-Components.error_sizes self.new.components }
+    {
+        if asked.component >= C::count() {
+            return Err(ArchetypeError::UnknownComponent);
+        }
+        let id = available.id(asked.component);
+        for i in 0..self.components.len() {
+            if self.components[i].id.index() == id.index() {
+                return Err(ArchetypeError::DuplicateComponent);
+            }
+        }
+        for i in 0..self.tags.len() {
+            if self.tags[i].tag.index() == id.index() {
+                return Err(ArchetypeError::DuplicateComponent);
+            }
+        }
+        let traits = available.traits(asked.component);
+        if traits.words == 0 || traits.words > MAX_COMPONENT_WORDS || traits.error_words > MAX_COMPONENT_WORDS {
+            return Err(ArchetypeError::BadSize);
+        }
+        if asked.interpolation == Interpolation::Interpolate && !traits.interpolates {
+            return Err(ArchetypeError::CannotInterpolate);
+        }
+        if asked.displayed {
+            self.displayed |= 1 << self.components.len();
+        }
+        self.components.push(ArchetypeComponent {
+            index: asked.component,
+            id,
+            audience: asked.audience,
+            interpolation: asked.interpolation,
+            offset: self.words,
+            words: traits.words,
+            error_offset: self.error_words,
+            traits,
+        });
+        self.words += traits.words;
+        self.error_words += traits.error_words;
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str
+        ensures { result.now ≡ self.now.name }
+    {
+        &self.name
+    }
+
+    pub fn tags(&self) -> &[ReplicateTag]
+        ensures { result.now ≡ self.now.tags }
+        ensures few { length result.now ≤ 64 }
+    {
+        &self.tags
+    }
+
+    pub fn components(&self) -> &[ArchetypeComponent]
+        ensures { result.now ≡ self.now.components }
+        ensures few { length result.now ≤ 63 }
+        ensures laid { specs.Laid 0 0 result.now self.now.words self.now.error_words }
+    {
+        &self.components
+    }
+
+    /// How many words a frame of all its components has.
+    pub fn words(&self) -> usize
+        ensures { result ≡ self.now.words }
+    {
+        self.words
+    }
+
+    pub fn error_words(&self) -> usize
+        ensures { result ≡ self.now.error_words }
+    {
+        self.error_words
+    }
+
+    /// Bit i says that component i is sampled between frames.
+    pub fn displayed(&self) -> u64
+        ensures { result ≡ self.now.displayed }
+    {
+        self.displayed
+    }
+
+    /// Whether a client can predict it, which takes a way to tell a misprediction for each component.
+    pub fn is_predictable(&self) -> bool
+        ensures { result ≡ specs.all_roll_back self.now.components }
+    {
+        for i in 0..self.components.len() {
+            if !self.components[i].traits.rolls_back {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// How many bits a mask of its changes has.
+    pub fn slots(&self) -> usize
+        ensures { result ≡ length self.now.components + 1 }
+    {
+        self.components.len() + 1
+    }
+}

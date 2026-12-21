@@ -1,0 +1,394 @@
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Host, Mode, NewEntity};
+use component::Interpolation;
+use registry::Registry;
+use sample::{All, AllCues, DELTA, DeltaCodec, DeltaPosition, Keys, SECONDS_PER_FRAME};
+use std::hint::black_box;
+use storage::Entity;
+use wire::Protocol;
+
+use crate::fixtures::{Kind, fixture, options as server_options};
+use crate::timer::Filter;
+
+const SIZES: [(usize, usize); 3] = [(128, 16), (1024, 16), (4096, 16)];
+pub const MTU: usize = 1200;
+
+/// The bytes that the C++ benchmarks allow for a position and for a large payload.
+pub const DELTA_BYTES: usize = 8;
+const LARGE_BYTES: usize = 4 * sample::PAYLOAD_VALUES;
+
+/// What the client plays in.
+#[derive(Drop)]
+pub struct Surroundings {
+    /// Every other entity is buffered.
+    pub mixes_modes: bool,
+    pub sent: Vec<BitBuffer>,
+}
+
+impl Host for Surroundings {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn resimulate(&mut self, _: &mut Registry, _: u32, _: Option<&[Entity]>) {}
+
+    fn choose_mode(&mut self, entity: NewEntity<'_>) -> Option<Mode> {
+        if !self.mixes_modes {
+            None
+        } else if entity.id.wire_id() % 2 == 0 {
+            Some(Mode::Buffered)
+        } else {
+            Some(Mode::Snap)
+        }
+    }
+}
+
+/// A client and all that it needs.
+#[derive(Drop)]
+pub struct Follower {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub client: Client<All, AllCues>,
+    pub host: Surroundings,
+}
+
+/// What the client's schema has.
+#[derive(Clone, Copy)]
+pub struct Setup {
+    pub kind: Kind,
+    pub interpolation: Interpolation,
+    pub is_displayed: bool,
+    pub has_input: bool,
+    pub mixes_modes: bool,
+}
+
+pub const PLAIN: Setup = Setup {
+    kind: Kind::Delta,
+    interpolation: Interpolation::Step,
+    is_displayed: false,
+    has_input: false,
+    mixes_modes: false,
+};
+const SMOOTH: Setup = Setup { interpolation: Interpolation::Interpolate, ..PLAIN };
+
+pub fn options(mode: Mode) -> ClientOptions {
+    let mut options = ClientOptions::connected(Protocol::default(), 1);
+    options.mtu_bytes = MTU;
+    options.default_mode = mode;
+    options.clock.buffered_lag.frames = 2;
+    options.clock.buffered_lag.auto = false;
+    options
+}
+
+impl Follower {
+    #[unconfined]
+    pub fn new(setup: Setup, options: ClientOptions) -> Follower {
+        let mut registry = Registry::new();
+        let (mut schema, keys) = sample::new_schema(&mut registry);
+        if setup.kind == Kind::Large {
+            sample::define_large(&registry, &mut schema);
+        } else {
+            sample::define_delta(&registry, &mut schema, setup.interpolation, setup.is_displayed);
+        }
+        if setup.has_input {
+            schema.set_input(DELTA);
+        }
+        let Ok(client) = Client::new(&mut registry, schema, options) else {
+            panic!("bad options");
+        };
+        let host = Surroundings { mixes_modes: setup.mixes_modes, sent: Vec::new() };
+        Follower { registry, keys, client, host }
+    }
+
+    #[unconfined]
+    pub fn receive_all(&mut self, packets: &[BitBuffer]) {
+        for packet in packets {
+            self.receive(packet);
+        }
+    }
+
+    #[unconfined]
+    pub fn receive(&mut self, packet: &BitBuffer) {
+        black_box(self.client.process(&mut self.registry, &mut packet.clone(), &mut self.host));
+    }
+
+    #[unconfined]
+    pub fn tick(&mut self, frames: f64) {
+        black_box(self.client.tick(&mut self.registry, SECONDS_PER_FRAME * frames, &mut self.host));
+    }
+
+    /// Gives the player an input in each of so many frames, then sends them, as C++'s benchmarks drain packets once.
+    #[unconfined]
+    pub fn play(&mut self, frames: i32) {
+        for frame in 0..frames {
+            self.client.set_input(&mut self.registry, &DeltaCodec, &DeltaPosition { x: frame, y: frame + 1 });
+            black_box(self.client.advance(&mut self.registry, SECONDS_PER_FRAME, &mut self.host));
+        }
+        self.client.send(&self.registry, &mut self.host);
+    }
+}
+
+/// What a server sends for entities that all move in every frame.
+#[unconfined]
+pub fn moving(kind: Kind, entities: usize, frames: usize) -> Vec<BitBuffer> {
+    let bytes = if kind == Kind::Large { LARGE_BYTES } else { DELTA_BYTES };
+    let mut options = server_options(entities * bytes * 8);
+    options.mtu_bytes = MTU;
+    let mut sender = fixture(kind, entities, 1, options, true);
+    let mut packets = Vec::new();
+    for frame in 0..frames {
+        packets.extend(sender.send_step(frame as i32));
+    }
+    packets
+}
+
+/// What a server sends when all entities come, go, and are replaced.
+#[derive(Drop)]
+struct Churn {
+    initial: Vec<BitBuffer>,
+    destroys: Vec<BitBuffer>,
+    respawns: Vec<BitBuffer>,
+}
+
+#[unconfined]
+fn churn(entities: usize) -> Churn {
+    let mut options = server_options(entities * DELTA_BYTES * 16);
+    options.mtu_bytes = MTU;
+    let mut sender = fixture(Kind::Delta, entities, 1, options, true);
+    let initial = sender.send();
+    sender.destroy_all();
+    let destroys = sender.send();
+    sender.spawn(Kind::Delta, entities);
+    Churn { initial, destroys, respawns: sender.send() }
+}
+
+#[unconfined]
+fn receive_cases(filter: &Filter) {
+    let mixed = Setup { mixes_modes: true, ..SMOOTH };
+    let mut predicted = options(Mode::Predicted);
+    predicted.clock.buffered_lag = ClientOptions::connected(Protocol::default(), 1).clock.buffered_lag;
+    let cases = [
+        ("BM_ClientReceiveSnap", PLAIN, options(Mode::Snap)),
+        ("BM_ClientReceiveBufferedInterpolation", SMOOTH, options(Mode::Buffered)),
+        ("BM_ClientReceivePredict", PLAIN, predicted),
+        ("BM_ClientReceiveMixedEntityModes", mixed, options(Mode::Snap)),
+    ];
+    for (name, setup, options) in cases {
+        for (entities, frames) in SIZES {
+            let packets = moving(Kind::Delta, entities, frames);
+            filter.measure(
+                &format!("{name}/{entities}/{frames}"),
+                packets.len(),
+                || (),
+                |_, timer| {
+                    timer.pause();
+                    let mut follower = Follower::new(setup, options.clone());
+                    timer.resume();
+                    follower.receive_all(&packets);
+                },
+            );
+        }
+    }
+}
+
+#[unconfined]
+fn frame_cases(filter: &Filter) {
+    for (entities, frames) in SIZES {
+        let packets = moving(Kind::Delta, entities, frames);
+        filter.measure(
+            &format!("BM_ClientApplyBufferedInterpolation/{entities}/{frames}"),
+            frames,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut follower = Follower::new(SMOOTH, options(Mode::Buffered));
+                follower.receive_all(&packets);
+                timer.resume();
+                for frame in 2..frames as u32 + 2 {
+                    follower.client.show_buffered_frame(&mut follower.registry, frame);
+                }
+            },
+        );
+        filter.measure(
+            &format!("BM_ClientTickBufferedAutoInterpolation/{entities}/{frames}"),
+            packets.len(),
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut options = options(Mode::Buffered);
+                options.clock.buffered_lag.auto = true;
+                let mut follower = Follower::new(SMOOTH, options);
+                timer.resume();
+                for packet in packets.iter() {
+                    follower.receive(packet);
+                    follower.tick(1.0);
+                }
+            },
+        );
+        let first = moving(Kind::Delta, entities, 1);
+        filter.measure(
+            &format!("BM_ClientPredictTickQuantize/{entities}/{frames}"),
+            frames,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut follower = Follower::new(PLAIN, options(Mode::Predicted));
+                follower.receive_all(&first);
+                timer.resume();
+                for _ in 0..frames {
+                    follower.tick(1.0);
+                }
+            },
+        );
+    }
+    for entities in [1024, 4096] {
+        let packets = moving(Kind::Delta, entities, 1);
+        filter.measure(
+            &format!("BM_ClientTickCappedLargeDelta/{entities}/64/4"),
+            4,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut options = options(Mode::Buffered);
+                options.clock.max_fixed_steps_per_tick = 4;
+                let mut follower = Follower::new(SMOOTH, options);
+                follower.receive(&packets[0]);
+                timer.resume();
+                follower.tick(64.0);
+            },
+        );
+    }
+}
+
+#[unconfined]
+fn display_cases(filter: &Filter) {
+    let cases = [
+        ("BM_ClientSampleFractionalTickSteadyStateInline", Kind::Delta),
+        ("BM_ClientSampleFractionalTickSteadyStateOverflow", Kind::Large),
+    ];
+    for (name, kind) in cases {
+        for (entities, frames) in SIZES {
+            let mut frame = 1;
+            filter.measure(
+                &format!("{name}/{entities}/{frames}"),
+                entities,
+                || {
+                    let mut follower =
+                        Follower::new(Setup { kind, is_displayed: true, ..SMOOTH }, options(Mode::Buffered));
+                    follower.receive_all(&moving(kind, entities, frames));
+                    follower
+                },
+                |follower, _| {
+                    follower.client.update_display_at(&follower.registry, frame as f64 + 0.5);
+                    black_box(follower.client.display().samples().len());
+                    frame = if frame + 1 == frames { 1 } else { frame + 1 };
+                },
+            );
+        }
+    }
+}
+
+#[unconfined]
+fn ack_cases(filter: &Filter) {
+    let duplicates = [(1024, 64), (4096, 64)];
+    let cases =
+        [("BM_ClientDrainAckPackets", &SIZES[..]), ("BM_ClientDrainDuplicateHeavyAckPackets", &duplicates[..])];
+    for (name, sizes) in cases {
+        for (entities, frames) in sizes.iter().copied() {
+            let packets = moving(Kind::Delta, entities, frames);
+            filter.measure(
+                &format!("{name}/{entities}/{frames}"),
+                packets.len(),
+                || (),
+                |_, timer| {
+                    timer.pause();
+                    let mut follower = Follower::new(PLAIN, options(Mode::Snap));
+                    follower.receive_all(&packets);
+                    timer.resume();
+                    follower.client.send_acks(&follower.registry, &mut follower.host);
+                },
+            );
+        }
+    }
+}
+
+#[unconfined]
+fn churn_cases(filter: &Filter) {
+    let cases = [
+        ("BM_ClientReceiveDestroySnap", PLAIN, Mode::Snap, false),
+        ("BM_ClientReceiveDestroyBuffered", SMOOTH, Mode::Buffered, false),
+        ("BM_ClientReceiveSpawnDestroyChurn", PLAIN, Mode::Snap, true),
+    ];
+    for (name, setup, mode, respawns) in cases {
+        for entities in [128, 1024, 4096] {
+            let packets = churn(entities);
+            filter.measure(
+                &format!("{name}/{entities}"),
+                entities,
+                || (),
+                |_, timer| {
+                    timer.pause();
+                    let mut follower = Follower::new(setup, options(mode));
+                    follower.receive_all(&packets.initial);
+                    timer.resume();
+                    follower.receive_all(&packets.destroys);
+                    if respawns {
+                        follower.receive_all(&packets.respawns);
+                    }
+                },
+            );
+        }
+    }
+}
+
+#[unconfined]
+fn input_cases(filter: &Filter) {
+    for frames in [16, 64] {
+        filter.measure(
+            &format!("BM_ClientInputRecordAndDrain/{frames}"),
+            frames as usize,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut follower = Follower::new(Setup { has_input: true, ..PLAIN }, options(Mode::Snap));
+                let owned = follower.registry.create();
+                follower.client.schema().set_owner(&mut follower.registry, owned, 1);
+                timer.resume();
+                follower.play(frames);
+            },
+        );
+    }
+}
+
+#[unconfined]
+pub fn run(filter: &Filter) {
+    receive_cases(filter);
+    frame_cases(filter);
+    display_cases(filter);
+    ack_cases(filter);
+    churn_cases(filter);
+    input_cases(filter);
+    for entities in [1024, 4096, 16384] {
+        filter.measure(
+            &format!("BM_ClientEntityNetworkIdForLocalEntity/{entities}"),
+            entities,
+            || {
+                let mut follower = Follower::new(PLAIN, options(Mode::Snap));
+                follower.receive_all(&moving(Kind::Delta, entities, 1));
+                let mut locals = Vec::new();
+                for wire_id in 1..=entities as u32 {
+                    let id = follower.client.network_id_of_wire(wire_id);
+                    locals.push(follower.client.local_entity(id).unwrap());
+                }
+                (follower, locals)
+            },
+            |(follower, locals), _| {
+                for local in locals.iter() {
+                    black_box(follower.client.network_id_of(*local));
+                }
+            },
+        );
+    }
+}

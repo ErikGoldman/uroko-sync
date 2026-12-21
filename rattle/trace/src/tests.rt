@@ -1,0 +1,103 @@
+mod capture;
+mod component_rows;
+mod format;
+mod logging;
+mod reader;
+mod tracer;
+
+use std::marker::Unconditional;
+use std::path::PathBuf;
+
+use storage::Entity;
+
+use crate::{
+    Clock, DirectoryWriter, Event, EventKind, Mode, Role, Selection, SourceHistory, Subject, Tracer, WriterOptions,
+    histories, read_directory,
+};
+
+/// A client's entity as both of its sides name it.
+#[derive(Clone, Copy)]
+struct Replicated {
+    client: u8,
+    subject: Subject,
+}
+
+impl Replicated {
+    fn new(client: u8, wire_network_id: u32, network_version: u32, local_entity: u64) -> Replicated {
+        let client_network_id = (client as u64) << 52 | (wire_network_id as u64) << 32 | network_version as u64;
+        let subject = Subject {
+            server_entity: Entity::from_bits(client_network_id),
+            local_entity: Entity::from_bits(local_entity),
+            client_network_id,
+            wire_network_id,
+            network_version,
+            ..Subject::none()
+        };
+        Replicated { client, subject }
+    }
+
+    /// An event of the client about a component that it predicts.
+    fn event<'a>(&self, kind: EventKind, frame: u32, component: u64) -> Event<'a> {
+        Event {
+            subject: self.subject,
+            component: Entity::from_bits(component),
+            mode: Mode::Predict,
+            ..Event::new(kind, Role::Client, self.client, frame)
+        }
+    }
+}
+
+/// A directory for this test alone.
+#[unconfined]
+#[partial]
+fn directory(test: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join("uroko_trace_tests").join(test);
+    let _ = std::fs::remove_dir_all(&directory);
+    directory
+}
+
+/// The files that a writer with small limits makes of the events.
+#[unconfined]
+#[partial]
+fn write_files(test: &str, selection: Selection, events: &[Event<'_>]) -> PathBuf {
+    let directory = directory(test);
+    let options = WriterOptions {
+        selection,
+        queue_capacity_bytes: 64,
+        flush_threshold_bytes: 32,
+        ..WriterOptions::new(directory.clone())
+    };
+    let mut writer = DirectoryWriter::start_with_clock(options, stopped_clock()).unwrap();
+    for event in events {
+        writer.trace(event);
+    }
+    writer.close().unwrap();
+    directory
+}
+
+fn stopped_clock() -> Clock {
+    Clock { started_unix_ns: 1_000_000, elapsed_us: Box::new(|| 0) }
+}
+
+/// Writes the events and checks what the reader makes of the files.
+#[unconfined]
+#[partial]
+fn check_histories(test: &str, events: &[Event<'_>], check: impl FnOnce(&[SourceHistory<'_>]) + Unconditional + Drop) {
+    check_selected(test, Selection::default(), events, check)
+}
+
+#[unconfined]
+#[partial]
+fn check_selected(
+    test: &str,
+    selection: Selection,
+    events: &[Event<'_>],
+    check: impl FnOnce(&[SourceHistory<'_>]) + Unconditional + Drop,
+) {
+    let files = read_directory(&write_files(test, selection, events)).unwrap();
+    let mut sources = Vec::new();
+    for file in files.iter() {
+        sources.push(file.source().unwrap());
+    }
+    check(&histories(&sources))
+}

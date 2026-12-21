@@ -1,0 +1,112 @@
+//! What a server's or a client's log has, and how its lines look as JSON.
+
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd, Debug, Drop)]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warning,
+    Error,
+    Critical,
+    #[default]
+    Off,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug, Drop)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub struct LoggingOptions {
+    /// The least serious level that is logged.
+    pub level: LogLevel,
+    pub format: LogFormat,
+    pub max_warning_logs_per_source: u32,
+}
+
+impl Default for LoggingOptions {
+    fn default() -> LoggingOptions {
+        LoggingOptions { level: LogLevel::Off, format: LogFormat::Text, max_warning_logs_per_source: 64 }
+    }
+}
+
+impl LogLevel {
+    /// The name in a log line.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogLevel::Trace => "trace",
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warning => "warning",
+            LogLevel::Error => "error",
+            LogLevel::Critical => "critical",
+            LogLevel::Off => "off",
+        }
+    }
+}
+
+/// The text as one value of a message like `peer=4 reason=server_full`, where spaces separate the fields.
+pub fn log_token(text: &str) -> String {
+    text.replace(' ', "_")
+}
+
+/// Appends a message like `peer=4 reason=server_full` as a line with a JSON object. Words that aren't fields are
+/// left out.
+pub fn write_json_line(out: &mut String, level: LogLevel, logger: &str, message: &str) {
+    out.push_str("{\"level\":");
+    write_json_string(out, level.name());
+    out.push_str(",\"logger\":");
+    write_json_string(out, logger);
+    for word in message.split(' ') {
+        if let Some((key, value)) = word.split_once('=') {
+            if !key.is_empty() && !value.is_empty() {
+                out.push(',');
+                write_json_string(out, key);
+                out.push(':');
+                write_json_value(out, value);
+            }
+        }
+    }
+    out.push_str("}\n");
+}
+
+fn write_json_value(out: &mut String, value: &str) {
+    if value == "true" || value == "false" || is_number(value) {
+        out.push_str(value);
+    } else {
+        write_json_string(out, value);
+    }
+}
+
+/// Whether it has nothing but digits and dots after its sign. That takes in `1.2.3`, like the C++.
+fn is_number(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    digits.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') && digits.bytes().any(|byte| byte.is_ascii_digit())
+}
+
+fn write_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for it in text.chars() {
+        match it {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0'..='\u{1f}' => write_escape(out, it as u32),
+            _ => out.push(it),
+        }
+    }
+    out.push('"');
+}
+
+/// Writes a character below U+0020 as `\u00..`.
+fn write_escape(out: &mut String, code: u32) {
+    out.push_str(if code < 16 { "\\u000" } else { "\\u001" });
+    out.push(char::from_digit(code % 16, 16).unwrap_or('0'));
+}

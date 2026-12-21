@@ -1,0 +1,102 @@
+-- Reading what was written gives it back.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Decode ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, eqb, false, length, true, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.trace.crate.proofs.Scopes use Left, done, failed, next
+use Rattle.trace.crate.needs as needs
+from Rattle.trace.specs use each_scope, kind_byte, read_event_bytes
+from native.Nat use mod-eq_of_lt
+from std.List use [], append-nil, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+ok_injective : {A E : Type 0} {one other : A} → ◌≡◌ {A = Result A E} (Ok one) (Ok other) → one ≡ other
+ok_injective same = cc only same
+
+pub decode-read_scopes-loop-input-init {𝓁} : needs.decode-read_scopes-loop-input-init-goal {𝓁}
+decode-read_scopes-loop-input-init known all rest few fit is =
+    let (is_count, moved) = known.read_u32-count.ensures.reads_back (length all) (each_scope all ++ rest) few is in
+    record {
+      left = all;
+      are_all = ap (λ read. read ++ all) known.new-scopes.ensures.value;
+      bytes_are = moved;
+      fit = fit;
+      counted = grind only (is_count, known.in_ok-count.is);
+    }
+
+pub decode-read_scopes-loop-input-preserved {𝓁} : needs.decode-read_scopes-loop-input-preserved-goal {𝓁}
+decode-read_scopes-loop-input-preserved known all rest few fit is =
+    let read = next known.loop-input.input known.borrow-read_scope.new known.loop-input.scopes all rest
+          known.loop-input.for-counter known.in_ok-count.field-0 known.in_ok-read_scope.field-0 known.read_scope.result
+          (known.loop-input.invariant all rest few fit is) known.loop-input-test.is known.read_scope.ensures.value
+          known.in_ok-read_scope.is in
+    let counter : known.loop-input.for-counter + 1 ≡ (known.loop-input.for-counter + 1) % 2 ^ 32 =
+      sym (mod-eq_of_lt (omega only (known.loop-input-test.is, known.ranges-value-field-0.value))) in
+    subst (λ scopes. Left known.borrow-read_scope.new scopes all rest ((known.loop-input.for-counter + 1) % 2 ^ 32)
+        known.in_ok-count.field-0) (sym known.push.ensures.value)
+      (subst (λ count. Left known.borrow-read_scope.new (known.loop-input.scopes ++ [ known.in_ok-read_scope.field-0 ])
+          all rest count known.in_ok-count.field-0) counter read)
+
+pub decode-read_scopes-returns-in_err-read_scope {𝓁} : needs.decode-read_scopes-returns-in_err-read_scope-goal {𝓁}
+decode-read_scopes-returns-in_err-read_scope known all rest (few, fit) is =
+    absurd (failed known.loop-input.input known.borrow-read_scope.new known.loop-input.scopes all rest
+      known.loop-input.for-counter known.in_ok-count.field-0 known.in_err-read_scope.field-0 known.read_scope.result
+      (known.loop-input.invariant all rest few fit is) known.loop-input-test.is known.read_scope.ensures.value
+      known.in_err-read_scope.is)
+
+pub decode-read_scopes-returns {𝓁} : needs.decode-read_scopes-returns-goal {𝓁}
+decode-read_scopes-returns known all rest (few, fit) is =
+    let (are_all, moved) = done known.loop-input.input known.loop-input.scopes all rest known.loop-input.for-counter
+          known.in_ok-count.field-0 (known.loop-input.invariant all rest few fit is) known.loop-input-test.is in
+    (ap Ok are_all, known.end-input ∙ moved)
+
+pub decode-read_event-returns-then-not-is_empty {𝓁} : needs.decode-read_event-returns-then-not-is_empty-goal {𝓁}
+decode-read_event-returns-then-not-is_empty known it same_time same_kind fits is =
+    let kind : known.in-Some.field-0 ≡ it.event.kind =
+      cc only (known.from_byte-kind.ensures.reads_back it.event.kind same_kind, known.in-Some.is) in
+    let (_, left) = known.read_fields-event.ensures.value it.event [] (sym kind, fits)
+          (known.new-input.ensures.value ∙ is ∙ sym (append-nil (read_event_bytes it.event))) in
+    absurd (grind only (left, known.is_empty.ensures.value, known.if-not-is_empty.is))
+
+pub decode-read_event-returns {𝓁} : needs.decode-read_event-returns-goal {𝓁}
+decode-read_event-returns known it same_time same_kind fits is =
+    let kind : known.in-Some.field-0 ≡ it.event.kind =
+      cc only (known.from_byte-kind.ensures.reads_back it.event.kind same_kind, known.in-Some.is) in
+    let (is_ok, _) = known.read_fields-event.ensures.value it.event [] (sym kind, fits)
+          (known.new-input.ensures.value ∙ is ∙ sym (append-nil (read_event_bytes it.event))) in
+    let event : known.in_ok-event.field-0 ≡ it.event = cc only (is_ok, known.in_ok-event.is) in
+    λ i. Ok (record { timestamp_us = same_time i; event = event i })
+
+pub decode-read_record-returns-else-read_slice-clause-reads_back {𝓁} : needs.decode-read_record-returns-else-read_slice-clause-reads_back-goal {𝓁}
+decode-read_record-returns-else-read_slice-clause-reads_back known it rest small fits few is =
+    let bytes = read_event_bytes it.event in
+    let (is_head, moved) =
+      known.read_head-head.ensures.reads_back (kind_byte it.event.kind) it.timestamp_us (length bytes) (bytes ++ rest) small few is in
+    let size : length bytes ≡ known.in-Ok.field-0.size = grind only (is_head, known.in-Ok.is) in
+    let (is_ok, _) = known.read_slice-event.ensures.reads_back bytes rest size moved in
+    absurd (cc only (is_ok, known.in-Err-read_slice.is))
+
+pub decode-read_record-returns-in_err-read_event-clause-reads_back {𝓁} : needs.decode-read_record-returns-in_err-read_event-clause-reads_back-goal {𝓁}
+decode-read_record-returns-in_err-read_event-clause-reads_back known it rest small fits few is =
+    let bytes = read_event_bytes it.event in
+    let (is_head, moved) =
+      known.read_head-head.ensures.reads_back (kind_byte it.event.kind) it.timestamp_us (length bytes) (bytes ++ rest) small few is in
+    let head : _ ≡ known.in-Ok.field-0 = ok_injective (sym is_head ∙ known.in-Ok.is) in
+    let (is_slice, _) = known.read_slice-event.ensures.reads_back bytes rest (ap (λ it. it.size) head) moved in
+    let slice : _ ≡ known.in-Ok-read_slice.field-0 = ok_injective (sym is_slice ∙ known.in-Ok-read_slice.is) in
+    let is_ok = known.read_event.ensures.value it (ap (λ it. it.timestamp_us) (sym head)) (ap (λ it. it.kind) (sym head)) fits
+          (ap (λ it. it.now) (sym slice)) in
+    absurd (cc only (is_ok, known.in_err-read_event.is))
+
+pub decode-read_record-returns-clause-reads_back {𝓁} : needs.decode-read_record-returns-clause-reads_back-goal {𝓁}
+decode-read_record-returns-clause-reads_back known it rest small fits few is =
+    let bytes = read_event_bytes it.event in
+    let (is_head, moved) =
+      known.read_head-head.ensures.reads_back (kind_byte it.event.kind) it.timestamp_us (length bytes) (bytes ++ rest) small few is in
+    let head : _ ≡ known.in-Ok.field-0 = ok_injective (sym is_head ∙ known.in-Ok.is) in
+    let (is_slice, left) = known.read_slice-event.ensures.reads_back bytes rest (ap (λ it. it.size) head) moved in
+    let slice : _ ≡ known.in-Ok-read_slice.field-0 = ok_injective (sym is_slice ∙ known.in-Ok-read_slice.is) in
+    let is_ok = known.read_event.ensures.value it (ap (λ it. it.timestamp_us) (sym head)) (ap (λ it. it.kind) (sym head)) fits
+          (ap (λ it. it.now) (sym slice)) in
+    (ap (λ it. Ok (Some it)) (ok_injective (sym known.in_ok-read_event.is ∙ is_ok)), left)

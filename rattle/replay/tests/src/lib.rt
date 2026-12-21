@@ -1,0 +1,14 @@
+//! Tests that record a server and play it back.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod game;
+#[cfg(test)]
+mod mangled;
+#[cfg(test)]
+mod network;
+#[cfg(test)]
+mod playback;
+#[cfg(test)]
+mod recorder;

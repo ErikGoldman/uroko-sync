@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+
+use bit_buffer::BitBuffer;
+use server::{Event, PacketProblem, PeerId, ServerOptions};
+use wire::{ACK_COUNT_BITS, Message, write_message, write_number};
+
+use crate::fixtures::{Net, moving_server, options};
+use crate::packets::{ack, connect_request, ping};
+
+fn message_with(message: Message, bits: &[(u32, usize)]) -> BitBuffer {
+    let mut packet = BitBuffer::new();
+    write_message(&mut packet, message);
+    for (value, count) in bits {
+        write_number(&mut packet, *value, *count);
+    }
+    packet
+}
+
+#[test]
+fn bad_packets_are_refused_and_reported_with_their_problem() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    assert!(server.process(30, &mut connect_request(b"token"), &mut net));
+    net.events.clear();
+
+    let cases: [(PeerId, BitBuffer, Option<Message>, PacketProblem); 9] = [
+        (1, BitBuffer::new(), None, PacketProblem::NoMessage),
+        (
+            1,
+            message_with(Message::ServerUpdate, &[(0, ACK_COUNT_BITS)]),
+            Some(Message::ServerUpdate),
+            PacketProblem::WrongMessage,
+        ),
+        (1, message_with(Message::Pong, &[]), Some(Message::Pong), PacketProblem::WrongMessage),
+        (
+            1,
+            message_with(Message::ClientAck, &[(1, ACK_COUNT_BITS), (0, 1)]),
+            Some(Message::ClientAck),
+            PacketProblem::Malformed,
+        ),
+        (99, ack(&[42], server.options().protocol), Some(Message::ClientAck), PacketProblem::UnknownPeer),
+        (10, message_with(Message::ConnectRequest, &[]), Some(Message::ConnectRequest), PacketProblem::Malformed),
+        (1, message_with(Message::ConnectAck, &[(1, 7)]), Some(Message::ConnectAck), PacketProblem::Malformed),
+        (1, message_with(Message::Input, &[(0, ACK_COUNT_BITS)]), Some(Message::Input), PacketProblem::NoInput),
+        (30, ping(1), Some(Message::Ping), PacketProblem::NotReady),
+    ];
+    let count = cases.len() as u64;
+    for (peer, mut packet, message, problem) in cases {
+        assert!(!server.process(peer, &mut packet, &mut net));
+        assert_eq!(net.take_events(), [Event::BadPacket { peer, message, problem }]);
+    }
+    assert_eq!(server.stats().bad_packets, count);
+}
+
+#[test]
+fn an_acknowledgement_of_a_packet_that_was_not_sent_is_not_awaited_but_not_bad() {
+    let (_world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    net.events.clear();
+
+    assert!(!server.process(1, &mut ack(&[42], server.options().protocol), &mut net));
+    assert!(net.events.is_empty());
+    assert_eq!(server.stats().bad_packets, 0);
+}
+
+#[test]
+fn only_so_many_bad_packets_of_a_peer_are_reported() {
+    let (_world, mut server, _) = moving_server(ServerOptions { max_warnings_per_peer: 1, ..options() });
+    let mut net = Net::new();
+    for _ in 0..3 {
+        assert!(!server.process(99, &mut ack(&[1], server.options().protocol), &mut net));
+    }
+    assert!(!server.process(98, &mut BitBuffer::new(), &mut net));
+
+    let problem = PacketProblem::UnknownPeer;
+    assert_eq!(
+        net.events,
+        [
+            Event::BadPacket { peer: 99, message: Some(Message::ClientAck), problem },
+            Event::BadPacketsSilenced { peer: 99 },
+            Event::BadPacket { peer: 98, message: None, problem: PacketProblem::NoMessage },
+        ]
+    );
+    assert_eq!(server.stats().bad_packets, 4);
+    assert_eq!(server.stats().silenced_bad_packets, 2);
+}

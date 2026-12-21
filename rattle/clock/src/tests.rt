@@ -1,0 +1,549 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use crate::float::{as_double, is_finite};
+use crate::{
+    AdvancedFrames, ClientClock, ClockConfig, ClockConfigError, DilationConfig, FrameRange, OffsetConfig,
+    OffsetConfigError, PacketLoss, ServerUpdate, TimeSyncSample,
+};
+
+const MAX_PACKET_ID: u32 = 255;
+
+fn test_offset(capacity: usize, auto_min_frames: u32) -> OffsetConfig {
+    OffsetConfig {
+        auto: true,
+        frames: 2,
+        capacity,
+        auto_min_frames,
+        auto_jitter_multiplier: 2.0,
+        dilation: DilationConfig { min: 0.90, max: 1.10, gain: 0.10 },
+    }
+}
+
+fn test_config() -> ClockConfig {
+    ClockConfig {
+        buffered_lag: test_offset(8, 2),
+        prediction_lead: test_offset(16, 1),
+        smoothing: 1.0,
+        warmup_samples: 3,
+        ..ClockConfig::default()
+    }
+}
+
+fn config_with_one_warmup_sample() -> ClockConfig {
+    ClockConfig { warmup_samples: 1, ..test_config() }
+}
+
+#[partial]
+fn clock_with(config: ClockConfig) -> ClientClock {
+    match ClientClock::new(config) {
+        Ok(clock) => clock,
+        Err(_) => panic!("the clock refused the config"),
+    }
+}
+
+#[partial]
+fn bootstrapped_clock(config: ClockConfig, server_frame: u32) -> ClientClock {
+    let mut clock = clock_with(config);
+    assert!(clock.bootstrap(server_frame, true, false));
+    clock
+}
+
+fn is_about(value: MaybeNan<f64>, expected: MaybeNan<f64>) -> bool {
+    (value - expected).abs() <= expected.abs() * 0.00002 + 0.000000000001
+}
+
+fn is_about_single(value: MaybeNan<f32>, expected: MaybeNan<f64>) -> bool {
+    is_about(value.into(), expected)
+}
+
+fn record_time_sync_in_frames(
+    clock: &mut ClientClock,
+    client_send: MaybeNan<f64>,
+    server: MaybeNan<f64>,
+    client_receive: MaybeNan<f64>,
+) {
+    let dt = clock.config().fixed_dt_seconds;
+    clock.record_time_sync(&TimeSyncSample {
+        client_send_seconds: client_send * dt,
+        server_receive_seconds: server * dt,
+        server_send_seconds: server * dt,
+        client_receive_seconds: client_receive * dt,
+    });
+}
+
+/// A round trip that takes the same time both ways, to a server whose clock agrees.
+fn record_pong(clock: &mut ClientClock, send_frame: u32, local_frame: u32) {
+    let (sent, received) = (as_double(send_frame), as_double(local_frame));
+    record_time_sync_in_frames(clock, sent, (sent + received) * 0.5, received);
+}
+
+fn advance_local_frame_to(clock: &mut ClientClock, frame: u32) {
+    let seconds = as_double(frame) * clock.config().fixed_dt_seconds - clock.local_time_seconds();
+    clock.advance_local_time(seconds);
+}
+
+fn advance(clock: &mut ClientClock, frames: MaybeNan<f64>) -> AdvancedFrames {
+    let elapsed = frames * clock.config().fixed_dt_seconds;
+    clock.advance_local_time(elapsed);
+    clock.advance_frames(elapsed)
+}
+
+/// An update that is compared to where the clock is now.
+fn record_update_now(clock: &mut ClientClock, server_frame: u32, input_frame: u32, has_buffered: bool) -> Option<u32> {
+    let (server, buffered) = (clock.estimated_server_frame(), clock.continuous_buffered_frame());
+    record_update_at(clock, server_frame, server, buffered, as_double(input_frame), has_buffered)
+}
+
+fn record_update_at(
+    clock: &mut ClientClock,
+    server_frame: u32,
+    estimated_server_frame: MaybeNan<f64>,
+    buffered_frame: MaybeNan<f64>,
+    predicted_frame: MaybeNan<f64>,
+    has_buffered_entities: bool,
+) -> Option<u32> {
+    clock.record_server_update(&ServerUpdate {
+        server_frame,
+        estimated_server_frame,
+        buffered_frame,
+        predicted_frame,
+        last_recorded_input_frame: predicted_frame.round().cast(),
+        has_buffered_entities,
+    })
+}
+
+#[test]
+#[partial]
+fn client_clock_initializes_stats_from_startup_timing_config() {
+    let clock = clock_with(test_config());
+    assert!(!clock.is_bootstrapped());
+    assert!(clock.local_time_seconds() == 0.0);
+    assert!(clock.buffered_frame() == 0);
+    assert!(clock.predicted_frame() == 0);
+    assert!(clock.buffered_frame_lag() == 2);
+    for stats in [clock.stats().buffered_lag, clock.stats().prediction_lead] {
+        assert!(stats.desired == 2);
+        assert!(stats.target == 2);
+        assert!(stats.current == 2);
+        assert!(stats.time_dilation == 1.0);
+    }
+}
+
+#[test]
+#[partial]
+fn client_clock_rejects_invalid_timing_config() {
+    let config = test_config();
+    let refused = [
+        (ClockConfig { fixed_dt_seconds: 0.0, ..config }, ClockConfigError::InvalidFixedDt),
+        (
+            ClockConfig { buffered_lag: OffsetConfig { capacity: 7, ..config.buffered_lag }, ..config },
+            ClockConfigError::InvalidBufferedLag(OffsetConfigError::CapacityIsNoPowerOfTwo),
+        ),
+        (
+            ClockConfig { buffered_lag: OffsetConfig { frames: 8, ..config.buffered_lag }, ..config },
+            ClockConfigError::InvalidBufferedLag(OffsetConfigError::FramesExceedCapacity),
+        ),
+        (ClockConfig { smoothing: 0.0, ..config }, ClockConfigError::InvalidSmoothing),
+        (
+            ClockConfig { prediction_lead: OffsetConfig { frames: 16, ..config.prediction_lead }, ..config },
+            ClockConfigError::InvalidPredictionLead(OffsetConfigError::FramesExceedCapacity),
+        ),
+        (ClockConfig { fast_recovery_min_gap: 0, ..config }, ClockConfigError::InvalidFastRecoveryGap),
+    ];
+    for (config, expected) in refused {
+        match ClientClock::new(config) {
+            Ok(_) => panic!("the clock took an invalid config"),
+            Err(error) => assert!(error == expected),
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn client_clock_advances_only_local_time_before_bootstrap() {
+    let mut clock = clock_with(test_config());
+    assert!(advance(&mut clock, 3.0) == AdvancedFrames { buffered: None, predicted: None });
+    assert!(is_about(clock.local_time_seconds(), 0.05));
+    assert!(clock.buffered_frame() == 0);
+    assert!(clock.predicted_frame() == 0);
+}
+
+#[test]
+#[partial]
+fn client_clock_bootstrap_anchors_buffered_and_predicted_without_catchup_burst() {
+    let mut clock = clock_with(test_config());
+    advance(&mut clock, 20.0);
+    assert!(clock.bootstrap(10, true, false));
+    assert!(clock.is_bootstrapped());
+    assert!(clock.buffered_frame() == 8);
+    assert!(clock.predicted_frame() == 12);
+    assert!(clock.stats().prediction_lead.current == 2);
+    assert!(!clock.bootstrap(50, true, false));
+
+    assert!(advance(&mut clock, 0.0) == AdvancedFrames { buffered: None, predicted: None });
+    let one = advance(&mut clock, 1.0);
+    assert!(one.buffered == Some(FrameRange { first: 9, last: 9 }));
+    assert!(one.predicted == Some(FrameRange { first: 13, last: 13 }));
+}
+
+#[test]
+#[partial]
+fn client_clock_caps_predicted_accumulator_backlog_when_configured() {
+    let mut clock = bootstrapped_clock(ClockConfig { max_fixed_steps_per_tick: 3, ..test_config() }, 10);
+    let elapsed = clock.config().fixed_dt_seconds * 4.0;
+    let advanced = clock.advance_frames(elapsed);
+    assert!(advanced.buffered.is_none());
+    assert!(advanced.predicted == Some(FrameRange { first: 13, last: 15 }));
+    assert!(clock.buffered_frame() == 8);
+    assert!(clock.predicted_frame() == 15);
+    assert!(is_about(clock.buffered_subframe(), 0.0));
+    assert!(is_about(clock.predicted_subframe(), 0.0));
+    assert!(clock.stats().dropped_input_frames == 1);
+}
+
+#[test]
+#[partial]
+fn client_clock_clamps_bootstrap_buffered_at_zero() {
+    let clock = bootstrapped_clock(test_config(), 1);
+    assert!(clock.buffered_frame() == 0);
+    assert!(clock.predicted_frame() == 3);
+}
+
+#[test]
+#[partial]
+fn client_clock_records_pre_bootstrap_pongs_for_startup_timing() {
+    let mut clock = clock_with(test_config());
+    record_pong(&mut clock, 0, 8);
+    record_pong(&mut clock, 8, 16);
+    record_pong(&mut clock, 16, 24);
+    assert!(clock.stats().sample_count == 3);
+    assert!(is_about_single(clock.stats().latency_frames, 4.0));
+    assert!(clock.stats().buffered_lag.desired == 4);
+    assert!(clock.stats().buffered_lag.target == 4);
+    assert!(clock.stats().prediction_lead.desired == 9);
+}
+
+#[test]
+#[partial]
+fn client_clock_holds_startup_targets_during_warmup_samples() {
+    let mut clock = bootstrapped_clock(test_config(), 10);
+    record_pong(&mut clock, 10, 18);
+    record_pong(&mut clock, 18, 26);
+    assert!(clock.stats().sample_count == 2);
+    assert!(is_about_single(clock.stats().latency_frames, 4.0));
+    for stats in [clock.stats().buffered_lag, clock.stats().prediction_lead] {
+        assert!(stats.desired == 2);
+        assert!(stats.target == 2);
+    }
+}
+
+#[test]
+#[partial]
+fn client_clock_computes_auto_targets_after_warmup() {
+    let mut clock = bootstrapped_clock(test_config(), 10);
+    record_pong(&mut clock, 10, 18);
+    record_pong(&mut clock, 18, 26);
+    record_pong(&mut clock, 26, 34);
+    assert!(clock.stats().sample_count == 3);
+    assert!(is_about_single(clock.stats().latency_frames, 4.0));
+    assert!(clock.stats().jitter_frames < 0.001);
+    assert!(clock.stats().buffered_lag.desired == 4);
+    assert!(clock.stats().buffered_lag.target == 4);
+    assert!(clock.stats().prediction_lead.desired == 9);
+    assert!(clock.stats().prediction_lead.target == 9);
+}
+
+#[test]
+#[partial]
+fn client_clock_reestimates_server_frame_after_server_clock_hitch() {
+    let mut clock = clock_with(test_config());
+    record_time_sync_in_frames(&mut clock, 0.0, 0.5, 1.0);
+    advance_local_frame_to(&mut clock, 10);
+    assert!(is_about(clock.estimated_server_frame(), 10.0));
+
+    record_time_sync_in_frames(&mut clock, 10.0, 8.0, 12.0);
+    assert!(is_about(clock.local_time_seconds() / clock.config().fixed_dt_seconds, 10.0));
+    assert!(is_about(clock.estimated_server_frame(), 7.0));
+
+    advance_local_frame_to(&mut clock, 14);
+    assert!(is_about(clock.estimated_server_frame(), 11.0));
+
+    record_time_sync_in_frames(&mut clock, 14.0, 15.0, 16.0);
+    assert!(is_about(clock.estimated_server_frame(), 14.0));
+}
+
+#[test]
+#[partial]
+fn client_clock_fast_recovery_uses_downstream_lag_before_warmup() {
+    let mut clock = clock_with(test_config());
+    advance_local_frame_to(&mut clock, 20);
+    assert!(clock.bootstrap(10, true, false));
+    assert!(record_update_at(&mut clock, 10, 20.0, 18.0, 12.0, true) == Some(25));
+    assert!(clock.stats().buffered_lag.desired == 2);
+    assert!(clock.stats().buffered_lag.target == 7);
+    assert!(clock.buffered_frame_lag() == 7);
+    assert!(clock.stats().prediction_lead.target == 15);
+    assert!(is_about_single(clock.stats().buffered_lag.time_dilation, 0.90));
+}
+
+#[test]
+#[partial]
+fn client_clock_handles_divergent_observed_receive_and_buffered_frames() {
+    let mut clock = bootstrapped_clock(test_config(), 1);
+    record_update_at(&mut clock, 1, 10.0, 7.0, 10.0, true);
+    for stats in [clock.stats().buffered_lag, clock.stats().prediction_lead] {
+        assert!(is_finite(stats.measured.into()));
+        assert!(is_finite(stats.time_dilation.into()));
+    }
+}
+
+#[test]
+#[partial]
+fn client_clock_fast_recovery_snaps_large_buffered_lag_gaps_to_target() {
+    let config =
+        ClockConfig { buffered_lag: test_offset(64, 2), prediction_lead: test_offset(64, 1), ..test_config() };
+    let mut clock = clock_with(config);
+    advance_local_frame_to(&mut clock, 40);
+    assert!(clock.bootstrap(10, true, false));
+    assert!(record_update_at(&mut clock, 10, 40.0, 38.0, 12.0, true) == Some(71));
+    assert!(clock.stats().buffered_lag.target == 30);
+    assert!(clock.buffered_frame_lag() == 30);
+    assert!(clock.stats().prediction_lead.target == 61);
+}
+
+#[test]
+#[partial]
+fn client_clock_downstream_lag_floor_can_wait_for_the_warmup() {
+    let mut clock = clock_with(ClockConfig { fast_recovery: false, ..test_config() });
+    advance_local_frame_to(&mut clock, 20);
+    assert!(clock.bootstrap(10, true, false));
+    assert!(record_update_now(&mut clock, 10, 12, true).is_none());
+    assert!(clock.stats().buffered_lag.target == 2);
+    assert!(clock.stats().buffered_lag.time_dilation == 1.0);
+
+    record_pong(&mut clock, 10, 18);
+    record_pong(&mut clock, 18, 26);
+    record_pong(&mut clock, 26, 34);
+    record_update_now(&mut clock, 11, 13, true);
+    assert!(clock.stats().buffered_lag.target == 7);
+    assert!(is_about_single(clock.stats().buffered_lag.time_dilation, 0.90));
+    assert!(clock.buffered_frame_lag() == 3);
+}
+
+#[test]
+#[partial]
+fn client_clock_buffered_frame_lag_shrinks_one_frame_at_a_time() {
+    let buffered_lag = OffsetConfig { frames: 4, auto_jitter_multiplier: 0.0, ..test_offset(8, 1) };
+    let config = ClockConfig { buffered_lag, fast_recovery: false, ..config_with_one_warmup_sample() };
+    let mut clock = bootstrapped_clock(config, 4);
+    record_pong(&mut clock, 10, 10);
+    record_update_now(&mut clock, 4, 6, true);
+    assert!(clock.stats().buffered_lag.desired == 1);
+    assert!(clock.buffered_frame_lag() == 3);
+    record_update_now(&mut clock, 3, 7, true);
+    assert!(clock.buffered_frame_lag() == 2);
+    record_update_now(&mut clock, 2, 8, true);
+    assert!(clock.buffered_frame_lag() == 1);
+}
+
+#[test]
+#[partial]
+fn client_clock_manual_buffered_lag_override_resets_target_and_dilation() {
+    let mut clock = bootstrapped_clock(config_with_one_warmup_sample(), 10);
+    record_pong(&mut clock, 10, 18);
+    record_update_now(&mut clock, 11, 13, true);
+    assert!(clock.stats().buffered_lag.desired == 4);
+    assert!(!is_about_single(clock.stats().buffered_lag.time_dilation, 1.0));
+
+    assert!(!clock.set_buffered_frame_lag(8));
+    assert!(clock.set_buffered_frame_lag(3));
+    assert!(clock.buffered_frame_lag() == 3);
+    assert!(clock.stats().buffered_lag.desired == 3);
+    assert!(clock.stats().buffered_lag.target == 3);
+    assert!(clock.stats().buffered_lag.time_dilation == 1.0);
+}
+
+#[test]
+#[partial]
+fn client_clock_leaves_buffered_neutral_when_auto_buffered_frame_lag_is_disabled() {
+    let buffered_lag = OffsetConfig { auto: false, ..test_offset(8, 2) };
+    let mut clock = bootstrapped_clock(ClockConfig { buffered_lag, ..config_with_one_warmup_sample() }, 10);
+    record_pong(&mut clock, 10, 18);
+    record_update_now(&mut clock, 10, 12, true);
+    assert!(clock.stats().buffered_lag.desired == 4);
+    assert!(clock.stats().buffered_lag.target == 4);
+    assert!(clock.buffered_frame_lag() == 2);
+    assert!(clock.stats().buffered_lag.time_dilation == 1.0);
+}
+
+#[test]
+#[partial]
+fn client_clock_zero_buffered_dilation_gain_tracks_target_with_neutral_speed() {
+    let mut config = config_with_one_warmup_sample();
+    config.buffered_lag.dilation.gain = 0.0;
+    let mut clock = bootstrapped_clock(config, 10);
+    record_pong(&mut clock, 10, 18);
+    record_update_now(&mut clock, 11, 13, true);
+    assert!(clock.stats().buffered_lag.desired == 4);
+    assert!(clock.stats().buffered_lag.target == 4);
+    assert!(clock.stats().buffered_lag.time_dilation == 1.0);
+}
+
+#[test]
+#[partial]
+fn client_clock_predicted_dilation_follows_measured_input_lead() {
+    let mut clock = bootstrapped_clock(config_with_one_warmup_sample(), 10);
+    record_pong(&mut clock, 10, 18);
+    record_update_now(&mut clock, 10, 10, false);
+    assert!(clock.stats().prediction_lead.desired == 9);
+    assert!(clock.stats().prediction_lead.measured == 0.0);
+    assert!(is_about_single(clock.stats().prediction_lead.time_dilation, 1.10));
+
+    record_update_now(&mut clock, 11, 21, false);
+    assert!(clock.stats().prediction_lead.measured == 10.0);
+    assert!(is_about_single(clock.stats().prediction_lead.time_dilation, 0.90));
+}
+
+/// The prediction's speed after an update that came three frames late, when the target is nine frames ahead.
+#[partial]
+fn predicted_dilation_at(predicted_frame: MaybeNan<f64>, expected_lead: MaybeNan<f64>) -> MaybeNan<f32> {
+    let mut clock = bootstrapped_clock(config_with_one_warmup_sample(), 10);
+    record_pong(&mut clock, 10, 18);
+    assert!(record_update_at(&mut clock, 11, 14.0, 9.0, predicted_frame, false).is_none());
+    assert!(clock.stats().prediction_lead.target == 9);
+    assert!(is_about_single(clock.stats().prediction_lead.measured, expected_lead));
+    clock.stats().prediction_lead.time_dilation
+}
+
+#[test]
+#[partial]
+fn client_clock_small_prediction_lead_changes_keep_time_dilation_nudging() {
+    assert!(is_about_single(predicted_dilation_at(18.0, 7.0), 1.10));
+}
+
+#[test]
+#[partial]
+fn client_clock_predicted_dilation_uses_continuous_input_lead() {
+    assert!(is_about_single(predicted_dilation_at(19.5, 8.5), 1.05));
+}
+
+#[test]
+#[partial]
+fn client_clock_predicted_dilation_has_a_subframe_deadband() {
+    assert!(predicted_dilation_at(19.8, 8.8) == 1.0);
+}
+
+#[test]
+#[partial]
+fn client_clock_small_buffered_lag_changes_keep_one_frame_movement() {
+    let mut config = config_with_one_warmup_sample();
+    config.buffered_lag.auto_jitter_multiplier = 0.0;
+    let mut clock = bootstrapped_clock(config, 10);
+    record_pong(&mut clock, 10, 16);
+    record_update_at(&mut clock, 11, 14.0, 11.0, 13.0, true);
+    assert!(clock.stats().buffered_lag.desired == 3);
+    assert!(clock.stats().buffered_lag.target == 3);
+    assert!(clock.buffered_frame_lag() == 3);
+    assert!(is_about_single(clock.stats().buffered_lag.time_dilation, 0.90));
+
+    record_pong(&mut clock, 16, 20);
+    record_update_at(&mut clock, 12, 12.0, 9.0, 14.0, true);
+    assert!(clock.stats().buffered_lag.desired == 2);
+    assert!(clock.buffered_frame_lag() == 2);
+    assert!(is_about_single(clock.stats().buffered_lag.time_dilation, 1.10));
+}
+
+/// The buffered speed after an update that came three frames late, when the target is a lag of three frames.
+#[partial]
+fn buffered_dilation_at(buffered_frame: MaybeNan<f64>, expected_lag: MaybeNan<f64>) -> MaybeNan<f32> {
+    let mut clock = bootstrapped_clock(config_with_one_warmup_sample(), 10);
+    record_pong(&mut clock, 10, 16);
+    record_update_at(&mut clock, 11, 14.0, buffered_frame, 13.0, true);
+    assert!(clock.stats().buffered_lag.target == 3);
+    assert!(is_about_single(clock.stats().buffered_lag.measured, expected_lag));
+    clock.stats().buffered_lag.time_dilation
+}
+
+#[test]
+#[partial]
+fn client_clock_buffered_dilation_uses_continuous_buffered_delay() {
+    assert!(is_about_single(buffered_dilation_at(8.5, 2.5), 0.95));
+}
+
+#[test]
+#[partial]
+fn client_clock_buffered_dilation_has_a_subframe_deadband() {
+    assert!(buffered_dilation_at(7.8, 3.2) == 1.0);
+}
+
+#[test]
+#[partial]
+fn client_clock_prediction_lead_budgets_for_both_network_legs() {
+    let config = ClockConfig { prediction_lead: test_offset(32, 1), ..config_with_one_warmup_sample() };
+    let mut clock = bootstrapped_clock(config, 10);
+    record_pong(&mut clock, 10, 22);
+    assert!(is_about_single(clock.stats().latency_frames, 6.0));
+    assert!(clock.stats().buffered_lag.desired == 6);
+    assert!(clock.stats().prediction_lead.desired == 13);
+    assert!(clock.stats().prediction_lead.target == 13);
+}
+
+#[test]
+#[partial]
+fn client_clock_keeps_prediction_neutral_when_auto_prediction_is_disabled() {
+    let mut config = config_with_one_warmup_sample();
+    config.prediction_lead.auto = false;
+    let mut clock = bootstrapped_clock(config, 10);
+    record_pong(&mut clock, 10, 18);
+    record_update_now(&mut clock, 10, 10, false);
+    assert!(clock.stats().prediction_lead.target == 2);
+    assert!(clock.stats().prediction_lead.time_dilation == 1.0);
+}
+
+#[test]
+#[partial]
+fn packet_loss_counts_received_reordered_and_duplicate_packets() {
+    let mut loss = PacketLoss::new(MAX_PACKET_ID);
+    for packet_id in [10, 10, 9] {
+        loss.record(packet_id);
+    }
+    assert!(loss.stats().received == 3);
+    assert!(loss.stats().reordered_or_duplicate == 2);
+    assert!(loss.stats().missing == 0);
+    assert!(loss.stats().loss == 0.0);
+}
+
+#[test]
+#[partial]
+fn packet_loss_counts_gaps_after_they_leave_the_receive_window() {
+    let mut loss = PacketLoss::new(MAX_PACKET_ID);
+    loss.record(1);
+    for packet_id in 3..=67 {
+        loss.record(packet_id);
+    }
+    assert!(loss.stats().received == 66);
+    assert!(loss.stats().missing == 1);
+    assert!(is_about_single(loss.stats().loss, MaybeNan::<f64>::new(1.0) / 67.0));
+}
+
+#[test]
+#[partial]
+fn packet_loss_handles_wrapped_packet_ids() {
+    let mut loss = PacketLoss::new(MAX_PACKET_ID);
+    for packet_id in [MAX_PACKET_ID - 1, MAX_PACKET_ID, 1] {
+        loss.record(packet_id);
+    }
+    assert!(loss.stats().received == 3);
+    assert!(loss.stats().reordered_or_duplicate == 0);
+    assert!(loss.stats().missing == 0);
+}
+
+#[test]
+#[partial]
+fn packet_loss_ignores_ids_that_no_packet_has() {
+    let mut loss = PacketLoss::new(MAX_PACKET_ID);
+    loss.record(0);
+    loss.record(MAX_PACKET_ID + 1);
+    assert!(loss.stats().received == 0);
+}

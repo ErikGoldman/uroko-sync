@@ -1,0 +1,211 @@
+diff -ruN '--exclude=*.test.cpp' a/src/client/entity.cpp b/src/client/entity.cpp
+--- a/src/client/entity.cpp	2026-12-20 23:29:46.753927418 -0500
++++ b/src/client/entity.cpp	2026-12-21 00:56:59.148708831 -0500
+@@ -78,6 +78,8 @@
+         }
+     }
+ 
++    entity_store_->drop_prediction_rollback(entity_index);
++    prediction_->refresh_pending_rollback_frame(*this);
+     buffered_runtime_->reset_entity(entity_index);
+     prediction_->reset_entity(entity_index);
+     cue_runtime_->erase_for_entity(entity_index);
+diff -ruN '--exclude=*.test.cpp' a/src/client/runtime/prediction_runtime.hpp b/src/client/runtime/prediction_runtime.hpp
+--- a/src/client/runtime/prediction_runtime.hpp	2026-12-20 23:29:46.754978439 -0500
++++ b/src/client/runtime/prediction_runtime.hpp	2026-12-21 00:56:59.193309505 -0500
+@@ -17,6 +17,7 @@
+ 
+ class ClientPredictionRuntime {
+ public:
++    void refresh_pending_rollback_frame(ReplicationClient& client) noexcept;
+     explicit ClientPredictionRuntime(std::size_t frame_capacity = 64);
+ 
+     ClientFrameRingStore& frames() noexcept {
+@@ -113,7 +114,7 @@
+         ashiato::Registry& registry,
+         const SyncSettings& settings,
+         SyncFrame frame);
+-    void refresh_pending_rollback_frame(ReplicationClient& client) noexcept;
++
+     void queue_rollback(ReplicationClient& client, EntityState& state, SyncFrame frame);
+     bool run_frame(
+         ReplicationClient& client,
+diff -ruN '--exclude=*.test.cpp' a/src/client/store/entity_store.cpp b/src/client/store/entity_store.cpp
+--- a/src/client/store/entity_store.cpp	2026-12-20 23:29:46.757910613 -0500
++++ b/src/client/store/entity_store.cpp	2026-12-21 00:56:59.180176505 -0500
+@@ -283,6 +283,15 @@
+         : std::max(state.prediction.rollback_frame, frame);
+ }
+ 
++void ClientEntityStore::drop_prediction_rollback(std::uint32_t entity_index) {
++    EntityState& state = entities_[entity_index];
++    if (state.prediction.rollback_pending) {
++        set_prediction_rollback_membership(entity_index, false);
++    }
++    state.prediction.rollback_pending = false;
++    state.prediction.rollback_frame = 0;
++}
++
+ void ClientEntityStore::clear_prediction_rollback_memberships() {
+     for (const std::uint32_t entity_index : prediction_rollback_entities_) {
+         if (entity_index >= entities_.size()) {
+@@ -317,7 +326,7 @@
+     }
+     WireNetworkIdState& state = wire_network_ids_[wire_network_id];
+     if (state.version == 0U) {
+-        state.version = 1U;
++        state.version = 2U;
+     } else {
+         ++state.version;
+         if (state.version == 0U) {
+diff -ruN '--exclude=*.test.cpp' a/src/client/store/entity_store.hpp b/src/client/store/entity_store.hpp
+--- a/src/client/store/entity_store.hpp	2026-12-20 23:29:46.757910613 -0500
++++ b/src/client/store/entity_store.hpp	2026-12-21 00:56:59.184670738 -0500
+@@ -68,6 +68,7 @@
+     void set_predicted_membership(std::uint32_t entity_index, bool active);
+     void set_prediction_rollback_membership(std::uint32_t entity_index, bool active);
+     void queue_prediction_rollback(std::uint32_t entity_index, SyncFrame frame);
++    void drop_prediction_rollback(std::uint32_t entity_index);
+     void clear_prediction_rollback_memberships();
+ 
+     const std::vector<std::uint32_t>& active_entity_indices() const noexcept { return active_entities_; }
+diff -ruN '--exclude=*.test.cpp' a/src/client/store/input_buffer.cpp b/src/client/store/input_buffer.cpp
+--- a/src/client/store/input_buffer.cpp	2026-12-20 23:29:46.757910613 -0500
++++ b/src/client/store/input_buffer.cpp	2026-12-21 00:57:05.135061543 -0500
+@@ -96,7 +96,7 @@
+     }
+ 
+     const std::size_t quantized_size = found_ops->second.serialization.quantized_size;
+-    if (has_ops_ && (component_ != component || frames_.payload_stride() != quantized_size)) {
++    if (has_ops_ && (component_ != component || (frames_.payload_stride() != 0U && frames_.payload_stride() != quantized_size))) {
+         frames_.reset();
+         last_recorded_frame_ = 0;
+         acked_frame_ = 0;
+@@ -111,7 +111,6 @@
+     if (acked_baseline_.size() != quantized_size) {
+         acked_baseline_.assign(quantized_size, 0U);
+     }
+-    has_acked_baseline_ = true;
+     has_latest_ = true;
+     apply_latest_to_owned_entities(registry, settings);
+     return true;
+@@ -528,6 +527,9 @@
+     }
+ 
+     const InputFrameRange desired_input_range = find_newest_contiguous_input_range(transmit_floor);
++    if (desired_input_range.first == 0U) {
++        return false;
++    }
+ #ifdef ASHIATO_SYNC_ENABLE_TRACING
+     ScopedSerializationTraceCapture serialization_capture(
+         serialization_tracer,
+diff -ruN '--exclude=*.test.cpp' a/src/client.cpp b/src/client.cpp
+--- a/src/client.cpp	2026-12-20 23:29:46.753927418 -0500
++++ b/src/client.cpp	2026-12-21 00:56:59.128782425 -0500
+@@ -502,6 +502,10 @@
+     if (mode == ReplicationClientMode::Predict) {
+         (void)validate_predicted_archetype(settings, state->identity.archetype);
+     }
++    if (mode != state->mode.current && !state->replication.entity_present) {
++        erase_entity_state(registry, entity_store_->index_of(*state), true);
++        return;
++    }
+     if (mode == ReplicationClientMode::Predict && !has_predicted_entities()) {
+         prediction_->reset_predicted_frame();
+     }
+@@ -849,7 +853,8 @@
+ #endif
+     for (std::size_t component_index = 0; component_index < archetype.components.size(); ++component_index) {
+         const std::uint64_t bit = std::uint64_t{1} << component_index;
+-        if ((previous_present_mask & bit) == 0U || (next_present_mask & bit) != 0U) {
++        (void)previous_present_mask;
++        if ((next_present_mask & bit) != 0U) {
+             continue;
+         }
+         registry.remove(state.identity.local, archetype.components[component_index].component);
+@@ -889,14 +894,13 @@
+             input.verify_tag_apply)) {
+         return false;
+     }
+-    if (input.remove_missing_components &&
+-        !remove_missing_registry_components(
++    if (!remove_missing_registry_components(
+             registry,
+             archetype,
+             state,
+             input.frame,
+             input.previous_present_mask,
+-            input.next_present_mask)) {
++            input.remove_missing_components ? input.next_present_mask : input.frame_data.present_mask)) {
+         return false;
+     }
+ 
+@@ -1443,6 +1447,8 @@
+         return true;
+     }
+ 
++    entity_store_->drop_prediction_rollback(entity_store_->index_of(state));
++    prediction_->refresh_pending_rollback_frame(*this);
+     if (mode == ReplicationClientMode::BufferedInterpolation) {
+         return transition_to_buffered(settings, state);
+     }
+@@ -1548,6 +1554,7 @@
+     state.visual.snap_errors.clear();
+     const std::uint32_t entity_index = entity_store_->index_of(state);
+     prediction_->ensure_entity(entity_index);
++    prediction_->clear_entity(entity_index);
+     if (state.replication.frame != 0) {
+         if (!apply_frame_data(
+                 registry,
+diff -ruN '--exclude=*.test.cpp' a/src/server/dirty_slots.hpp b/src/server/dirty_slots.hpp
+--- a/src/server/dirty_slots.hpp	2026-12-20 23:29:46.762958860 -0500
++++ b/src/server/dirty_slots.hpp	2026-12-21 00:56:59.163976765 -0500
+@@ -47,10 +47,8 @@
+                 mark_entity_index(ashiato::Registry::entity_index(removal.entity));
+             });
+         }
+-    }
+-
+-    for (const auto& component_ops : settings.component_ops) {
+-        const ashiato::Entity component{component_ops.first};
++    for (const ComponentReplication& replication : archetype.components) {
++        const ashiato::Entity component = replication.component;
+         frame.dirty.each_dirty(component, [&](ashiato::Entity entity, const void*) {
+             mark_entity(entity);
+         });
+@@ -61,6 +59,7 @@
+             mark_entity_index(ashiato::Registry::entity_index(removal.entity));
+         });
+     }
++    }
+ 
+     frame.dirty.each_dirty<NetworkOwner>([&](ashiato::Entity entity, const void*) {
+         mark_entity(entity);
+diff -ruN '--exclude=*.test.cpp' a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp	2026-12-20 23:29:46.761133583 -0500
++++ b/src/server.cpp	2026-12-21 01:01:18.447283344 -0500
+@@ -736,7 +736,6 @@
+     if (client.replication != nullptr &&
+         found_replicated != entity_to_replicated_index_.end()) {
+         ServerClientReplicator& replication = *client.replication;
+-        (void)replication.network_id_for(*this, found_replicated->second);
+         const ClientEntityState* state = replication.entities.try_get(found_replicated->second);
+         if (state != nullptr && state->has_network_id) {
+             event.wire_network_id = state->network_id;
+@@ -769,7 +768,6 @@
+     if (client.replication != nullptr &&
+         found_replicated != entity_to_replicated_index_.end()) {
+         ServerClientReplicator& replication = *client.replication;
+-        (void)replication.network_id_for(*this, found_replicated->second);
+         const ClientEntityState* state = replication.entities.try_get(found_replicated->second);
+         if (state != nullptr && state->has_network_id) {
+             event.wire_network_id = state->network_id;
+@@ -2400,7 +2398,7 @@
+             if (cue_serialization_capture.active()) {
+                 SyncTraceEvent& event = cue_serialization_capture.event();
+                 event.server_entity = cue.entity;
+-                event.wire_network_id = client.network_id_for(*this, slot);
++                event.wire_network_id = client.entities.try_get(slot) != nullptr ? client.entities.try_get(slot)->network_id : 0U;
+                 if (ClientEntityState* client_entity = client.entities.try_get(slot)) {
+                     event.network_version = client_entity->network_version;
+                     event.client_network_id =

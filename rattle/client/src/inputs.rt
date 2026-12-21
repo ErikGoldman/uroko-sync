@@ -1,0 +1,371 @@
+use std::marker::PhantomData;
+
+use bit_buffer::BitBuffer;
+use component::{Components, Frames, NoReferences, SyncCodec, Words};
+use schema::Input;
+use wire::{
+    ACK_COUNT_BITS, INPUT_COUNT_BITS, MAX_ACK_COUNT, MAX_INPUT_COUNT, Message, Protocol, write_flag, write_message,
+    write_number,
+};
+
+use crate::options::mtu_bits;
+
+ghost { from native.List use get_elem? };
+
+const MESSAGE_BITS: usize = 3;
+const FRAME_BITS: usize = 32;
+
+/// What the player did in the last frames, for the server to be told, and to simulate those frames again.
+#[derive(Drop)]
+#[keyed_by(Components)]
+pub(crate) struct Inputs<C: Components> {
+    /// Which component the input is, and how many words it has.
+    component: usize,
+    size: usize,
+    /// The frame that is stored at each place, or 0. A frame's place is its number modulo the length.
+    frames: Vec<u32>,
+    words: Vec<u32>,
+    latest: Vec<u32>,
+    has_latest: bool,
+    last_recorded: u32,
+    /// The last frame whose input the server has, and that input if it is known.
+    acknowledged: u32,
+    baseline: Vec<u32>,
+    has_baseline: bool,
+    /// The last frame that the server has gone past, so that it is no use to send its input.
+    retired: u32,
+    /// An input that the server hasn't acknowledged was overwritten since the last packet.
+    has_gap: bool,
+    /// The inputs of the packet that is being written.
+    payload: BitBuffer,
+    codecs: PhantomData<C>,
+    ghost is_input: { get_elem? C-Components.sizes component ≡ Some size },
+    ghost ring: { 0 < length frames × length words ≡ length frames * size },
+    ghost sized: { (length latest ≡ size) × (length baseline ≡ size) },
+}
+
+/// What a packet had room for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct WrittenInputs {
+    pub acks: usize,
+    pub inputs: u32,
+    /// How many inputs the server lacks that had to be left out.
+    pub cut_inputs: u32,
+}
+
+/// Frames from `first` through `last`. As in the C++, their count is that of `u32` arithmetic.
+#[derive(Clone, Copy)]
+struct Span {
+    first: u32,
+    last: u32,
+}
+
+impl Span {
+    fn count(self) -> u32 {
+        self.last.wrapping_sub(self.first).wrapping_add(1)
+    }
+
+    /// The first of the last `count` frames.
+    fn first_of_last(self, count: u32) -> u32 {
+        self.last.wrapping_sub(count).wrapping_add(1)
+    }
+}
+
+impl<C: Components> Inputs<C> {
+    /// `capacity` is a power of two. None if it is 0, or if the inputs of so many frames don't fit in memory.
+    pub fn new(input: Input, capacity: usize) -> Option<Inputs<C>>
+        requires { specs.IsInput C-Components.sizes input }
+    {
+        if capacity == 0 {
+            return None;
+        }
+        let Input { component, words: size } = input;
+        let words = capacity.checked_mul(size)?;
+        Some(Inputs {
+            component,
+            size,
+            frames: vec![0; capacity],
+            words: vec![0; words],
+            latest: vec![0; size],
+            has_latest: false,
+            last_recorded: 0,
+            acknowledged: 0,
+            baseline: vec![0; size],
+            has_baseline: true,
+            retired: 0,
+            has_gap: false,
+            payload: BitBuffer::new(),
+            codecs: PhantomData,
+        })
+    }
+
+    pub fn component(&self) -> usize
+        ensures { result ≡ self.now.component }
+        ensures within { result < length C-Components.sizes }
+    {
+        self.component
+    }
+
+    pub fn last_recorded(&self) -> u32 {
+        self.last_recorded
+    }
+
+    pub fn latest(&self) -> &[u32]
+        ensures { specs.IsSize C-Components.sizes self.now.component result.now }
+    {
+        &self.latest
+    }
+
+    /// Sets what is recorded from now on. Panics if the codec's input hasn't the input component's size.
+    #[partial]
+    pub fn set_latest<S: SyncCodec>(&mut self, codec: &S, input: &S::Value) {
+        let size = <S::Quantized as Words>::count();
+        assert!(size == self.size && size < usize::MAX, "the codec is that of the input component");
+        codec.quantize(input).store(&mut self.latest);
+        self.has_latest = true;
+    }
+
+    fn place(&self, frame: u32) -> usize
+        ensures { result < length self.now.frames }
+        ensures small { result < 2 ^ 32 }
+    {
+        frame as usize & (self.frames.len() - 1)
+    }
+
+    /// The input for a frame that has just come due. It isn't recorded if the server had inputs for that frame already.
+    pub fn used_for(&self, frame: u32) -> Option<&[u32]>
+        ensures { specs.IfSome (λ words. specs.IsSize C-Components.sizes self.now.component words.now) result }
+    {
+        match self.stored(frame) {
+            None if self.has_latest => Some(&self.latest),
+            stored => stored,
+        }
+    }
+
+    pub fn stored(&self, frame: u32) -> Option<&[u32]>
+        ensures { specs.IfSome (λ words. specs.IsSize C-Components.sizes self.now.component words.now) result }
+    {
+        let place = self.place(frame);
+        if frame != 0 && self.frames[place] == frame {
+            Some(input_at(&self.words, place, self.size))
+        } else {
+            None
+        }
+    }
+
+    /// Records the latest input as that of this frame, unless the server has one for it.
+    pub fn record(&mut self, frame: u32) {
+        if !self.has_latest || frame <= self.acknowledged {
+            return;
+        }
+        let place = self.place(frame);
+        if self.frames[place] != frame && self.frames[place] > self.acknowledged {
+            self.has_gap = true;
+        }
+        self.frames[place] = frame;
+        input_at_mut(&mut self.words, place, self.size).copy_from_slice(&self.latest);
+        self.last_recorded = self.last_recorded.max(frame);
+    }
+
+    /// Records the latest input as that of all frames up to this one that have none.
+    pub fn record_through(&mut self, frame: u32) {
+        let mut first = self.acknowledged.max(self.last_recorded).saturating_add(1);
+        if !self.has_latest || frame < first {
+            return;
+        }
+        let capacity = self.frames.len().min(u32::MAX as usize) as u32;
+        if frame - first >= capacity {
+            first = frame - capacity + 1;
+            self.has_gap = true;
+        }
+        for i in 0..frame - first + 1 {
+            self.record(first + i);
+        }
+    }
+
+    /// The server has the inputs up to and including this frame.
+    pub fn acknowledge(&mut self, frame: u32) {
+        if frame <= self.acknowledged || frame > self.last_recorded {
+            return;
+        }
+        let place = self.place(frame);
+        self.has_baseline = self.frames[place] == frame;
+        if self.has_baseline {
+            self.baseline.copy_from_slice(input_at(&self.words, place, self.size));
+        }
+        self.acknowledged = frame;
+    }
+
+    /// The server has simulated this frame, with an input or without.
+    pub fn retire(&mut self, frame: u32) {
+        self.retired = self.retired.max(frame);
+    }
+
+    /// Writes a packet with the newest inputs that the server lacks, and with as many of the acknowledgements as fit
+    /// beside them. None if there is no input to send, or if no packet can have any. If there is no room for either, the
+    /// packet is of no use.
+    pub fn write_packet(
+        &mut self,
+        out: &mut BitBuffer,
+        components: &C,
+        protocol: Protocol,
+        mtu_bytes: usize,
+        acks: &[u32],
+    ) -> Option<WrittenInputs>
+        ensures { (written : _) → result ≡ Some written → written.acks ≤ length acks.now }
+    {
+        let wanted = self.unsent()?;
+        let mtu_bits = mtu_bits(mtu_bytes);
+        if mtu_bits < bits_before_inputs(0, false) {
+            return None;
+        }
+        let id_bits = protocol.packet_id_bits();
+        let sent_acks = self.count_acks(components, wanted, id_bits, mtu_bits, acks.len());
+        let (first, count) = self.serialize_newest(components, wanted, sent_acks * id_bits, mtu_bits);
+        out.clear();
+        write_message(out, Message::Input);
+        write_number(out, sent_acks as u32, ACK_COUNT_BITS);
+        for i in 0..sent_acks {
+            write_number(out, acks[i], id_bits);
+        }
+        write_number(out, self.acknowledged, FRAME_BITS);
+        let first_is_full = self.must_be_full(first);
+        write_flag(out, first_is_full);
+        if first_is_full {
+            write_number(out, first, FRAME_BITS);
+        }
+        write_number(out, count, INPUT_COUNT_BITS);
+        out.write_buffer_bits(&self.payload);
+        if count != 0 {
+            self.has_gap = false;
+        }
+        let cut_inputs = wanted.count().wrapping_sub(count);
+        Some(WrittenInputs { acks: sent_acks, inputs: count, cut_inputs })
+    }
+
+    /// The newest frames without a gap between them that the server lacks. The last recorded one isn't there any more if
+    /// the clock has gone back so far that earlier frames took its place.
+    fn unsent(&self) -> Option<Span> {
+        let floor = self.acknowledged.max(self.retired);
+        let last = self.last_recorded;
+        if last <= floor || self.stored(last).is_none() {
+            return None;
+        }
+        let mut first = last;
+        for _ in 1..MAX_INPUT_COUNT {
+            if first <= floor.saturating_add(1) || self.stored(first - 1).is_none() {
+                break;
+            }
+            first -= 1;
+        }
+        Some(Span { first, last })
+    }
+
+    /// Whether the server couldn't read this frame's input relative to the one before it.
+    fn must_be_full(&self, first: u32) -> bool {
+        self.has_gap || first != self.acknowledged.wrapping_add(1) || !self.has_baseline
+    }
+
+    /// How many acknowledgements leave room for one input.
+    fn count_acks(
+        &mut self,
+        components: &C,
+        wanted: Span,
+        id_bits: usize,
+        mtu_bits: usize,
+        available: usize,
+    ) -> usize
+        requires bits { 0 < id_bits }
+        ensures few { (result ≤ available) × (result ≤ 31) }
+    {
+        self.payload.clear();
+        self.serialize(components, wanted.first, true);
+        let others = bits_before_inputs(0, self.must_be_full(wanted.first)).saturating_add(self.payload.bit_size());
+        if others > mtu_bits {
+            return 0;
+        }
+        ((mtu_bits - others) / id_bits).min(MAX_ACK_COUNT).min(available)
+    }
+
+    /// Writes as many of the wanted inputs as fit to `payload`, leaving out the oldest, and returns the first one and how
+    /// many there are.
+    fn serialize_newest(
+        &mut self,
+        components: &C,
+        wanted: Span,
+        ack_bits: usize,
+        mtu_bits: usize,
+    ) -> (u32, u32)
+        requires few_acks { ack_bits ≤ 31 * 32 }
+    {
+        let mut count = wanted.count();
+        let mut first = wanted.first_of_last(count);
+        // Fewer fit each time, so that all do, or none, before this runs out.
+        for _ in 0..wanted.count().saturating_add(1) {
+            // With no room for any, the packet still names the frame that would come next.
+            first = wanted.first_of_last(count);
+            let room = mtu_bits.saturating_sub(bits_before_inputs(ack_bits, self.must_be_full(first)));
+            let fitting = self.serialize_from(components, first, count, room);
+            if fitting == count {
+                return (first, count);
+            }
+            count = fitting;
+            if count == 0 {
+                break;
+            }
+        }
+        self.payload.clear();
+        (first, 0)
+    }
+
+    /// Writes inputs to `payload` until there is no room for the next one, and returns how many fit.
+    fn serialize_from(&mut self, components: &C, first: u32, count: u32, room: usize) -> u32
+        ensures fewer { result ≤ count }
+    {
+        self.payload.clear();
+        for i in 0..count {
+            self.serialize(components, first.wrapping_add(i), i == 0);
+            if self.payload.bit_size() > room {
+                return i;
+            }
+        }
+        count
+    }
+
+    fn serialize(&mut self, components: &C, frame: u32, is_first: bool) {
+        let current = input_at(&self.words, self.place(frame), self.size);
+        let baseline = if !is_first {
+            Some(input_at(&self.words, self.place(frame.wrapping_sub(1)), self.size))
+        } else if self.must_be_full(frame) {
+            None
+        } else {
+            Some(self.baseline.as_slice())
+        };
+        let frames = Frames { current: frame, baseline: if baseline.is_some() { frame.wrapping_sub(1) } else { 0 } };
+        components.serialize(self.component, frames, baseline, current, &mut NoReferences, &mut self.payload);
+    }
+}
+
+fn bits_before_inputs(ack_bits: usize, first_is_full: bool) -> usize
+    requires { ack_bits ≤ 31 * 32 }
+{
+    let first_bits = if first_is_full { 1 + FRAME_BITS } else { 1 };
+    MESSAGE_BITS + ACK_COUNT_BITS + ack_bits + FRAME_BITS + first_bits + INPUT_COUNT_BITS
+}
+
+/// The input at a place of the ring.
+fn input_at(words: &[u32], place: usize, size: usize) -> &[u32]
+    requires { (place + 1) * size ≤ length words.now }
+    requires small { place < 2 ^ 32 }
+    ensures { length result.now ≡ size }
+{
+    &words[place * size..(place + 1) * size]
+}
+
+fn input_at_mut(words: &mut [u32], place: usize, size: usize) -> &mut [u32]
+    requires { (place + 1) * size ≤ length words.old }
+    requires small { place < 2 ^ 32 }
+    ensures { length result.old ≡ size }
+{
+    &mut words[place * size..(place + 1) * size]
+}

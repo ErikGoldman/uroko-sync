@@ -1,0 +1,32 @@
+//! Unit tests of what the client keeps for itself. The client's behaviour is tested from outside, in `tests/client`.
+
+use component::{Entry, NetworkOwner, OwnerCodec};
+use schema::Input;
+
+use crate::inputs::Inputs;
+
+type Owners = (Entry<OwnerCodec>, ());
+
+const OWNER_INPUT: Input = Input { component: 0, words: 1 };
+
+#[test]
+#[partial]
+fn a_ring_of_no_frames_is_refused() {
+    assert!(Inputs::<Owners>::new(OWNER_INPUT, 0).is_none());
+}
+
+#[test]
+#[partial]
+fn the_latest_input_is_recorded_for_the_frames_that_the_server_lacks() {
+    let mut inputs = Inputs::<Owners>::new(OWNER_INPUT, 4).unwrap();
+    inputs.record(1);
+    assert!(inputs.stored(1).is_none());
+    inputs.set_latest(&OwnerCodec, &NetworkOwner { client: 5 });
+    inputs.record(2);
+    assert!(inputs.stored(2).unwrap()[0] == 5 && inputs.last_recorded() == 2);
+    inputs.acknowledge(2);
+    inputs.set_latest(&OwnerCodec, &NetworkOwner { client: 6 });
+    inputs.record(2);
+    inputs.record(3);
+    assert!(inputs.stored(2).unwrap()[0] == 5 && inputs.stored(3).unwrap()[0] == 6);
+}

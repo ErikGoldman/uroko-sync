@@ -1,0 +1,71 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::bits::fits_in;
+use crate::{read_flag, read_number, write_flag, write_number};
+
+const FRAME_BITS: usize = 32;
+const BASELINE_DELTA_BITS: usize = 5;
+const CUE_DELTA_BITS: usize = 7;
+
+/// Writes the frame of a delta's baseline, relative to the frame that is sent if it is recent.
+pub fn write_baseline_frame(out: &mut BitBuffer, current: u32, baseline: u32)
+    ensures { out.new ≡ specs.append out.old (specs.earlier_frame 5 current baseline) }
+{
+    write_earlier_frame(out, current, baseline, BASELINE_DELTA_BITS);
+}
+
+pub fn read_baseline_frame(input: &mut BitBuffer, current: u32) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.earlier_frame 5 current) (λ frame. frame < 2 ^ 32) input.old input.new result
+    }
+{
+    read_earlier_frame(input, current, BASELINE_DELTA_BITS)
+}
+
+/// Writes the frame that a cue was emitted in, relative to the frame that is sent if it is recent.
+pub fn write_cue_frame(out: &mut BitBuffer, current: u32, cue: u32)
+    ensures { out.new ≡ specs.append out.old (specs.earlier_frame 7 current cue) }
+{
+    write_earlier_frame(out, current, cue, CUE_DELTA_BITS);
+}
+
+pub fn read_cue_frame(input: &mut BitBuffer, current: u32) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.earlier_frame 7 current) (λ frame. frame < 2 ^ 32) input.old input.new result
+    }
+{
+    read_earlier_frame(input, current, CUE_DELTA_BITS)
+}
+
+fn write_earlier_frame(out: &mut BitBuffer, current: u32, frame: u32, delta_bits: usize)
+    requires { (0 < delta_bits) × (delta_bits < 32) }
+    ensures { out.new ≡ specs.append out.old (specs.earlier_frame delta_bits current frame) }
+{
+    if frame <= current && fits_in(current - frame, delta_bits) {
+        write_flag(out, false);
+        write_number(out, current - frame, delta_bits);
+    } else {
+        write_flag(out, true);
+        write_number(out, frame, FRAME_BITS);
+    }
+}
+
+fn read_earlier_frame(input: &mut BitBuffer, current: u32, delta_bits: usize) -> Result<u32, DecodeError>
+    requires { (0 < delta_bits) × (delta_bits < 32) }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.earlier_frame delta_bits current) (λ frame. frame < 2 ^ 32) input.old input.new result
+    }
+{
+    if read_flag(input)? {
+        return read_number(input, FRAME_BITS);
+    }
+    let delta = read_number(input, delta_bits)?;
+    match current.checked_sub(delta) {
+        Some(frame) => Ok(frame),
+        None => Err(DecodeError::Invalid),
+    }
+}

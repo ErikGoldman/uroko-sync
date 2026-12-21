@@ -1,0 +1,387 @@
+diff --git a/bit_buffer/proofs/Invariants.antt b/bit_buffer/proofs/Invariants.antt
+index ca24fc9..140d64d 100644
+--- a/bit_buffer/proofs/Invariants.antt
++++ b/bit_buffer/proofs/Invariants.antt
+@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
+ 
+ from Rattle.bit_buffer.crate.given use
+     impl-BitBuffer-append_slice-given, impl-BitBuffer-read_bytes-given, impl-BitBuffer-write_bytes-given,
+-    packed-load-given, packed-store-given
++    packed-load_bytes-given, packed-store-given
+ use Rattle.bit_buffer.specs as specs
+ from RattleGenerated.Prelude use ltb, take, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+ 
+@@ -15,8 +15,8 @@ packed-store = record {
+   loop-at-measure = λ now. now.end - now.at;
+ }
+ 
+-abbrev pub packed-load {𝓁} : packed-load-given {𝓁, _}
+-packed-load = record {
++abbrev pub packed-load_bytes {𝓁} : packed-load_bytes-given {𝓁, _}
++packed-load_bytes = record {
+   loop-at = λ now.
+       (now.start ≤ now.at) × (now.at ≤ now.end)
+       × ((i : ℕ) → specs.test_bit now.value i
+@@ -27,8 +27,8 @@ packed-load = record {
+ abbrev pub impl-BitBuffer-append_slice {𝓁} : impl-BitBuffer-append_slice-given {𝓁, _}
+ impl-BitBuffer-append_slice = record {
+   loop-at = λ now.
+-      (now.start ≤ now.at) × (now.at ≤ now.end)
+-      × (now.self.old ≡ specs.append now.args.self.old (specs.slice now.start now.at now.source.now.bits));
++      (now.args.start ≤ now.at) × (now.at ≤ now.end)
++      × (now.self.old ≡ specs.append now.args.self.old (specs.slice now.args.start now.at now.source.now.bits));
+   loop-at-measure = λ now. now.end - now.at;
+ }
+ 
+diff --git a/bit_buffer/proofs/Lib.antt b/bit_buffer/proofs/Lib.antt
+index 5e7f8f0..51ffeb7 100644
+--- a/bit_buffer/proofs/Lib.antt
++++ b/bit_buffer/proofs/Lib.antt
+@@ -4,7 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
+ pub mod Packed
+ 
+ from Rattle.bit_buffer.specs.Lemmas.Bits use bits_of-append, bits_of-little_endian, found, length-bits_of, length-low_bits
+-from Packed use cut_partly, cut_whole, loaded_more, mask_bits, merged, stored_more
++from Packed use cut_partly, cut_whole, loaded_more, mask_bits, merged, stored_more, word_bits
+ from Prim.Native.Nat use suc
+ from Rattle.alloc.specs.Vec use All
+ from Rattle.bit_buffer.crate.needs use
+@@ -26,8 +26,10 @@ from Rattle.bit_buffer.crate.needs use
+     impl-BitBuffer-write_unsigned_bits-invariant_of-self-goal,
+     impl-BitBuffer-write_unsigned_bits-returns-clause-appends-goal,
+     impl-PartialEq-for-BitBuffer-eq-returns-goal, packed-cut-returns-clause-bits-goal,
+-    packed-impl-ByteSpan-mask-returns-goal, packed-load-loop-at-init-goal, packed-load-loop-at-preserved-goal,
+-    packed-load-returns-goal, packed-store-loop-at-preserved-goal,
++    packed-impl-ByteSpan-mask-returns-goal, packed-load_bytes-loop-at-init-goal,
++    packed-load_bytes-loop-at-preserved-goal, packed-load_bytes-returns-goal, packed-load_in_word-returns-goal,
++    packed-load-returns-goal, packed-load-returns-then-bytes_left-ge12-goal,
++    packed-load-returns-then-bytes_left-ge8-goal, packed-store-loop-at-preserved-goal,
+     scalars-impl-BitBuffer-read_u16_le-cast-result-goal, scalars-impl-BitBuffer-read_u32_le-cast-result-goal,
+     scalars-impl-BitBuffer-write_u16_le-returns-goal, scalars-impl-BitBuffer-write_u32_le-returns-goal,
+     scalars-impl-BitBuffer-write_u64_le-returns-goal
+@@ -47,7 +49,9 @@ from Rattle.bit_buffer.specs.Lemmas.Views use
+     all_bits, appended, bits_of-drop, bits_of-take, covers, cut_view, grown_bits, length-grown, length-slice,
+     length-view, number-lt, number_of, overwritten, past_end, rewritten, same_buffer, same_bytes, slice_of,
+     slices_meet, take_set, view
+-from native.Bits use test_bit, zero-test_bit
++from native.Bits use
++    test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow,
++    test_bit-two-pow-sub-one, zero-test_bit
+ from native.Decide use dec_lt
+ from native.List use
+     drop-take, get_elem?-eq-get_or, get_or, get_or-eq_default, length-append, set, take_of_length-le
+@@ -266,11 +270,11 @@ packed-store-loop-at-preserved known =
+                 (test_bit known.args.value (known.loop-at.at - known.args.start + (j - known.at-span.result.shift)))
+                 (test_bit byte j)) (sym read))))
+ 
+-pub packed-load-loop-at-init {𝓁} : packed-load-loop-at-init-goal {𝓁}
+-packed-load-loop-at-init known = (omega, known.requires.range.0, λ i. zero-test_bit i ∙ grind)
++pub packed-load_bytes-loop-at-init {𝓁} : packed-load_bytes-loop-at-init-goal {𝓁}
++packed-load_bytes-loop-at-init known = (omega, known.requires.range.0, λ i. zero-test_bit i ∙ grind)
+ 
+-pub packed-load-loop-at-preserved {𝓁} : packed-load-loop-at-preserved-goal {𝓁}
+-packed-load-loop-at-preserved known =
++pub packed-load_bytes-loop-at-preserved {𝓁} : packed-load_bytes-loop-at-preserved-goal {𝓁}
++packed-load_bytes-loop-at-preserved known =
+     let span = known.at-span.ensures in
+     let (after, within, loaded) = known.loop-at.invariant in
+     let read = found known.args.bytes.now known.at-span.result.byte known.element-bytes.value 0 known.element-bytes.is in
+@@ -284,12 +288,49 @@ packed-load-loop-at-preserved known =
+           known.mask.ensures.value loaded i
+       ∙ ap (λ at. ltb i (at - known.args.start) && bit_at known.args.bytes.now (known.args.start + i)) (sym known.at.is))
+ 
+-pub packed-load-returns {𝓁} : packed-load-returns-goal {𝓁}
+-packed-load-returns known =
++pub packed-load_bytes-returns {𝓁} : packed-load_bytes-returns-goal {𝓁}
++packed-load_bytes-returns known =
+     let (after, within, loaded) = known.loop-at.invariant in
+     let done : known.loop-at.at ≡ known.args.end = omega only (within, known.loop-at-test.is) in
+-    number_of known.loop-at.value known.args.start known.args.end known.args.bytes.now
+-      (λ i. loaded i ∙ ap (λ at. ltb i (at - known.args.start) && bit_at known.args.bytes.now (known.args.start + i)) done)
++    λ i. loaded i ∙ ap (λ at. ltb i (at - known.args.start) && bit_at known.args.bytes.now (known.args.start + i)) done
++
++pub packed-load_in_word-returns {𝓁} : packed-load_in_word-returns-goal {𝓁}
++packed-load_in_word-returns known = λ i.
++    let start = known.args.start in
++    let word = known.from_le_bytes-word.result in
++    let (_, bytes_are) = known.from_le_bytes-word.ensures.value in
++    let inside : i < known.args.end - start → test_bit word (start % 8 + i) ≡ bit_at known.args.bytes.now (start + i) =
++      λ before. word_bits known.args.bytes.now known.copy_chunk_at.result (start / 8) word (start % 8 + i)
++          known.copy_chunk_at.ensures.value bytes_are (omega only (before, known.requires.range))
++        ∙ ap (bit_at known.args.bytes.now) (omega) in
++    grind only (test_bit-bit_and (word / 2 ^ (start % 8)) known.low_word_mask.result i,
++      ap (λ mask. test_bit mask i) known.low_word_mask.ensures.value,
++      test_bit-two-pow-sub-one (known.args.end - start) i, test_bit-div-two-pow (start % 8) word i, inside)
++
++pub packed-load-returns-then-bytes_left-ge8 {𝓁} : packed-load-returns-then-bytes_left-ge8-goal {𝓁}
++packed-load-returns-then-bytes_left-ge8 known =
++    number_of _ known.args.start known.args.end known.args.bytes.now known.load_in_word.ensures.value
++
++-- Two loads of up to 32 bits each.
++pub packed-load-returns-then-bytes_left-ge12 {𝓁} : packed-load-returns-then-bytes_left-ge12-goal {𝓁}
++packed-load-returns-then-bytes_left-ge12 known =
++    let bytes = known.args.bytes.now in
++    let low = known.load_in_word-then-bytes_left-ge12 in
++    let high = known.load_in_word-then-bytes_left-ge12-2 in
++    let wide : 57 < known.args.end - known.args.start = elim known.not-then-end-le57.branch [
++          | inl long ↦ long.if-end-le57.is
++          | inr short ↦ absurd (omega only (short.if-bytes_left-ge8.is, known.if-bytes_left-ge12.is))
++        ] in
++    let same : (i : ℕ) → 32 ≤ i → bit_at bytes (known.middle.result + (i - 32)) ≡ bit_at bytes (known.args.start + i) =
++      λ i past. ap (bit_at bytes) (omega only (past, known.middle.is)) in
++    number_of _ known.args.start known.args.end bytes (λ i.
++      grind only (test_bit-bit_or low.result (high.result * 2 ^ 32 % 2 ^ 64) i,
++        test_bit-mod-two-pow 64 (high.result * 2 ^ 32) i, test_bit-mul-two-pow 32 high.result i,
++        low.ensures.value i, high.ensures.value (i - 32), same i, known.middle.is, known.requires.range, wide))
++
++pub packed-load-returns {𝓁} : packed-load-returns-goal {𝓁}
++packed-load-returns known =
++    number_of _ known.args.start known.args.end known.args.bytes.now known.load_bytes.ensures.value
+ 
+ pub packed-impl-ByteSpan-mask-returns {𝓁} : packed-impl-ByteSpan-mask-returns-goal {𝓁}
+ packed-impl-ByteSpan-mask-returns known = λ i.
+@@ -334,13 +375,42 @@ impl-BitBuffer-read_unsigned_bits-returns-clause-reads known =
+ 
+ -- ---- Whole buffers and bytes
+ 
++-- Whole bytes are copied first if both buffers are at a byte's start.
+ pub impl-BitBuffer-append_slice-loop-at-init {𝓁} : impl-BitBuffer-append_slice-loop-at-init-goal {𝓁}
+ impl-BitBuffer-append_slice-loop-at-init known =
+-    (omega, known.requires.0, same_buffer _ _
+-      (sym (append-nil known.args.self.old.bits)
+-        ∙ ap (λ count. known.args.self.old.bits ++ take count (drop known.args.start known.args.source.now.bits))
+-            {x = 0} (omega))
+-      refl)
++    elim known.after-if-start-eq0.branch [
++      | inl aligned ↦
++          let first = known.args.start / 8 in
++          let last = aligned.at.result / 8 in
++          let bytes = known.fields_of-source.bytes in
++          let at_is = aligned.at-is in
++          let size = length_is _ _ _ _ known.invariant_of-source.exact_length known.fields_of-source.is in
++          let copied : bits_of aligned.index.result.now ≡ slice known.args.start known.after-if-start-eq0.at source =
++            ap bits_of (aligned.index.ensures.value ∙ ap (λ all. drop first (take last all)) aligned.deref.ensures.value)
++            ∙ bits_of-drop first (take last bytes)
++            ∙ ap (drop (8 * first)) (bits_of-take last bytes)
++            ∙ drop-take (8 * first) (8 * last) (bits_of bytes)
++            ∙ ap (λ from. slice from (8 * last) (bits_of bytes)) {y = known.args.start}
++                (omega only aligned.if-start-eq0.is)
++            ∙ ap (λ to. slice known.args.start to (bits_of bytes)) {y = known.after-if-start-eq0.at}
++                (omega only (at_is, aligned.at.is, known.requires, aligned.if-start-eq0.is))
++            ∙ slice_of _ _ _ _ _ _ known.fields_of-source.is
++                (omega only (at_is, aligned.at.is, known.requires, size)) in
++          (omega only (at_is, aligned.at.is, known.requires), omega only (at_is, aligned.at.is, known.requires),
++            aligned.self-is ∙ aligned.write_bytes.ensures.value ∙ ap (append known.args.self.old) copied)
++      | inr unaligned ↦
++          let at_is = unaligned.at-is in
++          (omega only at_is, omega only (at_is, known.requires.0),
++            unaligned.self-is
++            ∙ same_buffer _ _
++                (sym (append-nil known.args.self.old.bits)
++                  ∙ ap (λ count. known.args.self.old.bits ++ take count (drop known.args.start source))
++                      {x = 0} (omega only at_is))
++                refl)
++    ]
++  where
++    source : List Bool
++    source = known.args.source.now.bits
+ 
+ pub impl-BitBuffer-append_slice-loop-at-preserved {𝓁} : impl-BitBuffer-append_slice-loop-at-preserved-goal {𝓁}
+ impl-BitBuffer-append_slice-loop-at-preserved known =
+@@ -351,7 +421,7 @@ impl-BitBuffer-append_slice-loop-at-preserved known =
+     let forward : known.loop-at.at ≤ known.next.result = grind_qf in
+     let inside : known.next.result ≤ known.args.end = grind_qf in
+     let value_is = known.load.ensures.value
+-          ∙ ap (λ bytes. number (slice known.loop-at.at known.next.result (bits_of bytes))) known.deref.ensures.value
++          ∙ ap (λ bytes. number (slice known.loop-at.at known.next.result (bits_of bytes))) known.deref-2.ensures.value
+           ∙ ap number (slice_of _ _ _ _ _ _ is (omega only (inside, known.requires.1, size))) in
+     let wrote = rewritten known.load.result known.loop-at.at known.next.result source forward
+           (omega only (inside, known.requires.1)) value_is in
+diff --git a/bit_buffer/proofs/Packed.antt b/bit_buffer/proofs/Packed.antt
+index 6484290..1ead4fd 100644
+--- a/bit_buffer/proofs/Packed.antt
++++ b/bit_buffer/proofs/Packed.antt
+@@ -2,14 +2,16 @@
+ 
+ from Prim.Native.Nat use suc, zero
+ from RattleGenerated.Prelude use
+-    Bool, List, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌,
++    Bool, List, [], bit_and, drop, bit_or, cond, eqb, false, leb, length, ltb, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌,
+     ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+-from Rattle.bit_buffer.specs use Cut, Stored, between, bit_at, bytes_for
++from Rattle.bit_buffer.specs use Cut, Stored, between, bit_at, bits_of, bytes_for, little_endian, low_bits
++from Rattle.bit_buffer.specs.Lemmas.Bits use bits_of-little_endian, get_or-bits_of, get_or-low_bits
++from Rattle.bit_buffer.specs.Lemmas.Views use bits_of-drop, bits_of-take, get_or-taken
+ from native.Bits use
+     bit_not_of_lt, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, test_bit-div-two-pow,
+     test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow-sub-one, zero-test_bit
+ from native.Decide use ℕ_discrete
+-from native.List use get_or, get_or-set-ne, get_or-set_same, length-take, set
++from native.List use get_or, get_or-drop, get_or-set-ne, get_or-set_same, length-take, set
+ use std.Logic.Dec
+ from std.Path use ap, sym, ◌∙◌
+ 
+@@ -146,3 +148,16 @@ cut_partly bytes size byte partly within read i =
+         grind only (here, partly, at_last, bit_at-taken (bytes_for size) bytes i,
+           test_bit-bit_and byte (2 ^ (size % 8) - 1) (i % 8), test_bit-two-pow-sub-one (size % 8) (i % 8))
+     decide (no elsewhere) = grind only (elsewhere, partly, bit_at-taken (bytes_for size) bytes i)
++
++-- A word made of the eight bytes from `first` on has their bits.
++pub word_bits : (bytes chunk : List ℕ) (first word j : ℕ) → chunk ≡ take 8 (drop first bytes)
++    → little_endian 8 word ≡ chunk → j < 64 → test_bit word j ≡ bit_at bytes (8 * first + j)
++word_bits bytes chunk first word j taken bytes_are small = grind only (small, get_or-low_bits 64 word j, both)
++  where
++    both : get_or (low_bits 64 word) j false ≡ (ltb j 64 && bit_at bytes (8 * first + j))
++    both = ap (λ bits. get_or bits j false)
++          (sym (bits_of-little_endian 8 word) ∙ ap bits_of (bytes_are ∙ taken)
++            ∙ bits_of-take 8 (drop first bytes) ∙ ap (take 64) (bits_of-drop first bytes))
++        ∙ get_or-taken 64 (drop (8 * first) (bits_of bytes)) j
++        ∙ ap (λ bit. ltb j 64 && bit)
++            (get_or-drop (8 * first) (bits_of bytes) j false ∙ get_or-bits_of bytes (8 * first + j))
+diff --git a/bit_buffer/specs/Lib.antt b/bit_buffer/specs/Lib.antt
+index 7495ddf..e58b67c 100644
+--- a/bit_buffer/specs/Lib.antt
++++ b/bit_buffer/specs/Lib.antt
+@@ -89,3 +89,7 @@ Stored start end value old new =
+ 
+ abbrev pub Cut : (size : ℕ) (old new : List ℕ) → Type 0
+ Cut size old new = (i : ℕ) → bit_at new i ≡ (ltb i size && bit_at old i)
++
++-- The bits of `value` are those at `start..end` of the bytes, and it has no others.
++abbrev pub Spans : (value start end : ℕ) (bytes : List ℕ) → Type 0
++Spans value start end bytes = (i : ℕ) → test_bit value i ≡ (ltb i (end - start) && bit_at bytes (start + i))
+diff --git a/bit_buffer/src/lib.rt b/bit_buffer/src/lib.rt
+index 916ddee..55f50e0 100644
+--- a/bit_buffer/src/lib.rt
++++ b/bit_buffer/src/lib.rt
+@@ -302,6 +302,11 @@ impl BitBuffer {
+         ensures { self.new ≡ specs.append self.old (specs.slice start end source.now.bits) }
+     {
+         let mut at = start;
++        // When both are at a byte's start, the whole bytes go in one copy.
++        if start % 8 == 0 && self.bit_size % 8 == 0 {
++            at = end - (end - start) % 8;
++            self.write_bytes(&source.bytes[start / 8..at / 8]);
++        }
+         while at < end {
+             let next = at + (end - at).min(MAX_BITS_PER_CALL);
+             self.write_unsigned_bits(packed::load(&source.bytes, at, next), next - at);
+diff --git a/bit_buffer/src/packed.rt b/bit_buffer/src/packed.rt
+index ef1efda..32e04c8 100644
+--- a/bit_buffer/src/packed.rt
++++ b/bit_buffer/src/packed.rt
+@@ -1,5 +1,7 @@
+ //! Runs of bits within packed bytes.
+ 
++use core::slice::copy_chunk_at;
++
+ /// Puts the low bits of `value` at `start..end`, and changes no other bit.
+ pub fn store(bytes: &mut [u8], start: usize, end: usize, value: u64)
+     requires range { start ≤ end × end ≤ start + 64 }
+@@ -22,6 +24,38 @@ pub fn load(bytes: &[u8], start: usize, end: usize) -> u64
+     requires range { start ≤ end × end ≤ start + 64 }
+     requires within { end ≤ 8 * length bytes.now }
+     ensures { result ≡ specs.number (specs.slice start end (specs.bits_of bytes.now)) }
++{
++    let bytes_left = bytes.len() - start / 8;
++    if end - start <= MOST_BITS_IN_ONE_WORD && bytes_left >= 8 {
++        return load_in_word(bytes, start, end);
++    }
++    // The second half's first byte is four on from the first half's, and it needs eight from there.
++    if bytes_left >= 12 {
++        let middle = start + 32;
++        return load_in_word(bytes, start, middle) | (load_in_word(bytes, middle, end) << 32);
++    }
++    load_bytes(bytes, start, end)
++}
++
++/// A run of at most this many bits lies within the eight bytes from its first one, wherever it starts in it.
++const MOST_BITS_IN_ONE_WORD: usize = 57;
++
++/// One load of the eight bytes from the run's first one.
++#[inline(always)]
++fn load_in_word(bytes: &[u8], start: usize, end: usize) -> u64
++    requires range { start ≤ end × end ≤ start + 57 }
++    requires within { start / 8 + 8 ≤ length bytes.now }
++    ensures { specs.Spans result start end bytes.now }
++{
++    let word = u64::from_le_bytes(copy_chunk_at(bytes, start / 8));
++    (word >> (start % 8)) & low_word_mask(end - start)
++}
++
++#[inline]
++fn load_bytes(bytes: &[u8], start: usize, end: usize) -> u64
++    requires range { start ≤ end × end ≤ start + 64 }
++    requires within { end ≤ 8 * length bytes.now }
++    ensures { specs.Spans result start end bytes.now }
+ {
+     let mut value = 0u64;
+     let mut at = start;
+@@ -82,6 +116,14 @@ impl ByteSpan {
+     }
+ }
+ 
++/// A word whose lowest `count` bits are set.
++fn low_word_mask(count: usize) -> u64
++    requires { count < 64 }
++    ensures { result ≡ 2 ^ count - 1 }
++{
++    (1u64 << count) - 1
++}
++
+ /// A byte whose lowest `count` bits are set.
+ fn low_mask(count: usize) -> u8
+     requires { count ≤ 8 }
+diff --git a/bit_buffer/src/tests.rt b/bit_buffer/src/tests.rt
+index b523b8a..0835fc0 100644
+--- a/bit_buffer/src/tests.rt
++++ b/bit_buffer/src/tests.rt
+@@ -205,6 +205,48 @@ fn moves_buffers_longer_than_one_word()
+     assert!(copied.remaining_bits() == 0);
+ }
+ 
++#[test]
++#[partial]
++fn copies_whole_bytes_then_the_tail()
++    panics_only_if { ⊤ }
++{
++    let pattern: Vec<u8> = (0..20).collect();
++    let mut source = BitBuffer::new();
++    source.write_bytes(&pattern);
++    source.write_bits(0b101, 3);
++
++    let mut copied = BitBuffer::new();
++    copied.write_u8(0xab);
++    copied.write_buffer_bits(&source);
++    assert!(copied.read_u8() == Ok(0xab));
++    let mut extracted = BitBuffer::new();
++    assert!(copied.read_buffer_bits(&mut extracted, 163) == Ok(()));
++    assert!(extracted == source);
++    assert!(copied.remaining_bits() == 0);
++}
++
++/// Reads take whole words when there are enough bytes left, and single bytes near the end.
++#[test]
++#[partial]
++fn reads_runs_at_every_shift_and_distance_from_the_end()
++    panics_only_if { ⊤ }
++{
++    for shift in 0..8 {
++        for tail in [0usize, 3, 8] {
++            let mut buffer = BitBuffer::new();
++            buffer.write_unsigned_bits(0, shift);
++            buffer.write_unsigned_bits(0xfedc_ba98_7654_3210, 64);
++            buffer.write_bytes(&vec![0xff; tail]);
++            assert!(buffer.skip_bits(shift) == Ok(()));
++            assert!(buffer.read_unsigned_bits(64) == Ok(0xfedc_ba98_7654_3210));
++            buffer.reset_read();
++            assert!(buffer.skip_bits(shift) == Ok(()));
++            assert!(buffer.read_unsigned_bits(40) == Ok(0x98_7654_3210));
++            assert!(buffer.read_unsigned_bits(24) == Ok(0xfe_dcba));
++        }
++    }
++}
++
+ #[test]
+ #[partial]
+ fn overwrites_aligned_unaligned_and_wide_ranges()

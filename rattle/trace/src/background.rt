@@ -1,0 +1,179 @@
+//! A thread that writes files, so that a server or a client doesn't wait for the disk.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::mem;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{Builder, JoinHandle};
+
+#[derive(Drop)]
+enum Job {
+    /// The files' numbers count up from 0, in the order of these jobs.
+    Open { path: PathBuf, truncate: bool },
+    Write { file: usize, bytes: Vec<u8> },
+}
+
+#[derive(Drop)]
+struct Queue {
+    jobs: Vec<Job>,
+    queued_bytes: usize,
+    /// Whether the thread is at work on jobs that it took.
+    is_writing: bool,
+    is_closing: bool,
+    /// The first since the last `finish`.
+    error: Option<io::Error>,
+    /// Buffers that were written, to be filled again.
+    spare: Vec<Vec<u8>>,
+}
+
+#[derive(Drop)]
+struct Shared {
+    queue: Mutex<Queue>,
+    has_work: Condvar,
+    has_progress: Condvar,
+}
+
+/// Dropping it writes what is queued, and waits for that.
+pub(crate) struct Background {
+    shared: Arc<Shared>,
+    capacity_bytes: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Background {
+    /// `capacity_bytes` is how much may be queued before `write` waits.
+    #[unconfined]
+    #[partial]
+    pub fn start(capacity_bytes: usize) -> io::Result<Background> {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                jobs: Vec::new(),
+                queued_bytes: 0,
+                is_writing: false,
+                is_closing: false,
+                error: None,
+                spare: Vec::new(),
+            }),
+            has_work: Condvar::new(),
+            has_progress: Condvar::new(),
+        });
+        let threads = Arc::clone(&shared);
+        let thread = Builder::new().spawn(move || run(&threads))?;
+        Ok(Background { shared, capacity_bytes, thread: Some(thread) })
+    }
+
+    #[partial]
+    pub fn open(&self, path: PathBuf, truncate: bool) {
+        self.shared.queue.lock().jobs.push(Job::Open { path, truncate });
+        self.shared.has_work.notify_one();
+    }
+
+    /// Queues the bytes, and gives an empty buffer for the next ones. If too much is queued, this first waits.
+    #[partial]
+    pub fn write(&self, file: usize, bytes: Vec<u8>) -> Vec<u8> {
+        let length = bytes.len();
+        let capacity = self.capacity_bytes;
+        let mut queue = self.shared.has_progress.wait_while(self.shared.queue.lock(), move |queue| {
+            queue.queued_bytes != 0 && queue.queued_bytes.saturating_add(length) > capacity
+        });
+        queue.queued_bytes = queue.queued_bytes.saturating_add(length);
+        queue.jobs.push(Job::Write { file, bytes });
+        let next = queue.spare.pop();
+        drop(queue);
+        self.shared.has_work.notify_one();
+        next.unwrap_or_default()
+    }
+
+    /// Keeps the error for `finish`, unless there already is one.
+    #[partial]
+    pub fn report(&self, error: io::Error) {
+        self.shared.queue.lock().report(error);
+    }
+
+    /// Waits until all that was queued is written, and gives the first error since the last time.
+    #[partial]
+    pub fn finish(&self) -> io::Result<()> {
+        let mut queue = self.shared.has_progress.wait_while(self.shared.queue.lock(), |queue| {
+            queue.is_writing || !queue.jobs.is_empty()
+        });
+        match queue.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Background {
+    #[partial]
+    fn drop(&mut self) {
+        self.shared.queue.lock().is_closing = true;
+        self.shared.has_work.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Queue {
+    fn report(&mut self, error: io::Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run(shared: &Shared) {
+    let mut files = Vec::new();
+    let mut jobs = Vec::new();
+    loop {
+        let mut queue = shared.has_work.wait_while(shared.queue.lock(), |queue| {
+            queue.jobs.is_empty() && !queue.is_closing
+        });
+        if queue.jobs.is_empty() {
+            return;
+        }
+        mem::swap(&mut queue.jobs, &mut jobs);
+        queue.queued_bytes = 0;
+        queue.is_writing = true;
+        drop(queue);
+        shared.has_progress.notify_all();
+
+        for job in jobs.drain(..) {
+            let done = do_job(&mut files, job);
+            let mut queue = shared.queue.lock();
+            match done {
+                Ok(Some(buffer)) => queue.spare.push(buffer),
+                Ok(None) => {}
+                Err(error) => queue.report(error),
+            }
+        }
+        shared.queue.lock().is_writing = false;
+        shared.has_progress.notify_all();
+    }
+}
+
+/// Gives back the buffer that it wrote. A file that couldn't be opened gets no writes, and has no other errors.
+#[unconfined]
+#[partial]
+fn do_job(files: &mut Vec<Option<File>>, job: Job) -> io::Result<Option<Vec<u8>>> {
+    match job {
+        Job::Open { path, truncate } => {
+            files.push(None);
+            let file = OpenOptions::new().create(true).write(true).truncate(truncate).append(!truncate).open(path)?;
+            if let Some(place) = files.last_mut() {
+                *place = Some(file);
+            }
+            Ok(None)
+        }
+        Job::Write { file, mut bytes } => {
+            if let Some(Some(file)) = files.get_mut(file) {
+                file.write_all(&bytes)?;
+            }
+            bytes.clear();
+            Ok(Some(bytes))
+        }
+    }
+}

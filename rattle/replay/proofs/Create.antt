@@ -1,0 +1,24 @@
+-- Creating an entity leaves whether any other entity is alive, so what it has of every component.
+
+mod Create where
+
+from RattleGenerated.Prelude use Bool, eqb, false, inl, inr, refl, true, ◌≡◌, ◌⊎◌
+from Rattle.registry.specs use World, alive
+from Rattle.storage.specs.Handles use Creates
+from Rattle.storage.types use entity-Entity as Entity
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+pub created_apart : (old new : World) (created other : Entity) → Creates old.entities created new.entities
+    → (other ≡ created → ⊥) → alive new other ≡ alive old other
+created_apart old new created other creates apart =
+    elim (bool_cases (eqb other.index created.index)) [
+      | inl same_index ↦
+          elim (bool_cases (eqb other.version created.version)) [
+            | inl same_version ↦ absurd (apart (grind (same_index, same_version)))
+            | inr other_version ↦ grind (same_index, other_version, creates.was_free, creates.is_live)
+          ]
+      | inr other_index ↦ grind (other_index, creates.is_live)
+    ]

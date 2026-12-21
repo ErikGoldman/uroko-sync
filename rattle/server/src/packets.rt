@@ -1,0 +1,76 @@
+use storage::Entity;
+
+/// What a packet said of an entity.
+#[derive(Clone, Copy)]
+pub(crate) struct SentRecord {
+    pub entity: Entity,
+    pub destroys: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct SentPacket {
+    pub id: u32,
+    pub frame: u32,
+    pub charged_bytes: usize,
+    pub records: Vec<SentRecord>,
+}
+
+/// The packets that a client hasn't acknowledged, oldest first.
+#[derive(Drop)]
+pub(crate) struct SentPackets {
+    next_id: u32,
+    max_id: u32,
+    max_pending: usize,
+    pub pending: Vec<SentPacket>,
+    /// Lists of records that are free to be used again.
+    spare: Vec<Vec<SentRecord>>,
+}
+
+impl SentPackets {
+    pub fn new(max_id: u32, max_pending: u32) -> SentPackets {
+        SentPackets { next_id: 1, max_id, max_pending: max_pending as usize, pending: Vec::new(), spare: Vec::new() }
+    }
+
+    /// The next packet's id. A packet that still has the same one is given up, and returned.
+    pub fn next_id(&mut self) -> (u32, Option<SentPacket>) {
+        let id = self.next_id;
+        self.next_id = if id >= self.max_id { 1 } else { id + 1 };
+        match self.place_of(id) {
+            Some(place) => (id, Some(self.pending.remove(place))),
+            None => (id, None),
+        }
+    }
+
+    pub fn add(&mut self, id: u32, frame: u32, charged_bytes: usize, records: &[SentRecord]) {
+        let mut copy = self.spare.pop().unwrap_or(Vec::new());
+        copy.extend_from_slice(records);
+        self.pending.push(SentPacket { id, frame, charged_bytes, records: copy });
+    }
+
+    /// The oldest packet, if there are more than the client may leave unacknowledged.
+    pub fn take_excess(&mut self) -> Option<SentPacket> {
+        if self.pending.len() > self.max_pending { Some(self.pending.remove(0)) } else { None }
+    }
+
+    pub fn take(&mut self, id: u32) -> Option<SentPacket> {
+        let place = self.place_of(id)?;
+        Some(self.pending.remove(place))
+    }
+
+    pub fn recycle(&mut self, packet: SentPacket) {
+        let mut records = packet.records;
+        records.clear();
+        self.spare.push(records);
+    }
+
+    fn place_of(&self, id: u32) -> Option<usize>
+        ensures { (place : ℕ) → result ≡ Some place → place < length self.now.pending }
+    {
+        for i in 0..self.pending.len() {
+            if self.pending[i].id == id {
+                return Some(i);
+            }
+        }
+        None
+    }
+}

@@ -1,0 +1,54 @@
+-- What the queue of a link holds, and in which order.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.link.types use simulated-QueuedPacket
+from RattleIeee.Arithmetic use add
+from RattleIeee.Compare use le, lt
+from RattleIeee.Float use Float, binary64, fin
+from RattleIntegers.Integer use pos
+from native.List use drop, get_elem?, length, take
+from std.Bool use false, true
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub zero : Float
+zero = fin false 0 (pos 0)
+
+-- This also says that neither is a NaN.
+abbrev pub IsAtMost : Float → Float → Type 0
+IsAtMost x y = le x y ≡ true
+
+mod _ {P : Type 0} where
+  -- No packet is due before the one that is ahead of it.
+  abbrev pub IsOrdered : List (simulated-QueuedPacket P) → Type 0
+  IsOrdered queued =
+      (i : ℕ) (ahead behind : simulated-QueuedPacket P)
+      → get_elem? queued i ≡ some ahead → get_elem? queued (i + 1) ≡ some behind
+      → lt behind.deliver_at_seconds ahead.deliver_at_seconds ≡ false
+
+  -- The packet is added in one place, due no earlier than it is sent, and nothing else changes.
+  abbrev pub Gains : P → (now : Float) → (old new : List (simulated-QueuedPacket P)) → Type 0
+  Gains packet now old new =
+      (delay : Float) × (place : ℕ)
+      × IsAtMost zero delay
+      × (new ≡ take place old ++ (record { packet = packet; deliver_at_seconds = add binary64 now delay } ∷ drop place old))
+
+  abbrev pub StartsBy : (now : Float) → List (simulated-QueuedPacket P) → Type 0
+  StartsBy now queued =
+      (next : simulated-QueuedPacket P) → get_elem? queued 0 ≡ some next → IsAtMost next.deliver_at_seconds now
+
+  -- The packet just ahead of the place isn't due later than `at`.
+  abbrev pub IsBehind : (at : Float) → List (simulated-QueuedPacket P) → (place : ℕ) → Type 0
+  IsBehind at queued place =
+      (i : ℕ) (ahead : simulated-QueuedPacket P)
+      → i + 1 ≡ place → get_elem? queued i ≡ some ahead → lt at ahead.deliver_at_seconds ≡ false
+
+  -- The packet at the place is due later than `at`.
+  abbrev pub IsAhead : (at : Float) → List (simulated-QueuedPacket P) → (place : ℕ) → Type 0
+  IsAhead at queued place =
+      (behind : simulated-QueuedPacket P)
+      → get_elem? queued place ≡ some behind → lt at behind.deliver_at_seconds ≡ true
+
+  abbrev pub IsPlaceFor : (at : Float) → List (simulated-QueuedPacket P) → (place : ℕ) → Type 0
+  IsPlaceFor at queued place = place ≤ length queued × IsBehind at queued place × IsAhead at queued place

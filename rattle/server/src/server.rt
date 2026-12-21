@@ -1,0 +1,713 @@
+use bandwidth::{Budget, Flushed};
+use bit_buffer::BitBuffer;
+use component::{ClientId, Components, NO_CLIENT, NetworkId};
+use cue::{Cues, Emitted, MAX_CUE_BITS, Played};
+use registry::Registry;
+use schema::{FrameInfo, Schema};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use std::rc::Rc;
+use storage::Entity;
+use trace::{EventKind, NoTrace, Tracer};
+
+use crate::changes::{Arrivals, ChangedSlots, Watch};
+use crate::clients::{Client, Clients};
+use crate::flush::{Flush, FlushBuffers};
+use crate::host::{Destroyed, Event, FrameBatch, Host, PeerId, SimulatedFrame};
+use crate::inputs::{InputStats, Inputs};
+use crate::options::ServerOptions;
+use crate::replication::{ClientReferences, Replication};
+use crate::subscribers::{SubscriberId, Subscribers};
+use crate::tracked::PendingCue;
+use crate::world::{World, entities_with, entity_at};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.storage.specs.Lists use is_some };
+
+/// Counts since the server was made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ServerStats {
+    pub bad_packets: u64,
+    /// Those that weren't reported, since the peer had sent too many before.
+    pub silenced_bad_packets: u64,
+    pub accepted: u64,
+    pub rejected: u64,
+    pub ready: u64,
+    pub removed: u64,
+    pub timed_out: u64,
+    /// The frames that were never simulated because a tick was too long.
+    pub dropped_frames: u64,
+    pub long_ticks: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct BandwidthStats {
+    /// Whether the server finds out what the connection can take, rather than to send a fixed amount.
+    pub adapts: bool,
+    pub target_bytes_per_second: f64,
+    pub available_bytes: f64,
+    pub in_flight_bytes: usize,
+    pub delivered_bytes: u64,
+    pub loss_rate: f32,
+}
+
+/// Sends a registry's replicated entities to clients, as they change.
+#[derive(Drop)]
+#[keyed_by(Components, Cues)]
+pub struct Server<C: Components, Q: Cues, T: Tracer = NoTrace> {
+    pub(crate) schema: Schema<C, Q>,
+    pub(crate) options: ServerOptions,
+    pub(crate) world: World,
+    pub(crate) clients: Clients<C>,
+    pub(crate) frame: u32,
+    /// The time that has passed since the last frame, in seconds.
+    pub(crate) accumulated: MaybeNan<f64>,
+    pub(crate) stats: ServerStats,
+    /// How many bad packets each peer has sent.
+    pub(crate) bad_packets_by_peer: HashMap<PeerId, u32>,
+    pub(crate) received: Vec<(PeerId, BitBuffer)>,
+    watch: Watch,
+    arrivals: Arrivals,
+    has_looked: bool,
+    subscribers: Subscribers,
+    changed: ChangedSlots,
+    destroyed: Vec<Destroyed>,
+    /// The cues of the last frame.
+    pub(crate) cues: Vec<Emitted<Q::Value>>,
+    pub(crate) cue_value: BitBuffer,
+    buffers: FlushBuffers,
+    pub(crate) tracer: T,
+}
+
+impl<C: Components, Q: Cues> Server<C, Q> {
+    /// The schema must have all its archetypes already. Panics if the options aren't valid, or if the registry isn't the
+    /// one that the schema was made for.
+    #[partial]
+    pub fn new(registry: &mut Registry, schema: Schema<C, Q>, options: ServerOptions) -> Server<C, Q> {
+        Server::with_tracer(registry, schema, options, NoTrace)
+    }
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+    /// Like `new`, for a server that reports what it does.
+    #[partial]
+    pub fn with_tracer(
+        registry: &mut Registry,
+        schema: Schema<C, Q>,
+        options: ServerOptions,
+        tracer: T,
+    ) -> Server<C, Q, T> {
+        assert!(options.is_valid());
+        schema.set_frame(registry, FrameInfo { frame: 0, authoritative: true });
+        let watch = Watch::new(&schema);
+        Server {
+            schema,
+            options,
+            world: World::new(),
+            clients: Clients::new(),
+            frame: 0,
+            accumulated: MaybeNan::new(0.0),
+            stats: ServerStats::default(),
+            bad_packets_by_peer: HashMap::new(),
+            received: Vec::new(),
+            watch,
+            arrivals: Arrivals::new(),
+            has_looked: false,
+            subscribers: Subscribers::new(),
+            changed: ChangedSlots::new(),
+            destroyed: Vec::new(),
+            cues: Vec::new(),
+            cue_value: BitBuffer::new(),
+            buffers: FlushBuffers::new(),
+            tracer,
+        }
+    }
+
+    pub fn schema(&self) -> &Schema<C, Q> {
+        &self.schema
+    }
+
+    pub fn options(&self) -> &ServerOptions {
+        &self.options
+    }
+
+    pub fn tracer(&mut self) -> &mut T {
+        &mut self.tracer
+    }
+
+    /// A subscriber to what changes, which takes its changes with `SimulatedFrame::take_changes` whenever it wants
+    /// them, and to whom every entity there is has changed at first.
+    #[partial]
+    pub fn subscribe(&mut self) -> SubscriberId {
+        self.subscribers.add(&self.world.slots)
+    }
+
+    /// Does nothing if there is no such subscriber.
+    pub fn unsubscribe(&mut self, subscriber: SubscriberId) {
+        self.subscribers.remove(subscriber);
+    }
+
+    pub fn stats(&self) -> ServerStats {
+        self.stats
+    }
+
+    /// The last simulated frame. 0 before the first tick.
+    pub fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    /// How much of the next frame's time has passed, from 0 to 1.
+    pub fn frame_fraction(&self) -> f32 {
+        let fraction: MaybeNan<f32> = self.frames_passed().max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0)).cast();
+        f32::from_bits(fraction.to_bits())
+    }
+
+    pub fn accumulated_seconds(&self) -> f64 {
+        f64::from_bits(self.accumulated.to_bits())
+    }
+
+    /// The frame, and how much of the next one has passed.
+    pub fn continuous_frame(&self) -> f64 {
+        let frame: MaybeNan<f64> = self.frame.cast();
+        f64::from_bits((frame + self.frames_passed()).to_bits())
+    }
+
+    /// How many frames' time has passed since the last frame.
+    pub(crate) fn frames_passed(&self) -> MaybeNan<f64> {
+        self.accumulated / MaybeNan::new(self.schema.seconds_per_frame())
+    }
+
+    /// Lets time pass: takes the packets that `receive` has queued, simulates the frames that are due, and sends each
+    /// client what has changed. False if `seconds` isn't a time. Panics if the registry isn't the one that the schema was
+    /// made for, as do the other methods that are given one.
+    #[partial]
+    pub fn tick<H: Host>(&mut self, registry: &mut Registry, seconds: f64, host: &mut H) -> bool {
+        if !(seconds >= 0.0 && seconds < f64::INFINITY) {
+            return false;
+        }
+        self.clients.let_time_pass(MaybeNan::new(seconds));
+        self.accumulated += MaybeNan::new(seconds);
+        self.process_queued(host);
+        if seconds > 0.0 && self.options.connect_resend_seconds > 0.0 {
+            self.resend_connect_responses(seconds, host);
+        }
+        self.remove_silent_clients(host);
+
+        let frames = self.take_due_frames();
+        for _ in 0..frames {
+            self.start_frame(registry, self.frame.wrapping_add(1));
+            self.apply_inputs(registry);
+            host.simulate(registry, self.frame);
+            self.publish_changes(registry, host);
+        }
+        if frames > 0 {
+            self.complete_frames(registry, FrameBatch { seconds, frames }, host);
+        }
+        true
+    }
+
+    /// Sends the registry as it is as the state of this frame. Panics for frame 0.
+    #[partial]
+    pub fn publish_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, host: &mut H) {
+        self.restart_at(registry, frame);
+        self.publish_changes(registry, host);
+        let batch = FrameBatch { seconds: self.schema.seconds_per_frame(), frames: 1 };
+        self.complete_frames(registry, batch, host);
+    }
+
+    #[partial]
+    fn complete_frames<H: Host>(&mut self, registry: &mut Registry, batch: FrameBatch, host: &mut H) {
+        self.flush_all(registry, host);
+        host.frames_completed(registry, batch);
+    }
+
+    /// Sets the clock and sends nothing, for playing back a recording. Panics for frame 0.
+    #[partial]
+    pub fn restart_at(&mut self, registry: &mut Registry, frame: u32) {
+        assert!(frame != 0);
+        self.accumulated = MaybeNan::new(0.0);
+        self.start_frame(registry, frame);
+    }
+
+    #[partial]
+    fn start_frame(&mut self, registry: &mut Registry, frame: u32) {
+        self.frame = frame;
+        self.schema.set_frame(registry, FrameInfo { frame, authoritative: true });
+    }
+
+    /// Takes the whole frames out of the time that has passed. More than the limit are lost.
+    fn take_due_frames(&mut self) -> u32 {
+        let per_frame = MaybeNan::new(self.schema.seconds_per_frame());
+        let due = (self.accumulated / per_frame).floor();
+        if !(due >= MaybeNan::new(1.0)) {
+            return 0;
+        }
+        self.accumulated = (self.accumulated - due * per_frame).max(MaybeNan::new(0.0));
+        let limit = if self.options.max_steps_per_tick == 0 { u32::MAX } else { self.options.max_steps_per_tick };
+        let most: MaybeNan<f64> = limit.cast();
+        if due <= most {
+            return due.cast();
+        }
+        let dropped: u64 = (due - most).cast();
+        self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(dropped);
+        self.stats.long_ticks = self.stats.long_ticks.saturating_add(1);
+        limit
+    }
+
+    #[partial]
+    fn apply_inputs(&mut self, registry: &mut Registry) {
+        if self.schema.input().is_none() {
+            return;
+        }
+        let owners = self.schema.owner.id();
+        let owned = entities_with(registry, owners).len();
+        for position in 0..owned {
+            let Some(&index) = entities_with(registry, owners).members().get(position) else {
+                break;
+            };
+            let entity = entity_at(registry, index);
+            let owner = self.schema.owner_of(registry, entity);
+            if let Some(inputs) = self.clients.input_for(owner, self.frame) {
+                self.schema.components.apply(inputs.component(), registry, entity, inputs.selected());
+            }
+            self.trace_input(registry, entity, owner);
+        }
+    }
+
+    /// Finds out what the last frame changed, and marks it as unsent for each client.
+    #[partial]
+    fn publish_changes<H: Host>(&mut self, registry: &mut Registry, host: &mut H) {
+        self.note_changes(registry);
+        self.trace_frame(registry);
+
+        self.cues.clear();
+        assert!(registry.owns_singleton(&self.schema.emitted));
+        registry.write_singleton(&self.schema.emitted).drain_into::<Q>(&mut self.cues);
+        host.simulated(SimulatedFrame {
+            registry,
+            schema: &self.schema,
+            options: &self.options,
+            frame: self.frame,
+            slots: &self.world.slots,
+            destroyed: &self.destroyed,
+            changed: &self.changed.listed,
+            cues: &self.cues,
+            subscribers: &mut self.subscribers,
+        });
+        for i in 0..self.cues.len() {
+            self.publish_cue(registry, i);
+        }
+    }
+
+    /// Collects what the last frame changed, marks it as unsent for each client, and notes it for each subscriber.
+    #[partial]
+    fn note_changes(&mut self, registry: &mut Registry)
+        ensures departures {
+            (index slot : ℕ) (entity : _)
+            → specs.replica self.old.world.slots.slots self.old.world.slots.by_entity_index index ≡ Some (slot, entity)
+            → (specs.replica self.new.world.slots.slots self.new.world.slots.by_entity_index index ≡ Some (slot, entity))
+              ⊎ specs.Heard self.old.subscribers self.new.subscribers (λ changes. specs.IsListed changes.destroyed.listed slot)
+        }
+        ensures arrivals {
+            (k : ℕ) (it : _) → get_elem? self.new.arrivals.marked k ≡ Some it
+            → is_some (get_elem? self.old.schema.archetypes it.1.archetype.field-0) ≡ true
+            → (slot : ℕ)
+              × (specs.replica self.new.world.slots.slots self.new.world.slots.by_entity_index it.0.index ≡ Some (slot, it.0))
+              × specs.Heard self.old.subscribers self.new.subscribers (λ changes. specs.IsListed changes.changed.listed slot)
+        }
+        ensures dirty {
+            (k : ℕ) (watched : _) → get_elem? self.new.watch.watched k ≡ Some watched
+            → specs.HeardDirty registry.old watched.id (specs.sends watched.sync_slots (specs.archetypes_of self.new.world.slots.slots))
+                self.new.world.slots.by_entity_index self.old.subscribers self.new.subscribers
+        }
+    {
+        self.destroyed.clear();
+        self.changed.clear();
+        self.arrivals.collect(registry, &self.schema, !self.has_looked);
+        self.has_looked = true;
+        self.take_arrivals();
+        self.watch.count_changes(registry, &self.schema, &mut self.world.slots, &mut self.changed);
+        self.watch.clear(registry, &self.schema);
+        self.clients.mark_dirty(&self.changed.listed, self.frame, &self.world.frames);
+        self.subscribers.note(&self.destroyed, &self.changed.listed);
+    }
+
+    #[partial]
+    fn take_arrivals(&mut self)
+        requires distinct { specs.Distinct (specs.marked_indices self.old.arrivals.marked) }
+        ensures announced { specs.Announced self.old.world.slots self.new.world.slots self.new.destroyed }
+        ensures arrived {
+            specs.ArrivedUpTo self.old.arrivals.marked self.old.schema.archetypes self.new.world.slots self.new.changed.listed
+              (length self.old.arrivals.marked)
+        }
+        ensures subscribers { self.new.subscribers ≡ self.old.subscribers }
+        ensures arrivals_kept { self.new.arrivals ≡ self.old.arrivals }
+        ensures released {
+            specs.Released self.old.arrivals.gone self.old.arrivals.marked self.new.world.slots
+              (length self.old.arrivals.gone)
+        }
+    {
+        for i in 0..self.arrivals.gone.len() {
+            let Some(&gone) = self.arrivals.gone.get(i) else {
+                break;
+            };
+            self.stop_replicating(gone);
+        }
+        for i in 0..self.arrivals.marked.len() {
+            let Some(&(entity, replicated)) = self.arrivals.marked.get(i) else {
+                break;
+            };
+            if self.schema.archetype(replicated.archetype).is_none() {
+                self.stop_replicating(entity.index());
+                continue;
+            }
+            let slot = match self.world.slots.of_entity(entity) {
+                Some(slot) => {
+                    // An entity can't change its archetype while it is replicated.
+                    assert!(self.world.slots.get(slot).archetype == replicated.archetype);
+                    slot
+                }
+                None => {
+                    self.stop_replicating(entity.index());
+                    let archetype = self.schema.archetype(replicated.archetype).unwrap();
+                    let slot = self.world.slots.add(entity, replicated.archetype, archetype);
+                    self.clients.grow(self.world.slots.len());
+                    slot
+                }
+            };
+            self.changed.add(slot);
+        }
+    }
+
+    fn stop_replicating(&mut self, entity_index: u32)
+        ensures gone { specs.slot_of_index self.new.world.slots.by_entity_index entity_index ≡ None }
+        ensures announced { specs.Announced self.old.world.slots self.new.world.slots self.new.destroyed }
+        ensures grows { (destroy : _) → specs.Holds self.old.destroyed destroy → specs.Holds self.new.destroyed destroy }
+        ensures keeps {
+            (self.new.arrivals ≡ self.old.arrivals) × (self.new.schema ≡ self.old.schema)
+            × (self.new.changed ≡ self.old.changed) × (self.new.subscribers ≡ self.old.subscribers)
+        }
+        ensures others {
+            (other : ℕ) → (other ≡ entity_index → ⊥)
+            → specs.replica self.new.world.slots.slots self.new.world.slots.by_entity_index other
+              ≡ specs.replica self.old.world.slots.slots self.old.world.slots.by_entity_index other
+        }
+    {
+        let Some((slot, entity)) = self.world.slots.remove_index(entity_index) else {
+            return;
+        };
+        self.destroyed.push(Destroyed { slot, entity });
+        self.clients.destroy(slot, entity, self.frame, &mut self.world.frames);
+    }
+
+    #[partial]
+    fn publish_cue(&mut self, registry: &mut Registry, index: usize) {
+        let Some(cue) = self.cues.get(index) else {
+            return;
+        };
+        let entity = cue.entity;
+        let kind = self.schema.cue_kind(&cue.value);
+        let Some(slot) = self.world.slots.of_entity(entity) else {
+            return;
+        };
+        self.trace_cue_emitted(slot, index);
+        let owner = self.schema.owner_of(registry, entity);
+        for i in 0..self.clients.all.len() {
+            let (Some(cue), Some(client)) = (self.cues.get(index), self.clients.all.get_mut(i)) else {
+                continue;
+            };
+            if cue.only_to_owner && owner != client.id {
+                continue;
+            }
+            if client.is_local {
+                let played = Played { frame: cue.frame, late_seconds: 0.0 };
+                self.schema.cues.play(registry, cue.entity, &cue.value, played);
+                continue;
+            }
+            let Some(replication) = &mut client.replication else {
+                continue;
+            };
+            let mut references = ClientReferences {
+                slots: &self.world.slots,
+                entities: &mut replication.entities,
+                width: self.options.protocol.network_ids(),
+                source: slot,
+            };
+            self.cue_value.clear();
+            self.schema.cues.serialize(&cue.value, &mut references, &mut self.cue_value);
+            assert!(self.cue_value.bit_size() <= MAX_CUE_BITS);
+            let value = self.cue_value.clone();
+            let pending = PendingCue { frame: cue.frame, expires: cue.expires, kind, value };
+            replication.entities.add_cue(slot, pending);
+            replication.entities.mark_dirty(slot, self.frame, &self.world.frames);
+            let id = client.id;
+            self.trace_cue_payload(id, slot, index);
+        }
+    }
+
+    #[partial]
+    fn flush_all<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+        for i in 0..self.clients.all.len() {
+            if self.clients.flushes_itself(i) {
+                self.begin_budget(i);
+                self.flush_at(registry, i, usize::MAX, host);
+            }
+        }
+    }
+
+    /// Adds a tick's worth to the client's budget, and returns what there is then. For a client that shares its budget
+    /// with another server's, the caller does this once for both, and then flushes each. 0 if there is no such client.
+    pub fn begin_bandwidth_tick(&mut self, client: ClientId) -> usize {
+        match self.clients.place_of(client) {
+            Some(place) => self.begin_budget(place),
+            None => 0,
+        }
+    }
+
+    fn begin_budget(&mut self, place: usize) -> usize {
+        let Some(Client { replication: Some(replication), .. }) = self.clients.all.get(place) else {
+            return 0;
+        };
+        let Ok(mut budget) = replication.budget.try_borrow_mut() else {
+            return 0;
+        };
+        match &self.options.bandwidth {
+            Some(bandwidth) => budget.begin_tick(bandwidth, self.schema.seconds_per_frame()),
+            None => budget.begin_fixed_tick(self.options.bytes_per_tick),
+        }
+    }
+
+    /// Sends one client what it may have of what it lacks, up to `allowance` bytes. Does nothing if there is no such
+    /// client, or if it isn't ready.
+    #[partial]
+    pub fn flush<H: Host>(
+        &mut self,
+        registry: &Registry,
+        client: ClientId,
+        allowance: usize,
+        host: &mut H,
+    ) -> Flushed {
+        match self.clients.place_of(client) {
+            Some(place) => self.flush_at(registry, place, allowance, host),
+            None => Flushed::default(),
+        }
+    }
+
+    #[partial]
+    fn flush_at<H: Host>(&mut self, registry: &Registry, place: usize, allowance: usize, host: &mut H) -> Flushed {
+        let client_count = self.clients.all.len();
+        let Some(client) = self.clients.all.get_mut(place) else {
+            return Flushed::default();
+        };
+        let input_ack = client.acknowledged_input();
+        let Some(replication) = &mut client.replication else {
+            return Flushed::default();
+        };
+        let remaining = replication.budget.borrow().sendable_bytes().min(allowance);
+        let flush = Flush {
+            registry,
+            schema: &self.schema,
+            options: &self.options,
+            world: &mut self.world,
+            host,
+            tracer: &mut self.tracer,
+            buffers: &mut self.buffers,
+            frame: self.frame,
+            input_ack,
+            client_count,
+            remaining,
+        };
+        flush.run(replication)
+    }
+
+    /// Connects a client that needs no handshake, with its id as its peer. False if it is there already.
+    pub fn add_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool {
+        self.connect(client as PeerId, client, true, host)
+    }
+
+    /// Adds the client that plays on the server itself, which is sent nothing. None if there is one, or no free id.
+    pub fn add_local_client(&mut self) -> Option<ClientId> {
+        if self.clients.local().is_some() {
+            return None;
+        }
+        let id = self.clients.free_id()?;
+        if !self.clients.add(Client::local(id, self.new_inputs())) {
+            return None;
+        }
+        self.trace_connection(EventKind::ClientConnected, id);
+        Some(id)
+    }
+
+    /// The client that plays on the server itself.
+    pub fn local_client(&self) -> Option<ClientId> {
+        self.clients.local()
+    }
+
+    pub(crate) fn connect<H: Host>(&mut self, peer: PeerId, id: ClientId, ready: bool, host: &mut H) -> bool {
+        if id == NO_CLIENT || self.clients.place_of(id).is_some() || self.clients.place_of_peer(peer).is_some() {
+            return false;
+        }
+        let since_response = MaybeNan::new(self.options.connect_resend_seconds);
+        let mut client = Client::remote(id, peer, self.new_inputs(), since_response);
+        if ready {
+            client.replication = Some(self.new_replication(id, peer));
+        }
+        if !self.clients.add(client) {
+            return false;
+        }
+        self.stats.accepted = self.stats.accepted.saturating_add(1);
+        host.event(Event::Accepted { peer, client: id });
+        if ready {
+            host.event(Event::Ready { peer, client: id });
+        }
+        self.trace_connection(EventKind::ClientConnected, id);
+        true
+    }
+
+    fn new_inputs(&self) -> Option<Inputs<C>> {
+        Inputs::new(self.schema.input()?, self.options.input_capacity_frames)
+    }
+
+    pub(crate) fn new_replication(&self, client: ClientId, peer: PeerId) -> Replication {
+        Replication::new(client, peer, &self.options, &self.world, self.frame)
+    }
+
+    /// False if there is no such client.
+    pub fn remove_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool {
+        let Some(place) = self.clients.place_of(client) else {
+            return false;
+        };
+        let Some(mut removed) = self.clients.remove(place) else {
+            return false;
+        };
+        if let Some(replication) = &mut removed.replication {
+            replication.clear(&mut self.world.frames);
+        }
+        if !removed.is_local {
+            self.stats.removed = self.stats.removed.saturating_add(1);
+            host.event(Event::Removed { peer: removed.peer, client });
+        }
+        self.trace_connection(EventKind::ClientDisconnected, client);
+        true
+    }
+
+    pub fn has_client(&self, client: ClientId) -> bool {
+        self.clients.place_of(client).is_some()
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.all.len()
+    }
+
+    pub fn client_ids(&self) -> Vec<ClientId> {
+        let mut ids = Vec::new();
+        for client in &self.clients.all {
+            ids.push(client.id);
+        }
+        ids
+    }
+
+    /// What the client calls the entity, or `NONE` if it was never told of it.
+    pub fn network_id_of(&self, client: ClientId, entity: Entity) -> NetworkId {
+        match (self.replication_of(client), self.world.slots.of_entity(entity)) {
+            (Some(replication), Some(slot)) => replication.entities.network_id_of(slot, client),
+            _ => NetworkId::NONE,
+        }
+    }
+
+    fn replication_of(&self, client: ClientId) -> Option<&Replication> {
+        self.clients.all.get(self.clients.place_of(client)?)?.replication.as_ref()
+    }
+
+    pub fn is_replicated(&self, entity: Entity) -> bool {
+        self.world.slots.of_entity(entity).is_some()
+    }
+
+    pub fn replicated_count(&self) -> usize {
+        self.world.slots.active()
+    }
+
+    /// How many frames of entities are kept as possible baselines.
+    pub fn retained_frames(&self) -> usize {
+        self.world.frames.used()
+    }
+
+    pub fn retained_frame_bytes(&self) -> usize {
+        self.world.frames.used_words().saturating_mul(4)
+    }
+
+    /// Sets what the local client does in the next frame. False if there is no local client, or no input component.
+    /// Panics if the input hasn't the size of the input component.
+    #[partial]
+    pub fn set_local_input(&mut self, input: &[u32]) -> bool {
+        match self.clients.local_inputs() {
+            Some(inputs) => {
+                inputs.set_local(self.frame.wrapping_add(1), input);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn input_stats(&self, client: ClientId) -> InputStats {
+        match self.clients.place_of(client) {
+            Some(place) => match self.clients.all.get(place) {
+                Some(client) => client.input_stats(),
+                None => InputStats::default(),
+            },
+            None => InputStats::default(),
+        }
+    }
+
+    pub fn bandwidth_stats(&self, client: ClientId) -> BandwidthStats {
+        if !self.has_client(client) {
+            return BandwidthStats::default();
+        }
+        if self.options.bandwidth.is_none() {
+            let bytes: MaybeNan<f64> = self.options.bytes_per_tick.cast();
+            let per_second = bytes / MaybeNan::new(self.schema.seconds_per_frame());
+            return BandwidthStats {
+                target_bytes_per_second: f64::from_bits(per_second.to_bits()),
+                available_bytes: f64::from_bits(bytes.to_bits()),
+                ..BandwidthStats::default()
+            };
+        }
+        match self.replication_of(client) {
+            Some(replication) => {
+                let Ok(budget) = replication.budget.try_borrow() else {
+                    return BandwidthStats::default();
+                };
+                BandwidthStats {
+                    adapts: true,
+                    target_bytes_per_second: f64::from_bits(budget.target_bytes_per_second().to_bits()),
+                    available_bytes: f64::from_bits(budget.available_bytes().to_bits()),
+                    in_flight_bytes: budget.in_flight_bytes(),
+                    delivered_bytes: budget.delivered_bytes(),
+                    loss_rate: f32::from_bits(budget.loss_rate().to_bits()),
+                }
+            }
+            None => BandwidthStats::default(),
+        }
+    }
+
+    pub fn budget(&self, client: ClientId) -> Option<Rc<RefCell<Budget>>> {
+        Some(self.replication_of(client)?.budget.clone())
+    }
+
+    /// Lets the client share a budget with others, such as its replay from another server. `tick` doesn't send to it
+    /// from then on: call `begin_bandwidth_tick` for one of them, and then `flush` for all, with what
+    /// `bandwidth::Sharing::run` allots to each. Give each of them the same budget. False if there is no such client, or if it isn't ready.
+    pub fn share_budget(&mut self, client: ClientId, budget: Rc<RefCell<Budget>>) -> bool {
+        let Some(place) = self.clients.place_of(client) else {
+            return false;
+        };
+        let Some(Client { replication: Some(replication), .. }) = self.clients.all.get_mut(place) else {
+            return false;
+        };
+        replication.budget = budget;
+        replication.shares_budget = true;
+        true
+    }
+}

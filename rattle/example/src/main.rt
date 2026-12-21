@@ -1,0 +1,573 @@
+//! Uroko Sync in one file: a server and a client in one process, over a link that delays and loses packets. The client
+//! predicts its own player and shows a ball that it is sent, a little in the past, between the frames that came.
+
+#![targets("x86_64-linux")]
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Mode, NewEntity};
+use codec::DecodeError;
+use component::{ArchetypeId, ClientId, Entry, Frames, NetworkOwner, OwnerCodec, References, Replicate, SyncCodec};
+use cue::{CueCodec, CueQueue, CueValue, Played};
+use link::{LinkSettings, SimulatedLink};
+use registry::{Key, Registry, SingletonKey};
+use schema::Schema;
+use server::{PeerId, Server, ServerOptions};
+use storage::Entity;
+use wire::{Protocol, read_either_width, read_flag, read_number, write_either_width, write_flag, write_number};
+
+ghost { from Rattle.wire.specs use low_bits };
+ghost { from native.Bool use leb };
+ghost { from Rattle.component.specs use IfOk };
+
+const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+const CLIENT: ClientId = 1;
+/// How far a walker goes in a frame, in millimetres: 3 m/s.
+const STRIDE: i32 = 50;
+/// The walls are this far east and west of the middle, in millimetres.
+const WALL: i32 = 3000;
+
+/// Where an entity is, in millimetres east and north of the middle of the arena.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+struct Position {
+    x: i32,
+    y: i32,
+}
+
+/// Which way an entity walks. For the player, this is the input that the client sends.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+enum Walk {
+    Still,
+    North,
+    East,
+    West,
+}
+
+/// A walker turned around at a wall: a one-off effect, such as a sound, rather than state.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+struct Bounce {
+    east: bool,
+}
+
+/// The bounces that a side played, with the frames that they were emitted in.
+#[derive(Drop)]
+struct Heard {
+    bounces: Vec<(u32, Bounce)>,
+}
+
+// ---- Codecs: how each component and cue is quantized and written
+
+/// A coordinate is sent as centimetres from 80 m west or south of the middle, in 14 bits.
+const COORDINATE_BITS: usize = 14;
+const MOST_CENTIMETRES: u32 = (1 << 14) - 1;
+const ORIGIN: i32 = 80_000;
+/// The farthest a position can be from the origin, at 80 m east or north of the middle.
+const FARTHEST_CENTIMETRES: u32 = 16_000;
+/// A change of less than 64 cm takes 6 bits.
+const NEAR_BITS: usize = 6;
+
+/// Rounds positions to centimetres, and sends each coordinate as its change from the baseline when there is one.
+#[derive(Clone, Copy, Drop)]
+struct PositionCodec;
+
+impl SyncCodec for PositionCodec {
+    type Value = Position;
+    type Quantized = (u32, u32);
+    type Error = ();
+
+    ghost quantized = { λ _ position. (specs.centimetres position.x, specs.centimetres position.y) };
+    ghost restored = { λ _ position. record { x = specs.millimetres position.0; y = specs.millimetres position.1 } };
+    ghost Fits = { λ _ position. (position.0 ≤ 16000) × (position.1 ≤ 16000) };
+    ghost rounds_once = { λ _ position fits. specs.position_rounds_once position fits };
+    ghost encoded = { λ _ _ baseline position. specs.position_bits baseline position };
+    ghost portable = { λ _ position. leb position.0 16000 && leb position.1 16000 };
+
+    const INTERPOLATES: bool = true;
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Position) -> (u32, u32) {
+        (to_centimetres(value.x), to_centimetres(value.y))
+    }
+
+    fn dequantize(&self, quantized: (u32, u32)) -> Position {
+        Position { x: to_millimetres(quantized.0), y: to_millimetres(quantized.1) }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(u32, u32)>,
+        current: (u32, u32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        match baseline {
+            Some(baseline) => {
+                write_change(out, baseline.0, current.0);
+                write_change(out, baseline.1, current.1);
+            }
+            None => {
+                write_number(out, current.0, COORDINATE_BITS);
+                write_number(out, current.1, COORDINATE_BITS);
+            }
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(u32, u32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(u32, u32), DecodeError> {
+        match baseline {
+            Some(baseline) => {
+                let x = read_change(input, baseline.0)?;
+                let y = read_change(input, baseline.1)?;
+                Ok((x, y))
+            }
+            None => {
+                let x = read_coordinate(input)?;
+                let y = read_coordinate(input)?;
+                Ok((x, y))
+            }
+        }
+    }
+
+    fn interpolate(&self, from: (u32, u32), to: (u32, u32), alpha: f32) -> (u32, u32) {
+        (between(from.0, to.0, alpha), between(from.1, to.1, alpha))
+    }
+
+    fn should_roll_back(&self, predicted: (u32, u32), authoritative: (u32, u32)) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: (u32, u32), _: (u32, u32)) {}
+}
+
+/// To the nearest centimetre, from the origin. Positions past 80 m from the middle are moved in to 80 m.
+fn to_centimetres(millimetres: i32) -> u32
+    ensures { result ≡ specs.centimetres millimetres }
+{
+    if millimetres <= -ORIGIN {
+        0
+    } else if millimetres >= ORIGIN {
+        FARTHEST_CENTIMETRES
+    } else {
+        ((millimetres + ORIGIN) as u32 + 5) / 10
+    }
+}
+
+fn to_millimetres(centimetres: u32) -> i32
+    ensures { result ≡ specs.millimetres centimetres }
+{
+    let centimetres = if centimetres > MOST_CENTIMETRES { MOST_CENTIMETRES } else { centimetres };
+    centimetres as i32 * 10 - ORIGIN
+}
+
+/// One bit for whether the coordinate went back, then how far it went.
+fn write_change(out: &mut BitBuffer, baseline: u32, value: u32)
+    ensures { out.new ≡ specs.append out.old (specs.change baseline value) }
+{
+    let went_back = value < baseline;
+    write_flag(out, went_back);
+    let distance = if went_back { baseline - value } else { value - baseline };
+    write_either_width(out, distance, NEAR_BITS, COORDINATE_BITS);
+}
+
+fn read_change(input: &mut BitBuffer, baseline: u32) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        baseline < 2 ^ 14 → specs.ReadsBack (specs.change baseline) (λ value. value ≤ 16000) input.old input.new result
+    }
+    ensures on_the_map { IfOk (λ value. value ≤ 16000) result }
+{
+    let went_back = read_flag(input)?;
+    let distance = read_either_width(input, NEAR_BITS, COORDINATE_BITS)?;
+    let value = if went_back { baseline.checked_sub(distance) } else { baseline.checked_add(distance) };
+    on_the_map(value.ok_or(DecodeError::Invalid)?)
+}
+
+fn read_coordinate(input: &mut BitBuffer) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack (low_bits 14) (λ value. value ≤ 16000) input.old input.new result }
+    ensures on_the_map { IfOk (λ value. value ≤ 16000) result }
+{
+    on_the_map(read_number(input, COORDINATE_BITS)?)
+}
+
+/// Rejects a coordinate that quantizing can't make, so that every coordinate read is one it could have sent.
+fn on_the_map(centimetres: u32) -> Result<u32, DecodeError>
+    ensures fits { IfOk (λ value. value ≤ 16000) result }
+    ensures keeps { centimetres ≤ 16000 → result ≡ Ok centimetres }
+{
+    if centimetres > FARTHEST_CENTIMETRES { Err(DecodeError::Invalid) } else { Ok(centimetres) }
+}
+
+/// The point at `alpha` of the way from one to the other, to the nearest centimetre.
+fn between(from: u32, to: u32, alpha: f32) -> u32 {
+    let from: MaybeNan<f32> = from.cast();
+    let to: MaybeNan<f32> = to.cast();
+    (from + (to - from) * MaybeNan::<f32>::new(alpha) + 0.5).cast()
+}
+
+/// Sends a walk in 2 bits.
+#[derive(Clone, Copy, Drop)]
+struct WalkCodec;
+
+impl SyncCodec for WalkCodec {
+    type Value = Walk;
+    type Quantized = u8;
+    type Error = ();
+
+    ghost quantized = { λ _ walk. specs.walk_number walk };
+    ghost restored = { λ _ walk. specs.walk_of walk };
+    ghost Fits = { λ _ walk. walk < 4 };
+    ghost rounds_once = { λ _ walk fits. specs.walk_rounds_once walk fits };
+    ghost encoded = { λ _ _ _ walk. low_bits 2 walk };
+    ghost portable = { λ _ walk. ltb walk (2 ^ 2) };
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Walk) -> u8 {
+        match value {
+            Walk::Still => 0,
+            Walk::North => 1,
+            Walk::East => 2,
+            Walk::West => 3,
+        }
+    }
+
+    fn dequantize(&self, quantized: u8) -> Walk {
+        match quantized {
+            1 => Walk::North,
+            2 => Walk::East,
+            3 => Walk::West,
+            _ => Walk::Still,
+        }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<u8>, current: u8, _: &mut R, out: &mut BitBuffer) {
+        write_number(out, current as u32, 2);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<u8>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u8, DecodeError> {
+        Ok(read_number(input, 2)? as u8)
+    }
+
+    fn should_roll_back(&self, predicted: u8, authoritative: u8) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: u8, _: u8) {}
+}
+
+/// Sends a bounce as one bit, and plays it by noting it in the registry for `main` to print.
+#[derive(Drop)]
+struct BounceCodec {
+    heard: Rc<SingletonKey<Heard>>,
+}
+
+impl CueCodec for BounceCodec {
+    type Value = Bounce;
+    type Stored = bool;
+
+    ghost encoded = { λ _ bounce. [ bounce.east ] };
+    ghost portable = { λ _ _. true };
+    ghost stored = { λ bounce. bounce.east };
+    ghost restored = { λ east. record { east = east } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Bounce";
+
+    fn serialize<R: References>(&self, value: &Bounce, _: &mut R, out: &mut BitBuffer) {
+        write_flag(out, value.east);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Bounce, DecodeError> {
+        Ok(Bounce { east: read_flag(input)? })
+    }
+
+    fn store(value: &Bounce) -> bool {
+        value.east
+    }
+
+    fn restore(east: bool) -> Bounce {
+        Bounce { east }
+    }
+
+    fn play(&self, registry: &mut Registry, _: Entity, bounce: &Bounce, played: Played) -> bool {
+        if registry.owns_singleton(&self.heard) {
+            registry.write_singleton(&self.heard).bounces.push((played.frame, *bounce));
+        }
+        true
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Bounce) {}
+
+    fn same(&self, one: &Bounce, other: &Bounce) -> bool {
+        one.east == other.east
+    }
+}
+
+// ---- What both sides agree on, and the rules of the game
+
+/// The components, by index, and the cues.
+type Components = (Entry<PositionCodec>, (Entry<WalkCodec>, (Entry<OwnerCodec>, ())));
+type Cues = (BounceCodec, ());
+const POSITION: usize = 0;
+const WALK: usize = 1;
+const OWNER: usize = 2;
+
+/// One side's keys and archetypes.
+#[derive(Clone, Drop)]
+struct Keys {
+    position: Key<Position>,
+    walk: Key<Walk>,
+    heard: Rc<SingletonKey<Heard>>,
+    emitted: Rc<SingletonKey<CueQueue>>,
+    player: ArchetypeId,
+    ball: ArchetypeId,
+}
+
+/// A registry and a schema for one side. Both sides make theirs the same way, so that each index and archetype id
+/// means the same thing to both.
+#[partial]
+fn new_side() -> (Registry, Schema<Components, Cues>, Keys) {
+    let mut registry = Registry::new();
+    let Ok(position) = registry.register::<Position>("Position") else { panic!("Position is taken") };
+    let Ok(walk) = registry.register::<Walk>("Walk") else { panic!("Walk is taken") };
+    let Ok(owner) = registry.register::<NetworkOwner>("NetworkOwner") else { panic!("NetworkOwner is taken") };
+    let Ok(heard) = registry.register_singleton("Heard", Heard { bounces: Vec::new() }) else {
+        panic!("Heard is taken")
+    };
+    let heard = Rc::new(heard);
+
+    let components = (
+        Entry { key: position.clone(), codec: PositionCodec },
+        (Entry { key: walk.clone(), codec: WalkCodec }, (Entry { key: owner.clone(), codec: OwnerCodec }, ())),
+    );
+    let cues = (BounceCodec { heard: heard.clone() }, ());
+    let Ok(mut schema) = Schema::new(&mut registry, owner, components, cues, SECONDS_PER_FRAME) else {
+        panic!("the schema's own components are taken");
+    };
+    // A player's position is shown between frames. Its walk is the input, and its owner says whose player it is.
+    let shown = Replicate::to_all(POSITION).interpolated().displayed();
+    let players = [shown, Replicate::to_all(WALK), Replicate::to_all(OWNER)];
+    let Ok(player) = schema.define(&registry, "Player", &[], &players) else { panic!("Player is refused") };
+    // A ball's walk stays on the server, so clients don't simulate balls.
+    let Ok(ball) = schema.define(&registry, "Ball", &[], &[shown]) else { panic!("Ball is refused") };
+    schema.set_input(WALK);
+
+    let emitted = schema.emitted.clone();
+    (registry, schema, Keys { position, walk, heard, emitted, player, ball })
+}
+
+/// Moves each walker by a stride. One that walks into a wall turns around, which is a bounce.
+fn walk_all(registry: &mut Registry, keys: &Keys, frame: u32) {
+    if !registry.owns(&keys.walk) {
+        return;
+    }
+    let walks = registry.read(&keys.walk);
+    let mut walkers = Vec::new();
+    for place in 0..walks.len() {
+        walkers.push((walks.entity_at(place), *walks.value_at(place)));
+    }
+    for (entity, walk) in walkers {
+        walk_one(registry, keys, frame, entity, walk);
+    }
+}
+
+/// The registry's keys are checked here, since a host's contract doesn't say that the registry is the one that the
+/// keys came from.
+fn walk_one(registry: &mut Registry, keys: &Keys, frame: u32, entity: Entity, walk: Walk) {
+    if !(registry.owns(&keys.position) && registry.owns(&keys.walk) && registry.owns_singleton(&keys.emitted)) {
+        return;
+    }
+    let Some(position) = registry.write(&keys.position, entity) else { return };
+    match walk {
+        Walk::Still => {}
+        Walk::North => position.y = position.y.saturating_add(STRIDE),
+        Walk::East => position.x = position.x.saturating_add(STRIDE),
+        Walk::West => position.x = position.x.saturating_sub(STRIDE),
+    }
+    let at_east_wall = walk == Walk::East && position.x >= WALL;
+    let at_west_wall = walk == Walk::West && position.x <= -WALL;
+    if !(at_east_wall || at_west_wall) {
+        return;
+    }
+    let _ = registry.add(&keys.walk, entity, if at_east_wall { Walk::West } else { Walk::East });
+    let bounce = CueValue::First(Bounce { east: at_east_wall });
+    let _ = registry.write_singleton(&keys.emitted).emit::<Cues>(frame, entity, bounce, 0.5, false);
+}
+
+// ---- The two sides
+
+/// Each side's host: it runs the game in that side's registry, and sends packets down that side's link.
+#[derive(Drop)]
+struct Side {
+    keys: Keys,
+    link: SimulatedLink<BitBuffer>,
+    now: MaybeNan<f64>,
+    bytes_sent: usize,
+}
+
+impl Side {
+    /// 30 ms of latency, give or take 10, and one packet in fifty lost.
+    fn new(keys: Keys, seed: u32) -> Side {
+        let settings = LinkSettings { latency_ms: 30.0, jitter_ms: 10.0, loss_percent: 2.0 };
+        Side { keys, link: SimulatedLink::new(settings, seed), now: 0.0, bytes_sent: 0 }
+    }
+
+    fn post(&mut self, packet: &BitBuffer) {
+        self.bytes_sent = self.bytes_sent.saturating_add(packet.byte_size());
+        let _ = self.link.send(packet.clone(), self.now);
+    }
+}
+
+impl server::Host for Side {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.post(packet);
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        walk_all(registry, &self.keys, frame);
+    }
+}
+
+impl client::Host for Side {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.post(packet);
+    }
+
+    /// Only predicted entities have a walk here, so only they move.
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        walk_all(registry, &self.keys, frame);
+    }
+
+    /// With the default `RollbackScope::All`, every predicted entity runs again, and `entities` is None.
+    fn resimulate(&mut self, registry: &mut Registry, frame: u32, _: Option<&[Entity]>) {
+        walk_all(registry, &self.keys, frame);
+    }
+
+    /// The only player is this client's own, so it is predicted. The rest is shown as it was a little while ago.
+    fn choose_mode(&mut self, entity: NewEntity<'_>) -> Option<Mode> {
+        Some(if entity.archetype_id == self.keys.player { Mode::Predicted } else { Mode::Buffered })
+    }
+}
+
+/// What the player does: north for a second, east for half a second, and then nothing.
+fn input_at(frame: u32) -> Walk {
+    if frame < 60 {
+        Walk::North
+    } else if frame < 90 {
+        Walk::East
+    } else {
+        Walk::Still
+    }
+}
+
+fn seconds_at(frame: u32) -> MaybeNan<f64> {
+    let frames: MaybeNan<f64> = frame.cast();
+    frames * MaybeNan::new(SECONDS_PER_FRAME)
+}
+
+#[partial]
+fn position_of(registry: &Registry, keys: &Keys, entity: Entity) -> Option<Position> {
+    if !registry.owns(&keys.position) {
+        return None;
+    }
+    registry.get(&keys.position, entity).copied()
+}
+
+#[unconfined]
+fn described(position: Option<Position>) -> String {
+    match position {
+        Some(position) => format!("at ({}, {}) cm", position.x / 10, position.y / 10),
+        None => "nowhere".to_string(),
+    }
+}
+
+#[unconfined]
+fn main() {
+    let (mut server_world, server_schema, server_keys) = new_side();
+    let (mut client_world, client_schema, client_keys) = new_side();
+
+    let mut server = Server::new(&mut server_world, server_schema, ServerOptions::new(Protocol::default()));
+    let mut serving = Side::new(server_keys.clone(), 1);
+    // This client needs no handshake: the server adds it, and it knows its id.
+    if !server.add_client(CLIENT, &mut serving) {
+        panic!("the client is there already");
+    }
+    let options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let Ok(mut client) = Client::new(&mut client_world, client_schema, options) else { panic!("bad options") };
+    let mut playing = Side::new(client_keys.clone(), 2);
+
+    // The server's entities: the client's player, and a ball that walks east.
+    let player = server_world.create();
+    let ball = server_world.create();
+    if !(server_world.owns(&server_keys.position) && server_world.owns(&server_keys.walk)) {
+        panic!("the keys are the server's");
+    }
+    let _ = server_world.add(&server_keys.position, player, Position { x: 0, y: 0 });
+    let _ = server_world.add(&server_keys.walk, player, Walk::Still);
+    let _ = server_world.add(&server_keys.position, ball, Position { x: 0, y: 2000 });
+    let _ = server_world.add(&server_keys.walk, ball, Walk::East);
+    let schema = server.schema();
+    if !(schema.replicate(&mut server_world, player, server_keys.player)
+        && schema.set_owner(&mut server_world, player, CLIENT)
+        && schema.replicate(&mut server_world, ball, server_keys.ball))
+    {
+        panic!("the entities are alive");
+    }
+
+    for frame in 1..=210 {
+        let now = seconds_at(frame);
+        serving.now = now;
+        playing.now = now;
+        server.tick(&mut server_world, SECONDS_PER_FRAME, &mut serving);
+        while let Some(packet) = serving.link.receive(now) {
+            client.receive(packet);
+        }
+        client.set_input(&mut client_world, &WalkCodec, &input_at(frame));
+        client.tick(&mut client_world, SECONDS_PER_FRAME, &mut playing);
+        while let Some(packet) = playing.link.receive(now) {
+            server.receive(CLIENT as PeerId, packet);
+        }
+
+        if frame % 30 == 0 {
+            let player_is = described(position_of(&server_world, &server_keys, player));
+            let ball_is = described(position_of(&server_world, &server_keys, ball));
+            println!("frame {frame}: the server has the player {player_is} and the ball {ball_is}");
+            client.update_display(&client_world);
+            let display = client.display();
+            for sample in display.samples() {
+                let name = if sample.archetype == client_keys.player { "player" } else { "ball" };
+                let shown = display.value(sample, POSITION, &PositionCodec);
+                println!("    the client shows the {name} {} ({:?})", described(shown), sample.mode);
+            }
+        }
+    }
+
+    let stats = client.stats();
+    println!(
+        "client: {} frames predicted, {} mispredicted, {} rollbacks",
+        stats.predicted_frames, stats.mispredictions, stats.rollbacks
+    );
+    if client_world.owns_singleton(&client_keys.heard) {
+        for (frame, bounce) in client_world.singleton(&client_keys.heard).bounces.iter() {
+            let wall = if bounce.east { "east" } else { "west" };
+            println!("client played a bounce off the {wall} wall, emitted in frame {frame}");
+        }
+    }
+    println!("bytes sent: {} by the server, {} by the client", serving.bytes_sent, playing.bytes_sent);
+}

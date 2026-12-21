@@ -1,0 +1,240 @@
+use bit_buffer::BitBuffer;
+use component::{ArchetypeId, ClientId};
+use registry::Registry;
+use sample::{
+    All, AllCues, DeltaPosition, Health, Keys, LargePayload, PAYLOAD_VALUES, Position, SampleSchema, TinyFlags,
+};
+use server::{Host, PeerId, Server, ServerOptions};
+use std::hint::black_box;
+use storage::Entity;
+use trace::{NoTrace, Tracer};
+use wire::Protocol;
+
+/// Counts what is sent, and keeps it if it is asked to.
+#[derive(Drop)]
+pub struct Sink {
+    pub sent: u64,
+    pub keeps: bool,
+    pub packets: Vec<(PeerId, BitBuffer)>,
+}
+
+impl Host for Sink {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        self.sent = black_box(self.sent + peer + packet.byte_size() as u64);
+        if self.keeps {
+            self.packets.push((peer, packet.clone()));
+        }
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+}
+
+/// A server and all that it needs.
+#[derive(Drop)]
+pub struct Fixture<T: Tracer = NoTrace> {
+    pub registry: Registry,
+    pub keys: Keys,
+    pub entities: Vec<Entity>,
+    pub tags: Vec<Entity>,
+    pub server: Server<All, AllCues, T>,
+    pub host: Sink,
+    pub ticks: i32,
+}
+
+impl<T: Tracer> Fixture<T> {
+    #[unconfined]
+    pub fn tick(&mut self) {
+        let _ = self.server.tick(&mut self.registry, sample::SECONDS_PER_FRAME, &mut self.host);
+        self.ticks += 1;
+    }
+
+    /// Moves every entity, and sends that to a client that acknowledges it at once. Returns the packets.
+    #[unconfined]
+    pub fn send_step(&mut self, step: i32) -> Vec<BitBuffer> {
+        for i in 0..self.entities.len() {
+            let number = i as i32 + step;
+            if let Some(position) = self.registry.write(&self.keys.delta, self.entities[i]) {
+                *position = DeltaPosition { x: number, y: number + 1 };
+            }
+            if let Some(large) = self.registry.write(&self.keys.large, self.entities[i]) {
+                *large = payload(number);
+            }
+        }
+        self.send()
+    }
+
+    #[unconfined]
+    pub fn send(&mut self) -> Vec<BitBuffer> {
+        self.tick();
+        let sent = self.host.packets.iter().map(|sent| sent.1.clone()).collect();
+        self.acknowledge_all();
+        sent
+    }
+
+    #[unconfined]
+    pub fn destroy_all(&mut self) {
+        for entity in std::mem::take(&mut self.entities) {
+            self.registry.destroy(entity);
+        }
+    }
+
+    #[unconfined]
+    pub fn spawn(&mut self, kind: Kind, count: usize) {
+        for i in 0..count {
+            let entity = self.registry.create();
+            fill(&mut self.registry, self.server.schema(), &self.keys, &self.tags, kind, entity, i, 1);
+            replicate(&mut self.registry, self.server.schema(), entity, ArchetypeId(0));
+            self.entities.push(entity);
+        }
+    }
+
+    /// Lets every client acknowledge every packet that was kept.
+    #[unconfined]
+    pub fn acknowledge_all(&mut self) {
+        let bits = self.server.options().protocol.packet_id_bits();
+        let packets = std::mem::take(&mut self.host.packets);
+        for (peer, mut packet) in packets {
+            let _ = packet.read_unsigned_bits(3).unwrap();
+            let _ = packet.read_unsigned_bits(32).unwrap();
+            let id = packet.read_unsigned_bits(bits).unwrap();
+            let mut ack = BitBuffer::new();
+            ack.write_unsigned_bits(1, 3);
+            ack.write_unsigned_bits(1, 5);
+            ack.write_unsigned_bits(id, bits);
+            black_box(self.server.process(peer, &mut ack, &mut self.host));
+        }
+    }
+}
+
+/// What the replicated entities are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The actor archetype, but without any of its components.
+    Bare,
+    Position,
+    Owned,
+    Delta,
+    Large,
+    Diverse,
+    /// With so many tags.
+    Tagged(usize),
+}
+
+#[unconfined]
+pub fn fixture(kind: Kind, entities: usize, clients: usize, options: ServerOptions, keeps: bool) -> Fixture {
+    traced_fixture(kind, entities, clients, options, keeps, NoTrace)
+}
+
+#[unconfined]
+pub fn traced_fixture<T: Tracer>(
+    kind: Kind,
+    entities: usize,
+    clients: usize,
+    options: ServerOptions,
+    keeps: bool,
+    tracer: T,
+) -> Fixture<T> {
+    let mut registry = Registry::new();
+    let (mut schema, keys) = sample::new_schema(&mut registry);
+    let mut tags = Vec::new();
+    let archetypes = match kind {
+        Kind::Bare | Kind::Position | Kind::Owned => vec![sample::define_actor(&registry, &mut schema)],
+        Kind::Delta => vec![sample::define_delta(&registry, &mut schema, component::Interpolation::Step, false)],
+        Kind::Large => vec![sample::define_large(&registry, &mut schema)],
+        Kind::Diverse => sample::define_diverse(&registry, &mut schema),
+        Kind::Tagged(count) => {
+            tags = sample::register_tags(&mut registry, count);
+            vec![sample::define_tagged(&registry, &mut schema, &tags)]
+        }
+    };
+    let mut made = Vec::new();
+    for i in 0..entities {
+        let entity = registry.create();
+        fill(&mut registry, &schema, &keys, &tags, kind, entity, i, clients);
+        made.push(entity);
+    }
+    let mut host = Sink { sent: 0, keeps, packets: Vec::new() };
+    let mut server = Server::with_tracer(&mut registry, schema, options, tracer);
+    for client in 0..clients {
+        server.add_client(client as ClientId + 1, &mut host);
+    }
+    for i in 0..entities {
+        replicate(&mut registry, server.schema(), made[i], archetypes[i % archetypes.len()]);
+    }
+    Fixture { registry, keys, entities: made, tags, server, host, ticks: 0 }
+}
+
+#[unconfined]
+fn replicate(registry: &mut Registry, schema: &SampleSchema, entity: Entity, archetype: ArchetypeId) {
+    schema.replicate(registry, entity, archetype);
+}
+
+#[unconfined]
+fn fill(
+    registry: &mut Registry,
+    schema: &SampleSchema,
+    keys: &Keys,
+    tags: &[Entity],
+    kind: Kind,
+    entity: Entity,
+    i: usize,
+    clients: usize,
+) {
+    let owner = (i % clients.max(1)) as ClientId + 1;
+    let position = Position { x: i as f32, y: (i + 1) as f32 };
+    let number = i as i32;
+    match kind {
+        Kind::Bare => {}
+        Kind::Position => {
+            let _ = registry.add(&keys.position, entity, position);
+        }
+        Kind::Owned => {
+            let _ = registry.add(&keys.position, entity, position);
+            let _ = registry.add(&keys.health, entity, Health { value: 100 + number });
+            schema.set_owner(registry, entity, owner);
+        }
+        Kind::Delta => {
+            let _ = registry.add(&keys.delta, entity, DeltaPosition { x: number, y: number + 1 });
+        }
+        Kind::Large => {
+            let _ = registry.add(&keys.large, entity, payload(number));
+        }
+        Kind::Tagged(_) => {
+            let _ = registry.add(&keys.position, entity, position);
+            schema.set_owner(registry, entity, owner);
+            for tag in 0..tags.len() {
+                if (i + tag) % 2 == 0 {
+                    registry.add_tag(tags[tag], entity);
+                }
+            }
+        }
+        Kind::Diverse => match i % 3 {
+            0 => {
+                let _ = registry.add(&keys.position, entity, position);
+            }
+            1 => {
+                let _ = registry.add(&keys.delta, entity, DeltaPosition { x: number, y: number + 1 });
+                let _ = registry.add(&keys.tiny, entity, TinyFlags { bits: (i & 15) as u8 });
+            }
+            _ => {
+                let _ = registry.add(&keys.large, entity, payload(number));
+                let _ = registry.add(&keys.health, entity, Health { value: 100 + number });
+                schema.set_owner(registry, entity, owner);
+            }
+        },
+    }
+}
+
+pub fn payload(first: i32) -> LargePayload {
+    let mut values = [0; PAYLOAD_VALUES];
+    for place in 0..PAYLOAD_VALUES {
+        values[place] = first + place as i32;
+    }
+    LargePayload { values }
+}
+
+pub fn options(bytes_per_tick: usize) -> ServerOptions {
+    let mut options = ServerOptions::new(Protocol::default());
+    options.bytes_per_tick = bytes_per_tick;
+    options
+}

@@ -1,0 +1,509 @@
+use std::num::casts::FloatCast;
+
+use bit_buffer::BitBuffer;
+use clock::ServerUpdate;
+use component::{ArchetypeId, Components, Frames, NetworkId, changed_components};
+use cue::Cues;
+use record::{StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind};
+use registry::Registry;
+use trace::{EventKind, Tracer};
+use wire::{BASELINE_RETENTION, UpdateHeader, read_update_header};
+
+use crate::client::Client;
+use crate::entities::ReceivedReferences;
+use crate::float::plain;
+use crate::host::{Connection, Host, NewEntity, PacketProblem};
+use crate::layout::sized_archetype;
+use crate::options::Mode;
+use crate::replica::{Buffered, Following, Predicted, Replica, StateOf};
+use crate::session::ReceiveTimes;
+
+/// Which components of a state are different from the last one that came.
+#[derive(Clone, Copy)]
+enum Changed {
+    /// These, since the update was relative to that one.
+    These(u64),
+    Unknown,
+}
+
+impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+    /// Takes in what the server says of its entities. If something is wrong, the records before it are still taken in,
+    /// but the packet isn't acknowledged, so the server will send them again.
+    #[partial]
+    pub(crate) fn process_update<H: Host>(
+        &mut self,
+        registry: &mut Registry,
+        packet: &mut BitBuffer,
+        times: ReceiveTimes,
+        host: &mut H,
+    ) -> Result<(), PacketProblem> {
+        let header = read_update_header(packet, self.options.protocol)?;
+        let result = self.take_update(registry, packet, header, times, host);
+        self.log_update(header, result, times);
+        result
+    }
+
+    #[partial]
+    fn take_update<H: Host>(
+        &mut self,
+        registry: &mut Registry,
+        packet: &mut BitBuffer,
+        header: UpdateHeader,
+        times: ReceiveTimes,
+        host: &mut H,
+    ) -> Result<(), PacketProblem> {
+        if header.frame == 0 {
+            return Err(PacketProblem::Malformed);
+        }
+        if let Some(inputs) = &mut self.inputs {
+            inputs.acknowledge(header.input_ack);
+        }
+        if header.records == 0 {
+            return Err(PacketProblem::EmptyUpdate);
+        }
+        for _ in 0..header.records {
+            self.process_record(registry, packet, header.frame, host)?;
+        }
+
+        self.session.acks.push(header.packet_id);
+        self.set_connection(Connection::Ready, Vec::new(), host);
+        self.last_server_frame = Some(header.frame);
+        if let Some(inputs) = &mut self.inputs {
+            inputs.retire(header.frame);
+        }
+        if self.clock.bootstrap(header.frame, true, false) {
+            self.record_inputs_through(registry, self.clock.predicted_frame());
+        }
+        self.packet_loss.record(header.packet_id);
+        self.adjust_clock(registry, header.frame, times);
+        Ok(())
+    }
+
+    #[partial]
+    fn adjust_clock(&mut self, registry: &Registry, server_frame: u32, times: ReceiveTimes) {
+        let prefill = self.clock.record_server_update(&ServerUpdate {
+            server_frame,
+            estimated_server_frame: times.server_frame,
+            buffered_frame: times.buffered_frame,
+            predicted_frame: times.predicted_frame,
+            last_recorded_input_frame: self.last_recorded_input(),
+            has_buffered_entities: !self.entities.buffered.is_empty(),
+        });
+        let lead = self.clock.stats().prediction_lead;
+        let through = self.prediction.input_needed(server_frame, prefill, lead.target, lead.current);
+        let stage = match (prefill, through) {
+            (Some(_), _) => "clock_requested_prefill",
+            (None, 0) => "no_prefill",
+            _ => "active_snap_topup",
+        };
+        let estimated = plain(times.server_frame);
+        self.trace_clock(stage, server_frame, estimated, through);
+        if self.prefill_inputs(registry, server_frame, through) {
+            self.trace_clock("prefill_applied", server_frame, estimated, through);
+        }
+    }
+
+    /// Records inputs ahead at once, so that they get to the server in time, and has the prediction catch up. False if
+    /// there are inputs up to this frame already.
+    #[partial]
+    pub(crate) fn prefill_inputs(&mut self, registry: &Registry, server_frame: u32, through: u32) -> bool {
+        if through <= self.last_recorded_input() {
+            return false;
+        }
+        self.record_inputs_through(registry, through);
+        self.prediction.schedule_catch_up(server_frame, through);
+        if self.entities.predicted.is_empty() {
+            self.clock.advance_predicted_frame_to(through);
+        }
+        self.clock.record_prediction_lead(server_frame, through);
+        true
+    }
+
+    #[partial]
+    fn process_record<H: Host>(
+        &mut self,
+        registry: &mut Registry,
+        packet: &mut BitBuffer,
+        frame: u32,
+        host: &mut H,
+    ) -> Result<(), PacketProblem> {
+        let kind = read_record_kind(packet, self.options.protocol.network_ids())?;
+        if kind.network_id > NetworkId::MAX_WIRE_ID {
+            return Err(PacketProblem::Malformed);
+        }
+        if kind.destroys {
+            return self.destroy(registry, kind.network_id, frame);
+        }
+        let known = self.entities.find_wire(kind.network_id);
+        if let Some(index) = known {
+            if self.entities.get(index).is_some_and(|replica| frame <= replica.received.frame) {
+                return Err(PacketProblem::Stale);
+            }
+        }
+        match read_state_kind(packet, frame)? {
+            StateKind::Full(archetype) => {
+                let slots = self.read_whole_state(packet, kind.network_id, known, archetype, frame)?;
+                let index = match known {
+                    Some(index) => index,
+                    None => self.add_entity(kind.network_id, archetype, frame, host)?,
+                };
+                if known.is_none() {
+                    self.trace_entity(EventKind::EntityReceived, index, frame);
+                    self.trace_mode_change(index, Mode::Snap, frame);
+                }
+                self.trace_received(registry, index, slots | 1, frame);
+                self.entities.forget_destroyed(kind.network_id);
+                self.take_state(registry, index, frame, Changed::Unknown);
+            }
+            StateKind::DeltaFrom(baseline) => {
+                let index = known.ok_or(PacketProblem::UnknownEntity)?;
+                let slots = self.read_changes(packet, index, baseline, frame)?;
+                let Some(replica) = self.entities.get_mut(index) else {
+                    return Err(PacketProblem::UnknownEntity);
+                };
+                replica.received.refer_to(baseline);
+                // The server has stopped to send a cue long before it uses such a late baseline.
+                replica.forget_cues_before(baseline.saturating_sub(BASELINE_RETENTION as u32));
+                let is_relative_to_last = replica.received.frame == baseline;
+                self.trace_received(registry, index, slots, frame);
+                let changed =
+                    if is_relative_to_last { Changed::These(slots >> 1) } else { Changed::Unknown };
+                self.take_state(registry, index, frame, changed);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_whole_state(
+        &mut self,
+        packet: &mut BitBuffer,
+        wire_id: u32,
+        known: Option<u32>,
+        archetype_id: ArchetypeId,
+        frame: u32,
+    ) -> Result<u64, PacketProblem> {
+        if self.entities.was_destroyed_since(wire_id, frame) {
+            return Err(PacketProblem::Stale);
+        }
+        let archetype = sized_archetype(&self.schema, archetype_id).ok_or(PacketProblem::UnknownArchetype)?;
+        if let Some(index) = known {
+            if self.entities.get(index).is_some_and(|replica| replica.archetype != archetype_id) {
+                return Err(PacketProblem::ArchetypeMismatch);
+            }
+        }
+        let references = ReceivedReferences {
+            entities: &self.entities,
+            client: self.id,
+            width: self.options.protocol.network_ids(),
+        };
+        let slots = read_full(packet, &self.schema.components, archetype, frame, &references, &mut self.decoded)?;
+        self.read_cues(packet, frame)?;
+        Ok(slots)
+    }
+
+    fn read_changes(
+        &mut self,
+        packet: &mut BitBuffer,
+        index: u32,
+        baseline_frame: u32,
+        frame: u32,
+    ) -> Result<u64, PacketProblem> {
+        let replica = self.entities.get(index).ok_or(PacketProblem::UnknownEntity)?;
+        let archetype = sized_archetype(&self.schema, replica.archetype).ok_or(PacketProblem::UnknownArchetype)?;
+        let baseline = replica.received.state_at(baseline_frame).ok_or(PacketProblem::MissingBaseline)?;
+        if baseline.words.len() != archetype.words() {
+            return Err(PacketProblem::MissingBaseline);
+        }
+        let references = ReceivedReferences {
+            entities: &self.entities,
+            client: self.id,
+            width: self.options.protocol.network_ids(),
+        };
+        let frames = Frames { current: frame, baseline: baseline_frame };
+        let slots = read_delta(
+            packet,
+            &self.schema.components,
+            archetype,
+            frames,
+            baseline,
+            &references,
+            &mut self.decoded,
+        )?;
+        self.read_cues(packet, frame)?;
+        Ok(slots)
+    }
+
+    fn read_cues(&mut self, packet: &mut BitBuffer, frame: u32) -> Result<(), PacketProblem> {
+        let references = ReceivedReferences {
+            entities: &self.entities,
+            client: self.id,
+            width: self.options.protocol.network_ids(),
+        };
+        self.decoded_cues.clear();
+        // Each cue takes a bit at least, and so does the end of them, so that the bits run out before this does.
+        for _ in 0..packet.remaining_bits().saturating_add(1) {
+            let Some(cue) = read_cue(packet, &self.schema.cues, frame, &references)? else {
+                return Ok(());
+            };
+            self.decoded_cues.push(cue);
+        }
+        Err(PacketProblem::Malformed)
+    }
+
+    /// Fails if there are as many entities as the client can tell apart.
+    #[partial]
+    fn add_entity<H: Host>(
+        &mut self,
+        wire_id: u32,
+        archetype_id: ArchetypeId,
+        frame: u32,
+        host: &mut H,
+    ) -> Result<u32, PacketProblem> {
+        let id = self.entities.id_of_wire(self.id, wire_id);
+        let archetype = sized_archetype(&self.schema, archetype_id).ok_or(PacketProblem::UnknownArchetype)?;
+        let chosen = host.choose_mode(NewEntity { id, archetype_id, archetype, frame, state: self.decoded.view() });
+        let following = match chosen.unwrap_or(self.options.default_mode) {
+            Mode::Snap => Following::Snap,
+            Mode::Buffered => Following::Buffered(Buffered::new(self.limits.buffered_capacity, archetype)),
+            Mode::Predicted => {
+                assert!(archetype.is_predictable());
+                Following::Predicted(Predicted::new(self.limits.predicted_capacity, archetype))
+            }
+        };
+        self.entities.add(Replica::new(id, archetype_id, archetype, following)).ok_or(PacketProblem::Malformed)
+    }
+
+    #[partial]
+    fn take_state(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed) {
+        let Some(replica) = self.entities.get(index) else {
+            return;
+        };
+        match replica.mode() {
+            Mode::Snap => self.take_snap_state(registry, index, frame, changed),
+            Mode::Buffered => self.take_buffered_state(registry, index, frame),
+            Mode::Predicted => self.take_predicted_state(registry, index, frame),
+        }
+    }
+
+    #[partial]
+    fn take_snap_state(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed) {
+        let components = &self.schema.components;
+        let Some(replica) = self.entities.get_mut(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let state = self.decoded.view();
+        let mut mask = u64::MAX;
+        replica.errors.keep(state.present);
+        if let Some(previous) = replica.received.latest() {
+            if previous.words.len() == archetype.words() && state.words.len() == archetype.words() {
+                mask = match changed {
+                    Changed::These(components) => components,
+                    Changed::Unknown => changed_components(archetype, previous, state),
+                };
+                let jumping = mask & archetype.displayed() & previous.present & state.present;
+                replica.errors.note_between(components, archetype, previous, state, jumping);
+            }
+        }
+        replica.received.put(frame, state);
+        self.entities.note_errors(index);
+        self.show(registry, index, StateOf::Received(frame), mask);
+        let now = plain(self.clock.estimated_server_frame());
+        self.play_decoded_cues(registry, index, now);
+    }
+
+    #[partial]
+    fn take_buffered_state(&mut self, registry: &mut Registry, index: u32, frame: u32) {
+        let Some(replica) = self.entities.get_mut(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let state = self.decoded.view();
+        replica.buffer_through(&self.schema.components, archetype, frame, Some(state));
+        replica.received.put(frame, state);
+        let applied = self.buffered_frame;
+        if applied.is_some_and(|applied| frame <= applied) {
+            self.show_buffered(registry, index, frame);
+        }
+        let mut cues = std::mem::take(&mut self.decoded_cues);
+        for cue in cues.drain(..) {
+            match applied {
+                Some(applied) if cue.frame <= applied => {
+                    let late = self.seconds_since(cue.frame, plain(applied.cast()));
+                    self.play_cue(registry, index, cue, late, true);
+                }
+                _ => {
+                    if let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) {
+                        buffered.cues.push(cue);
+                    }
+                }
+            }
+        }
+        self.decoded_cues = cues;
+    }
+
+    #[partial]
+    fn take_predicted_state(&mut self, registry: &mut Registry, index: u32, frame: u32) {
+        let components = &self.schema.components;
+        let is_first = !self.entities.is_shown(registry, index);
+        let Some(replica) = self.entities.get_mut(index) else {
+            return;
+        };
+        let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
+            return;
+        };
+        let state = self.decoded.view();
+        let contradiction = replica.contradiction(components, archetype, frame, state);
+        if contradiction.is_some() {
+            self.stats.mispredictions = self.stats.mispredictions.wrapping_add(1);
+            if let Following::Predicted(predicted) = &mut replica.following {
+                predicted.rollback = predicted.rollback.max(frame);
+            }
+        }
+        replica.received.put(frame, state);
+        self.entities.note_rollback(index);
+        if let Some(contradiction) = contradiction {
+            self.trace_contradiction(registry, index, contradiction, frame);
+        }
+        if is_first {
+            self.show(registry, index, StateOf::Received(frame), u64::MAX);
+        }
+        if self.prediction.last.is_none() {
+            self.start_prediction_at(registry, frame, frame.wrapping_sub(1));
+        }
+        let now = plain(self.clock.continuous_predicted_frame());
+        self.play_decoded_cues(registry, index, now);
+        self.roll_back_cues(registry, index, frame, frame, None);
+    }
+
+    fn play_decoded_cues(&mut self, registry: &mut Registry, index: u32, now: f64) {
+        let mut cues = std::mem::take(&mut self.decoded_cues);
+        for cue in cues.drain(..) {
+            let late = self.seconds_since(cue.frame, now);
+            self.play_cue(registry, index, cue, late, true);
+        }
+        self.decoded_cues = cues;
+    }
+
+    #[partial]
+    fn destroy(&mut self, registry: &mut Registry, wire_id: u32, frame: u32) -> Result<(), PacketProblem> {
+        if self.entities.was_destroyed_since(wire_id, frame) {
+            return Err(PacketProblem::Stale);
+        }
+        if let Some(index) = self.entities.find_wire(wire_id) {
+            if self.entities.get(index).is_some_and(|replica| frame <= replica.received.frame) {
+                return Err(PacketProblem::Stale);
+            }
+            self.trace_entity(EventKind::EntityDestroyed, index, frame);
+            let is_due = self.buffered_frame.is_some_and(|applied| frame <= applied);
+            let is_buffered = self.entities.get(index).is_some_and(|replica| replica.mode() == Mode::Buffered);
+            if is_buffered && !is_due {
+                self.buffer_destroyed(index, frame);
+            } else {
+                self.entities.remove(registry, index);
+            }
+        }
+        self.entities.retire_wire(wire_id, frame);
+        Ok(())
+    }
+
+    /// Notes that the buffered entity is gone in this frame, which hasn't been shown yet.
+    fn buffer_destroyed(&mut self, index: u32, frame: u32) {
+        let Some(replica) = self.entities.get_mut(index) else {
+            return;
+        };
+        if let Some(archetype) = sized_archetype(&self.schema, replica.archetype) {
+            replica.buffer_through(&self.schema.components, archetype, frame, None);
+        }
+        replica.received.put_nothing(frame);
+    }
+
+    /// Shows the buffered entities as they were in this frame. `tick` does this for every frame that comes due.
+    #[partial]
+    pub fn show_buffered_frame(&mut self, registry: &mut Registry, frame: u32) {
+        self.buffered_frame = Some(frame);
+        // Each turn takes an entity off the list or goes on to the next.
+        let mut place = 0;
+        for _ in 0..self.entities.buffered.len() {
+            let Some(index) = self.entities.buffered.get(place) else {
+                break;
+            };
+            if self.is_gone_in(index, frame) {
+                self.stats.buffered_frames_due = self.stats.buffered_frames_due.wrapping_add(1);
+                self.entities.remove(registry, index);
+                continue;
+            }
+            place += 1;
+            if self.show_buffered(registry, index, frame) {
+                self.stats.buffered_frames_due = self.stats.buffered_frames_due.wrapping_add(1);
+                self.play_cues_of_buffered_frame(registry, index, frame);
+            } else if self.is_expected_in(index, frame) {
+                self.stats.buffered_frames_due = self.stats.buffered_frames_due.wrapping_add(1);
+                self.stats.buffered_frames_missed = self.stats.buffered_frames_missed.wrapping_add(1);
+                self.trace_entity(EventKind::BufferedStarved, index, frame);
+            }
+            if let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) {
+                buffered.cues.retain(|cue| cue.frame > frame);
+            }
+        }
+    }
+
+    fn is_gone_in(&self, index: u32, frame: u32) -> bool {
+        match self.entities.get(index) {
+            Some(Replica { following: Following::Buffered(buffered), .. }) => {
+                buffered.states.get(frame).is_some_and(|kept| !kept.exists)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the entity should have a state in this frame, rather than being from before or after it.
+    fn is_expected_in(&self, index: u32, frame: u32) -> bool {
+        let Some(replica) = self.entities.get(index) else {
+            return false;
+        };
+        let received = &replica.received;
+        let is_yet_to_come = received.exists && frame < received.frame && replica.id.version() > 1;
+        let is_long_gone = !received.exists && frame > received.frame;
+        replica.local.entity.is_some() || !(is_yet_to_come || is_long_gone)
+    }
+
+    /// False if there is no state for this frame.
+    #[partial]
+    fn show_buffered(&mut self, registry: &mut Registry, index: u32, frame: u32) -> bool {
+        let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) else {
+            return false;
+        };
+        let Some(kept) = buffered.states.get(frame) else {
+            return false;
+        };
+        let mask = if buffered.applied_frame.wrapping_add(1) == frame { kept.extra } else { u64::MAX };
+        buffered.applied_frame = frame;
+        self.show(registry, index, StateOf::Buffered(frame), mask)
+    }
+
+    fn play_cues_of_buffered_frame(&mut self, registry: &mut Registry, index: u32, frame: u32) {
+        let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) else {
+            return;
+        };
+        if buffered.cues.is_empty() {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut buffered.cues);
+        let mut later = Vec::new();
+        for cue in waiting.drain(..) {
+            if cue.frame == frame {
+                self.play_cue(registry, index, cue, 0.0, true);
+            } else {
+                later.push(cue);
+            }
+        }
+        if let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) {
+            buffered.cues = later;
+        }
+    }
+}

@@ -1,0 +1,69 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use crate::float::{as_double, is_finite};
+
+/// Frames that a clock has moved through, both ends included. If `last` is below `first`, frame numbers wrapped around.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+/// A clock's frame, and how long ago that began.
+#[derive(Clone, Copy)]
+pub(crate) struct Position {
+    pub(crate) frame: u32,
+    pub(crate) seconds_into: MaybeNan<f64>,
+}
+
+impl Position {
+    pub(crate) fn start_of(frame: u32) -> Position
+        ensures { result.frame ≡ frame }
+    {
+        Position { frame, seconds_into: 0.0 }
+    }
+
+    pub(crate) fn at(continuous_frame: MaybeNan<f64>, fixed_dt: MaybeNan<f64>) -> Position {
+        let frame: u32 = continuous_frame.floor().cast();
+        Position { frame, seconds_into: (continuous_frame - as_double(frame)) * fixed_dt }
+    }
+
+    pub(crate) fn subframe(self, fixed_dt: MaybeNan<f64>) -> MaybeNan<f64> {
+        self.seconds_into / fixed_dt
+    }
+
+    pub(crate) fn continuous_frame(self, fixed_dt: MaybeNan<f64>) -> MaybeNan<f64> {
+        as_double(self.frame) + self.subframe(fixed_dt)
+    }
+
+    /// Moves on by the whole steps that fit in the time that has passed. If those are more than `most`, it drops the
+    /// others and returns how many. A `most` of 0 is no limit.
+    pub(crate) fn step(&mut self, elapsed: MaybeNan<f64>, fixed_dt: MaybeNan<f64>, most: u32) -> u64
+        ensures { specs.StepsAtMost most self.old.frame self.new.frame }
+    {
+        self.seconds_into += elapsed;
+        if self.seconds_into < fixed_dt {
+            return 0;
+        }
+        let whole_steps = (self.seconds_into / fixed_dt).floor();
+        if !(whole_steps > 0.0 && is_finite(whole_steps)) {
+            self.seconds_into = 0.0;
+            return 0;
+        }
+        let rest = self.seconds_into - whole_steps * fixed_dt;
+        self.seconds_into = if rest > 0.0 && is_finite(rest) { rest } else { 0.0 };
+
+        let due: u64 = whole_steps.cast();
+        let allowed = if most == 0 { due } else { due.min(most as u64) };
+        self.frame = self.frame.wrapping_add(u32::try_from(allowed).unwrap_or(u32::MAX));
+        due - allowed
+    }
+}
+
+/// The frames after `old`, up to `new`.
+pub(crate) fn frames_between(old: u32, new: u32) -> Option<FrameRange>
+    ensures { specs.CoversSteps old new result }
+{
+    if new == old { None } else { Some(FrameRange { first: old.wrapping_add(1), last: new }) }
+}

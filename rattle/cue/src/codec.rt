@@ -1,0 +1,67 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use component::{References, Words};
+use registry::Registry;
+use storage::Entity;
+
+/// When a cue is shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Played {
+    /// The frame that it was emitted in.
+    pub frame: u32,
+    /// How long ago that was, for effects that should catch up.
+    pub late_seconds: f32,
+}
+
+/// How one type of cue is sent and shown.
+pub trait CueCodec: Drop {
+    type Value: Clone + Drop;
+    /// The words that a value is kept in between the job that emits it and the frame that sends it.
+    type Stored: Words;
+
+    ghost encoded: { Self → Self-Value → List Bool };
+    /// Which values read back as they were written: all but those that refer to an entity, which each side has its own
+    /// name for.
+    ghost portable: { Self → Self-Value → Bool };
+    ghost stored: { Self-Value → Self-Stored };
+    ghost restored: { Self-Stored → Self-Value };
+    /// Restoring what was stored gives the value back.
+    ghost restores: { (value : Self-Value) → Self-Stored-Words.Fits (stored value) → restored (stored value) ≡ value };
+
+    /// What traces call this type of cue.
+    const NAME: &'static str;
+    const HAS_REFERENCES: bool = false;
+
+    fn serialize<R: References>(&self, value: &Self::Value, references: &mut R, out: &mut BitBuffer)
+        ensures { specs.Appends out.old out.new }
+        ensures encodes {
+            portable self.now value.now ≡ true → out.new ≡ specs.append out.old (encoded self.now value.now)
+        };
+
+    /// Any bits may come. If they start with those of a portable value, whatever is after them, it reads that value.
+    fn deserialize<R: References>(&self, references: &R, input: &mut BitBuffer) -> Result<Self::Value, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsBack (encoded self.now) (specs.Holds (portable self.now)) input.old input.new result
+        };
+
+    fn store(value: &Self::Value) -> Self::Stored
+        ensures { result ≡ stored value.now };
+
+    fn restore(words: Self::Stored) -> Self::Value
+        ensures { result ≡ restored words };
+
+    /// Shows the cue. False if it can't be shown, and then it is tried again if it comes again.
+    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool;
+
+    /// Takes back a cue that was predicted wrongly.
+    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value);
+
+    /// Whether two cues of the same entity and frame are the same one, predicted here and confirmed by the server.
+    fn same(&self, one: &Self::Value, other: &Self::Value) -> bool;
+
+    /// Appends a readable form of the value to a trace.
+    fn describe(&self, value: &Self::Value, out: &mut String) {
+        let _ = (value, out);
+    }
+}

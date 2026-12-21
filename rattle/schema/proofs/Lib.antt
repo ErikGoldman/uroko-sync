@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], inl, inr, length, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.component.specs use AreOf, Each
+from Rattle.schema.specs use AllSized
+from Rattle.schema.crate.needs use impl-Schema-C-Q-archetype-returns-goal, impl-Schema-C-Q-define-invariant_of-self-goal
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front
+from native.List use get_elem?, get_elem?-eq-none, length-append
+from std.Path use subst, sym, ◌∙◌
+
+pub impl-Schema-C-Q-archetype-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → impl-Schema-C-Q-archetype-returns-goal {𝓁}
+impl-Schema-C-Q-archetype-returns g known = elim known.if-index-len.branch [
+  | inl way ↦ grind only (way.value-is, way.element-value.is, way.deref.ensures.value, known.index.is)
+  | inr way ↦ grind only (way.value-is, known.index.is, known.len.ensures.value, way.if-index-len.is,
+      get_elem?-eq-none known.args.self.now.archetypes {n = known.index.result})
+]
+
+only_one : {A : Type 0} (x y : A) (j : ℕ) → get_elem? (x ∷ []) j ≡ Some y → x ≡ y
+only_one x y zero found = cc
+only_one x y (suc k) found = absurd cc
+
+-- What holds of each element still does after one more that it holds of.
+each_pushed : {A : Type 0} (Holds : A → Type 0) (list : List A) (more : A) → Each Holds list → Holds more
+    → Each Holds (list ++ (more ∷ []))
+each_pushed Holds list more all holds i one found =
+    let cases : (i < length list) ⊎ (length list ≤ i) = omega in
+    elim cases [
+      | inl front ↦ all i one (sym (at_front list (more ∷ []) i front) ∙ found)
+      | inr back ↦
+          subst Holds (only_one more one (i - length list)
+            (sym (at_back list (more ∷ []) i (i - length list) omega) ∙ found)) holds
+    ]
+
+pub impl-Schema-C-Q-define-invariant_of-self {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → impl-Schema-C-Q-define-invariant_of-self-goal {𝓁}
+impl-Schema-C-Q-define-invariant_of-self generics known =
+    let old = known.ranges.self-invariant in
+    let pushed = known.push.ensures.value in
+    let archetype = known.in_ok-archetype.field-0 in
+    record {
+      few_archetypes = grind (pushed, known.len.ensures.value, known.if-len.is, length-append);
+      sized = subst (AllSized generics.C-Components.sizes generics.C-Components.error_sizes) (sym pushed)
+        (each_pushed _ known.args.self.old.archetypes archetype old.sized
+          (known.new-archetype.ensures.sized archetype known.in_ok-archetype.is));
+      of_components = subst
+        (Each (λ archetype. AreOf (generics.C-Components.ids known.args.self.old.components) generics.C-Components.sizes
+          generics.C-Components.error_sizes archetype.components)) (sym pushed)
+        (each_pushed _ known.args.self.old.archetypes archetype old.of_components
+          (known.new-archetype.ensures.components archetype known.in_ok-archetype.is));
+      is_input = old.is_input;
+      few_kinds = old.few_kinds;
+    }

@@ -1,0 +1,100 @@
+use std::num::MaybeNan;
+
+use crate::{LinkSettings, Mt19937, SimulatedLink};
+
+fn link_with(latency_ms: MaybeNan<f64>, jitter_ms: MaybeNan<f64>, seed: u32) -> SimulatedLink<u32> {
+    SimulatedLink::new(LinkSettings { latency_ms, jitter_ms, loss_percent: 0.0 }, seed)
+}
+
+#[partial]
+fn delivery_time(link: &SimulatedLink<u32>, place: usize) -> MaybeNan<f64> {
+    match link.queued().get(place) {
+        Some(queued) => queued.deliver_at_seconds,
+        None => panic!("the link holds fewer packets"),
+    }
+}
+
+#[test]
+#[partial]
+fn random_numbers_are_those_that_the_cpp_standard_fixes() {
+    let mut random = Mt19937::new(5489);
+    assert!(random.next_u32() == 3_499_211_612);
+    for _ in 1..9999 {
+        random.next_u32();
+    }
+    assert!(random.next_u32() == 4_123_659_995);
+}
+
+#[test]
+#[partial]
+fn simulated_link_orders_delayed_packets_and_preserves_fifo_ties() {
+    let mut link = SimulatedLink::<&str>::new(LinkSettings::default(), 0);
+    assert!(link.send("second", 2.0));
+    assert!(link.send("first", 1.0));
+    assert!(link.send("third", 2.0));
+
+    assert!(link.receive(1.5) == Some("first"));
+    assert!(link.receive(1.5).is_none());
+    assert!(link.receive(2.0) == Some("second"));
+    assert!(link.receive(2.0) == Some("third"));
+    assert!(link.queued().is_empty());
+}
+
+#[test]
+#[partial]
+fn simulated_link_loss_and_clamped_negative_latency_are_deterministic_at_extremes() {
+    let settings = LinkSettings { loss_percent: 100.0, ..LinkSettings::default() };
+    let mut lossy = SimulatedLink::<u32>::new(settings, 17);
+    assert!(!lossy.send(1, 4.0));
+    assert!(lossy.queued().is_empty());
+
+    let mut clamped = link_with(-10.0, 0.0, 17);
+    assert!(clamped.send(2, 4.0));
+    assert!(clamped.queued().len() == 1);
+    assert!(delivery_time(&clamped, 0) == 4.0);
+}
+
+#[test]
+#[partial]
+fn simulated_link_applies_latency() {
+    let mut link = link_with(100.0, 0.0, 0);
+    assert!(link.send(1, 1.0));
+    assert!(link.receive(1.05).is_none());
+    assert!(link.receive(1.10) == Some(1));
+}
+
+#[test]
+#[partial]
+fn simulated_link_applies_bounded_uniform_jitter() {
+    let mut link = link_with(100.0, 25.0, 123);
+    assert!(link.send(1, 1.0));
+    assert!(delivery_time(&link, 0) >= 1.075);
+    assert!(delivery_time(&link, 0) <= 1.125);
+
+    let mut clamped = link_with(5.0, 25.0, 456);
+    assert!(clamped.send(1, 2.0));
+    assert!(delivery_time(&clamped, 0) >= 2.0);
+    assert!(delivery_time(&clamped, 0) <= 2.03);
+}
+
+#[test]
+#[partial]
+fn simulated_link_delivers_by_scheduled_time_under_jitter() {
+    let mut link = link_with(50.0, 50.0, 2);
+    assert!(link.send(1, 1.0));
+    assert!(link.send(2, 1.0));
+    assert!(link.queued().len() == 2);
+    assert!(delivery_time(&link, 0) <= delivery_time(&link, 1));
+}
+
+#[test]
+#[partial]
+fn simulated_link_does_the_same_again_after_a_reseed() {
+    let mut link = link_with(50.0, 50.0, 7);
+    link.send(1, 1.0);
+    let first = delivery_time(&link, 0);
+    assert!(link.receive(2.0) == Some(1));
+    link.reseed(7);
+    link.send(2, 1.0);
+    assert!(delivery_time(&link, 0) == first);
+}

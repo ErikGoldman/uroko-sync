@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Queues
+
+pub from Queues use
+    simulated-impl-SimulatedLink-P-place_for-loop-low-init,
+    simulated-impl-SimulatedLink-P-receive-invariant_of-self,
+    simulated-impl-SimulatedLink-P-send-invariant_of-self
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

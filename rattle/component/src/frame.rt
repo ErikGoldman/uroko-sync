@@ -1,0 +1,112 @@
+use crate::Archetype;
+
+ghost { from native.List use get_elem?, replicate };
+ghost { from Rattle.core.specs.Sequences.Slice use LendsBetween };
+
+/// One entity's quantized values in one frame.
+#[derive(Clone, Debug, Drop, Default)]
+pub struct FrameData {
+    pub tags: u64,
+    /// Bit i says that component i has a value. The words of the others mean nothing.
+    pub present: u64,
+    pub words: Vec<u32>,
+}
+
+/// A frame whose words may be stored with those of other frames.
+#[derive(Clone, Copy)]
+pub struct FrameView<'a> {
+    pub tags: u64,
+    pub present: u64,
+    pub words: &'a [u32],
+}
+
+impl FrameData {
+    pub fn new() -> FrameData
+        ensures { result ≡ record { tags = 0; present = 0; words = [] } }
+    {
+        FrameData { tags: 0, present: 0, words: Vec::new() }
+    }
+
+    /// Makes this a frame of the archetype with no component present, in the memory that it has.
+    pub fn reset(&mut self, archetype: &Archetype)
+        ensures { self.new ≡ record { tags = 0; present = 0; words = replicate archetype.now.words 0 } }
+    {
+        self.tags = 0;
+        self.present = 0;
+        self.words.clear();
+        self.words.resize(archetype.words(), 0);
+    }
+
+    pub fn copy_from(&mut self, other: FrameView<'_>)
+        ensures { self.new ≡ record { tags = other.tags; present = other.present; words = other.words.now } }
+    {
+        self.tags = other.tags;
+        self.present = other.present;
+        self.words.clear();
+        self.words.extend_from_slice(other.words);
+    }
+
+    pub fn view(&self) -> FrameView<'_>
+        ensures { result ≡ specs.view_of self.now }
+    {
+        FrameView { tags: self.tags, present: self.present, words: &self.words }
+    }
+
+    /// Marks the component as present, and lends its words to be written.
+    pub fn component_mut(&mut self, archetype: &Archetype, component: usize) -> &mut [u32]
+        requires within { component < length archetype.now.components }
+        requires fits { length self.old.words ≡ archetype.now.words }
+        ensures {
+            (place : _) × (get_elem? archetype.now.components component ≡ Some place)
+            × LendsBetween (record { old = self.old.words; new = self.new.words }) place.offset (place.offset + place.words) result
+        }
+        ensures size { (place : _) → get_elem? archetype.now.components component ≡ Some place → length result.old ≡ place.words }
+        ensures marks { self.new.present ≡ bit_or self.old.present (2 ^ component) }
+        ensures tags { self.new.tags ≡ self.old.tags }
+    {
+        let place = &archetype.components()[component];
+        self.present |= 1 << component;
+        &mut self.words[place.offset..place.offset + place.words]
+    }
+}
+
+impl<'a> FrameView<'a> {
+    pub fn has(self, component: usize) -> bool
+        requires { component < 64 }
+        ensures { result ≡ specs.test_bit self.present component }
+    {
+        self.present >> component & 1 != 0
+    }
+
+    pub fn component(self, archetype: &Archetype, component: usize) -> Option<&'a [u32]>
+        requires within { component < length archetype.now.components }
+        requires fits { length self.words.now ≡ archetype.now.words }
+        ensures { specs.now_of result ≡ specs.words_at self archetype.now.components component }
+        ensures size { (place words : _) → get_elem? archetype.now.components component ≡ Some place → result ≡ Some words → length words.now ≡ place.words }
+    {
+        if !self.has(component) {
+            return None;
+        }
+        let place = &archetype.components()[component];
+        Some(&self.words[place.offset..place.offset + place.words])
+    }
+}
+
+/// Bit i says that component i is present in `next`, and that `current` doesn't have the same value of it.
+pub fn changed_components(archetype: &Archetype, current: FrameView<'_>, next: FrameView<'_>) -> u64
+    requires current { length current.words.now ≡ archetype.now.words }
+    requires next { length next.words.now ≡ archetype.now.words }
+    ensures { (i : _) → specs.test_bit result i ≡ specs.has_changed archetype.now.components current next i }
+{
+    let mut changed = next.present;
+    for i in 0..archetype.components().len() {
+        let same = match (current.component(archetype, i), next.component(archetype, i)) {
+            (Some(one), Some(other)) => one == other,
+            _ => false,
+        };
+        if same {
+            changed &= !(1 << i);
+        }
+    }
+    changed
+}

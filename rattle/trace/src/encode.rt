@@ -1,0 +1,124 @@
+use storage::Entity;
+
+use crate::decode::HEAD_BYTES;
+use crate::{Event, Payload, Scope, Subject};
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
+/// A record's size has to fit in 32 bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct TooLong;
+
+/// The size of an event without its texts and scopes, and of a scope without its name.
+const EVENT_BYTES: usize = 100;
+const SCOPE_BYTES: usize = 36;
+
+/// Appends the event as one record of a `.ktrace` file, or nothing if it is too long. The timestamp is in
+/// microseconds since the file's source started.
+pub fn write_record(out: &mut Vec<u8>, timestamp_us: u64, event: &Event<'_>) -> Result<(), TooLong>
+    ensures writes {
+        result ≡ Ok tt → out.new ≡ out.old ++ specs.record_bytes timestamp_us event.now event.now.payload.scopes.now
+    }
+    ensures refuses {
+        result ≡ Err (record {}) → (out.new ≡ out.old) × (2 ^ 32 ≤ length (specs.event event.now event.now.payload.scopes.now))
+    }
+{
+    let Some(size) = event_size(event) else { return Err(TooLong) };
+    out.reserve(HEAD_BYTES + size as usize);
+    out.push(event.kind.to_byte());
+    out.extend_from_bytes(&timestamp_us.to_le_bytes());
+    out.extend_from_bytes(&size.to_le_bytes());
+    write_event(out, event);
+    Ok(())
+}
+
+/// How many bytes `write_event` appends, if 32 bits can count them.
+pub fn event_size(event: &Event<'_>) -> Option<u32>
+    ensures counts { (size : ℕ) → result ≡ Some size → size ≡ length (specs.event event.now event.now.payload.scopes.now) }
+    ensures refuses { result ≡ None → 2 ^ 32 ≤ length (specs.event event.now event.now.payload.scopes.now) }
+{
+    let mut size = EVENT_BYTES.saturating_add(event.text.len()).saturating_add(event.name.len());
+    for scope in event.payload.scopes {
+        size = size.saturating_add(SCOPE_BYTES).saturating_add(scope.name.len());
+    }
+    if size <= u32::MAX as usize { Some(size as u32) } else { None }
+}
+
+pub(crate) fn write_event(out: &mut Vec<u8>, event: &Event<'_>)
+    requires { length (specs.event event.now event.now.payload.scopes.now) < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ specs.event event.now event.now.payload.scopes.now }
+{
+    out.push(event.role.to_byte());
+    out.extend_from_bytes(&(event.client as u64).to_le_bytes());
+    out.extend_from_bytes(&event.frame.to_le_bytes());
+    write_subject(out, &event.subject);
+    write_change(out, event);
+    write_text(out, event.text);
+    write_text(out, event.name);
+    write_payload(out, &event.payload);
+}
+
+fn write_subject(out: &mut Vec<u8>, subject: &Subject)
+    ensures { out.new ≡ out.old ++ specs.subject subject.now }
+{
+    write_entity(out, subject.server_entity);
+    write_entity(out, subject.local_entity);
+    out.extend_from_bytes(&subject.client_network_id.to_le_bytes());
+    out.extend_from_bytes(&subject.wire_network_id.to_le_bytes());
+    out.extend_from_bytes(&subject.network_version.to_le_bytes());
+    out.extend_from_bytes(&subject.archetype.to_le_bytes());
+}
+
+fn write_change(out: &mut Vec<u8>, event: &Event<'_>)
+    ensures {
+        out.new ≡ out.old ++ specs.change event.now.component event.now.tag event.now.cue_type event.now.previous_mode
+            event.now.mode event.now.remove
+    }
+{
+    write_entity(out, event.component);
+    write_entity(out, event.tag);
+    out.extend_from_bytes(&event.cue_type.to_le_bytes());
+    out.push(event.previous_mode.to_byte());
+    out.push(event.mode.to_byte());
+    out.push(event.remove as u8);
+}
+
+fn write_payload(out: &mut Vec<u8>, payload: &Payload<&[Scope<'_>]>)
+    requires { length (specs.payload payload.now payload.now.scopes.now) < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ specs.payload payload.now payload.now.scopes.now }
+{
+    out.push(payload.source.to_byte());
+    out.extend_from_bytes(&payload.wire_bits.to_le_bytes());
+    out.extend_from_bytes(&payload.payload_bits.to_le_bytes());
+    out.push(payload.tags);
+    out.extend_from_bytes(&(payload.scopes.len() as u32).to_le_bytes());
+    for scope in payload.scopes {
+        write_scope(out, scope);
+    }
+}
+
+fn write_scope(out: &mut Vec<u8>, scope: &Scope<'_>)
+    requires { length scope.now.name.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ specs.scope scope.now }
+{
+    out.extend_from_bytes(&scope.id.to_le_bytes());
+    out.extend_from_bytes(&scope.parent.to_le_bytes());
+    write_text(out, scope.name);
+    out.extend_from_bytes(&scope.begin_bits.to_le_bytes());
+    out.extend_from_bytes(&scope.end_bits.to_le_bytes());
+    out.extend_from_bytes(&scope.payload_bits.to_le_bytes());
+}
+
+fn write_text(out: &mut Vec<u8>, text: &[u8])
+    requires { length text.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ specs.text text.now }
+{
+    out.extend_from_bytes(&(text.len() as u32).to_le_bytes());
+    out.extend_from_bytes(text);
+}
+
+fn write_entity(out: &mut Vec<u8>, entity: Entity)
+    ensures { out.new ≡ out.old ++ specs.entity entity }
+{
+    out.extend_from_bytes(&entity.to_bits().to_le_bytes());
+}

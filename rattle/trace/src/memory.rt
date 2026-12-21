@@ -1,0 +1,42 @@
+use crate::{DecodeError, Event, EventKind, Record, Selection, Tracer, read_records, write_record};
+
+/// Keeps events in memory, for tests and tools. Unlike a file it has each as it was reported, and no added names.
+#[derive(Clone, Default, Debug, Drop)]
+pub struct MemoryTrace {
+    pub selection: Selection,
+    records: Vec<u8>,
+}
+
+impl MemoryTrace {
+    pub fn new(selection: Selection) -> MemoryTrace {
+        MemoryTrace { selection, records: Vec::new() }
+    }
+
+    pub fn records(&self) -> Result<Vec<Record<'_>>, DecodeError> {
+        read_records(&self.records)
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+}
+
+impl Tracer for MemoryTrace {
+    const ENABLED: bool = true;
+
+    fn wants(&self, kind: EventKind, client: u8) -> bool {
+        self.selection.wants(kind, client)
+    }
+
+    fn wants_frame_data(&self) -> bool {
+        self.selection.frame_data
+    }
+
+    fn trace(&mut self, event: &Event<'_>) {
+        if self.wants(event.kind, event.client) {
+            let timestamp_us = 0;
+            // One of 4 GiB or more is left out.
+            let _ = write_record(&mut self.records, timestamp_us, event);
+        }
+    }
+}

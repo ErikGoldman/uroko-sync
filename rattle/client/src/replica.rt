@@ -1,0 +1,495 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use component::{Archetype, ArchetypeId, Components, FrameData, FrameView, Interpolation, NetworkId, changed_components};
+use cue::{Cues, Played};
+use record::ReceivedCue;
+use registry::Registry;
+use storage::Entity;
+use wire::BASELINE_RETENTION;
+
+use crate::errors::Errors;
+use crate::float::plain_single;
+use crate::layout::{place_of, stride_of, take_lowest};
+use crate::options::Mode;
+use crate::ring::{Kept, Ring};
+use crate::world;
+
+/// An entity of the server's, as the client knows it.
+#[derive(Drop)]
+pub(crate) struct Replica<V: Drop> {
+    pub id: NetworkId,
+    pub archetype: ArchetypeId,
+    pub local: Local,
+    pub received: Received,
+    pub following: Following<V>,
+    pub errors: Errors,
+    pub played: Vec<PlayedCue<V>>,
+}
+
+/// The entity in the client's own registry.
+#[derive(Drop)]
+pub(crate) struct Local {
+    pub entity: Option<Entity>,
+    /// The components that were given to it, so that they can be taken away again.
+    pub applied: u64,
+}
+
+/// What came from the server.
+#[derive(Drop)]
+pub(crate) struct Received {
+    /// The last frame that anything came of. 0 before the first state is in.
+    pub frame: u32,
+    /// Whether the entity still exists there.
+    pub exists: bool,
+    states: Ring<()>,
+    /// The state that the last update was relative to, which the server may go on to use after `states` has lost it.
+    referred: u32,
+    saved_frame: u32,
+    saved: FrameData,
+}
+
+/// What it takes to show the entity in one of the modes.
+#[derive(Drop)]
+pub(crate) enum Following<V: Drop> {
+    Snap,
+    Buffered(Buffered<V>),
+    Predicted(Predicted),
+}
+
+#[derive(Drop)]
+pub(crate) struct Buffered<V: Drop> {
+    /// A state for each frame, with the components that are different from the frame before.
+    pub states: Ring<u64>,
+    /// The last frame that was given to the local entity, or 0.
+    pub applied_frame: u32,
+    /// Cues of frames that weren't shown yet.
+    pub cues: Vec<ReceivedCue<V>>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Predicted {
+    /// What was predicted for each frame, and which version of that it is, since frames are predicted again.
+    pub states: Ring<u64>,
+    /// What was displayed of each frame.
+    pub displayed: Ring<Displayed>,
+    /// Go back to this frame before the next one is predicted. 0 if there is nothing to correct.
+    pub rollback: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Displayed {
+    /// The version of the predicted state that this was made from.
+    pub version: u64,
+    /// It is not quite the predicted state, but leads there from what was displayed before.
+    pub is_adjusted: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct PlayedCue<V: Drop> {
+    pub frame: u32,
+    pub value: V,
+    /// Whether it is from the server, rather than only predicted.
+    pub is_confirmed: bool,
+    /// The last resimulation that it came up in.
+    pub seen_in: u64,
+}
+
+/// One of the states that a replica has of its entity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StateOf {
+    Received(u32),
+    Buffered(u32),
+    Predicted(u32),
+}
+
+impl StateOf {
+    pub fn frame(self) -> u32 {
+        match self {
+            StateOf::Received(frame) | StateOf::Buffered(frame) | StateOf::Predicted(frame) => frame,
+        }
+    }
+}
+
+/// How a prediction was wrong.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Contradiction {
+    /// In whether the entity is there, or in its tags, or in which components it has.
+    Presence,
+    /// In the archetype's component at this place, and maybe in others.
+    Component(usize),
+}
+
+/// What became of a cue that was to be played. The number is its place in `played`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CueOutcome {
+    Played(usize),
+    /// It was played before, when it was only predicted.
+    Confirmed(usize),
+    /// It can't be played, or there was nothing new.
+    Nothing,
+}
+
+fn find_state<'a, V: Drop>(
+    received: &'a Received,
+    following: &'a Following<V>,
+    state: StateOf,
+) -> Option<FrameView<'a>> {
+    match (state, following) {
+        (StateOf::Received(frame), _) => received.state_at(frame),
+        (StateOf::Buffered(frame), Following::Buffered(buffered)) => existing(buffered.states.get(frame)),
+        (StateOf::Predicted(frame), Following::Predicted(predicted)) => existing(predicted.states.get(frame)),
+        _ => None,
+    }
+}
+
+impl<V: Drop> Replica<V> {
+    pub fn new(id: NetworkId, archetype_id: ArchetypeId, archetype: &Archetype, following: Following<V>) -> Replica<V> {
+        Replica {
+            id,
+            archetype: archetype_id,
+            local: Local { entity: None, applied: 0 },
+            received: Received {
+                frame: 0,
+                exists: false,
+                states: Ring::new(BASELINE_RETENTION, stride_of(archetype)),
+                referred: 0,
+                saved_frame: 0,
+                saved: FrameData::new(),
+            },
+            following,
+            errors: Errors::new(),
+            played: Vec::new(),
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        match &self.following {
+            Following::Snap => Mode::Snap,
+            Following::Buffered(_) => Mode::Buffered,
+            Following::Predicted(_) => Mode::Predicted,
+        }
+    }
+
+    pub fn state(&self, state: StateOf) -> Option<FrameView<'_>> {
+        find_state(&self.received, &self.following, state)
+    }
+
+    /// Gives the local entity this state, but of the components only those in `components`. Takes away those that the
+    /// state doesn't have. Does nothing if there is no such state or no local entity.
+    #[partial]
+    pub fn apply<C: Components>(
+        &mut self,
+        registry: &mut Registry,
+        available: &C,
+        archetype: &Archetype,
+        state: StateOf,
+        components: u64,
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        let (Some(state), Some(entity)) = (find_state(&self.received, &self.following, state), self.local.entity) else {
+            return;
+        };
+        if state.words.len() != archetype.words() {
+            return;
+        }
+        let tags = archetype.tags();
+        for i in 0..tags.len() {
+            world::set_tag(registry, tags[i].tag, entity, state.tags >> i & 1 != 0);
+        }
+        let mut gone = self.local.applied & !state.present;
+        for _ in 0..gone.count_ones() {
+            if let Some(place) = place_of::<C>(archetype, take_lowest(&mut gone)) {
+                available.remove(place.index, registry, entity);
+            }
+        }
+        let mut given = state.present & components;
+        for _ in 0..given.count_ones() {
+            if let Some(place) = place_of::<C>(archetype, take_lowest(&mut given)) {
+                available.apply(place.index, registry, entity, &state.words[place.offset..place.offset + place.words]);
+            }
+        }
+        self.local.applied = state.present;
+    }
+
+    /// Shows a cue, unless it was shown already.
+    pub fn play_cue<Q: Cues<Value = V>>(
+        &mut self,
+        registry: &mut Registry,
+        cues: &Q,
+        cue: ReceivedCue<V>,
+        late_seconds: f32,
+        is_confirmed: bool,
+        resimulation: u64,
+    ) -> CueOutcome {
+        for i in 0..self.played.len() {
+            let Some(played) = self.played.get_mut(i) else {
+                break;
+            };
+            if played.frame == cue.frame && cues.same(&played.value, &cue.value) {
+                let is_news = is_confirmed && !played.is_confirmed;
+                played.is_confirmed = played.is_confirmed || is_confirmed;
+                played.seen_in = resimulation;
+                return if is_news { CueOutcome::Confirmed(i) } else { CueOutcome::Nothing };
+            }
+        }
+        let Some(entity) = self.local.entity else {
+            return CueOutcome::Nothing;
+        };
+        let played = Played { frame: cue.frame, late_seconds };
+        if !registry.is_alive(entity) || !cues.play(registry, entity, &cue.value, played) {
+            return CueOutcome::Nothing;
+        }
+        let ReceivedCue { frame, value } = cue;
+        self.played.push(PlayedCue { frame, value, is_confirmed, seen_in: resimulation });
+        CueOutcome::Played(self.played.len() - 1)
+    }
+
+    /// Takes back the predicted cues of these frames that didn't come up again in this resimulation, or that the server
+    /// hasn't confirmed if none is given. Each is given to `taken_back`.
+    pub fn roll_back_cues<Q: Cues<Value = V>, F: FnMut(&PlayedCue<V>) + Unconditional + Drop>(
+        &mut self,
+        registry: &mut Registry,
+        cues: &Q,
+        first: u32,
+        last: u32,
+        resimulation: Option<u64>,
+        mut taken_back: F,
+    ) {
+        let entity = self.local.entity;
+        self.played.retain(|played| {
+            let is_wrong = !played.is_confirmed
+                && first <= played.frame
+                && played.frame <= last
+                && Some(played.seen_in) != resimulation;
+            if is_wrong {
+                if let Some(entity) = entity {
+                    if registry.is_alive(entity) {
+                        cues.roll_back(registry, entity, &played.value);
+                        taken_back(played);
+                    }
+                }
+            }
+            !is_wrong
+        });
+    }
+
+    /// Forgets the cues that are too old to come again.
+    pub fn forget_cues_before(&mut self, frame: u32) {
+        self.played.retain(|played| played.frame >= frame);
+    }
+
+    /// Whether and how the server's state shows that what was predicted for its frame is wrong.
+    pub fn contradiction<C: Components>(
+        &self,
+        available: &C,
+        archetype: &Archetype,
+        frame: u32,
+        state: FrameView<'_>,
+    ) -> Option<Contradiction>
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        let Following::Predicted(predicted) = &self.following else {
+            return None;
+        };
+        let kept = predicted.states.get(frame)?;
+        if !kept.exists || kept.state.tags != state.tags || kept.state.present != state.present {
+            return Some(Contradiction::Presence);
+        }
+        if kept.state.words.len() != archetype.words() || state.words.len() != archetype.words() {
+            return None;
+        }
+        for i in 0..archetype.components().len() {
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            if let (Some(one), Some(other)) = (kept.state.component(archetype, i), state.component(archetype, i)) {
+                if available.should_roll_back(place.index, one, other) {
+                    return Some(Contradiction::Component(i));
+                }
+            }
+        }
+        None
+    }
+
+    /// Starts the buffered states with the last one that came.
+    pub fn buffer_latest(&mut self) {
+        if let (Following::Buffered(buffered), Some(state)) = (&mut self.following, self.received.latest()) {
+            buffered.states.put(self.received.frame, state, state.present);
+        }
+    }
+
+    /// Fills in the buffered states after the last one that came, up to this one, or up to the frame in which the entity
+    /// is gone.
+    pub fn buffer_through<C: Components>(
+        &mut self,
+        available: &C,
+        archetype: &Archetype,
+        frame: u32,
+        state: Option<FrameView<'_>>,
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        let Following::Buffered(buffered) = &mut self.following else {
+            return;
+        };
+        let last = self.received.frame;
+        if let Some(from) = self.received.latest() {
+            let first = last.wrapping_add(1).max(frame.saturating_sub(buffered.states.capacity() - 1));
+            let is_known = self.local.entity.is_some() || from.present != 0;
+            for current in first..frame {
+                if is_known {
+                    let alpha = fraction(current.wrapping_sub(last), frame.wrapping_sub(last));
+                    buffered.fill(available, archetype, current, from, state, alpha);
+                } else {
+                    buffered.states.put_nothing(current, 0);
+                }
+            }
+        }
+        match state {
+            Some(state) => {
+                let changed = buffered.changed_since_previous(archetype, frame, state);
+                buffered.states.put(frame, state, changed);
+            }
+            None => buffered.states.put_nothing(frame, 0),
+        }
+    }
+}
+
+impl<V: Drop> Buffered<V> {
+    pub fn new(capacity: usize, archetype: &Archetype) -> Buffered<V>
+        requires { specs.IsCapacity capacity }
+    {
+        Buffered { states: Ring::new(capacity, stride_of(archetype)), applied_frame: 0, cues: Vec::new() }
+    }
+
+    fn changed_since_previous(&self, archetype: &Archetype, frame: u32, state: FrameView<'_>) -> u64 {
+        match existing(self.states.get(frame.wrapping_sub(1))) {
+            Some(previous) if previous.words.len() == archetype.words() && state.words.len() == archetype.words() => {
+                changed_components(archetype, previous, state)
+            }
+            _ => state.present,
+        }
+    }
+
+    /// Writes a state that lies `alpha` of the way between two others, as far as its components can be interpolated.
+    fn fill<C: Components>(
+        &mut self,
+        available: &C,
+        archetype: &Archetype,
+        frame: u32,
+        from: FrameView<'_>,
+        to: Option<FrameView<'_>>,
+        alpha: f32,
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    {
+        self.states.put(frame, from, 0);
+        if let Some(to) = to {
+            let written = self.states.rewrite(frame);
+            if from.words.len() == archetype.words()
+                && to.words.len() == archetype.words()
+                && written.words.len() == archetype.words()
+            {
+                for i in 0..archetype.components().len() {
+                    let Some(place) = place_of::<C>(archetype, i) else {
+                        continue;
+                    };
+                    if place.interpolation != Interpolation::Interpolate || !from.has(i) || !to.has(i) {
+                        continue;
+                    }
+                    let words = place.offset..place.offset + place.words;
+                    available.interpolate(
+                        place.index,
+                        &from.words[words.clone()],
+                        &to.words[words.clone()],
+                        alpha,
+                        &mut written.words[words],
+                    );
+                }
+            }
+        }
+        let changed = match self.states.get(frame) {
+            Some(kept) => self.changed_since_previous(archetype, frame, kept.state),
+            None => u64::MAX,
+        };
+        *self.states.rewrite(frame).extra = changed;
+    }
+}
+
+impl Predicted {
+    pub fn new(capacity: usize, archetype: &Archetype) -> Predicted
+        requires { specs.IsCapacity capacity }
+    {
+        Predicted {
+            states: Ring::new(capacity, stride_of(archetype)),
+            displayed: Ring::new(capacity, stride_of(archetype)),
+            rollback: 0,
+        }
+    }
+}
+
+impl Received {
+    /// The last state that came, unless the entity is gone.
+    pub fn latest(&self) -> Option<FrameView<'_>> {
+        self.state_at(self.frame)
+    }
+
+    /// The state that came with this frame, if it is kept.
+    pub fn state_at(&self, frame: u32) -> Option<FrameView<'_>> {
+        if let Some(kept) = self.states.get(frame) {
+            return if kept.exists { Some(kept.state) } else { None };
+        }
+        if frame != 0 && frame == self.saved_frame { Some(self.saved.view()) } else { None }
+    }
+
+    /// Keeps this state until an update refers to another one.
+    pub fn refer_to(&mut self, frame: u32) {
+        self.referred = frame;
+    }
+
+    pub fn put(&mut self, frame: u32, state: FrameView<'_>) {
+        self.make_room_for(frame);
+        self.states.put(frame, state, ());
+        self.frame = frame;
+        self.exists = true;
+    }
+
+    /// Notes that the entity is gone.
+    pub fn put_nothing(&mut self, frame: u32) {
+        self.make_room_for(frame);
+        self.states.put_nothing(frame, ());
+        self.frame = frame;
+        self.exists = false;
+    }
+
+    fn make_room_for(&mut self, frame: u32) {
+        if self.referred == 0 || self.states.frame_in_place_of(frame) != self.referred {
+            return;
+        }
+        if let Some(kept) = self.states.get(self.referred) {
+            self.saved.copy_from(kept.state);
+            self.saved_frame = self.referred;
+        }
+    }
+}
+
+impl Local {
+    pub fn new(entity: Option<Entity>) -> Local {
+        Local { entity, applied: 0 }
+    }
+}
+
+/// How far `part` is of `whole`, as the C++ computes it: in floats, from the frame numbers.
+fn fraction(part: u32, whole: u32) -> f32 {
+    let (part, whole): (MaybeNan<f32>, MaybeNan<f32>) = (part.cast(), whole.cast());
+    plain_single(part / whole)
+}
+
+pub(crate) fn existing<M: Copy>(kept: Option<Kept<'_, M>>) -> Option<FrameView<'_>> {
+    match kept {
+        Some(kept) if kept.exists => Some(kept.state),
+        _ => None,
+    }
+}

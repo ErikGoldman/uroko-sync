@@ -1,0 +1,223 @@
+use storage::Entity;
+
+use crate::unread::Unread;
+use crate::{DecodeError, Event, EventKind, Mode, Payload, PayloadSource, Role, Scope, Subject};
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
+/// The size of what comes before a record's event.
+pub(crate) const HEAD_BYTES: usize = 13;
+
+/// One record of a `.ktrace` file. Its texts are those of the bytes that it was read from.
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Record<'a> {
+    /// Microseconds since the file's source started.
+    pub timestamp_us: u64,
+    pub event: Event<'a, Vec<Scope<'a>>>,
+}
+
+/// What a record starts with.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct RecordHead {
+    pub kind: u8,
+    pub timestamp_us: u64,
+    /// How long the event after it is.
+    pub size: u32,
+}
+
+/// The record at the front of the bytes, or None if they end before it does, as in a file whose writer was stopped.
+pub fn read_record<'a>(input: &mut Unread<'a>) -> Result<Option<Record<'a>>, DecodeError>
+    ensures reads_back {
+        (it : _) (rest : List ℕ) → it.timestamp_us < 2 ^ 64 → specs.EventFits it.event it.event.payload.scopes
+        → length (specs.read_event_bytes it.event) < 2 ^ 32
+        → input.old ≡ specs.record_bytes it.timestamp_us it.event it.event.payload.scopes ++ rest
+        → (result ≡ Ok (Some it)) × (input.new ≡ rest)
+    }
+    ensures shrinks { (it : _) → result ≡ Ok (Some it) → length input.new < length input.old }
+{
+    let Ok(head) = read_head(input) else { return Ok(None) };
+    let Ok(event) = input.read_slice(head.size as usize) else { return Ok(None) };
+    Ok(Some(read_event(head, event)?))
+}
+
+pub(crate) fn read_head(input: &mut Unread<'_>) -> Result<RecordHead, DecodeError>
+    ensures reads_back {
+        (kind timestamp_us size : ℕ) (rest : List ℕ) → timestamp_us < 2 ^ 64 → size < 2 ^ 32
+        → input.old ≡ [ kind ] ++ (little_endian 8 timestamp_us ++ (little_endian 4 size ++ rest))
+        → (result ≡ Ok (record { kind = kind; timestamp_us = timestamp_us; size = size })) × (input.new ≡ rest)
+    }
+    ensures shrinks { (it : _) → result ≡ Ok it → length input.new < length input.old }
+{
+    Ok(RecordHead { kind: input.read_u8()?, timestamp_us: input.read_u64()?, size: input.read_u32()? })
+}
+
+/// Reads the event that comes after the head and is all of `bytes`.
+pub(crate) fn read_event<'a>(head: RecordHead, bytes: &'a [u8]) -> Result<Record<'a>, DecodeError>
+    ensures {
+        (it : _) → head.timestamp_us ≡ it.timestamp_us → head.kind ≡ specs.kind_byte it.event.kind
+        → specs.EventFits it.event it.event.payload.scopes → bytes.now ≡ specs.read_event_bytes it.event
+        → result ≡ Ok it
+    }
+{
+    let Some(kind) = EventKind::from_byte(head.kind) else { return Err(DecodeError::UnknownValue) };
+    let mut input = Unread::new(bytes);
+    let event = read_fields(&mut input, kind)?;
+    if !input.is_empty() {
+        return Err(DecodeError::TrailingBytes);
+    }
+    Ok(Record { timestamp_us: head.timestamp_us, event })
+}
+
+fn read_fields<'a>(input: &mut Unread<'a>, kind: EventKind) -> Result<Event<'a, Vec<Scope<'a>>>, DecodeError>
+    ensures {
+        specs.ReadsBack specs.read_event_bytes (λ it. (it.kind ≡ kind) × specs.EventFits it it.payload.scopes)
+            input.old input.new result
+    }
+{
+    let role = read_role(input)?;
+    let client = read_client(input)?;
+    let frame = input.read_u32()?;
+    let subject = read_subject(input)?;
+    let change = read_change(input)?;
+    let text = read_text(input)?;
+    let name = read_text(input)?;
+    let payload = read_payload(input)?;
+    Ok(Event {
+        kind,
+        role,
+        client,
+        frame,
+        subject,
+        component: change.component,
+        tag: change.tag,
+        cue_type: change.cue_type,
+        previous_mode: change.previous_mode,
+        mode: change.mode,
+        remove: change.remove,
+        text,
+        name,
+        payload,
+    })
+}
+
+fn read_role(input: &mut Unread<'_>) -> Result<Role, DecodeError>
+    ensures { specs.ReadsBack (λ it. [ specs.role_byte it ]) specs.Any input.old input.new result }
+{
+    Role::from_byte(input.read_u8()?).ok_or(DecodeError::UnknownValue)
+}
+
+/// Files have 64 bits for a client's id. C++ ignores all but the lowest 8, and so do we.
+fn read_client(input: &mut Unread<'_>) -> Result<u8, DecodeError>
+    ensures { specs.ReadsBack (little_endian 8) (λ it. it < 2 ^ 8) input.old input.new result }
+{
+    Ok((input.read_u64()? % 256) as u8)
+}
+
+fn read_subject(input: &mut Unread<'_>) -> Result<Subject, DecodeError>
+    ensures { specs.ReadsBack specs.subject specs.SubjectFits input.old input.new result }
+{
+    Ok(Subject {
+        server_entity: read_entity(input)?,
+        local_entity: read_entity(input)?,
+        client_network_id: input.read_u64()?,
+        wire_network_id: input.read_u32()?,
+        network_version: input.read_u32()?,
+        archetype: input.read_u32()?,
+    })
+}
+
+/// The fields from `component` to `remove`.
+#[derive(Drop)]
+pub(crate) struct Change {
+    component: Entity,
+    tag: Entity,
+    cue_type: u16,
+    previous_mode: Mode,
+    mode: Mode,
+    remove: bool,
+}
+
+fn read_change(input: &mut Unread<'_>) -> Result<Change, DecodeError>
+    ensures {
+        (component tag : _) (cue_type : ℕ) (previous_mode mode : _) (remove : Bool) (rest : List ℕ)
+        → specs.ChangeFits component tag cue_type
+        → input.old ≡ specs.change component tag cue_type previous_mode mode remove ++ rest
+        → (result ≡ Ok (record {
+            component = component; tag = tag; cue_type = cue_type;
+            previous_mode = previous_mode; mode = mode; remove = remove
+          })) × (input.new ≡ rest)
+    }
+{
+    Ok(Change {
+        component: read_entity(input)?,
+        tag: read_entity(input)?,
+        cue_type: input.read_u16()?,
+        previous_mode: read_mode(input)?,
+        mode: read_mode(input)?,
+        remove: input.read_u8()? != 0,
+    })
+}
+
+fn read_mode(input: &mut Unread<'_>) -> Result<Mode, DecodeError>
+    ensures { specs.ReadsBack (λ it. [ specs.mode_byte it ]) specs.Any input.old input.new result }
+{
+    Mode::from_byte(input.read_u8()?).ok_or(DecodeError::UnknownValue)
+}
+
+fn read_payload<'a>(input: &mut Unread<'a>) -> Result<Payload<Vec<Scope<'a>>>, DecodeError>
+    ensures {
+        specs.ReadsBack (λ it. specs.payload it it.scopes) (λ it. specs.PayloadFits it it.scopes)
+            input.old input.new result
+    }
+{
+    Ok(Payload {
+        source: PayloadSource::from_byte(input.read_u8()?).ok_or(DecodeError::UnknownValue)?,
+        wire_bits: input.read_u64()?,
+        payload_bits: input.read_u64()?,
+        tags: input.read_u8()?,
+        scopes: read_scopes(input)?,
+    })
+}
+
+fn read_scopes<'a>(input: &mut Unread<'a>) -> Result<Vec<Scope<'a>>, DecodeError>
+    ensures {
+        specs.ReadsBack (λ scopes. little_endian 4 (length scopes) ++ specs.each_scope scopes)
+            (λ scopes. (length scopes < 2 ^ 32) × specs.ScopesFit scopes) input.old input.new result
+    }
+{
+    let count = input.read_u32()?;
+    let mut scopes: Vec<Scope<'a>> = Vec::new();
+    // Nothing is reserved, since the count may be false.
+    for _ in 0..count {
+        scopes.push(read_scope(input)?);
+    }
+    Ok(scopes)
+}
+
+fn read_scope<'a>(input: &mut Unread<'a>) -> Result<Scope<'a>, DecodeError>
+    ensures { specs.ReadsBack specs.scope specs.ScopeFits input.old input.new result }
+{
+    Ok(Scope {
+        id: input.read_u32()?,
+        parent: input.read_u32()?,
+        name: read_text(input)?,
+        begin_bits: input.read_u64()?,
+        end_bits: input.read_u64()?,
+        payload_bits: input.read_u64()?,
+    })
+}
+
+fn read_text<'a>(input: &mut Unread<'a>) -> Result<&'a [u8], DecodeError>
+    ensures {
+        specs.ReadsBack (λ it. specs.text it.now) (λ it. length it.now < 2 ^ 32) input.old input.new result
+    }
+{
+    let size = input.read_u32()?;
+    input.read_slice(size as usize)
+}
+
+fn read_entity(input: &mut Unread<'_>) -> Result<Entity, DecodeError>
+    ensures { specs.ReadsBack specs.entity specs.EntityFits input.old input.new result }
+{
+    Ok(Entity::from_bits(input.read_u64()?))
+}

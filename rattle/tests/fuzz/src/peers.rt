@@ -1,0 +1,179 @@
+//! A server and a client in the states that packets are fuzzed against, and valid packets that real ones sent.
+
+use bit_buffer::BitBuffer;
+use client::ClientOptions;
+use component::ArchetypeId;
+use fixture::{
+    ClientHost, NETWORKED, NetworkedCodec, NetworkedPosition, PlainClient, PlainServer, Position, SECONDS_PER_FRAME,
+    ServerHost, World, define_position_actor, message_of,
+};
+use server::ServerOptions;
+use storage::Entity;
+use wire::{Message, Protocol};
+
+pub const PEER: u8 = 1;
+pub const TOKEN: &[u8] = b"token";
+
+#[derive(Drop)]
+pub struct ServerSide {
+    pub world: World,
+    pub server: PlainServer,
+    pub host: ServerHost,
+    pub archetype: ArchetypeId,
+    pub entities: Vec<Entity>,
+}
+
+#[derive(Drop)]
+pub struct ClientSide {
+    pub world: World,
+    pub client: PlainClient,
+    pub host: ClientHost,
+}
+
+impl ServerSide {
+    /// A server whose clients give inputs, without any client yet.
+    pub fn fresh(options: ServerOptions) -> ServerSide {
+        let (mut world, mut schema) = World::new();
+        let archetype = define_position_actor(&world, &mut schema);
+        schema.set_input(NETWORKED);
+        let server = PlainServer::new(&mut world.registry, schema, options);
+        ServerSide { world, server, host: ServerHost::default(), archetype, entities: Vec::new() }
+    }
+
+    /// A server that has sent its client an update of one entity, and the update.
+    pub fn connected() -> (ServerSide, BitBuffer) {
+        let mut side = ServerSide::fresh(ServerOptions::new(Protocol::default()));
+        assert!(side.server.add_client(PEER, &mut side.host));
+        let owned = side.world.registry.create();
+        assert!(side.server.schema().set_owner(&mut side.world.registry, owned, PEER));
+        side.spawn(Position { x: 1.0, y: 2.0 });
+        let update = with_message(&side.tick(), Message::ServerUpdate);
+        (side, update)
+    }
+
+    pub fn spawn(&mut self, position: Position) {
+        let entity = self.world.spawn(self.server.schema(), self.archetype);
+        self.world.set_position(entity, position);
+        self.entities.push(entity);
+    }
+
+    pub fn tick(&mut self) -> Vec<BitBuffer> {
+        assert!(self.server.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.host));
+        self.host.take_sent()
+    }
+
+    pub fn process(&mut self, packet: &BitBuffer) -> bool {
+        self.server.process(PEER as u64, &mut packet.clone(), &mut self.host)
+    }
+}
+
+impl ClientSide {
+    pub fn new(options: ClientOptions) -> ClientSide {
+        let (mut world, mut schema) = World::new();
+        define_position_actor(&world, &mut schema);
+        schema.set_input(NETWORKED);
+        let client = PlainClient::new(&mut world.registry, schema, options).ok().unwrap();
+        ClientSide { world, client, host: ClientHost::default() }
+    }
+
+    pub fn connected() -> ClientSide {
+        ClientSide::new(ClientOptions::connected(Protocol::default(), PEER))
+    }
+
+    pub fn connecting() -> ClientSide {
+        ClientSide::new(ClientOptions::connecting(Protocol::default(), TOKEN))
+    }
+
+    /// Gives the player's entity its input, so that the client has inputs to send.
+    pub fn give_input(&mut self, input: NetworkedPosition) {
+        if self.world.registry.entities_with(self.world.keys.owner.id()).members().is_empty() {
+            let owned = self.world.registry.create();
+            assert!(self.client.schema().set_owner(&mut self.world.registry, owned, PEER));
+        }
+        self.client.set_input(&mut self.world.registry, &NetworkedCodec, &input);
+    }
+
+    pub fn process(&mut self, packet: &BitBuffer) -> bool {
+        self.client.process(&mut self.world.registry, &mut packet.clone(), &mut self.host)
+    }
+
+    pub fn tick(&mut self, seconds: f64) -> Vec<BitBuffer> {
+        assert!(self.client.tick(&mut self.world.registry, seconds, &mut self.host));
+        std::mem::take(&mut self.host.sent)
+    }
+}
+
+pub fn with_message(packets: &[BitBuffer], message: Message) -> BitBuffer {
+    packets.iter().find(|packet| message_of(packet) == Some(message)).unwrap().clone()
+}
+
+/// Packets that a real server and client sent, of every kind, to damage.
+#[derive(Drop)]
+pub struct ValidPackets {
+    /// The first two updates of the server in `ServerSide::connected`, each of which a fresh client takes in.
+    pub first_update: BitBuffer,
+    pub second_update: BitBuffer,
+    pub accepted: BitBuffer,
+    pub to_client: Vec<BitBuffer>,
+    pub ping: BitBuffer,
+    pub connect_request: BitBuffer,
+    pub ack: BitBuffer,
+    pub to_server: Vec<BitBuffer>,
+}
+
+impl ValidPackets {
+    pub fn new() -> ValidPackets {
+        let (connect_request, accepted, connect_ack) = handshake();
+        let refused = refusal(&connect_request);
+        let (mut server, first_update) = ServerSide::connected();
+        server.world.registry.write(&server.world.keys.position, server.entities[0]).unwrap().x = 3.0;
+        let second_update = with_message(&server.tick(), Message::ServerUpdate);
+        let (ping, input) = ping_and_input();
+        assert!(server.process(&ping));
+        let pong = with_message(&server.host.take_sent(), Message::Pong);
+        let ack = acknowledgement(&first_update);
+        ValidPackets {
+            to_client: vec![first_update.clone(), second_update.clone(), accepted.clone(), refused, pong],
+            to_server: vec![connect_request.clone(), connect_ack, ack.clone(), ping.clone(), input],
+            first_update,
+            second_update,
+            accepted,
+            ping,
+            connect_request,
+            ack,
+        }
+    }
+}
+
+/// A client's request to connect, the server's acceptance, and the client's acknowledgement of that.
+fn handshake() -> (BitBuffer, BitBuffer, BitBuffer) {
+    let mut server = ServerSide::fresh(ServerOptions::new(Protocol::default()));
+    let mut client = ClientSide::connecting();
+    let request = with_message(&client.tick(0.0), Message::ConnectRequest);
+    assert!(server.process(&request));
+    let accepted = with_message(&server.host.take_sent(), Message::ConnectResponse);
+    assert!(client.process(&accepted));
+    let acknowledgement = with_message(&client.tick(0.0), Message::ConnectAck);
+    (request, accepted, acknowledgement)
+}
+
+fn refusal(request: &BitBuffer) -> BitBuffer {
+    let mut server = ServerSide::fresh(ServerOptions::new(Protocol::default()));
+    server.host.refusal = Some(b"bad token".to_vec());
+    assert!(server.process(request));
+    with_message(&server.host.take_sent(), Message::ConnectResponse)
+}
+
+/// What a client that has heard nothing from the server sends in its first frame.
+fn ping_and_input() -> (BitBuffer, BitBuffer) {
+    let mut client = ClientSide::connected();
+    client.give_input(NetworkedPosition { x: 1.0, y: 2.0 });
+    let sent = client.tick(SECONDS_PER_FRAME);
+    (with_message(&sent, Message::Ping), with_message(&sent, Message::Input))
+}
+
+fn acknowledgement(update: &BitBuffer) -> BitBuffer {
+    let mut client = ClientSide::connected();
+    assert!(client.process(update));
+    with_message(&client.tick(0.0), Message::ClientAck)
+}

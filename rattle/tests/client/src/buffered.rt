@@ -1,0 +1,236 @@
+use client::Mode;
+
+use crate::fixtures::{Match, Pos, ROCK, SECRET, connected_options};
+
+fn buffered_match(players: usize) -> Match {
+    Match::with_options(players, |options| options.default_mode = Mode::Buffered)
+}
+
+#[test]
+fn a_buffered_entity_appears_when_its_first_frame_is_shown() {
+    let mut game = buffered_match(1);
+    let rock = game.spawn(ROCK, 1);
+    let frame = game.send_frame(1);
+    let id = game.id_on(1, rock);
+    let player = game.player(1);
+    assert!(player.client.has_entity(id));
+    assert_eq!(player.client.mode_of(id), Some(Mode::Buffered));
+    assert_eq!(player.local(id), None);
+    player.show(frame - 1);
+    assert_eq!(player.local(id), None);
+    player.show(frame);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 1, y: 0 }));
+}
+
+#[test]
+fn shown_frames_between_two_states_are_interpolated_and_steps_are_held() {
+    let mut game = buffered_match(1);
+    let rock = game.spawn(ROCK, 0);
+    game.world.set_hp(rock, 10);
+    let first = game.send_frame(1);
+    game.world.set_pos(rock, 30, 60);
+    game.world.set_hp(rock, 40);
+    game.server_frame();
+    game.server_frame();
+    game.player(1).inbox.clear();
+    let last = game.send_frame(1);
+    assert_eq!(last, first + 3);
+
+    let expected = [(0, 10), (10, 10), (20, 10), (30, 40)];
+    for (i, (x, hp)) in expected.iter().enumerate() {
+        game.player(1).show(first + i as u32);
+        assert_eq!(game.pos_on(1, rock), Some(Pos { x: *x, y: 2 * *x }), "frame {i}");
+        assert_eq!(game.hp_on(1, rock), Some(*hp), "frame {i}");
+    }
+}
+
+#[test]
+fn tags_removals_and_destroys_of_a_buffered_entity_wait_for_their_frame() {
+    let mut game = buffered_match(1);
+    let secret = game.spawn_owned(SECRET, 1, 0);
+    let keys = game.world.keys.clone();
+    let created = game.send_frame(1);
+    assert!(game.world.registry.add_tag(keys.red, secret));
+    assert!(game.world.registry.remove(&keys.hp, secret).is_some());
+    let changed = game.send_frame(1);
+    let id = game.id_on(1, secret);
+    assert!(game.world.registry.destroy(secret));
+    let destroyed = game.send_frame(1);
+
+    let player = game.player(1);
+    player.show(created);
+    let local = player.local(id).unwrap();
+    assert_eq!((player.world.hp(local), player.world.has_tag(keys.red, local)), (Some(100), false));
+    player.show(changed);
+    assert_eq!((player.world.hp(local), player.world.has_tag(keys.red, local)), (None, true));
+    assert_eq!(player.local(id), Some(local));
+    assert_eq!(player.client.network_id_of(local), id);
+    player.show(destroyed);
+    assert!(!player.world.registry.is_alive(local));
+    assert_eq!(player.client.has_entity(id), false);
+}
+
+#[test]
+fn a_new_owner_sees_owner_only_values_from_the_frame_of_the_change() {
+    let mut game = buffered_match(2);
+    let secret = game.spawn_owned(SECRET, 1, 0);
+    game.world.set_hp(secret, 42);
+    let before = game.send_frame(1);
+    game.deliver(2);
+    assert!(game.server.schema().set_owner(&mut game.world.registry, secret, 2));
+    let after = game.send_frame(1);
+    game.deliver(2);
+
+    let hp_seen = |game: &mut Match, frame: u32| {
+        [1u8, 2].map(|client| {
+            game.player(client).show(frame);
+            game.hp_on(client, secret)
+        })
+    };
+    assert_eq!(hp_seen(&mut game, before), [Some(42), None]);
+    assert_eq!(hp_seen(&mut game, after), [None, Some(42)]);
+}
+
+#[test]
+fn showing_a_frame_marks_only_the_components_that_changed() {
+    let mut game = buffered_match(1);
+    let rock = game.spawn(ROCK, 1);
+    game.world.set_hp(rock, 10);
+    let first = game.send_frame(1);
+    game.world.set_pos(rock, 2, 0);
+    let moved = game.send_frame(1);
+    game.world.set_hp(rock, 20);
+    let hurt = game.send_frame(1);
+    let keys = game.world.keys.clone();
+    game.player(1).show(first);
+    let local = game.on(1, rock).unwrap();
+
+    let dirty_after = |game: &mut Match, frame: u32| {
+        let registry = &mut game.player(1).world.registry;
+        registry.clear_all_dirty(keys.pos.id());
+        registry.clear_all_dirty(keys.hp.id());
+        game.player(1).show(frame);
+        let registry = &game.player(1).world.registry;
+        (registry.is_dirty(keys.pos.id(), local), registry.is_dirty(keys.hp.id(), local))
+    };
+    assert_eq!(dirty_after(&mut game, moved), (true, false));
+    assert_eq!(dirty_after(&mut game, hurt), (false, true));
+    assert_eq!(game.hp_on(1, rock), Some(20));
+}
+
+#[test]
+fn an_entity_without_a_state_for_the_shown_frame_is_counted_as_missed_and_others_still_move() {
+    let mut game = buffered_match(1);
+    let moving = game.spawn(ROCK, 1);
+    let still = game.spawn(ROCK, 2);
+    let first = game.send_frame(1);
+    game.world.set_pos(moving, 3, 0);
+    let second = game.send_frame(1);
+
+    let player = game.player(1);
+    player.show(second);
+    assert_eq!(game.pos_on(1, moving), Some(Pos { x: 3, y: 0 }));
+    assert_eq!(game.on(1, still), None);
+    let stats = game.player(1).client.stats();
+    assert_eq!((stats.buffered_frames_due, stats.buffered_frames_missed), (2, 1));
+    assert!(first < second);
+}
+
+#[test]
+fn a_destroyed_entity_that_comes_back_is_a_new_entity_from_its_new_frame() {
+    let mut game = buffered_match(1);
+    let first = game.spawn(ROCK, 1);
+    let created = game.send_frame(1);
+    let first_id = game.id_on(1, first);
+    assert!(game.world.registry.destroy(first));
+    let destroyed = game.send_frame(1);
+    game.player(1).show(created);
+    let first_local = game.player(1).local(first_id).unwrap();
+    game.player(1).show(destroyed);
+    assert!(!game.player(1).world.registry.is_alive(first_local));
+
+    let mut second = game.spawn(ROCK, 5);
+    let mut recreated = game.send_frame(1);
+    while game.id_on(1, second).wire_id() != first_id.wire_id() {
+        assert!(game.world.registry.destroy(second));
+        game.send_frame(1);
+        second = game.spawn(ROCK, 5);
+        recreated = game.send_frame(1);
+    }
+    let second_id = game.id_on(1, second);
+    game.player(1).show(recreated - 1);
+    assert_eq!(game.player(1).local(second_id), None);
+    game.player(1).show(recreated);
+    let second_local = game.player(1).local(second_id).unwrap();
+    assert_ne!(second_local, first_local);
+    assert_eq!(game.pos_on(1, second), Some(Pos { x: 5, y: 0 }));
+}
+
+#[test]
+fn creates_and_destroys_for_frames_already_shown_happen_at_once() {
+    let mut game = buffered_match(1);
+    game.server_frame();
+    let shown = game.server.frame() + 5;
+    game.player(1).show(shown);
+    let rock = game.spawn(ROCK, 7);
+    let created = game.send_frame(1);
+    assert!(created <= shown);
+    let local = game.on(1, rock).unwrap();
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 7, y: 0 }));
+
+    assert!(game.world.registry.destroy(rock));
+    game.send_frame(1);
+    assert!(!game.player(1).world.registry.is_alive(local));
+    assert_eq!(game.player(1).client.entity_count(), 0);
+}
+
+#[test]
+fn buffered_entities_repopulate_after_all_are_destroyed_and_made_again() {
+    let mut game = buffered_match(1);
+    for round in 0..3 {
+        let rocks: Vec<_> = (0..24).map(|i| game.spawn(ROCK, round * 100 + i)).collect();
+        let frame = game.send_frame(1);
+        game.player(1).show(frame);
+        assert_eq!(game.player(1).world.positioned().len(), 24);
+        for rock in rocks.iter() {
+            assert_eq!(game.pos_on(1, *rock).map(|pos| pos.x / 100), Some(round));
+            assert!(game.world.registry.destroy(*rock));
+        }
+        let frame = game.send_frame(1);
+        game.player(1).show(frame);
+        assert_eq!(game.player(1).world.positioned().len(), 0);
+    }
+}
+
+#[test]
+fn states_that_the_buffer_has_no_room_for_any_more_are_never_shown() {
+    let mut options = connected_options(1);
+    options.default_mode = Mode::Buffered;
+    options.clock.buffered_lag.capacity = 4;
+    let mut game = Match::new(0);
+    game.join_with(options);
+    let rock = game.spawn(ROCK, 0);
+    let mut frames = Vec::new();
+    for _ in 0..8 {
+        game.world.set_pos(rock, 10 * (game.server.frame() as i32 + 1), 0);
+        frames.push(game.send_frame(1));
+    }
+    let id = game.id_on(1, rock);
+    let player = game.player(1);
+    player.show(frames[1]);
+    assert_eq!(player.local(id), None);
+    player.show(frames[7]);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 10 * frames[7] as i32, y: 0 }));
+}
+
+#[test]
+fn the_buffered_lag_can_be_set_within_the_capacity() {
+    let mut options = connected_options(1);
+    options.clock.buffered_lag.capacity = 4;
+    let mut game = Match::new(0);
+    game.join_with(options);
+    let client = &mut game.player(1).client;
+    assert!(client.set_buffered_frame_lag(3));
+    assert!(!client.set_buffered_frame_lag(4));
+    assert_eq!(client.clock_stats().buffered_lag.target, 3);
+}

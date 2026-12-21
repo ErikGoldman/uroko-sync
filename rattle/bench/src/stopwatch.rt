@@ -1,0 +1,6 @@
+use std::time::Instant;
+
+/// Adds the time since `started` to a total in seconds, as the C++ programs' `ScopedTimer` does when it ends.
+pub fn add_since(total_seconds: &mut f64, started: Instant) {
+    *total_seconds += started.elapsed().as_secs_f64();
+}

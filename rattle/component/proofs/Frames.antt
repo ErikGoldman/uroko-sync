@@ -1,0 +1,130 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Frames ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, bit_or, cond, eqb, false, inl, inr, length, ltb, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.component.crate.needs use
+    frame-changed_components-loop-i-preserved-goal, frame-changed_components-returns-goal,
+    frame-impl-FrameData-component_mut-index-requires-goal,
+    frame-impl-FrameData-component_mut-overflow_add-result-goal,
+    frame-impl-FrameData-component_mut-returns-clause-marks-goal,
+    frame-impl-FrameData-component_mut-returns-clause-size-goal,
+    frame-impl-FrameView-a-component-index-requires-goal,
+    frame-impl-FrameView-a-component-overflow_add-result-goal,
+    frame-impl-FrameView-a-component-returns-clause-size-goal,
+    frame-impl-FrameView-a-has-returns-goal
+from Rattle.component.specs use Laid, has_changed, same_words, test_bit, words_at
+from Rattle.component.specs.Lemmas.Laid use laid_within
+from Rattle.component.specs.Lemmas.Slots use cleared_in, length-between, same_part, shifted_down
+from Rattle.component.types use
+    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from RattleLanguage.Target use address_space
+from native.List use get_elem?, get_elem?-eq-none
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, sym, ◌∙◌
+
+-- A component's place, from what the archetype's accessors say of it.
+place_of : (archetype : Archetype) (components : List ArchetypeComponent) (i : ℕ) (place : ArchetypeComponent)
+    → Laid 0 0 components archetype.words archetype.error_words → get_elem? components i ≡ Some place
+    → place.offset + place.words ≤ archetype.words
+place_of archetype components i place laid found =
+    (laid_within 0 0 components archetype.words archetype.error_words laid i place found).1
+
+pub frame-impl-FrameData-component_mut-overflow_add-result {𝓁} :
+    frame-impl-FrameData-component_mut-overflow_add-result-goal {𝓁}
+frame-impl-FrameData-component_mut-overflow_add-result known =
+    let inside = place_of known.args.archetype.now known.components-place.result.now known.args.component known.element-value.value
+          known.components-place.ensures.laid known.element-value.is in
+    omega only (inside, known.ranges.archetype-words)
+
+pub frame-impl-FrameData-component_mut-index-requires {𝓁} :
+    frame-impl-FrameData-component_mut-index-requires-goal {𝓁}
+frame-impl-FrameData-component_mut-index-requires known =
+    let inside = place_of known.args.archetype.now known.components-place.result.now known.args.component known.element-value.value
+          known.components-place.ensures.laid known.element-value.is in
+    (omega only, omega only (inside, known.requires.fits, ap length known.deref_mut.ensures.before))
+
+pub frame-impl-FrameData-component_mut-returns-clause-size {𝓁} :
+    frame-impl-FrameData-component_mut-returns-clause-size-goal {𝓁}
+frame-impl-FrameData-component_mut-returns-clause-size known place is =
+    let there = known.element-value.value in
+    let inside = place_of known.args.archetype.now known.components-place.result.now known.args.component there
+          known.components-place.ensures.laid known.element-value.is in
+    let whole = known.deref_mut.result.old in
+    same_part known.args.archetype.now.components known.args.component there place (λ it. it.words)
+      (ap (λ it. get_elem? it known.args.component) (sym known.components-place.ensures.value) ∙ known.element-value.is) is
+      (ap length known.index.ensures.value.0
+        ∙ length-between whole there.offset there.words
+            (omega only (inside, known.requires.fits, ap length known.deref_mut.ensures.before)))
+
+pub frame-impl-FrameData-component_mut-returns-clause-marks {𝓁} :
+    frame-impl-FrameData-component_mut-returns-clause-marks-goal {𝓁}
+frame-impl-FrameData-component_mut-returns-clause-marks known =
+    ap (λ it. it.present) known.end-self
+    ∙ ap (bit_or known.args.self.old.present)
+        (one_shifted known.args.component 64 (omega only (known.requires.within, known.ranges.archetype-invariant.few_components)))
+
+pub frame-impl-FrameView-a-component-overflow_add-result {𝓁} :
+    frame-impl-FrameView-a-component-overflow_add-result-goal {𝓁}
+frame-impl-FrameView-a-component-overflow_add-result known =
+    let inside = place_of known.args.archetype.now known.components-place.result.now known.args.component known.element-value.value
+          known.components-place.ensures.laid known.element-value.is in
+    omega only (inside, known.ranges.archetype-words)
+
+pub frame-impl-FrameView-a-component-index-requires {𝓁} :
+    frame-impl-FrameView-a-component-index-requires-goal {𝓁}
+frame-impl-FrameView-a-component-index-requires known =
+    let inside = place_of known.args.archetype.now known.components-place.result.now known.args.component known.element-value.value
+          known.components-place.ensures.laid known.element-value.is in
+    (omega only, omega only (inside, known.requires.fits))
+
+pub frame-impl-FrameView-a-component-returns-clause-size {𝓁} :
+    frame-impl-FrameView-a-component-returns-clause-size-goal {𝓁}
+frame-impl-FrameView-a-component-returns-clause-size known place words is same =
+    let there = known.element-value.value in
+    let inside = place_of known.args.archetype.now known.components-place.result.now known.args.component there
+          known.components-place.ensures.laid known.element-value.is in
+    same_part known.args.archetype.now.components known.args.component there place (λ it. it.words)
+      (ap (λ it. get_elem? it known.args.component) (sym known.components-place.ensures.value) ∙ known.element-value.is) is
+      (grind only (same, ap length known.index.ensures.value)
+        ∙ length-between known.args.self.words.now there.offset there.words (omega only (inside, known.requires.fits)))
+
+pub frame-impl-FrameView-a-has-returns {𝓁} : frame-impl-FrameView-a-has-returns-goal {𝓁}
+frame-impl-FrameView-a-has-returns known = shifted_down known.args.self.present known.args.component
+
+next_slot : (has_changed present : ℕ → Bool) (i k : ℕ) (same old new : Bool)
+    → has_changed i ≡ (present i && not same)
+    → old ≡ cond (ltb k i) (has_changed k) (present k)
+    → new ≡ cond same (old && not (eqb k i)) old
+    → new ≡ cond (ltb k (i + 1)) (has_changed k) (present k)
+next_slot has_changed present i k same old new here before now = elim (same_or_not k i) [
+  | inl is ↦ grind_qf only (ap has_changed is, ap present is, is, here, before, now)
+  | inr is_not ↦ grind_qf only (is_not, before, now)
+]
+
+pub frame-changed_components-loop-i-preserved {𝓁} : frame-changed_components-loop-i-preserved-goal {𝓁}
+frame-changed_components-loop-i-preserved known k =
+    let components = known.args.archetype.now.components in
+    let current = known.args.current in
+    let next = known.args.next in
+    let i = known.loop-i.i in
+    let same : known.after-match.same ≡ same_words (words_at current components i) (words_at next components i) =
+      grind only (known.after-match, known.component.ensures.value, known.component-2.ensures.value) in
+    let cleared = cleared_in known.loop-i.changed i k known.ranges-loop-i.changed
+      (omega only (known.loop-i-test.is, known.len.ensures.value, known.components.ensures.few)) in
+    let step : (i + 1) % address_space known.target ≡ i + 1 =
+      mod-eq_of_lt (omega only (known.loop-i-test.is, known.len.range)) in
+    next_slot (has_changed components current next) (test_bit next.present) i k known.after-match.same
+      (test_bit known.loop-i.changed k) (test_bit known.if-same.changed k)
+      (ap (λ it. test_bit next.present i && not it) (sym same)) (known.loop-i.invariant k)
+      (grind only (known.if-same.branch, cleared))
+    ∙ ap (λ it. cond (ltb k it) (has_changed components current next k) (test_bit next.present k)) (sym step)
+
+pub frame-changed_components-returns {𝓁} : frame-changed_components-returns-goal {𝓁}
+frame-changed_components-returns known k =
+    let components = known.args.archetype.now.components in
+    let done : length components ≤ known.loop-i.i =
+      omega only (known.loop-i-test.is, known.len.ensures.value, ap length known.components.ensures.value) in
+    grind only (known.loop-i.invariant k, done, get_elem?-eq-none components {n = k})

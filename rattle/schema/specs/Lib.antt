@@ -1,0 +1,14 @@
+-- What a schema says of its archetypes, its input and its cues.
+
+from RattleGenerated.Prelude use List, Some, ℕ, ◌≡◌
+from Rattle.component.types use archetype-Archetype as Archetype
+from Rattle.schema.types use Input
+from native.List use get_elem?
+pub from Rattle.component.specs use AreOf, AreSized, AreTags, Each, IfSome, now_of
+
+-- Every archetype has as many words for each component as the component's codec.
+abbrev pub AllSized : (sizes error_sizes : List ℕ) → List Archetype → Type 0
+AllSized sizes error_sizes = Each λ (archetype : Archetype). AreSized sizes error_sizes archetype.components
+
+abbrev pub IsInput : List ℕ → Input → Type 0
+IsInput sizes input = get_elem? sizes input.component ≡ Some input.words

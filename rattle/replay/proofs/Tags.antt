@@ -1,0 +1,70 @@
+-- Setting an entity's tags as a state's bits say, without touching anything else.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tags ⦃this_target : ThisTarget⦄ where
+
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.component.specs use test_bit
+from Rattle.component.specs.Lemmas.Slots use shifted_down
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from std.Path use sym, ◌∙◌
+from RattleGenerated.Prelude use ◌%◌, ◌+◌, false, true, Bool, List, None, Some, [], drop, length, refl, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from std.List use append_assoc
+from Rattle.wire.specs use low_bits, unread
+from Rattle.replay.specs use Entry, entries_bits
+from Rattle.wire.specs use Buffer
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+use Rattle.replay.crate.needs as needs
+from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+
+from Rattle.registry.specs use World, alive, contains
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.component.types use archetype-ReplicateTag as ReplicateTag
+from Rattle.replay.crate.proofs.Entries use inside
+
+-- What decides whether an entity has a component is that component's storage and which entities are alive.
+pub contains_kept : (old new : World) (id entity : Entity) → new.components id.index ≡ old.components id.index
+    → new.entities ≡ old.entities → contains new id entity ≡ contains old id entity
+contains_kept old new id entity storage alive = grind (storage, alive)
+
+pub replayed-apply_tags-loop-i-preserved {𝓁} : needs.replayed-apply_tags-loop-i-preserved-goal {𝓁}
+replayed-apply_tags-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let inv = known.loop-i.invariant in
+    let tags = known.args.archetype.now.tags in
+    let current = known.loop-i.registry in
+    let after = known.borrow-set_tag.new in
+    let tag_i = known.element-replicated.value in
+    let at_i : get_elem? tags i ≡ Some tag_i = grind (known.element-replicated.is, known.tags-replicated.ensures.value) in
+    let apart = known.ranges.archetype-invariant.tags_apart in
+    let same_entities : after.entities ≡ known.args.registry.old.entities = known.set_tag.ensures.entities ∙ inv.2 in
+    (λ place tag below found was_alive.
+       let cases : (place < i) ⊎ (place ≡ i) = omega (below, known.wide_words.address_space, known.loop-i-test.is,
+             known.len.ensures.value) in
+       elim cases [
+         | inl before ↦
+             let other : tag.tag.index ≡ tag_i.tag.index → ⊥ =
+                   λ same. absurd (omega only (before, apart place i tag tag_i found at_i same)) in
+             contains_kept current after tag.tag known.args.entity (known.set_tag.ensures.others tag.tag.index other)
+               known.set_tag.ensures.entities
+             ∙ inv.0 place tag before found was_alive
+         | inr here ↦
+             let is_i : tag ≡ tag_i = grind (found, here, at_i) in
+             let alive_now : alive current known.args.entity ≡ true = grind (inv.2, was_alive) in
+             grind (is_i, here, known.set_tag.ensures.sets alive_now, shifted_down known.args.tags i)
+       ],
+     λ at not_tag. known.set_tag.ensures.others at (λ same. not_tag i tag_i at_i same) ∙ inv.1 at not_tag,
+     same_entities)
+
+pub replayed-apply_tags-returns-clause-sets {𝓁} : needs.replayed-apply_tags-returns-clause-sets-goal {𝓁}
+replayed-apply_tags-returns-clause-sets known place tag found was_alive =
+    let same_length : length known.tags-replicated.result.now ≡ length known.args.archetype.now.tags =
+          grind (known.tags-replicated.ensures.value) in
+    let below : place < known.loop-i.i =
+          omega (inside known.args.archetype.now.tags place tag found, known.loop-i-test.is, known.len.ensures.value,
+            same_length) in
+    grind (known.loop-i.invariant.0 place tag below found was_alive, known.end-registry)

@@ -1,0 +1,209 @@
+//! A server and its client that exchange packets in an order that the fuzzer picks, with forged, repeated and lost
+//! packets among them, as the C++ fuzzer's stateful harness does.
+
+use bit_buffer::BitBuffer;
+use fixture::{NetworkedPosition, Position, SECONDS_PER_FRAME, message_of};
+use server::ServerOptions;
+use wire::{Message, NetworkIdWidth, Protocol};
+
+use crate::generate::Random;
+use crate::peers::{ClientSide, PEER, ServerSide};
+use crate::reports::{check_client_totals, check_server_totals};
+use crate::settings::{announce, settings};
+
+const MAX_ACTIONS: u32 = 256;
+const DRAIN_ROUNDS: usize = 16;
+const BYTES: usize = 96;
+const MAX_PENDING_ACKS: u32 = 7;
+
+#[derive(Drop)]
+struct Sequence {
+    server: ServerSide,
+    client: ClientSide,
+    to_client: Vec<BitBuffer>,
+    to_server: Vec<BitBuffer>,
+    forges_state: bool,
+}
+
+impl Sequence {
+    /// A server and client that will be sent forged packets, and forged updates, acknowledgements and connect responses
+    /// only if `forges_state`.
+    fn new(forges_state: bool) -> Sequence {
+        let protocol = Protocol::new(NetworkIdWidth::standard(), MAX_PENDING_ACKS).unwrap();
+        let options = ServerOptions { bytes_per_tick: BYTES, mtu_bytes: BYTES, ..ServerOptions::new(protocol) };
+        let mut server = ServerSide::fresh(options);
+        assert!(server.server.add_client(PEER, &mut server.host));
+        server.spawn(Position { x: 0.0, y: 0.0 });
+        let client_options = client::ClientOptions { mtu_bytes: BYTES, ..client::ClientOptions::connected(protocol, PEER) };
+        let client = ClientSide::new(client_options);
+        Sequence { server, client, to_client: Vec::new(), to_server: Vec::new(), forges_state }
+    }
+
+    fn run(&mut self, random: &mut Random) {
+        let actions = random.below(MAX_ACTIONS + 1);
+        for _ in 0..actions {
+            self.act(random);
+        }
+        for _ in 0..DRAIN_ROUNDS {
+            self.deliver_to_client();
+            self.tick_client(random);
+            self.deliver_to_server();
+            self.tick_server();
+        }
+        self.deliver_to_client();
+    }
+
+    fn act(&mut self, random: &mut Random) {
+        match random.below(10) {
+            0 => self.tick_server(),
+            1 => self.tick_client(random),
+            2 => {
+                if let Some(packet) = take_any(&mut self.to_client, random) {
+                    self.client.process(&packet);
+                }
+            }
+            3 => {
+                if let Some(packet) = take_any(&mut self.to_server, random) {
+                    self.server.process(&packet);
+                }
+            }
+            4 => self.move_entity(random),
+            5 => self.churn(),
+            6 => {
+                let forged = self.forge(random, &[Message::ServerUpdate, Message::ConnectResponse]);
+                self.client.process(&forged);
+            }
+            7 => {
+                let forged = self.forge(random, &[Message::ClientAck, Message::Input]);
+                self.server.process(&forged);
+            }
+            8 => {
+                if !self.to_client.is_empty() {
+                    let packet = self.to_client[random.index(self.to_client.len())].clone();
+                    self.client.process(&packet);
+                    self.client.process(&packet);
+                }
+            }
+            _ => {
+                self.deliver_to_client();
+                self.deliver_to_server();
+            }
+        }
+    }
+
+    /// Noise, which doesn't start with any of the messages that carry state unless the sequence forges state.
+    fn forge(&self, random: &mut Random, stateful: &[Message]) -> BitBuffer {
+        loop {
+            let forged = random.noise();
+            let carries_state = message_of(&forged).is_some_and(|message| stateful.contains(&message));
+            if self.forges_state || !carries_state {
+                return forged;
+            }
+        }
+    }
+
+    fn tick_server(&mut self) {
+        let sent = self.server.tick();
+        self.to_client.extend(sent);
+    }
+
+    fn tick_client(&mut self, random: &mut Random) {
+        let input = NetworkedPosition { x: random.below(100) as f32, y: 0.0 };
+        self.client.give_input(input);
+        let sent = self.client.tick(SECONDS_PER_FRAME);
+        self.to_server.extend(sent);
+    }
+
+    fn deliver_to_client(&mut self) {
+        for packet in std::mem::take(&mut self.to_client) {
+            self.client.process(&packet);
+        }
+    }
+
+    fn deliver_to_server(&mut self) {
+        for packet in std::mem::take(&mut self.to_server) {
+            self.server.process(&packet);
+        }
+    }
+
+    fn move_entity(&mut self, random: &mut Random) {
+        let value = random.byte();
+        let world = &mut self.server.world;
+        let Some(entity) = self.server.entities.last() else {
+            return;
+        };
+        let position = world.registry.write(&world.keys.position, *entity).unwrap();
+        position.x += (value & 0x0f) as f32 / 10.0;
+        position.y -= (value >> 4) as f32 / 10.0;
+    }
+
+    fn churn(&mut self) {
+        match self.server.entities.pop() {
+            Some(entity) => assert!(self.server.world.registry.destroy(entity)),
+            None => self.server.spawn(Position { x: 0.0, y: 0.0 }),
+        }
+    }
+
+    fn check_reports(&self, case: &str) {
+        check_client_totals(&self.client, case);
+        check_server_totals(&self.server, case);
+    }
+
+    /// The client shows what the server has once their packets have all arrived. It is found by its wire id, since the
+    /// client may rightly be a version behind; see `stress::lifecycle`'s ignored test of a destroy that overtakes.
+    fn check_converged(&self, case: &str) {
+        let server = &self.server.server;
+        match self.server.entities.last() {
+            Some(entity) => {
+                let id = self.client.client.network_id_of_wire(server.network_id_of(PEER, *entity).wire_id());
+                let Some(local) = self.client.client.local_entity(id) else {
+                    panic!("{case}: the client lacks {id:?}");
+                };
+                let shown = self.client.world.registry.get(&self.client.world.keys.position, local).copied();
+                let actual = self.server.world.registry.get(&self.server.world.keys.position, *entity).copied();
+                assert!(shown == actual, "{case}: the client shows {shown:?} for {actual:?}");
+                let count = self.client.client.entity_count();
+                assert!(count == 1, "{case}: the client has {count} entities");
+            }
+            None => {
+                let count = self.client.client.entity_count();
+                assert!(count == 0, "{case}: the client has {count} entities");
+            }
+        }
+    }
+}
+
+fn take_any(packets: &mut Vec<BitBuffer>, random: &mut Random) -> Option<BitBuffer> {
+    if packets.is_empty() { None } else { Some(packets.remove(random.index(packets.len()))) }
+}
+
+/// Neither side can tell a forged update, acknowledgement or connect response from a true one, and each takes in what an
+/// update or acknowledgement has before the part that is wrong, so those can rightly leave them out of step for good.
+/// Other forgeries can't. A client takes a connect response even once it is ready, as the C++ one does.
+#[test]
+fn a_server_and_client_agree_after_any_order_of_packets_with_forgeries_that_carry_no_state_among_them() {
+    let settings = settings();
+    let mut random = settings.random("sequence");
+    for iteration in 0..settings.iterations / 8 {
+        let case = format!("sequence seed={} iteration={iteration}", settings.seed);
+        announce(settings, &case);
+        let mut sequence = Sequence::new(false);
+        sequence.run(&mut random);
+        sequence.check_reports(&case);
+        sequence.check_converged(&case);
+    }
+}
+
+#[test]
+fn a_server_and_client_report_forged_updates_acknowledgements_and_connect_responses_among_their_packets() {
+    let settings = settings();
+    let mut random = settings.random("forged state");
+    for iteration in 0..settings.iterations / 8 {
+        let case = format!("forged state seed={} iteration={iteration}", settings.seed);
+        announce(settings, &case);
+        let mut sequence = Sequence::new(true);
+        sequence.run(&mut random);
+        sequence.check_reports(&case);
+    }
+}
+

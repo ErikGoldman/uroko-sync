@@ -1,0 +1,9 @@
+//! The C++ `ball_stress`: a server whose balls spawn, bounce, are poisoned and die, and clients that follow them over
+//! simulated links. The program reports what the tick's parts took, what went over each link, and the clients' clocks.
+
+pub mod codecs;
+pub mod config;
+pub mod report;
+pub mod run;
+pub mod traffic;
+pub mod world;

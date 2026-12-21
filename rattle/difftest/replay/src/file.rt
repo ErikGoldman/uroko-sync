@@ -1,0 +1,36 @@
+//! Recordings as text, a frame per line: its number, its kind, how many bits it has, and its bytes in hex.
+
+use bit_buffer::BitBuffer;
+use replay::{FrameKind, RecordedFrame};
+
+#[unconfined]
+pub fn write(path: &str, frames: &[RecordedFrame]) {
+    let mut text = String::new();
+    for frame in frames {
+        text.push_str(&format!("{} {} {} ", frame.frame, frame.kind.number(), frame.payload.bit_size()));
+        for byte in frame.payload.bytes() {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text.push('\n');
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+#[unconfined]
+pub fn read(path: &str) -> Vec<RecordedFrame> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut frames = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let mut bytes = Vec::new();
+        for i in 0..fields[3].len() / 2 {
+            bytes.push(u8::from_str_radix(&fields[3][2 * i..2 * i + 2], 16).unwrap());
+        }
+        frames.push(RecordedFrame {
+            frame: fields[0].parse().unwrap(),
+            kind: FrameKind::from_number(fields[1].parse().unwrap()).unwrap(),
+            payload: BitBuffer::from_bytes(bytes, fields[2].parse().unwrap()).unwrap(),
+        });
+    }
+    frames
+}

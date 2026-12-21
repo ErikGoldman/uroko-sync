@@ -1,0 +1,7 @@
+//! The C++ `prediction_stress`: one client predicts every entity of a server, some of which the server pushes off
+//! course, and the program reports what the tick's parts took and what was sent.
+
+pub mod codecs;
+pub mod config;
+pub mod report;
+pub mod run;

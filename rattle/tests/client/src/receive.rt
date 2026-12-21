@@ -1,0 +1,343 @@
+use bit_buffer::BitBuffer;
+use client::{Mode, PacketProblem};
+use component::{ArchetypeId, NetworkId};
+use record::{StateKind, write_update_start};
+use server::Decision;
+use wire::{Message, write_message};
+
+use crate::fixtures::{
+    Match, POS, Pos, ROCK, SECRET, Walk, acks_in, destroy_packet, packet_id_of, problems, restamped, update,
+};
+
+#[test]
+#[unconfined]
+fn a_full_update_makes_an_entity_with_the_servers_values_and_is_acknowledged() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 1);
+    game.world.set_pos(rock, 1, 2);
+    game.server_frame();
+    let packet_id = packet_id_of(&game.player(1).inbox[0]);
+    game.player(1).take_mail_and_tick();
+
+    let id = game.id_on(1, rock);
+    assert_eq!(id, NetworkId::new(1, id.wire_id(), 1));
+    let player = game.player(1);
+    assert_eq!(acks_in(&player.side.sent), vec![packet_id]);
+    let local = player.client.local_entity(id).unwrap();
+    assert_eq!(player.client.network_id_of(local), id);
+    assert_eq!(player.client.archetype_of(id), Some(ROCK));
+    assert_eq!(player.client.mode_of(id), Some(Mode::Snap));
+    assert_eq!(player.world.pos(local), Some(Pos { x: 1, y: 2 }));
+    assert_eq!(player.world.hp(local), Some(100));
+}
+
+#[test]
+#[unconfined]
+fn entities_appear_when_replication_starts_and_vanish_when_it_stops() {
+    let mut game = Match::new(1);
+    game.frames(2);
+    assert_eq!(game.player(1).client.entity_count(), 0);
+
+    let rock = game.spawn(ROCK, 3);
+    game.frames(2);
+    let local = game.on(1, rock).unwrap();
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 3, y: 0 }));
+
+    let replicated = game.server.schema().replicated.clone();
+    assert!(game.world.registry.remove(&replicated, rock).is_some());
+    game.frames(2);
+    let player = game.player(1);
+    assert_eq!(player.client.entity_count(), 0);
+    assert!(!player.world.registry.is_alive(local));
+}
+
+#[test]
+#[unconfined]
+fn a_client_that_joins_late_is_sent_the_entities_that_exist() {
+    let mut game = Match::new(0);
+    let rock = game.spawn(ROCK, 7);
+    game.frames(3);
+    game.join();
+    game.frames(2);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 7, y: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn deltas_against_whichever_frame_was_acknowledged_give_the_servers_values() {
+    let mut game = Match::new(1);
+    let slow = game.spawn(ROCK, 1);
+    let fast = game.spawn(ROCK, 10);
+    game.frames(2);
+    for frame in 0..40 {
+        game.world.set_pos(slow, 1 + frame, 1);
+        game.world.set_pos(fast, 10 + 7 * frame, -3 * frame);
+        game.server_frame();
+        let player = game.player(1);
+        player.take_mail_and_tick();
+        let sent = std::mem::take(&mut player.side.sent);
+        if frame % 3 == 0 {
+            for mut packet in sent {
+                assert!(game.server.process(1, &mut packet, &mut game.hosting));
+            }
+        }
+        assert_eq!(game.pos_on(1, slow), game.world.pos(slow));
+        assert_eq!(game.pos_on(1, fast), game.world.pos(fast));
+        assert_eq!(game.hp_on(1, slow), Some(100));
+    }
+}
+
+#[test]
+#[unconfined]
+fn a_delta_marks_only_the_components_that_it_changes() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 1);
+    game.frames(3);
+    let local = game.on(1, rock).unwrap();
+    let keys = game.player(1).world.keys.clone();
+    game.player(1).world.registry.clear_all_dirty(keys.pos.id());
+    game.player(1).world.registry.clear_all_dirty(keys.hp.id());
+
+    game.world.set_pos(rock, 5, 5);
+    game.frame();
+    let registry = &game.player(1).world.registry;
+    assert!(registry.is_dirty(keys.pos.id(), local));
+    assert!(!registry.is_dirty(keys.hp.id(), local));
+    assert_eq!(game.hp_on(1, rock), Some(100));
+}
+
+#[test]
+#[unconfined]
+fn bad_updates_are_refused_and_not_acknowledged() {
+    let mut game = Match::with_options(1, |options| options.max_warnings_per_message = 0);
+    let rock = game.spawn(ROCK, 1);
+    game.server_frame();
+    let full = game.player(1).inbox[0].clone();
+    game.frame();
+    let wire_id = game.id_on(1, rock).wire_id();
+    let mut wrong_message = BitBuffer::new();
+    write_message(&mut wrong_message, Message::ClientAck);
+    let mut short_header = full.clone();
+    short_header.truncate_bits(12);
+    let mut cut_record = restamped(&full, 60, 60);
+    cut_record.truncate_bits(cut_record.bit_size() - 9);
+    let unknown_archetype = update(50, 50, 1, |out, width| {
+        write_update_start(out, 77, width, 50, StateKind::Full(ArchetypeId(9)));
+    });
+    let other_archetype = update(51, 51, 1, |out, width| {
+        write_update_start(out, wire_id, width, 51, StateKind::Full(SECRET));
+    });
+    let unknown_entity = update(52, 52, 1, |out, width| {
+        write_update_start(out, 77, width, 52, StateKind::DeltaFrom(51));
+    });
+    let missing_baseline = update(53, 53, 1, |out, width| {
+        write_update_start(out, wire_id, width, 53, StateKind::DeltaFrom(40));
+    });
+    let cases = [
+        (BitBuffer::new(), PacketProblem::NoMessage),
+        (wrong_message, PacketProblem::WrongMessage),
+        (short_header, PacketProblem::Malformed),
+        (cut_record, PacketProblem::Malformed),
+        (update(0, 61, 1, |_, _| {}), PacketProblem::Malformed),
+        (update(62, 62, 0, |_, _| {}), PacketProblem::EmptyUpdate),
+        (unknown_archetype, PacketProblem::UnknownArchetype),
+        (other_archetype, PacketProblem::ArchetypeMismatch),
+        (unknown_entity, PacketProblem::UnknownEntity),
+        (missing_baseline, PacketProblem::MissingBaseline),
+        (full.clone(), PacketProblem::Stale),
+    ];
+    let player = game.player(1);
+    player.side.sent.clear();
+    player.take_events();
+    for (packet, problem) in cases.iter() {
+        assert!(!player.process(packet), "{problem:?}");
+        assert_eq!(problems(&player.take_events()), vec![*problem]);
+    }
+    player.tick(0.0);
+    assert_eq!(acks_in(&player.side.sent), Vec::<u32>::new());
+    assert_eq!(player.client.stats().bad_packets, cases.len() as u64);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 1, y: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn a_destroyed_entity_is_removed_and_its_destroy_acknowledged_once() {
+    let mut game = Match::new(2);
+    let rock = game.spawn(ROCK, 1);
+    game.frames(2);
+    let locals = [game.on(1, rock).unwrap(), game.on(2, rock).unwrap()];
+    assert!(game.world.registry.destroy(rock));
+    game.server_frame();
+    for client in 1..=2u8 {
+        let player = game.player(client);
+        let destroy = player.inbox[0].clone();
+        player.side.sent.clear();
+        player.take_mail_and_tick();
+        assert!(!player.world.registry.is_alive(locals[client as usize - 1]));
+        assert_eq!(player.client.entity_count(), 0);
+        assert_eq!(acks_in(&player.side.sent), vec![packet_id_of(&destroy)]);
+        player.take_events();
+        assert!(!player.process(&destroy));
+        assert_eq!(problems(&player.take_events()), vec![PacketProblem::Stale]);
+    }
+}
+
+#[test]
+#[unconfined]
+fn a_client_whose_acknowledgements_are_lost_still_gets_the_servers_values() {
+    let mut game = Match::new(2);
+    let rock = game.spawn(ROCK, 1);
+    for frame in 0..30 {
+        game.world.set_pos(rock, frame, 2 * frame);
+        game.server_frame();
+        game.client_frame(2);
+        let player = game.player(1);
+        player.take_mail_and_tick();
+        if frame >= 20 {
+            for mut packet in std::mem::take(&mut player.side.sent) {
+                assert!(game.server.process(1, &mut packet, &mut game.hosting));
+            }
+        } else {
+            player.side.sent.clear();
+        }
+        assert_eq!(game.pos_on(1, rock), game.world.pos(rock));
+        assert_eq!(game.pos_on(2, rock), game.world.pos(rock));
+    }
+}
+
+#[test]
+#[unconfined]
+fn a_client_that_stalls_catches_up_from_the_packets_it_was_sent() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 0);
+    game.frames(2);
+    for frame in 1..=20 {
+        game.world.set_pos(rock, frame, 0);
+        game.server_frame();
+    }
+    assert_eq!(game.player(1).inbox.len(), 20);
+    game.client_frame(1);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 20, y: 0 }));
+    game.world.set_pos(rock, 21, 0);
+    game.frames(2);
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 21, y: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn owner_only_values_and_tags_follow_the_owner() {
+    let mut game = Match::new(2);
+    let secret = game.spawn_owned(SECRET, 1, 0);
+    let keys = game.world.keys.clone();
+    assert!(game.world.registry.add_tag(keys.red, secret));
+    assert!(game.world.registry.add_tag(keys.blue, secret));
+    let _ = game.world.registry.add(&keys.walk, secret, Walk { dx: 0 });
+    game.world.set_hp(secret, 42);
+    game.frames(2);
+
+    let seen = |game: &Match, client: u8| {
+        let local = game.on(client, secret).unwrap();
+        let world = &game.players[client as usize - 1].world;
+        (world.hp(local), world.walk(local).is_some(), world.has_tag(keys.red, local), world.has_tag(keys.blue, local))
+    };
+    assert_eq!(seen(&game, 1), (Some(42), false, true, true));
+    assert_eq!(seen(&game, 2), (None, true, true, false));
+
+    assert!(game.server.schema().set_owner(&mut game.world.registry, secret, 2));
+    game.frames(2);
+    assert_eq!(seen(&game, 1), (None, true, true, false));
+    assert_eq!(seen(&game, 2), (Some(42), false, true, true));
+}
+
+#[test]
+#[unconfined]
+fn a_component_that_the_host_holds_back_comes_with_its_current_value_when_let_through() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 0);
+    game.world.set_hp(rock, 25);
+    game.frames(2);
+    assert_eq!(game.hp_on(1, rock), Some(25));
+
+    game.hosting.decisions.push((1, rock, Decision { priority: 1.0, components: 1 << POS }));
+    game.world.set_hp(rock, 50);
+    game.world.set_pos(rock, 4, 0);
+    game.frames(2);
+    assert_eq!(game.hp_on(1, rock), Some(25));
+    assert_eq!(game.pos_on(1, rock), Some(Pos { x: 4, y: 0 }));
+
+    game.hosting.decisions.clear();
+    game.world.set_pos(rock, 7, 8);
+    game.frames(2);
+    assert_eq!(game.hp_on(1, rock), Some(50));
+}
+
+#[test]
+#[unconfined]
+fn old_updates_of_a_destroyed_entity_are_refused_and_its_reused_wire_id_is_a_new_entity() {
+    let mut game = Match::new(1);
+    let first = game.spawn(ROCK, 1);
+    game.server_frame();
+    let first_full = game.player(1).inbox[0].clone();
+    game.frames(2);
+    let first_id = game.id_on(1, first);
+    let first_local = game.on(1, first).unwrap();
+    assert!(game.world.registry.destroy(first));
+    game.frames(3);
+    let player = game.player(1);
+    assert_eq!(player.client.network_id_of(first_local), NetworkId::NONE);
+    player.take_events();
+    assert!(!player.process(&first_full));
+    assert_eq!(problems(&player.take_events()), vec![PacketProblem::Stale]);
+
+    let mut second = game.spawn(ROCK, 3);
+    game.frames(2);
+    while game.id_on(1, second).wire_id() != first_id.wire_id() {
+        assert!(game.world.registry.destroy(second));
+        game.frames(2);
+        second = game.spawn(ROCK, 3);
+        game.frames(2);
+    }
+    let second_id = game.id_on(1, second);
+    assert!(second_id.version() > first_id.version());
+    assert_eq!(game.player(1).client.local_entity(first_id), None);
+    assert_eq!(game.pos_on(1, second), Some(Pos { x: 3, y: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn resent_destroys_advance_the_version_of_a_wire_id_once() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 1);
+    game.server_frame();
+    let full = game.player(1).inbox.remove(0);
+    let wire_id = game.id_on(1, rock).wire_id();
+    let player = game.player(1);
+    assert!(player.process(&restamped(&full, 10, 1)));
+    assert!(player.process(&destroy_packet(11, 2, wire_id)));
+    assert!(player.process(&destroy_packet(12, 3, wire_id)));
+    assert!(player.process(&restamped(&full, 13, 4)));
+    let id = player.client.network_id_of_wire(wire_id);
+    assert_eq!(id, NetworkId::new(1, wire_id, 2));
+    let local = player.client.local_entity(id).unwrap();
+    assert_eq!(player.world.pos(local), Some(Pos { x: 1, y: 0 }));
+}
+
+#[test]
+#[unconfined]
+fn a_destroyed_wire_id_refuses_older_states_however_long_ago_it_was_destroyed() {
+    let mut game = Match::new(1);
+    let rock = game.spawn(ROCK, 1);
+    game.server_frame();
+    let full = game.player(1).inbox.remove(0);
+    let wire_id = game.id_on(1, rock).wire_id();
+    let player = game.player(1);
+    assert!(player.process(&restamped(&full, 10, 1)));
+    assert!(player.process(&destroy_packet(11, 2, wire_id)));
+    for i in 0..200 {
+        assert!(player.process(&destroy_packet(20 + i, 3 + i, 500 + i)));
+    }
+    player.take_events();
+    assert!(!player.process(&restamped(&full, 10, 300)));
+    assert_eq!(problems(&player.take_events()), vec![PacketProblem::Stale]);
+    assert_eq!(player.client.entity_count(), 0);
+}

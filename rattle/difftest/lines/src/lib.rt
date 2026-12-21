@@ -1,0 +1,29 @@
+//! How the difftest drivers print a traced event, as `cpp/trace_lines.hpp` does for the C++ drivers.
+
+use trace::{Event, Scope};
+
+/// Takes a traced event, or a decoded one, whose scopes are in a `Vec`.
+pub fn line_of<'a, S: AsRef<[Scope<'a>]>>(event: &Event<'a, S>) -> String {
+    let subject = event.subject;
+    let mut line = format!(
+        "  trace {:?} {:?} client={} frame={} wire={} version={} archetype={} cue={} {:?}>{:?} remove={} bits={} name={} text={}",
+        event.role,
+        event.kind,
+        event.client,
+        event.frame,
+        subject.wire_network_id,
+        subject.network_version,
+        subject.archetype.cast_signed(),
+        event.cue_type,
+        event.previous_mode,
+        event.mode,
+        event.remove,
+        event.payload.wire_bits,
+        String::from_utf8_lossy(event.name),
+        String::from_utf8_lossy(event.text),
+    );
+    for scope in event.payload.scopes.as_ref().iter() {
+        line.push_str(&format!(" {}@{}+{}", String::from_utf8_lossy(scope.name), scope.begin_bits, scope.end_bits - scope.begin_bits));
+    }
+    line
+}

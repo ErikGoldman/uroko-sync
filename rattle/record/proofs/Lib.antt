@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Cues
+pub mod Start
+pub mod Write
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Cues use
+    cues-write_cue-returns, cues-read_cue-returns-in_err-frame-clause-reads_back,
+    cues-read_cue-returns-in_err-read_number-clause-reads_back, cues-read_cue-returns-in_err-value-clause-reads_back,
+    cues-read_cue-returns-clause-reads_back
+pub from Start use start-write_destroy-returns, start-write_update_start-returns
+pub from Write use
+    write-write_delta-in_bounds-value-2, write-write_delta-index-2-requires, write-write_delta-index-3-requires,
+    write-write_delta-index-requires, write-write_delta-index-then-present-ne0-requires,
+    write-write_delta-overflow_add-end-2, write-write_delta-overflow_add-end,
+    write-write_delta-serialize-requires-clause-baseline, write-write_delta-serialize-requires-clause-unnamed-1,
+    write-write_full-index-words-requires, write-write_full-overflow_add-words,
+    write-write_full-serialize-requires-clause-unnamed-1

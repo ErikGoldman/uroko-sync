@@ -1,0 +1,90 @@
+-- The order of a queue that a packet joins or leaves.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Queues ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], drop, false, inl, inr, length, Some, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+use Rattle.link.crate.needs as needs
+from Rattle.link.specs use IsOrdered, IsPlaceFor
+from Rattle.link.types use simulated-QueuedPacket
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float
+from native.List use get_elem?
+from std.Path use refl, subst, sym, ◌∙◌
+
+not_both_ways : (x y : Float) → lt x y ≡ true → lt y x ≡ false
+not_both_ways x y below = grind_qf
+
+mod _ {A : Type 0} where
+  abbrev with_new : ℕ → A → List A → List A
+  with_new place x list = take place list ++ (x ∷ drop place list)
+
+  before_new : (list : List A) (place i : ℕ) (x : A) → i < place → place ≤ length list
+      → get_elem? (with_new place x list) i ≡ get_elem? list i
+  before_new list zero i x below fits = absurd (omega only below)
+  before_new [] (suc place) i x below fits = absurd (omega only fits)
+  before_new (_ ∷ _) (suc _) zero x below fits = refl
+  before_new (_ ∷ rest) (suc place) (suc i) x below fits =
+      before_new rest place i x (omega only below) (omega only fits)
+
+  at_new : (list : List A) (place : ℕ) (x : A) → place ≤ length list → get_elem? (with_new place x list) place ≡ Some x
+  at_new list zero x fits = refl
+  at_new [] (suc place) x fits = absurd (omega only fits)
+  at_new (_ ∷ rest) (suc place) x fits = at_new rest place x (omega only fits)
+
+  after_new : (list : List A) (place i : ℕ) (x : A) → place ≤ i → place ≤ length list
+      → get_elem? (with_new place x list) (suc i) ≡ get_elem? list i
+  after_new list zero i x past fits = refl
+  after_new [] (suc place) i x past fits = absurd (omega only fits)
+  after_new (_ ∷ _) (suc place) zero x past fits = absurd (omega only past)
+  after_new (_ ∷ rest) (suc place) (suc i) x past fits =
+      after_new rest place i x (omega only past) (omega only fits)
+
+  nothing_past : (list : List A) {x : A} → get_elem? list (length list) ≡ Some x → ⊥
+  nothing_past [] found = grind only found
+  nothing_past (_ ∷ rest) found = nothing_past rest found
+
+mod _ {P : Type 0} where
+  stays_ordered : (queued : List (simulated-QueuedPacket P)) (place : ℕ) (new : simulated-QueuedPacket P)
+      → IsOrdered queued → IsPlaceFor new.deliver_at_seconds queued place
+      → IsOrdered (take place queued ++ (new ∷ drop place queued))
+  stays_ordered queued place new ordered fits i ahead behind is_ahead is_behind =
+      let cases : (i + 1 < place) ⊎ (i + 1 ≡ place) ⊎ (i ≡ place) ⊎ (place < i) = omega in
+      elim cases [
+        | inl early ↦ ordered i ahead behind
+            (sym (before_new queued place i new omega fits.0) ∙ is_ahead)
+            (sym (before_new queued place (i + 1) new early fits.0) ∙ is_behind)
+        | inr (inl just_ahead) ↦ grind (fits.1 i ahead just_ahead, before_new queued place i new omega fits.0, at_new queued place new fits.0)
+        | inr (inr (inl here)) ↦ grind (fits.2 behind, after_new queued place i new omega fits.0, at_new queued place new fits.0, not_both_ways new.deliver_at_seconds behind.deliver_at_seconds)
+        | inr (inr (inr late)) ↦ grind (ordered (i - 1) ahead behind, after_new queued place (i - 1) new omega fits.0, after_new queued place i new omega fits.0)
+      ]
+
+  rest_ordered : (queued : List (simulated-QueuedPacket P)) → IsOrdered queued → IsOrdered (drop 1 queued)
+  rest_ordered [] ordered i ahead behind is_ahead is_behind = absurd (grind only is_ahead)
+  rest_ordered (_ ∷ rest) ordered i ahead behind is_ahead is_behind = grind (ordered (suc i) ahead behind)
+
+pub simulated-impl-SimulatedLink-P-place_for-loop-low-init {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → needs.simulated-impl-SimulatedLink-P-place_for-loop-low-init-goal {𝓁}
+simulated-impl-SimulatedLink-P-place_for-loop-low-init generics known =
+    let queued = known.args.self.now.queued in
+    (omega,
+      omega,
+      (λ i ahead is_start _. absurd (omega only is_start)),
+      (λ behind found. absurd (nothing_past queued (subst (λ it. get_elem? queued it ≡ Some behind) known.len.ensures.value found))))
+
+pub simulated-impl-SimulatedLink-P-send-invariant_of-self {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → needs.simulated-impl-SimulatedLink-P-send-invariant_of-self-goal {𝓁}
+simulated-impl-SimulatedLink-P-send-invariant_of-self generics known = record {
+  ordered = subst IsOrdered (sym known.insert.ensures.value)
+      (stays_ordered known.borrow-next_delay_seconds.new.queued known.place_for-place.result _
+        known.ranges-returned-self-2.self-invariant.ordered known.place_for-place.ensures.value);
+}
+
+pub simulated-impl-SimulatedLink-P-receive-invariant_of-self {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → needs.simulated-impl-SimulatedLink-P-receive-invariant_of-self-goal {𝓁}
+simulated-impl-SimulatedLink-P-receive-invariant_of-self generics known = record {
+  ordered = elim known.if-has_arrived.branch [
+    | inl way ↦ subst IsOrdered (sym (way.self-queued-is ∙ way.pop_front.ensures.rest))
+        (rest_ordered known.args.self.old.queued known.ranges.self-invariant.ordered)
+    | inr way ↦ subst IsOrdered (sym way.self-queued-is) known.ranges.self-invariant.ordered
+  ];
+}

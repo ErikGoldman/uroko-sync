@@ -1,0 +1,239 @@
+//! A server and one client that predicts all entities, behind a link of a fixed latency, while the server changes some
+//! entities in ways that the client can't foresee.
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Mode};
+use link::Mt19937;
+use registry::Registry;
+use server::{PeerId, Server, ServerOptions};
+use std::time::Instant;
+use storage::Entity;
+use wire::Protocol;
+
+use crate::prediction::codecs::{
+    Components, Energy, Flags, Keys, Motion, Position, PredictionSchema, SECONDS_PER_FRAME, new_schema,
+};
+use crate::prediction::config::Config;
+use crate::prediction::report::{Counters, Report, Timing};
+use crate::random::{uniform_f32, uniform_f64};
+use crate::stopwatch::add_since;
+
+const CLIENT: u8 = 1;
+const IMPULSE: f32 = 0.035;
+
+/// The C++ prediction job: acceleration changes velocity, velocity changes position, and energy runs down.
+fn step(registry: &mut Registry, keys: &Keys, entity: Entity) {
+    let Some(acceleration) = registry.get(&keys.acceleration, entity).copied() else {
+        return;
+    };
+    let Some(velocity) = registry.write(&keys.velocity, entity) else {
+        return;
+    };
+    velocity.x += acceleration.x;
+    velocity.y += acceleration.y;
+    let velocity = *velocity;
+    let Some(position) = registry.write(&keys.position, entity) else {
+        return;
+    };
+    position.x += velocity.x;
+    position.y += velocity.y;
+    if let Some(energy) = registry.write(&keys.energy, entity) {
+        energy.value = (energy.value - 1).max(0);
+    }
+}
+
+fn step_each(registry: &mut Registry, keys: &Keys, entities: &[Entity]) {
+    for i in 0..entities.len() {
+        step(registry, keys, entities[i]);
+    }
+}
+
+/// What the server sends is due at the client so many ticks later.
+#[derive(Drop)]
+struct Downstream {
+    keys: Keys,
+    entities: Vec<Entity>,
+    /// Packets by the tick that they are due in, modulo the length.
+    due: Vec<Vec<BitBuffer>>,
+    tick: u32,
+    latency_frames: u32,
+    counters: Counters,
+}
+
+impl server::Host for Downstream {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        let slot = (self.tick + self.latency_frames) as usize % self.due.len();
+        self.due[slot].push(packet.clone());
+        self.counters.server_packets += 1;
+        self.counters.server_bytes += packet.byte_size() as u64;
+    }
+
+    /// The C++ server's `run_jobs`, which runs the prediction job inside each tick.
+    fn simulate(&mut self, registry: &mut Registry, _: u32) {
+        step_each(registry, &self.keys, &self.entities);
+    }
+}
+
+/// Runs the prediction job on the client, for its predicted entities.
+#[derive(Drop)]
+struct Predicting {
+    keys: Keys,
+    sent: Vec<BitBuffer>,
+}
+
+impl Predicting {
+    /// Steps every entity with a position. Stepping changes no entity's components, so the members stay in place.
+    fn step_all(&self, registry: &mut Registry) {
+        let positions = self.keys.position.id();
+        for place in 0..registry.entities_with(positions).len() {
+            let index = registry.entities_with(positions).members()[place];
+            let entity = registry.entity_slots()[index as usize];
+            step(registry, &self.keys, entity);
+        }
+    }
+}
+
+impl client::Host for Predicting {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, _: u32) {
+        self.step_all(registry);
+    }
+
+    fn resimulate(&mut self, registry: &mut Registry, _: u32, entities: Option<&[Entity]>) {
+        match entities {
+            Some(entities) => step_each(registry, &self.keys, entities),
+            None => self.step_all(registry),
+        }
+    }
+}
+
+#[unconfined]
+fn create_entities(registry: &mut Registry, schema: &PredictionSchema, keys: &Keys, count: u32) -> Vec<Entity> {
+    let actor = component::ArchetypeId(0);
+    let mut entities = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let entity = registry.create();
+        let lane = ((index % 64) as i32 - 32) as f32;
+        let phase = index as f32 * 0.017;
+        let _ = registry.add(&keys.position, entity, Position { x: lane * 0.1, y: phase });
+        let _ = registry.add(&keys.velocity, entity, Motion { x: 0.01 + (index % 7) as f32 * 0.0005, y: 0.005 });
+        let _ = registry.add(&keys.acceleration, entity, Motion { x: 0.0, y: 0.0 });
+        let _ = registry.add(&keys.energy, entity, Energy { value: 1000 + (index % 100) as i32 });
+        let _ = registry.add(&keys.flags, entity, Flags { bits: index & 0xff });
+        schema.replicate(registry, entity, actor);
+        entities.push(entity);
+    }
+    entities
+}
+
+/// Pushes some entities off the course that the client predicts for them. Draws as the C++ program does.
+fn mispredict(registry: &mut Registry, keys: &Keys, entities: &[Entity], percent: f64, random: &mut Mt19937, events: &mut u64) {
+    if percent <= 0.0 {
+        return;
+    }
+    for index in 0..entities.len() {
+        if uniform_f64(random, 0.0, 100.0) >= percent {
+            continue;
+        }
+        let entity = entities[index];
+        if let Some(acceleration) = registry.write(&keys.acceleration, entity) {
+            acceleration.x = uniform_f32(random, -IMPULSE, IMPULSE);
+            acceleration.y = uniform_f32(random, -IMPULSE, IMPULSE);
+        }
+        if *events & 1 == 0 {
+            if let Some(velocity) = registry.write(&keys.velocity, entity) {
+                velocity.x += uniform_f32(random, -IMPULSE, IMPULSE);
+                velocity.y += uniform_f32(random, -IMPULSE, IMPULSE);
+            }
+        }
+        if *events & 3 == 0 {
+            if let Some(flags) = registry.write(&keys.flags, entity) {
+                flags.bits ^= 1 << (index & 15);
+            }
+        }
+        *events += 1;
+    }
+}
+
+#[unconfined]
+pub fn run(config: &Config) -> Report {
+    let mut server_registry = Registry::new();
+    let (server_schema, server_keys, _) = new_schema(&mut server_registry);
+    let entities = create_entities(&mut server_registry, &server_schema, &server_keys, config.entities);
+    let mut client_registry = Registry::new();
+    let (client_schema, client_keys, _) = new_schema(&mut client_registry);
+
+    let mut downstream = Downstream {
+        keys: server_keys.clone(),
+        entities: entities.clone(),
+        due: (0..config.latency_frames as usize + 1).map(|_| Vec::new()).collect(),
+        tick: 0,
+        latency_frames: config.latency_frames,
+        counters: Counters::default(),
+    };
+    let mut server_options = ServerOptions::new(Protocol::default());
+    server_options.bytes_per_tick = config.entities as usize * 512;
+    server_options.mtu_bytes = 1200;
+    let mut server: Server<Components, ()> = Server::new(&mut server_registry, server_schema, server_options);
+    server.add_client(CLIENT, &mut downstream);
+
+    let mut client_options = ClientOptions::connected(Protocol::default(), CLIENT);
+    client_options.default_mode = Mode::Predicted;
+    client_options.rollback_scope = config.rollback_scope;
+    let Ok(mut client) = Client::new(&mut client_registry, client_schema, client_options) else {
+        panic!("the client's options are refused");
+    };
+    let mut predicting = Predicting { keys: client_keys, sent: Vec::new() };
+
+    let mut timing = Timing::default();
+    let mut random = Mt19937::new(config.seed);
+    let wall = Instant::now();
+    for tick in 0..config.ticks + config.latency_frames + 1 {
+        downstream.tick = tick;
+        let started = Instant::now();
+        let slot = tick as usize % downstream.due.len();
+        let mut due = std::mem::take(&mut downstream.due[slot]);
+        for packet in due.iter_mut() {
+            if client.process(&mut client_registry, packet, &mut predicting) {
+                downstream.counters.delivered_server_packets += 1;
+            }
+        }
+        due.clear();
+        downstream.due[slot] = due;
+        add_since(&mut timing.client_receive, started);
+
+        let started = Instant::now();
+        client.tick(&mut client_registry, SECONDS_PER_FRAME, &mut predicting);
+        add_since(&mut timing.client_tick, started);
+
+        let started = Instant::now();
+        for mut packet in std::mem::take(&mut predicting.sent) {
+            downstream.counters.client_packets += 1;
+            downstream.counters.client_bytes += packet.byte_size() as u64;
+            server.process(CLIENT as PeerId, &mut packet, &mut downstream);
+        }
+        add_since(&mut timing.ack_processing, started);
+
+        if tick >= config.ticks {
+            continue;
+        }
+        let started = Instant::now();
+        let events = &mut downstream.counters.misprediction_events;
+        mispredict(&mut server_registry, &server_keys, &entities, config.misprediction_percent, &mut random, events);
+        // The C++ program runs the job here, and its server runs it again in the tick.
+        step_each(&mut server_registry, &server_keys, &entities);
+        add_since(&mut timing.server_simulation, started);
+
+        let started = Instant::now();
+        server.tick(&mut server_registry, SECONDS_PER_FRAME, &mut downstream);
+        add_since(&mut timing.server_replication, started);
+    }
+    add_since(&mut timing.wall, wall);
+
+    let mut counters = downstream.counters;
+    counters.predicted_entities = client_registry.entities_with(predicting.keys.position.id()).len() as u64;
+    Report { config: *config, timing, counters }
+}

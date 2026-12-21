@@ -1,0 +1,31 @@
+//! The client's behaviour, as the C++ client tests check it, through the client's public API.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod receive;
+#[cfg(test)]
+mod references;
+#[cfg(test)]
+mod buffered;
+#[cfg(test)]
+mod cues;
+#[cfg(test)]
+mod display;
+#[cfg(test)]
+mod input;
+#[cfg(test)]
+mod timing;
+#[cfg(test)]
+mod transport;
+#[cfg(test)]
+mod modes;
+#[cfg(test)]
+mod options;
+#[cfg(test)]
+mod prediction;
+#[cfg(test)]
+mod smoke;

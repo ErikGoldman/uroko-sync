@@ -1,0 +1,16 @@
+//! A network link that loses, delays and reorders packets by chance, but always in the same way for the same seed.
+//!
+//! The C++ link has the standard's `mt19937`, whose numbers are fixed, but turns them into floats with
+//! `std::uniform_real_distribution`, which each library may do its own way. This does it as libstdc++ does, so both
+//! links treat each packet alike if the C++ one was built with that.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod mersenne;
+mod simulated;
+#[cfg(test)]
+mod tests;
+
+pub use mersenne::Mt19937;
+pub use simulated::{LinkSettings, QueuedPacket, SimulatedLink};

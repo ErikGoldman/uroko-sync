@@ -1,0 +1,28 @@
+-- What is known of a component in a frame.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, not, ℕ, ◌&&◌, ◌+◌, ◌≡◌
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.core.specs.Traits.Cmp use list_eq
+from native.Bits use test_bit
+from native.List use get_elem?
+
+abbrev pub view_of : FrameData → FrameView
+view_of frame = record { tags = frame.tags; present = frame.present; words = record { now = frame.words } }
+
+abbrev pub words_of : List ℕ → Option ArchetypeComponent → Option (List ℕ)
+words_of words (Some place) = Some (between words place.offset (place.offset + place.words))
+words_of _ None = None
+
+-- The words of a component, if the frame has it.
+abbrev pub words_at : FrameView → List ArchetypeComponent → ℕ → Option (List ℕ)
+words_at frame components i = cond (test_bit frame.present i) (words_of frame.words.now (get_elem? components i)) None
+
+abbrev pub same_words : Option (List ℕ) → Option (List ℕ) → Bool
+same_words (Some one) (Some other) = list_eq eqb one other
+same_words _ _ = false
+
+abbrev pub has_changed : List ArchetypeComponent → (current next : FrameView) → ℕ → Bool
+has_changed components current next i =
+    test_bit next.present i && not (same_words (words_at current components i) (words_at next components i))

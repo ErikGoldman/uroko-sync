@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "record",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//component",
+        "//cue",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+    ],
+)
+
+rattle_test(
+    name = "record_test",
+    size = "small",
+    crate = ":record",
+)

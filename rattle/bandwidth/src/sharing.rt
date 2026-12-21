@@ -1,0 +1,197 @@
+use std::marker::Unconditional;
+
+/// What one of a budget's senders is entitled to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Share {
+    /// Its part of the bytes, relative to the others'. A sender with 0 never gets a turn.
+    pub weight: usize,
+    /// Those with a higher one send first, and are first to use what others leave.
+    pub priority: i32,
+}
+
+impl Default for Share {
+    fn default() -> Share {
+        Share { weight: 1, priority: 0 }
+    }
+}
+
+/// What a sender did in its turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Flushed {
+    pub charged_bytes: usize,
+    pub had_pending_data: bool,
+    /// It would have sent more if it had been lent more.
+    pub stopped_for_budget: bool,
+}
+
+impl Flushed {
+    fn and(self, other: Flushed) -> Flushed
+        requires { self.charged_bytes + other.charged_bytes < 2 ^ 64 }
+        ensures { result.charged_bytes ≡ self.charged_bytes + other.charged_bytes }
+    {
+        Flushed {
+            charged_bytes: self.charged_bytes + other.charged_bytes,
+            had_pending_data: self.had_pending_data || other.had_pending_data,
+            stopped_for_budget: self.stopped_for_budget || other.stopped_for_budget,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Turn {
+    sender: usize,
+    share: Share,
+    allowance: usize,
+    wants_more: bool,
+}
+
+/// Shares a budget between senders. Keep one and use it again, so that it doesn't allocate each time.
+#[derive(Drop)]
+pub struct Sharing {
+    /// In the order of the senders' turns.
+    turns: Vec<Turn>,
+}
+
+impl Sharing {
+    pub fn new() -> Sharing {
+        Sharing { turns: Vec::new() }
+    }
+
+    /// Splits `total_bytes` between the senders by their shares. `flush(i, allowance)` is to send for `shares[i]` no
+    /// more than the allowance. What a sender leaves of it then goes to those that stopped for want of more.
+    ///
+    /// A sender that says it was charged more than its allowance counts as having used just that.
+    pub fn run<F>(&mut self, total_bytes: usize, shares: &[Share], mut flush: F) -> Flushed
+    where
+        F: FnMut(usize, usize) -> Flushed + Unconditional + Drop,
+        ensures charged { result.charged_bytes ≤ total_bytes }
+        ensures turns { specs.IsSplit F-FnMut.post F-Drop.dropped flush total_bytes result.charged_bytes }
+    {
+        if total_bytes == 0 {
+            return Flushed::default();
+        }
+        let total_weight = self.line_up(shares);
+        if total_weight == 0 {
+            return Flushed::default();
+        }
+        self.allot(total_bytes, total_weight);
+        let (first, leftover) = self.run_first_turns(total_bytes, &mut flush);
+        first.and(self.run_second_turns(leftover, &mut flush))
+    }
+
+    /// Puts the senders in order, and returns the sum of their weights.
+    fn line_up(&mut self, shares: &[Share]) -> u128
+        ensures { result ≡ specs.sum_of specs.weight_of self.new.turns }
+    {
+        self.turns.clear();
+        let mut total_weight = 0;
+        for sender in 0..shares.len() {
+            let share = shares[sender];
+            if share.weight != 0 {
+                let place = self.place_for(share.priority);
+                self.turns.insert(place, Turn { sender, share, allowance: 0, wants_more: false });
+                total_weight += share.weight as u128;
+            }
+        }
+        total_weight
+    }
+
+    /// The place after all turns of at least this priority.
+    fn place_for(&self, priority: i32) -> usize
+        ensures { result ≤ length self.now.turns }
+    {
+        let mut place = self.turns.len();
+        while place > 0 && self.turns[place - 1].share.priority < priority {
+            place -= 1;
+        }
+        place
+    }
+
+    /// Splits the bytes by weight, rounded down, and gives the bytes that this leaves over to the first turns.
+    fn allot(&mut self, total_bytes: usize, total_weight: u128)
+        requires { (total_weight ≡ specs.sum_of specs.weight_of self.old.turns) × 0 < total_weight }
+        ensures { specs.sum_of specs.allowance_of self.new.turns ≤ total_bytes }
+    {
+        let mut unallotted = total_bytes;
+        for i in 0..self.turns.len() {
+            let allowance = part_of(total_bytes, self.turns[i].share.weight, total_weight);
+            self.turns[i].allowance = allowance;
+            unallotted -= allowance;
+        }
+        for i in 0..self.turns.len() {
+            if unallotted == 0 {
+                break;
+            }
+            self.turns[i].allowance += 1;
+            unallotted -= 1;
+        }
+    }
+
+    /// Also returns how many bytes the senders left.
+    fn run_first_turns<F>(&mut self, total_bytes: usize, flush: &mut F) -> (Flushed, usize)
+    where
+        F: FnMut(usize, usize) -> Flushed + Unconditional,
+        requires { specs.sum_of specs.allowance_of self.old.turns ≤ total_bytes }
+        ensures {
+            (first : _) × specs.Runs F-FnMut.post flush.old first flush.new
+              × specs.sum_of specs.lent_in first ≤ total_bytes
+              × (result.0.charged_bytes ≡ specs.sum_of specs.used_in first)
+              × (result.1 ≡ specs.sum_of specs.lent_in first - result.0.charged_bytes)
+              × result.0.charged_bytes ≤ specs.sum_of specs.lent_in first
+        }
+    {
+        let mut all = Flushed::default();
+        let mut leftover = 0;
+        for i in 0..self.turns.len() {
+            let Turn { sender, allowance, .. } = self.turns[i];
+            let flushed = lend(sender, allowance, flush);
+            self.turns[i].wants_more = flushed.stopped_for_budget;
+            leftover += allowance - flushed.charged_bytes;
+            all = all.and(flushed);
+        }
+        (all, leftover)
+    }
+
+    fn run_second_turns<F>(&self, mut leftover: usize, flush: &mut F) -> Flushed
+    where
+        F: FnMut(usize, usize) -> Flushed + Unconditional,
+        ensures {
+            (second : _) × specs.Runs F-FnMut.post flush.old second flush.new
+              × (result.charged_bytes ≡ specs.sum_of specs.used_in second)
+              × specs.FitsWithin leftover second
+        }
+        ensures charged { result.charged_bytes ≤ leftover }
+    {
+        let mut all = Flushed::default();
+        for i in 0..self.turns.len() {
+            let Turn { sender, wants_more, .. } = self.turns[i];
+            if wants_more && leftover > 0 {
+                let flushed = lend(sender, leftover, flush);
+                leftover -= flushed.charged_bytes;
+                all = all.and(flushed);
+            }
+        }
+        all
+    }
+}
+
+fn lend<F>(sender: usize, allowance: usize, flush: &mut F) -> Flushed
+where
+    F: FnMut(usize, usize) -> Flushed + Unconditional,
+    ensures ran {
+        (flushed : _) × F-FnMut.post flush.old (sender, allowance) flushed flush.new
+          × (result.charged_bytes ≡ min flushed.charged_bytes allowance)
+    }
+    ensures charged { result.charged_bytes ≤ allowance }
+{
+    let flushed = flush(sender, allowance);
+    Flushed { charged_bytes: flushed.charged_bytes.min(allowance), ..flushed }
+}
+
+/// `total * weight / total_weight`, rounded down.
+fn part_of(total: usize, weight: usize, total_weight: u128) -> usize
+    requires { weight ≤ total_weight × 0 < total_weight }
+    ensures { result ≡ total * weight / total_weight }
+{
+    (total as u128 * weight as u128 / total_weight) as usize
+}

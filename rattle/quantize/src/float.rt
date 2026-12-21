@@ -1,0 +1,183 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use wire::{read_flag, write_flag};
+
+use crate::bits::{bits_for, read_wide_number, write_wide_number};
+
+ghost { from Rattle.bit_buffer.specs use low_bits };
+
+const TWO_TO_THE_64: f64 = 18446744073709551616.0;
+
+/// Floats from `min` to `max`, sent as how many steps of `resolution` they are above `min`.
+#[derive(Clone, Copy)]
+pub struct QuantizedFloat {
+    min: f32,
+    max: f32,
+    resolution: f32,
+    steps: u64,
+    bits: usize,
+    ghost min_is_finite: { specs.is_finite min ≡ true },
+    ghost ordered: { specs.lt min max ≡ true },
+    ghost resolution_is_finite: { specs.is_finite resolution ≡ true },
+    ghost some_resolution: { specs.lt specs.zero resolution ≡ true },
+    ghost counted: { steps ≡ specs.step_count min max resolution },
+    ghost width: { specs.IsWidthOf steps bits },
+}
+
+impl QuantizedFloat {
+    /// `None` if a limit isn't finite, the range is empty, the resolution isn't above 0, or a step needs more than 64
+    /// bits.
+    pub fn new(min: f32, max: f32, resolution: f32) -> Option<QuantizedFloat>
+        ensures {
+            (range : _) → result ≡ Some range
+            → (range.min ≡ min) × (range.max ≡ max) × (range.resolution ≡ resolution)
+        }
+    {
+        let is_valid =
+            min.is_finite() && max.is_finite() && resolution.is_finite() && min < max && 0.0 < resolution;
+        if !is_valid {
+            return None;
+        }
+        let steps = step_count(min, max, resolution)?;
+        Some(QuantizedFloat { min, max, resolution, steps, bits: bits_for(steps) })
+    }
+
+    /// The greatest step. Up to rounding, it is at `max` or less than a step past it.
+    pub fn steps(&self) -> u64
+        ensures { result ≡ self.now.steps }
+    {
+        self.steps
+    }
+
+    pub fn bits(&self) -> usize
+        ensures { result ≡ self.now.bits }
+    {
+        self.bits
+    }
+
+    pub fn contains(&self, value: f32) -> bool
+        ensures { result ≡ specs.contains_float self.now value }
+    {
+        value >= self.min && value <= self.max
+    }
+
+    /// The step nearest to `value`, or to the end of the range that it is past. A NaN's is 0.
+    pub fn quantize(&self, value: f32) -> u64
+        ensures { result ≡ specs.step self.now value }
+        ensures within { result ≤ self.now.steps }
+    {
+        let above_min = widened(self.clamp(value)) - widened(self.min);
+        let nearest: u64 = (above_min / widened(self.resolution)).round().cast();
+        nearest.min(self.steps)
+    }
+
+    /// The float at a step, or at the last step if this is past it.
+    pub fn dequantize(&self, step: u64) -> f32
+        ensures { result ≡ specs.float_at self.now (min step self.now.steps) }
+        ensures within { specs.IsBetween self.now.min self.now.max result }
+    {
+        self.clamp(self.unclamped_float_at(step.min(self.steps)))
+    }
+
+    pub fn write_step(&self, out: &mut BitBuffer, step: u64)
+        ensures { out.new ≡ specs.append out.old (low_bits self.now.bits step) }
+    {
+        write_wide_number(out, step, self.bits);
+    }
+
+    /// A step that is past the last one is read as that.
+    pub fn read_step(&self, input: &mut BitBuffer) -> Result<u64, DecodeError>
+        ensures within { (step : ℕ) → result ≡ Ok step → step ≤ self.now.steps }
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsBack (low_bits self.now.bits) (λ step. step ≤ self.now.steps) input.old input.new result
+        }
+    {
+        Ok(read_wide_number(input, self.bits)?.min(self.steps))
+    }
+
+    pub fn write(&self, out: &mut BitBuffer, value: f32)
+        ensures { out.new ≡ specs.append out.old (specs.quantized_float self.now value) }
+    {
+        self.write_step(out, self.quantize(value));
+    }
+
+    pub fn read(&self, input: &mut BitBuffer) -> Result<f32, DecodeError>
+        ensures within { (value : _) → result ≡ Ok value → specs.IsBetween self.now.min self.now.max value }
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.quantized_float self.now) (specs.settled_float self.now) input.old input.new result
+        }
+    {
+        Ok(self.dequantize(self.read_step(input)?))
+    }
+
+    /// `min + step * resolution`, whose rounding may leave it just past `max`.
+    pub(crate) fn unclamped_float_at(&self, step: u64) -> f32
+        ensures { result ≡ specs.unclamped_float_at self.now step }
+    {
+        let step: MaybeNan<f32> = step.cast();
+        let float = MaybeNan::<f32>::new(self.min) + step * MaybeNan::<f32>::new(self.resolution);
+        f32::from_bits(float.to_bits())
+    }
+
+    /// Unlike `f32::min` and `f32::max`, it keeps a NaN, and the sign of a zero that is equal to a limit.
+    fn clamp(&self, value: f32) -> f32
+        ensures { result ≡ specs.clamped_float self.now.min self.now.max value }
+    {
+        let raised = if value < self.min { self.min } else { value };
+        if self.max < raised { self.max } else { raised }
+    }
+}
+
+/// `None` if the count needs more than 64 bits.
+fn step_count(min: f32, max: f32, resolution: f32) -> Option<u64>
+    ensures { (steps : ℕ) → result ≡ Some steps → steps ≡ specs.step_count min max resolution }
+{
+    let steps = ((widened(max) - widened(min)) / widened(resolution)).ceil();
+    if steps < MaybeNan::<f64>::new(TWO_TO_THE_64) { Some(steps.cast()) } else { None }
+}
+
+fn widened(value: f32) -> MaybeNan<f64>
+    ensures { result ≡ specs.widened value }
+{
+    MaybeNan::<f32>::new(value).cast()
+}
+
+/// Floats that are mostly in a short range, with one bit to say whether they are.
+#[derive(Clone, Copy)]
+pub struct VariableFloat {
+    short: QuantizedFloat,
+    long: QuantizedFloat,
+}
+
+impl VariableFloat {
+    /// `None` if the two differ in resolution, or if the short range isn't within the long one.
+    pub fn new(short: QuantizedFloat, long: QuantizedFloat) -> Option<VariableFloat>
+        ensures { (range : _) → result ≡ Some range → (range.short ≡ short) × (range.long ≡ long) }
+    {
+        let is_valid = short.resolution == long.resolution && short.min >= long.min && short.max <= long.max;
+        if is_valid { Some(VariableFloat { short, long }) } else { None }
+    }
+
+    pub fn write(&self, out: &mut BitBuffer, value: f32)
+        ensures { out.new ≡ specs.append out.old (specs.variable_float self.now value) }
+    {
+        let is_short = self.short.contains(value);
+        write_flag(out, !is_short);
+        let range = if is_short { &self.short } else { &self.long };
+        range.write(out, value);
+    }
+
+    pub fn read(&self, input: &mut BitBuffer) -> Result<f32, DecodeError>
+        ensures keeps_bits { input.new.bits ≡ input.old.bits }
+        ensures reads_back {
+            specs.ReadsAs (specs.variable_float self.now) (specs.settled_variable_float self.now)
+              input.old input.new result
+        }
+    {
+        if read_flag(input)? { self.long.read(input) } else { self.short.read(input) }
+    }
+}

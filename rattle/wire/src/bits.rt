@@ -1,0 +1,42 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+ghost { from Rattle.bit_buffer.specs use low_bits };
+
+pub fn read_flag(input: &mut BitBuffer) -> Result<bool, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack (λ flag. [ flag ]) specs.Any input.old input.new result }
+{
+    Ok(input.read_bool()?)
+}
+
+/// Reads an unsigned number of at most 32 bits.
+pub fn read_number(input: &mut BitBuffer, bits: usize) -> Result<u32, DecodeError>
+    requires { (0 < bits) × (bits ≤ 32) }
+    ensures fits { (value : ℕ) → result ≡ Ok value → value < 2 ^ bits }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures within { (value : ℕ) → result ≡ Ok value → input.new.cursor ≤ length input.new.bits }
+    ensures reads_back { specs.ReadsBack (low_bits bits) (λ value. value < 2 ^ bits) input.old input.new result }
+{
+    Ok(input.read_unsigned_bits(bits)? as u32)
+}
+
+pub fn write_flag(out: &mut BitBuffer, flag: bool)
+    ensures { out.new ≡ specs.append out.old [ flag ] }
+{
+    out.write_bool(flag);
+}
+
+pub fn write_number(out: &mut BitBuffer, value: u32, bits: usize)
+    requires { (0 < bits) × (bits ≤ 32) }
+    ensures { out.new ≡ specs.append out.old (low_bits bits value) }
+{
+    out.write_unsigned_bits(value as u64, bits);
+}
+
+pub(crate) fn fits_in(value: u32, bits: usize) -> bool
+    requires { bits < 32 }
+    ensures { result ≡ ltb value (2 ^ bits) }
+{
+    value < 1u32 << bits
+}

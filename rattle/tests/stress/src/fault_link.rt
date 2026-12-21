@@ -1,0 +1,123 @@
+//! A link whose faults a test scripts packet by packet, where `link::SimulatedLink` draws them at random.
+
+use bit_buffer::BitBuffer;
+
+#[derive(Clone, Copy, Default, Drop)]
+pub struct Fault {
+    pub delay_ticks: u64,
+    /// How many more copies arrive.
+    pub duplicates: u32,
+    /// The bit that is flipped in every copy, if the packet has it.
+    pub flipped_bit: Option<usize>,
+    pub drop: bool,
+}
+
+#[derive(Clone, Drop)]
+pub struct Queued<E> {
+    pub endpoint: E,
+    pub packet: BitBuffer,
+    pub delivery_tick: u64,
+    pub sequence: u64,
+}
+
+/// Packets on their way, in the order of when they arrive.
+#[derive(Drop)]
+pub struct FaultLink<E> {
+    queue: Vec<Queued<E>>,
+    /// Every packet that was sent, as it was sent, so that it can be sent again.
+    saved: Vec<Queued<E>>,
+    next_sequence: u64,
+    pub dropped: u64,
+    pub delivered: u64,
+}
+
+impl<E: Copy + Drop> FaultLink<E> {
+    pub fn new() -> FaultLink<E> {
+        FaultLink { queue: Vec::new(), saved: Vec::new(), next_sequence: 1, dropped: 0, delivered: 0 }
+    }
+
+    /// Sends a packet, and returns its sequence number.
+    pub fn send(&mut self, endpoint: E, packet: &BitBuffer, tick: u64, fault: Fault) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        self.saved.push(Queued { endpoint, packet: packet.clone(), delivery_tick: tick, sequence });
+        if fault.drop {
+            self.dropped += 1;
+            return sequence;
+        }
+        let arriving = match fault.flipped_bit {
+            Some(bit) if bit < packet.bit_size() => flip(packet, bit),
+            _ => packet.clone(),
+        };
+        for _ in 0..=fault.duplicates {
+            let delivery_tick = tick + fault.delay_ticks;
+            self.enqueue(Queued { endpoint, packet: arriving.clone(), delivery_tick, sequence });
+        }
+        sequence
+    }
+
+    /// Sends a packet again as it was first sent. False if there was none with the sequence number.
+    pub fn replay(&mut self, sequence: u64, delivery_tick: u64) -> bool {
+        let Some(saved) = self.saved.iter().find(|saved| saved.sequence == sequence) else {
+            return false;
+        };
+        let again = Queued { delivery_tick, ..saved.clone() };
+        self.enqueue(again);
+        true
+    }
+
+    /// Takes the packets that have arrived by this tick, in order.
+    pub fn arrived(&mut self, tick: u64) -> Vec<Queued<E>> {
+        let count = self.queue.iter().take_while(|queued| queued.delivery_tick <= tick).count();
+        self.delivered += count as u64;
+        self.queue.drain(..count).collect()
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Puts the packet after every other that arrives by its tick.
+    fn enqueue(&mut self, queued: Queued<E>) {
+        let place = self.queue.iter().take_while(|other| other.delivery_tick <= queued.delivery_tick).count();
+        self.queue.insert(place, queued);
+    }
+}
+
+fn flip(packet: &BitBuffer, bit: usize) -> BitBuffer {
+    let mut bytes = packet.bytes().to_vec();
+    bytes[bit / 8] ^= 1 << (bit % 8);
+    BitBuffer::from_bytes(bytes, packet.bit_size()).unwrap()
+}
+
+#[test]
+fn a_fault_link_drops_delays_duplicates_corrupts_and_replays_as_scripted() {
+    let mut link: FaultLink<u32> = FaultLink::new();
+    let mut packet = BitBuffer::new();
+    packet.write_unsigned_bits(0b101101, 6);
+
+    let dropped = link.send(1, &packet, 0, Fault { drop: true, ..Fault::default() });
+    assert_eq!(link.queued(), 0);
+    assert_eq!(link.dropped, 1);
+    assert!(link.replay(dropped, 1));
+    assert!(!link.replay(99, 1));
+
+    let corrupted = Fault { delay_ticks: 3, duplicates: 1, flipped_bit: Some(2), drop: false };
+    let duplicated = link.send(2, &packet, 0, corrupted);
+    assert_ne!(duplicated, dropped);
+    assert_eq!(link.queued(), 3);
+
+    let first = link.arrived(1);
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].endpoint, first[0].sequence), (1, dropped));
+    assert_eq!(first[0].packet.clone().read_unsigned_bits(6).unwrap(), 0b101101);
+    assert!(link.arrived(2).is_empty());
+
+    let rest = link.arrived(3);
+    assert_eq!(rest.len(), 2);
+    for queued in rest {
+        assert_eq!((queued.endpoint, queued.sequence), (2, duplicated));
+        assert_eq!(queued.packet.clone().read_unsigned_bits(6).unwrap(), 0b101001);
+    }
+    assert_eq!(link.delivered, 3);
+}

@@ -1,0 +1,16 @@
+//! Long runs of a server and clients that lose, repeat and reorder packets.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod baseline_recovery;
+#[cfg(test)]
+mod fault_link;
+#[cfg(test)]
+mod inputs;
+#[cfg(test)]
+mod lifecycle;
+#[cfg(test)]
+mod seeds;
+#[cfg(test)]
+mod stateful;

@@ -1,0 +1,123 @@
+use bit_buffer::BitBuffer;
+use component::{Components, Replicated};
+use cue::Cues;
+use registry::Registry;
+use replay::{Playback, PlaybackOptions, RecordedFrame, Recording};
+use server::{Host, PeerId, Server, ServerOptions, SimulatedFrame};
+use storage::Entity;
+use wire::Protocol;
+
+use crate::game;
+use crate::schemas::{self, Setup};
+use crate::steps::Steps;
+
+/// Prints the cues that the playback's server sees.
+#[derive(Drop)]
+struct Showing;
+
+impl Host for Showing {
+    fn send(&mut self, _: PeerId, _: &BitBuffer) {}
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    #[unconfined]
+    fn simulated<C: Components, Q: Cues>(&mut self, frame: SimulatedFrame<'_, C, Q>) {
+        println!("frame {}", frame.frame);
+        for cue in frame.cues {
+            let mut text = String::new();
+            frame.schema.cues.describe(&cue.value, &mut text);
+            println!(
+                "  cue {} until {} {} {} {text}",
+                cue.frame,
+                cue.expires,
+                if cue.only_to_owner { "owner" } else { "all" },
+                Q::kind(&cue.value),
+            );
+        }
+    }
+}
+
+/// Plays a part of the recording, which grows while it is played.
+#[unconfined]
+pub fn play(seed: u64, frames: Vec<RecordedFrame>) {
+    let network_ids = game::choose_network_ids(&mut Steps::new(seed));
+    let mut steps = Steps::new(seed + 1_000_000);
+    let (mut setup, schema) = schemas::set_up();
+    let mut server =
+        Server::new(&mut setup.registry, schema, ServerOptions::new(Protocol::new(network_ids, 255).unwrap()));
+    let last = match frames.last() {
+        Some(last) => last.frame,
+        None => 0,
+    };
+    let mut recording = Recording::new(steps.one_of(&[0, 40, 600]) as usize);
+    let focus = steps.below(last as u64 + 1) as u32;
+    let options = PlaybackOptions { preroll_frames: steps.one_of(&[0, 20, 1000]), tail_frames: steps.one_of(&[0, 9, 300]) };
+    let mut unrecorded = frames.into_iter();
+    while let Some(frame) = unrecorded.next() {
+        let is_focus = frame.frame >= focus;
+        recording.push(frame);
+        if is_focus {
+            break;
+        }
+    }
+    let begun = Playback::begin(&recording, focus, options, &mut setup.registry, &mut server);
+    let mut playback = match begun {
+        Ok(playback) => playback,
+        Err(_) => {
+            println!("no session");
+            return;
+        }
+    };
+    println!("starts after {}", server.frame());
+    while playback.tick(&recording, &mut setup.registry, &mut server, &mut Showing).unwrap() {
+        print_entities(&setup, &server.schema().replicated);
+        if let Some(frame) = unrecorded.next() {
+            recording.push(frame);
+        }
+    }
+    println!("over");
+}
+
+/// Prints all replicated entities, sorted by what they have.
+#[unconfined]
+fn print_entities(setup: &Setup, replicated: &registry::Key<Replicated>) {
+    let mut lines = Vec::new();
+    let members = setup.registry.entities_with(replicated.id()).members();
+    for i in 0..members.len() {
+        lines.push(entity_text(setup, replicated, setup.registry.entity_slots()[members[i] as usize]));
+    }
+    lines.sort();
+    for line in lines {
+        println!("  {line}");
+    }
+}
+
+#[unconfined]
+fn entity_text(setup: &Setup, replicated: &registry::Key<Replicated>, entity: Entity) -> String {
+    let Setup { registry, keys, tags, .. } = setup;
+    let mut text = format!("{}", registry.get(replicated, entity).unwrap().archetype.0);
+    for i in 0..tags.len() {
+        if registry.contains(tags[i], entity) {
+            text.push_str(&format!(" tag{i}"));
+        }
+    }
+    if let Some(position) = registry.get(&keys.position, entity) {
+        text.push_str(&format!(" position {} {}", position.x as i32, position.y as i32));
+    }
+    if let Some(health) = registry.get(&keys.health, entity) {
+        text.push_str(&format!(" health {}", health.value));
+    }
+    if let Some(delta) = registry.get(&keys.delta, entity) {
+        text.push_str(&format!(" delta {} {}", delta.x, delta.y));
+    }
+    if let Some(large) = registry.get(&keys.large, entity) {
+        text.push_str(&format!(" large {:?}", large.values));
+    }
+    if let Some(tiny) = registry.get(&keys.tiny, entity) {
+        text.push_str(&format!(" tiny {}", tiny.bits));
+    }
+    if let Some(target) = registry.get(&keys.target, entity) {
+        text.push_str(&format!(" target {}", schemas::reference_text(target.target)));
+    }
+    text
+}

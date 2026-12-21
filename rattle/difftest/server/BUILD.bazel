@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Runs seeded random sessions and prints every packet, for `run.py` to compare with what cpp/driver.cpp prints.
+rattle_binary(
+    name = "server_difftest",
+    proved = False,
+    deps = [
+        "//bandwidth",
+        "//component",
+        "//sample",
+        "//schema",
+        "//server",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

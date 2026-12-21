@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Packets
+pub mod Speeds
+
+pub from Packets use
+    packet_loss-impl-PacketLoss-move_window-overflow_sub-missing,
+    packet_loss-impl-PacketLoss-record_late-invariant_of-self, packet_loss-low_bits-overflow_sub-result,
+    packet_loss-low_bits-returns
+pub from Speeds use client-impl-ClientClock-record_prediction_lead-clamped-time_dilation-requires
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

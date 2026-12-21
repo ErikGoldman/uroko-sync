@@ -1,0 +1,60 @@
+-- Where an archetype keeps its components' words.
+
+from RattleGenerated.Prelude use Bool, List, Some, [], length, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+from Rattle.registry.specs use IsTag, World
+from Rattle.storage.types use entity-Entity as Entity
+from native.List use get_elem?
+
+-- The components' words follow each other without a gap from `at` to `end`, and those of their errors from `error_at` to
+-- `error_end`.
+abbrev pub Laid : (at error_at : ℕ) → List ArchetypeComponent → (end error_end : ℕ) → Type 0
+Laid at error_at [] end error_end = (at ≡ end) × (error_at ≡ error_end)
+Laid at error_at (one ∷ rest) end error_end =
+    (one.offset ≡ at) × (one.error_offset ≡ error_at) × (one.traits.words ≡ one.words)
+    × (0 < one.words) × (one.words ≤ 300) × (one.traits.error_words ≤ 300)
+    × Laid (at + one.words) (error_at + one.traits.error_words) rest end error_end
+
+abbrev pub Each : {A : Type 0} (Holds : A → Type 0) → List A → Type 0
+Each {A} Holds list = (i : ℕ) (one : A) → get_elem? list i ≡ Some one → Holds one
+
+-- They are components that the schema has, with as many words as the schema says.
+abbrev pub AreOf : (ids : List Entity) (sizes error_sizes : List ℕ) → List ArchetypeComponent → Type 0
+AreOf ids sizes error_sizes = Each λ (one : ArchetypeComponent).
+    (get_elem? ids one.index ≡ Some one.id) × (get_elem? sizes one.index ≡ Some one.words)
+    × (get_elem? error_sizes one.index ≡ Some one.traits.error_words)
+
+-- The same, without the ids, which depend on the keys and so not only on the components' types.
+abbrev pub AreSized : (sizes error_sizes : List ℕ) → List ArchetypeComponent → Type 0
+AreSized sizes error_sizes = Each λ (one : ArchetypeComponent).
+    (get_elem? sizes one.index ≡ Some one.words) × (get_elem? error_sizes one.index ≡ Some one.traits.error_words)
+
+pub are_sized : (ids : List Entity) (sizes error_sizes : List ℕ) (components : List ArchetypeComponent)
+    → AreOf ids sizes error_sizes components → AreSized sizes error_sizes components
+are_sized ids sizes error_sizes components are i one found = let it = are i one found in (it.1, it.2)
+
+abbrev pub AreTags : World → List ReplicateTag → Type 0
+AreTags world = Each λ (one : ReplicateTag). IsTag world one.tag
+
+abbrev pub all_roll_back : List ArchetypeComponent → Bool
+all_roll_back [] = true
+all_roll_back (one ∷ rest) = one.traits.rolls_back && all_roll_back rest
+
+-- No two of the components keep their values in the same storage of the registry.
+abbrev pub Apart : List ArchetypeComponent → Type 0
+Apart list =
+    (i j : ℕ) (one other : ArchetypeComponent) → get_elem? list i ≡ Some one → get_elem? list j ≡ Some other
+    → one.id.index ≡ other.id.index → i ≡ j
+
+-- No two of the tags keep their values in the same storage of the registry.
+abbrev pub TagsApart : List ReplicateTag → Type 0
+TagsApart list =
+    (i j : ℕ) (one other : ReplicateTag) → get_elem? list i ≡ Some one → get_elem? list j ≡ Some other
+    → one.tag.index ≡ other.tag.index → i ≡ j
+
+-- No tag keeps its values where a component does.
+abbrev pub TagsNotComponents : List ReplicateTag → List ArchetypeComponent → Type 0
+TagsNotComponents tags components =
+    (i j : ℕ) (tag : ReplicateTag) (component : ArchetypeComponent) → get_elem? tags i ≡ Some tag
+    → get_elem? components j ≡ Some component → tag.tag.index ≡ component.id.index → ⊥

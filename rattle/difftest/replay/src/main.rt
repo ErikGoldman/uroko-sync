@@ -1,0 +1,31 @@
+//! The Rattle side of the replay's differential test against C++:
+//!
+//!     replay_difftest record SEED STEPS FILE [trace]
+//!     replay_difftest play SEED FILE
+//!
+//! `record` plays a random game and writes what a recorder makes of it to the file, and with `trace` prints the events of
+//! the payloads that it writes. `play` plays a part of such a file
+//! and prints what it shows in each frame. `cpp/driver.cpp` does the same steps, so the files and the prints are the
+//! same exactly when the two libraries record and play alike.
+
+#![targets("x86_64-linux")]
+
+mod file;
+mod game;
+mod player;
+mod schemas;
+mod steps;
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let seed: u64 = args[2].parse().unwrap();
+    match args[1].as_str() {
+        "record" => {
+            let traced = args.get(5).is_some_and(|it| it == "trace");
+            file::write(&args[4], &game::record(seed, args[3].parse().unwrap(), traced))
+        }
+        "play" => player::play(seed, file::read(&args[3])),
+        _ => panic!("record or play"),
+    }
+}

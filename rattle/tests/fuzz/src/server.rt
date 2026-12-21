@@ -1,0 +1,77 @@
+use bit_buffer::BitBuffer;
+use fixture::message_of;
+use server::ServerOptions;
+use wire::{Message, Protocol};
+
+use crate::generate::Random;
+use crate::peers::{PEER, ServerSide, ValidPackets, with_message};
+use crate::reports::{Before, check_server_report};
+use crate::settings::{announce, settings};
+
+const TO_SERVER: [Message; 5] = [Message::ClientAck, Message::ConnectRequest, Message::ConnectAck, Message::Ping, Message::Input];
+
+fn packet_for_server(random: &mut Random, valid: &ValidPackets) -> BitBuffer {
+    match random.below(3) {
+        0 => random.noise(),
+        1 => random.after_message(&TO_SERVER),
+        _ => random.mutated(&valid.to_server),
+    }
+}
+
+fn has_accepted(side: &ServerSide) -> bool {
+    side.host.events.iter().any(|event| matches!(event, server::Event::Accepted { peer, .. } if *peer == PEER as u64))
+}
+
+#[test]
+fn a_server_reports_every_packet_from_a_stranger_that_it_refuses_and_still_lets_one_connect() {
+    let settings = settings();
+    let valid = ValidPackets::new();
+    let mut random = settings.random("stranger");
+    for iteration in 0..settings.iterations {
+        let mut side = ServerSide::fresh(ServerOptions::new(Protocol::default()));
+        let packet = packet_for_server(&mut random, &valid);
+        let case = format!("stranger seed={} iteration={iteration} {:?}", settings.seed, packet.bytes());
+        announce(settings, &case);
+
+        let before = Before::server(&side);
+        let accepted = side.process(&packet);
+        check_server_report(&side, before, &packet, accepted, &case);
+        if !has_accepted(&side) {
+            assert!(side.process(&valid.connect_request), "{case}");
+            assert!(has_accepted(&side), "{case}");
+        }
+        side.tick();
+    }
+}
+
+/// An acknowledgement is taken in as it is read, so one that turns out to be malformed may still have acknowledged the
+/// update.
+fn may_have_acknowledged(packet: &BitBuffer) -> bool {
+    matches!(message_of(packet), Some(Message::ClientAck | Message::Input))
+}
+
+#[test]
+fn a_server_reports_every_packet_from_its_client_that_it_refuses_and_still_serves_the_client() {
+    let settings = settings();
+    let valid = ValidPackets::new();
+    let mut random = settings.random("connected");
+    for iteration in 0..settings.iterations {
+        let (mut side, _) = ServerSide::connected();
+        let packet = packet_for_server(&mut random, &valid);
+        let case = format!("connected seed={} iteration={iteration} {:?}", settings.seed, packet.bytes());
+        announce(settings, &case);
+
+        let before = Before::server(&side);
+        let accepted = side.process(&packet);
+        check_server_report(&side, before, &packet, accepted, &case);
+        if !side.server.client_ids().contains(&PEER) {
+            continue;
+        }
+        if !accepted && !may_have_acknowledged(&packet) {
+            assert!(side.process(&valid.ack), "{case}");
+        }
+        assert!(side.process(&valid.ping), "{case}");
+        with_message(&side.host.take_sent(), Message::Pong);
+        side.tick();
+    }
+}

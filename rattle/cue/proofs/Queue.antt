@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Queue ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, length, take, ℕ, ◌++◌, ◌≡◌, ◌≤◌
+from Rattle.cue.crate.needs use queue-store-returns-goal
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from native.List use take_left, take_of_length-le
+from std.Path use ap, sym, ◌∙◌
+
+-- Words that were grown and then written from where the old ones end are the old ones and what was written.
+written_after : {A : Type 0} (old grown clones written new : List A) (len : ℕ) → length old ≤ len
+    → grown ≡ take len old ++ clones → new ≡ take (length old) grown ++ written → new ≡ old ++ written
+written_after old grown clones written new len longer is_grown is_new =
+    let kept : take len old ≡ old = take_of_length-le old longer in
+    let prefix : take (length old) grown ≡ old =
+          ap (take (length old)) (is_grown ∙ ap (λ it. it ++ clones) kept) ∙ take_left old clones in
+    is_new ∙ ap (λ it. it ++ written) prefix
+
+pub queue-store-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → queue-store-returns-goal {𝓁}
+queue-store-returns generics known =
+    let old = known.args.words.old in
+    let at_end : known.len-at.result ≡ length old = known.len-at.ensures.value in
+    let grown = known.resize.ensures.value in
+    let lent = known.index.ensures.value in
+    let whole : known.args.words.new ≡ take (length old) known.borrow-resize.new ++ known.index.result.new =
+          sym known.deref_mut.ensures.after ∙ lent.1
+          ∙ ap (λ it. take it known.deref_mut.result.old ++ known.index.result.new) at_end
+          ∙ ap (λ it. take (length old) it ++ known.index.result.new) known.deref_mut.ensures.before in
+    written_after old known.borrow-resize.new grown.0 known.index.result.new known.args.words.new
+      known.saturating_add.result (rw (sym at_end) known.saturating_add.ensures.bounds.0) grown.2 whole
+    ∙ ap (λ it. old ++ it) (known.end-value ∙ known.store.ensures.value)

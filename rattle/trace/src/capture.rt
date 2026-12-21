@@ -1,0 +1,88 @@
+use crate::{NO_PARENT, Payload, PayloadSource, Scope, to_u32};
+
+/// Notes which bits of a payload are for what while it is written, for a `SerializationPayload` event.
+///
+/// Each call takes the size in bits that the payload has by then. Sizes only shrink through `truncate`.
+#[derive(Clone, Default, Debug, Drop)]
+pub struct Capture<'a> {
+    scopes: Vec<Scope<'a>>,
+    /// The ids of the scopes that haven't ended, from the outermost.
+    open: Vec<u32>,
+    bits: u64,
+}
+
+impl<'a> Capture<'a> {
+    pub fn new() -> Capture<'a> {
+        Capture { scopes: Vec::new(), open: Vec::new(), bits: 0 }
+    }
+
+    /// Forgets everything but keeps the allocations, for the next payload.
+    pub fn clear(&mut self) {
+        self.scopes.clear();
+        self.open.clear();
+        self.bits = 0;
+    }
+
+    /// Begins a scope inside the innermost open one, and gives its id for `end`.
+    pub fn begin(&mut self, name: &'a [u8], bits: u64) -> u32 {
+        let id = to_u32(self.scopes.len());
+        let parent = match self.open.last() {
+            Some(parent) => *parent,
+            None => NO_PARENT,
+        };
+        self.scopes.push(Scope { id, parent, name, begin_bits: bits, end_bits: bits, payload_bits: 0 });
+        self.open.push(id);
+        self.bits = bits;
+        id
+    }
+
+    pub fn end(&mut self, id: u32, bits: u64) {
+        self.open.retain(|open| *open != id);
+        self.end_scope(id, bits);
+    }
+
+    /// Ends each scope that is still open.
+    pub fn finish(&mut self, bits: u64) {
+        while let Some(id) = self.open.pop() {
+            self.end_scope(id, bits);
+        }
+        self.bits = bits;
+    }
+
+    fn end_scope(&mut self, id: u32, bits: u64)
+        ensures { self.new.open ≡ self.old.open }
+    {
+        if let Some(scope) = self.scopes.get_mut(id as usize) {
+            scope.end_at(bits);
+        }
+        self.bits = bits;
+    }
+
+    /// Forgets the scopes that began at this size or later, as the payload's later bits were taken back.
+    pub fn truncate(&mut self, bits: u64) {
+        // A scope never begins before one with a smaller id.
+        let kept = self.scopes.partition_point(|scope| scope.begin_bits < bits);
+        self.scopes.truncate(kept);
+        self.open.retain(|open| *open < to_u32(kept));
+        for scope in self.scopes.iter_mut() {
+            scope.end_at(scope.end_bits.min(bits));
+        }
+        self.bits = bits;
+    }
+
+    /// What was captured, for the event.
+    pub fn payload(&self, source: PayloadSource, tags: u8) -> Payload<&[Scope<'a>]> {
+        let payload_bits = match self.scopes.first() {
+            Some(outermost) => outermost.payload_bits,
+            None => 0,
+        };
+        Payload { source, wire_bits: self.bits, payload_bits, tags, scopes: &self.scopes }
+    }
+}
+
+impl Scope<'_> {
+    fn end_at(&mut self, bits: u64) {
+        self.end_bits = bits;
+        self.payload_bits = bits.saturating_sub(self.begin_bits);
+    }
+}

@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌+◌, ◌++◌, ◌-◌, ◌^◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌
+from Rattle.trace.crate.given use
+    capture-impl-Capture-a-finish-given, decode-read_scopes-given, encode-event_size-given, encode-write_payload-given,
+    reader-read_records-given
+from Rattle.trace.crate.proofs.Scopes use ReadSoFar
+from Rattle.trace.specs use each_scope, event
+
+abbrev pub encode-event_size {𝓁} : encode-event_size-given {𝓁, _}
+encode-event_size = record {
+  loop-scope = λ now.
+      (now.size + length (each_scope now.scope-iterator) ≡ length (event now.event.now now.event.now.payload.scopes.now))
+      ⊎ ((2 ^ 32 ≤ now.size) × (2 ^ 32 ≤ length (event now.event.now now.event.now.payload.scopes.now)));
+}
+
+abbrev pub encode-write_payload {𝓁} : encode-write_payload-given {𝓁, _}
+encode-write_payload = record {
+  loop-scope = λ now. (now.out.old ++ each_scope now.scope-iterator
+        ≡ now.out-initial.old ++ each_scope now.payload.now.scopes.now)
+      × (length (each_scope now.scope-iterator) < 2 ^ 32);
+}
+
+abbrev pub decode-read_scopes {𝓁} : decode-read_scopes-given {𝓁, _}
+decode-read_scopes = record {
+  loop-input = λ now. ReadSoFar now.args.input.old now.input.old now.scopes now.for-counter now.for-end;
+}
+
+abbrev pub reader-read_records {𝓁} : reader-read_records-given {𝓁, _}
+reader-read_records = record { loop-input = λ now. record {}; loop-input-measure = λ now. length now.input; }
+
+abbrev pub capture-impl-Capture-a-finish {𝓁} : capture-impl-Capture-a-finish-given {𝓁, _}
+capture-impl-Capture-a-finish = record { loop-self = λ now. record {}; loop-self-measure = λ now. length now.self.open; }

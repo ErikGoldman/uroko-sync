@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+
+use component::Replicate;
+use sample::Health;
+use server::{Decision, Server, ServerOptions};
+use storage::Entity;
+
+use crate::fixtures::{
+    DELTA, GameServer, HEALTH, Net, SECONDS_PER_FRAME, TARGET, World, define_moving, moving_server, options, step,
+};
+use crate::packets::{Update, one_moving_bytes};
+
+fn deciding_every_tick() -> ServerOptions {
+    ServerOptions { decision_interval_frames: 1, ..options() }
+}
+
+#[test]
+fn an_entity_without_a_positive_priority_is_not_sent_and_asked_about_at_every_tick() {
+    for priority in [0.0, -1.0] {
+        let (mut world, mut server, moving) = moving_server(options());
+        let mut net = Net::new();
+        net.decider.usual.priority = priority;
+        world.spawn(server.schema(), moving, 1, 1);
+        assert!(server.add_client(1, &mut net));
+
+        let mut decisions = Vec::new();
+        for _ in 0..2 {
+            step(&mut server, &mut world, &mut net);
+            decisions.push(net.decider.count);
+        }
+        assert!(net.sent.is_empty());
+        net.decider.usual.priority = 1.0;
+        step(&mut server, &mut world, &mut net);
+        decisions.push(net.decider.count);
+        assert_eq!(decisions, [1, 2, 3]);
+        assert_eq!(net.sent.len(), 1);
+    }
+}
+
+#[test]
+#[should_panic]
+fn a_priority_that_is_not_a_number_is_refused() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let mut net = Net::new();
+    net.decider.usual.priority = f32::NAN;
+    world.spawn(server.schema(), moving, 1, 1);
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+}
+
+#[test]
+fn a_decision_is_asked_for_again_when_the_frame_comes_to_its_slot() {
+    let (mut world, mut server, moving) = moving_server(ServerOptions { decision_interval_frames: 3, ..options() });
+    let mut net = Net::new();
+    world.spawn(server.schema(), moving, 1, 1);
+    assert!(server.add_client(1, &mut net));
+
+    let mut decisions = Vec::new();
+    for _ in 0..6 {
+        step(&mut server, &mut world, &mut net);
+        decisions.push(net.decider.count);
+    }
+    assert_eq!(decisions, [1, 1, 2, 2, 2, 3]);
+    assert_eq!(net.updates(server.schema()).last().unwrap().1.records.len(), 1);
+}
+
+#[test]
+fn entities_with_higher_priority_are_sent_first() {
+    let (mut world, mut server, moving) =
+        moving_server(ServerOptions { mtu_bytes: one_moving_bytes(), ..deciding_every_tick() });
+    let mut net = Net::new();
+    world.spawn(server.schema(), moving, 1, 1);
+    let middle = world.spawn(server.schema(), moving, 2, 2);
+    let high = world.spawn(server.schema(), moving, 3, 3);
+    net.decider.choose(high, 100.0);
+    net.decider.choose(middle, 50.0);
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    let places: Vec<(i32, i32)> =
+        net.updates(server.schema()).iter().map(|(_, update)| update.records[0].delta(server.schema())).collect();
+    assert_eq!(places, [(3, 3), (2, 2), (1, 1)]);
+}
+
+#[test]
+fn an_entity_that_another_refers_to_is_sent_next() {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let moving = define_moving(&world, &mut schema);
+    let aiming = schema.define(&world.registry, "Aiming", &[], &[Replicate::to_all(TARGET)]).unwrap();
+    let budget = one_moving_bytes();
+    let options = ServerOptions { bytes_per_tick: budget, mtu_bytes: budget, ..deciding_every_tick() };
+    let mut server = Server::new(&mut world.registry, schema, options);
+    let source = world.registry.create();
+    let target = world.spawn(server.schema(), moving, 2, 2);
+    let medium = world.spawn(server.schema(), moving, 3, 3);
+    world.aim(source, target);
+    assert!(server.schema().replicate(&mut world.registry, source, aiming));
+    let mut net = Net::new();
+    net.decider.choose(source, 100.0);
+    net.decider.choose(medium, 50.0);
+    assert!(server.add_client(1, &mut net));
+
+    step(&mut server, &mut world, &mut net);
+    let update = net.update(server.schema());
+    assert_eq!(update.records.len(), 1);
+    assert_eq!(update.records[0].archetype, aiming);
+    let named = update.records[0].target(server.schema());
+    assert_ne!(named, 0);
+
+    step(&mut server, &mut world, &mut net);
+    let update = net.update(server.schema());
+    assert_eq!(update.network_ids(), [named]);
+    assert_eq!(update.records[0].delta(server.schema()), (2, 2));
+}
+
+/// A server whose archetype has a `DeltaPosition` and a `Health`, and its entity.
+fn masked_server(options: ServerOptions) -> (World, GameServer, Entity) {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let both = [Replicate::to_all(DELTA), Replicate::to_all(HEALTH)];
+    let archetype = schema.define(&world.registry, "Masked", &[], &both).unwrap();
+    let mut server = Server::new(&mut world.registry, schema, options);
+    let entity = world.spawn(server.schema(), archetype, 1, 2);
+    world.registry.add(&world.keys.health, entity, Health { value: 25 }).ok().unwrap();
+    (world, server, entity)
+}
+
+const ONLY_DELTA: u64 = 1;
+
+/// Sends the entity whole and has it acknowledged, and then sends a change of both components while only the first
+/// may be sent.
+fn sent_with_a_narrower_mask() -> (World, GameServer, Net, Entity, Update) {
+    let (mut world, mut server, entity) = masked_server(deciding_every_tick());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+    let whole = net.update(server.schema());
+    assert!(whole.records[0].is_full());
+    assert_eq!(whole.records[0].sent_components(server.schema()), [DELTA, HEALTH]);
+    assert!(server.process(1, &mut whole.ack(protocol), &mut net));
+
+    world.move_to(entity, 4, 6);
+    world.registry.add(&world.keys.health, entity, Health { value: 75 }).ok().unwrap();
+    net.decider.usual.components = ONLY_DELTA;
+    step(&mut server, &mut world, &mut net);
+    let masked = net.update(server.schema());
+    assert_eq!(masked.records[0].baseline(), Some(whole.frame));
+    assert_eq!(masked.records[0].sent_components(server.schema()), [DELTA]);
+    assert_eq!(masked.records[0].delta(server.schema()), (4, 6));
+    (world, server, net, entity, masked)
+}
+
+#[test]
+fn letting_a_component_through_again_sends_the_entity_whole() {
+    let (mut world, mut server, mut net, entity, masked) = sent_with_a_narrower_mask();
+    let protocol = server.options().protocol;
+    assert!(server.process(1, &mut masked.ack(protocol), &mut net));
+    net.decider.usual.components = u64::MAX;
+    world.move_to(entity, 7, 8);
+    step(&mut server, &mut world, &mut net);
+
+    let whole = net.update(server.schema());
+    assert!(whole.records[0].is_full());
+    assert_eq!(whole.records[0].sent_components(server.schema()), [DELTA, HEALTH]);
+    assert!(server.process(1, &mut whole.ack(protocol), &mut net));
+    assert_eq!(server.retained_frames(), 1);
+    assert!(server.remove_client(1, &mut net));
+    assert_eq!(server.retained_frames(), 0);
+}
+
+#[test]
+fn a_late_acknowledgement_of_a_masked_update_does_not_make_it_a_baseline_again() {
+    let (mut world, mut server, mut net, entity, masked) = sent_with_a_narrower_mask();
+    let protocol = server.options().protocol;
+    net.decider.usual.components = u64::MAX;
+    world.move_to(entity, 7, 8);
+    step(&mut server, &mut world, &mut net);
+    assert!(net.update(server.schema()).records[0].is_full());
+
+    assert!(server.process(1, &mut masked.ack(protocol), &mut net));
+    world.move_to(entity, 9, 10);
+    step(&mut server, &mut world, &mut net);
+    assert!(net.update(server.schema()).records[0].is_full());
+}
+
+#[test]
+fn a_mask_holds_until_the_decision_is_asked_for_again() {
+    let (mut world, mut server, entity) = masked_server(ServerOptions { decision_interval_frames: 8, ..options() });
+    let mut net = Net::new();
+    net.decider.usual.components = ONLY_DELTA;
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+    let first = net.update(server.schema());
+    assert_eq!(first.records[0].sent_components(server.schema()), [DELTA]);
+    assert!(server.process(1, &mut first.ack(server.options().protocol), &mut net));
+
+    world.registry.add(&world.keys.health, entity, Health { value: 99 }).ok().unwrap();
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.decider.count, 1);
+    for (_, update) in net.updates(server.schema()) {
+        assert!(update.records.iter().all(|record| !record.sends(server.schema(), HEALTH)));
+    }
+}
+
+#[test]
+fn a_mask_without_components_still_sends_the_entity() {
+    let (mut world, mut server, moving) = moving_server(deciding_every_tick());
+    let mut net = Net::new();
+    net.decider.usual.components = 0;
+    world.spawn(server.schema(), moving, 1, 2);
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    let update = net.update(server.schema());
+    assert_eq!(update.records.len(), 1);
+    assert!(update.records[0].is_full());
+    assert!(update.records[0].sent_components(server.schema()).is_empty());
+}
+
+#[test]
+fn each_client_is_sent_by_its_own_decisions() {
+    let (mut world, mut server, moving) = moving_server(deciding_every_tick());
+    let mut net = Net::new();
+    let first = world.spawn(server.schema(), moving, 1, 1);
+    let second = world.spawn(server.schema(), moving, 2, 2);
+    net.decider.usual.priority = 10.0;
+    let preferred = Decision { priority: 100.0, ..Decision::ALWAYS };
+    net.decider.chosen.push((Some(1), first, preferred));
+    net.decider.chosen.push((Some(2), second, preferred));
+    assert!(server.add_client(1, &mut net));
+    assert!(server.add_client(2, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    let updates = net.updates(server.schema());
+    for (client, first_place) in [(1, (1, 1)), (2, (2, 2))] {
+        let update = Net::update_to(&updates, client);
+        assert_eq!(update.records.len(), 2);
+        assert_eq!(update.records[0].delta(server.schema()), first_place);
+    }
+}
+
+#[test]
+fn far_entities_can_be_left_out_and_near_ones_cut_down() {
+    let (mut world, mut schema) = World::new(SECONDS_PER_FRAME);
+    let both = [Replicate::to_all(HEALTH), Replicate::to_all(DELTA)];
+    let archetype = schema.define(&world.registry, "Seen", &[], &both).unwrap();
+    let mut server = Server::new(&mut world.registry, schema, deciding_every_tick());
+    let near = world.spawn(server.schema(), archetype, 1, 0);
+    let far = world.spawn(server.schema(), archetype, 10, 0);
+    for (entity, value) in [(near, 75), (far, 25)] {
+        world.registry.add(&world.keys.health, entity, Health { value }).ok().unwrap();
+    }
+    let mut net = Net::new();
+    net.decider.chosen.push((None, near, Decision { priority: 100.0, components: 1 }));
+    net.decider.chosen.push((None, far, Decision { priority: 0.0, components: 1 }));
+    assert!(server.add_client(1, &mut net));
+    step(&mut server, &mut world, &mut net);
+
+    assert_eq!(net.decider.count, 2);
+    let update = net.update(server.schema());
+    assert_eq!(update.records.len(), 1);
+    assert_eq!(update.records[0].sent_components(server.schema()), [HEALTH]);
+    assert_eq!(update.records[0].value::<i32>(server.schema(), HEALTH), Some(75));
+}

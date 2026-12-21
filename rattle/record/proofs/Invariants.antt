@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.record.crate.given use read-read_delta-given, read-read_full-given, write-write_delta-given
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+
+abbrev pub read-read_full {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (g : _) → read-read_full-given {𝓁, _} g
+read-read_full _ = record {
+  loop-slot = λ now. length now.out.old.words ≡ now.reader.archetype.now.words;
+  loop-input = λ now. length now.out.old.words ≡ now.reader.archetype.now.words;
+}
+
+abbrev pub read-read_delta {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (g : _) → read-read_delta-given {𝓁, _} g
+read-read_delta _ = record {
+  loop-slot = λ now. (length now.out.old.words ≡ now.reader.archetype.now.words)
+    × (now.reader.archetype ≡ now.args.archetype);
+}
+
+abbrev pub write-write_delta {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (g : _) → write-write_delta-given {𝓁, _} g
+write-write_delta _ = record {
+  loop-i = λ now. now.changed < 2 ^ now.i;
+  loop-changed = λ now. now.changed < 2 ^ length now.args.archetype.now.components;
+  loop-changed-measure = λ now. now.changed;
+}

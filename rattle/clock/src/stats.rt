@@ -1,0 +1,65 @@
+use std::num::MaybeNan;
+
+use crate::{ClockConfig, OffsetConfig};
+
+/// How far one of the client's frames is from the server's, in frames.
+#[derive(Clone, Copy)]
+pub struct OffsetStats {
+    pub measured: MaybeNan<f32>,
+    /// What the round trips alone ask for.
+    pub desired: u32,
+    /// What the clock moves toward, which also covers how late the last update was.
+    pub target: u32,
+    pub current: u32,
+    /// The speed that the clock runs at, as a multiple of the server's.
+    pub time_dilation: MaybeNan<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ClockStats {
+    pub sample_count: u64,
+    /// Half of a round trip.
+    pub latency_frames: MaybeNan<f32>,
+    pub jitter_frames: MaybeNan<f32>,
+    pub buffered_lag: OffsetStats,
+    pub prediction_lead: OffsetStats,
+    pub dropped_input_frames: u64,
+}
+
+impl OffsetStats {
+    pub(crate) fn fixed_at(frames: u32, measured: MaybeNan<f32>) -> OffsetStats
+        ensures {
+            (result.desired ≡ frames) × (result.target ≡ frames) × (result.current ≡ frames)
+              × (result.time_dilation ≡ specs.one)
+        }
+    {
+        OffsetStats { measured, desired: frames, target: frames, current: frames, time_dilation: 1.0 }
+    }
+}
+
+impl ClockStats {
+    pub(crate) fn at_start(config: &ClockConfig) -> ClockStats
+        requires { specs.IsValidConfig config.now }
+        ensures { specs.AreWithinLimits config.now result }
+    {
+        ClockStats {
+            sample_count: 0,
+            latency_frames: 0.0,
+            jitter_frames: 0.0,
+            buffered_lag: OffsetStats::fixed_at(config.buffered_lag.frames, 0.0),
+            prediction_lead: OffsetStats::fixed_at(config.prediction_lead.frames, 0.0),
+            dropped_input_frames: 0,
+        }
+    }
+}
+
+impl OffsetConfig {
+    /// The nearest number of frames that the automatic target may be.
+    pub(crate) fn clamped_target(&self, frames: u32) -> u32
+        requires { specs.IsValidOffset self.now }
+        ensures { result < self.now.capacity }
+    {
+        let below_capacity = u32::try_from(self.capacity - 1).unwrap_or(u32::MAX);
+        frames.max(self.auto_min_frames).min(below_capacity)
+    }
+}

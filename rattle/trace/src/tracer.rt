@@ -1,0 +1,104 @@
+use crate::{Event, EventKind, HAS_PACKET_LOGS, HAS_PAYLOADS, NO_CLIENT};
+
+/// Where a server's or a client's events go. Code that reports them is generic over it, and makes an event only for a
+/// tracer that wants it:
+///
+/// ```
+/// if T::ENABLED && tracer.wants(EventKind::ComponentSent, client) {
+///     tracer.trace(&Event { component, ..Event::new(EventKind::ComponentSent, Role::Server, client, frame) });
+/// }
+/// ```
+///
+/// With `NoTrace` that is `if false`, so an optimized program has none of it.
+pub trait Tracer: Drop {
+    const ENABLED: bool;
+
+    /// Whether to report events of this kind about this client.
+    fn wants(&self, kind: EventKind, client: u8) -> bool;
+
+    /// Whether events about a component should have its value in their text, which takes long to write.
+    fn wants_frame_data(&self) -> bool;
+
+    /// Takes the event. One that it doesn't want is ignored.
+    fn trace(&mut self, event: &Event<'_>);
+}
+
+/// For programs that don't trace.
+#[derive(Clone, Copy, Default, Debug, Drop)]
+pub struct NoTrace;
+
+impl Tracer for NoTrace {
+    const ENABLED: bool = false;
+
+    #[inline(always)]
+    fn wants(&self, _kind: EventKind, _client: u8) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn wants_frame_data(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn trace(&mut self, _event: &Event<'_>) {}
+}
+
+/// For a program that decides whether to trace as it runs.
+impl<T: Tracer> Tracer for Option<T> {
+    const ENABLED: bool = T::ENABLED;
+
+    fn wants(&self, kind: EventKind, client: u8) -> bool {
+        match self {
+            Some(tracer) => tracer.wants(kind, client),
+            None => false,
+        }
+    }
+
+    fn wants_frame_data(&self) -> bool {
+        match self {
+            Some(tracer) => tracer.wants_frame_data(),
+            None => false,
+        }
+    }
+
+    fn trace(&mut self, event: &Event<'_>) {
+        if let Some(tracer) = self {
+            tracer.trace(event);
+        }
+    }
+}
+
+/// Which events to record, besides the usual ones.
+#[derive(Clone, Default, Debug, Drop)]
+pub struct Selection {
+    /// The values of components.
+    pub frame_data: bool,
+    /// What each packet has.
+    pub packet_logs: bool,
+    /// What each bit of a packet or a replay is for.
+    pub payloads: bool,
+    /// The clients whose payloads to record, or none for all.
+    pub payload_clients: Vec<u8>,
+}
+
+impl Selection {
+    pub fn wants(&self, kind: EventKind, client: u8) -> bool {
+        match kind {
+            EventKind::PacketLog => self.packet_logs,
+            EventKind::SerializationPayload => self.payloads && self.wants_payloads_of(client),
+            _ => true,
+        }
+    }
+
+    pub fn wants_payloads_of(&self, client: u8) -> bool {
+        client == NO_CLIENT || self.payload_clients.is_empty() || self.payload_clients.contains(&client)
+    }
+
+    /// The flags for a file with these events.
+    pub fn flags(&self) -> u32
+        ensures { result < 4 }
+    {
+        (if self.packet_logs { HAS_PACKET_LOGS } else { 0 }) + (if self.payloads { HAS_PAYLOADS } else { 0 })
+    }
+}
