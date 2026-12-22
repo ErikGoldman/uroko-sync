@@ -7,17 +7,7 @@ bazel_dep(name = "rattle")
 bazel_dep(name = "uroko")
 git_override(
     module_name = "uroko",
-    commit = "dd6daef6979d437f75a31864fc1092fac0a418ba",
-    # Proved word loads and aligned copies in Uroko's BitBuffer, which this library's speed relies on. Drop the patch
-    # once Uroko has them, and pin that commit instead.
-    patch_strip = 1,
-    # Facts about the registry that callers need and only its components can prove: no component has an entity twice,
-    # a member has a value exactly when `get` finds one, tagging or destroying one entity leaves the others, and the
-    # storage lemmas that those use. Drop with the patch above.
-    patches = [
-        "//patches:uroko-bit-buffer-word-access.patch",
-        "//patches:uroko-registry-facts.patch",
-    ],
+    commit = "8991177c301f3b74355e0c81180fdb66f11ee6f9",
     remote = "https://github.com/ErikGoldman/Uroko.git",
     strip_prefix = "rattle",
 )

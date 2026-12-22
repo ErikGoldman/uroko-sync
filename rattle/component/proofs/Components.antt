@@ -34,15 +34,12 @@ components-impl-Components-for-Entry-C-Rest-quantize-returns g known = elim know
         keeps = λ kept. absurd (grind only (kept, way.value-is));
         reads = grind (known.if-index-ne0.is, known.get.ensures.value, way.in-Some.is,
           way.quantize-in-Some.ensures.value, way.store.ensures.value, way.out-is, known.end-out, way.value-is);
-        present = λ id found.
-          grind (known.if-index-ne0.is, found, known.get.ensures.present, way.in-Some.is, way.value-is);
       }
   | inr way ↦ record {
       stores = λ stored. absurd (grind only (stored, way.value-is));
       keeps = λ _. known.end-out ∙ way.out-is;
       reads = grind (known.if-index-ne0.is, known.get.ensures.value, way.in-None.is, way.out-is, known.end-out,
         way.value-is);
-      present = λ id found. grind (known.if-index-ne0.is, found, known.get.ensures.present, way.in-None.is, way.value-is);
     }
 ]
 

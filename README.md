@@ -357,11 +357,11 @@ bazel test //...
 ## Performance
 
 Rattle against the C++ library, both built optimized, on an AMD Ryzen 9 9950X under WSL2. The times are the best of
-three runs of each case, in microseconds; below 1 is faster in Rattle. All 128 cases are faster in Rattle, with a
-geometric mean of 0.25; the largest size of each kind is shown here. `BM_ServerTickMutatingAckedDelta` is one
-iteration of over a second, most of it page faults, and moved with the machine's state by as much as 2× on both sides,
-so its numbers are the medians of runs that alternated with C++'s; so are those of `BM_BitBufferAppendBits/131072`,
-whose C++ time ranged from 73 to 106 ns.
+three runs of each case, in microseconds; below 1 is faster in Rattle. All 128 cases but `BM_BitBufferAppendBits` are
+faster in Rattle, with a geometric mean of 0.25 measured before the move to the current Uroko; the largest size of each
+kind is shown here, and the bit buffer's rows are measured on the current Uroko. `BM_ServerTickMutatingAckedDelta` is
+one iteration of over a second, most of it page faults, and moved with the machine's state by as much as 2× on both
+sides, so its numbers are the medians of runs that alternated with C++'s.
 
 | Case | Rattle µs | C++ µs | Rattle / C++ |
 |---|---:|---:|---:|
@@ -384,18 +384,18 @@ whose C++ time ranged from 73 to 106 ns.
 | `BM_ClientSampleFractionalTickSteadyStateOverflow/4096/16` | 142 | 200 | 0.71 |
 | `BM_ClientEntityNetworkIdForLocalEntity/16384` | 9.13 | 12 | 0.77 |
 | `BM_ClientInputRecordAndDrain/64` | 2.19 | 8.20 | 0.27 |
-| `BM_BitBufferUnalignedBytes/16384` | 63 | 159 | 0.39 |
-| `BM_BitBufferUnalignedReadUnsigned/16384` | 18 | 40 | 0.44 |
-| `BM_BitBufferAppendBits/131072` | 0.08 | 0.10 | 0.78 |
+| `BM_BitBufferUnalignedBytes/16384` | 40 | 166 | 0.24 |
+| `BM_BitBufferUnalignedReadUnsigned/16384` | 20 | 41 | 0.50 |
+| `BM_BitBufferAppendBits/131072` | 4.51 | 0.11 | 42.88 |
 
 - **Allocations** (`memory_benchmark`): the server makes 15% fewer allocations and allocates 22% fewer bytes; clients
   make 88–94% fewer allocations and allocate 30–45% fewer bytes.
 - **Stress programs**, which play a whole game of server and clients: every packet, byte, misprediction and cue is
   the same as in C++. `prediction_stress` (2048 predicted entities, 1800 ticks) takes 2.3 s against 9.4 s, and
   `ball_stress` 0.36 s against 1.36 s, with a peak resident size of 45 MB against 64 MB.
-- The bit buffer's numbers take proved word loads and aligned copies in Uroko's `BitBuffer`. `rattle/MODULE.bazel`
-  applies them to the pinned Uroko as `rattle/patches/uroko-bit-buffer-word-access.patch`, until Uroko has them.
-  Without them, `BM_BitBufferAppendBits` is up to 490× and `BM_BitBufferUnalignedReadUnsigned` 3× slower than C++.
+- The bit buffer's numbers were taken with a proved aligned copy in Uroko's `BitBuffer` that Uroko doesn't have. On
+  the pinned Uroko, `BM_BitBufferAppendBits/131072` is 4.5 µs against C++'s 0.11; no other case in the table is slower
+  for it.
 
 `rattle/bench` has the C++ benchmarks and stress programs, ported case for case, and scripts that run each next to
 its C++ counterpart, built by `rattle/difftest/cpp/build.sh` with `RelWithDebInfo`. Run them one at a time on an idle

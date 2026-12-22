@@ -7,7 +7,7 @@ use crate::{Frames, References, SyncCodec, Words};
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.storage.specs.Lists use is_some };
-ghost { from Rattle.registry.specs use Kept, World, contains, value_of };
+ghost { from Rattle.registry.specs use Kept, World, value_of };
 ghost { from RattleOwnership.Ends use Ends };
 
 /// What a component's codec can do.
@@ -67,10 +67,7 @@ pub trait Components: Drop {
         requires { specs.IsSize sizes index out.old }
         ensures stores { result ≡ true → is_value index out.new ≡ true }
         ensures keeps { result ≡ false → out.new ≡ out.old }
-        ensures reads { specs.Reads (words_in self.now this-call.ends registry.now index entity) result out.old out.new }
-        ensures present {
-            (id : specs.Entity) → get_elem? (ids self.now) index ≡ Some id → result ≡ contains registry.now id entity
-        };
+        ensures reads { specs.Reads (words_in self.now this-call.ends registry.now index entity) result out.old out.new };
 
     /// Gives the entity the component if it doesn't have it. False if it isn't alive. Panics as `quantize` does.
     fn apply(&self, index: usize, registry: &mut Registry, entity: Entity, words: &[u32]) -> bool

@@ -9,6 +9,7 @@ pub mod Entries
 pub mod Frame
 pub mod Removal
 pub mod Tags
+pub mod Tagging
 pub mod State
 pub mod Create
 

@@ -85,18 +85,17 @@ Progress on completeness. It is a chain of five links:
 - **Proved: one component, recorded.** `Recorder::write_component_of`: if the entity's words for the component are
   `words`, and they are `portable`, it appends the place, the length of their encoding, and their encoding: exactly the
   bits that `apply_component` reads.
-  It also promises the entity has words for the component: it asserts what `quantize` returns. The patched Uroko now
-  says why that holds: `Registry::get` ensures `present`, that it finds a value exactly when the registry `contains`
-  the entity (proved in `Component::get` from its `paired` ghost), and `Components::quantize` passes it on as
-  `present`. What is left to drop the assert: a contract for `present_components`, that bit `i` is set exactly when
-  the registry contains component `i`, so that `write_component_of` can require `contains` instead.
+  It also promises the entity has words for the component: it asserts what `quantize` returns. Uroko's
+  `show_valid` gives `ArePairedAll` (every component has a value for each member), from which `contains` agreeing
+  with `value_of` follows. What is left to drop the assert: that lemma, a `present` clause on `Components::quantize`
+  under `ArePairedAll`, and a contract for `present_components` (bit `i` is set exactly when the registry contains
+  component `i`), so that `write_component_of` can require `contains` instead.
 - **Proved: writing one entity leaves the others.** `Components::apply` and `remove` ensure `other_entities`: an entity
-  with another index keeps its words (proved automatically from Uroko's `with_value`/`without_value`). Uroko's
-  `add_tag` and `remove_by_id` ensure `others_kept` (in the patch), and `set_tag` passes it on as `other_entities`.
-  The patched Uroko's `destroy` ensures `others_kept`: every component other than the entity's own keeps what it holds
-  (`specs.item_in`) for every other index. `Component::remove_untyped` proves it of one row from its `paired` ghost,
-  and `destroy` carries it through its loop over the components. Still to do here: a lemma that turns `item_in` into
-  `words_in`, and the frame level that uses it.
+  with another index keeps its words (proved automatically from Uroko's `with_value`/`without_value`). Still to do:
+  the same for tags (from `add_tag`'s and `remove_by_id`'s `with_tagged`/`without_row`, as `set_tag`'s `sets` is
+  proved), and for `destroy`: its `Destroys` gives the new world as `destroyed old entity`, and with `show_valid`'s
+  `ArePairedAll` before it, every other entity keeps its values through each component's swap-remove. Then the frame
+  level that uses them.
 - **Proved: one entity's state, played.** `apply_state` ensures `reads_back`: given the state's archetype, a live
   replayed entity for its id, and entries that are readable, apart, and exactly the components whose bit in `present`
   is set (`specs.CoversPresent`), it returns `Ok` with the input just past the entries; each tag of the archetype is
@@ -109,9 +108,10 @@ Progress on completeness. It is a chain of five links:
   `storage` and `entities`, together `specs.KeptOutside`: only the archetype's components' storage changes. With the
   archetype's `tags_not_components`, that keeps the tags that `apply_tags` set.
 - **Proved: setting a tag sets it, and touches only that tag.** `set_tag` promises `others`, `entities`, and `sets`:
-  a live entity ends with the tag exactly when `on`. That uses two clauses that `patches/uroko-registry-distinct.patch`
-  adds to Uroko: `add_tag` ensures `tagged`, and `remove_by_id` ensures `gone`. The same patch adds the registry
-  invariant `distinct` (no component has an entity twice), which the recorder's fact will build on.
+  a live entity ends with the tag exactly when `on`. It reads that off what Uroko's `add_tag` and `remove_by_id`
+  promise of the component (`with_tagged`, `without_row`), with `proofs/Tagging.antt`. Removing needs the component
+  to have no member twice, which `set_tag` learns by calling Uroko's `show_valid` (`ArePairedAll`); that call does
+  nothing at run time.
 - **Proved: components touch only their own storage.** `Components::apply` and `remove` now promise `others` (every
   other component's storage is as it was) and `entities` (which entities are alive is as it was). A new obligation,
   `words_in_local`, says what an entity has of a component reads only that component's storage and which entities are

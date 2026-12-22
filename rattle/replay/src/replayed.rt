@@ -412,11 +412,9 @@ fn set_tag(registry: &mut Registry, tag: Entity, entity: Entity, on: bool)
     ensures others { (at : ℕ) → (at ≡ tag.index → ⊥) → registry.new.components at ≡ registry.old.components at }
     ensures entities { registry.new.entities ≡ registry.old.entities }
     ensures sets { alive registry.old entity ≡ true → contains registry.new tag entity ≡ on }
-    ensures other_entities {
-        (other : EntityModel) → (other.index ≡ entity.index → ⊥) → contains registry.new tag other ≡ contains registry.old tag other
-    }
 {
     assert!(registry.is_tag(tag), "the registry isn't the one that the schema was made for");
+    registry.show_valid();
     if on {
         registry.add_tag(tag, entity);
     } else {
