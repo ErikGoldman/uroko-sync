@@ -1,0 +1,156 @@
+-- Giving an entity the components of a state sets each of them once, and leaves the others alone.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Apply ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.specs use KeepsOthers, KeptOutside, applied_words, data_of
+from Rattle.component.specs use is_some
+from Rattle.component.specs.Lemmas.Kept use kept_same, kept_then, others_kept
+from Rattle.component.specs.Lemmas.Slots use shifted_down
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.registry.specs use World, alive
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from RattleLanguage.Target use address_space
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A place below the length has something.
+at_some : {A : Type 0} (list : List A) (k : ℕ) → k < length list → is_some (get_elem? list k) ≡ true
+at_some [] k below = absurd (omega only below)
+at_some (first ∷ _) zero _ = refl
+at_some (_ ∷ rest) (suc k) below = at_some rest k (omega only below)
+
+-- `start`, `mid` and `after` are what the entity has of each component at first, after `i` of them, and after one more.
+stepped : (components : List ArchetypeComponent) (i : ℕ) (start mid after : ℕ → Option (List ℕ))
+    (goal : ℕ → ArchetypeComponent → Option (List ℕ) → Option (List ℕ))
+    → ((k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place
+        → mid place.index ≡ cond (ltb k i) (goal k place (start place.index)) (start place.index))
+    → ((place : ArchetypeComponent) → get_elem? components i ≡ Some place → after place.index ≡ goal i place (mid place.index))
+    → ((k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place → (k ≡ i → ⊥)
+        → after place.index ≡ mid place.index)
+    → (k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place
+    → after place.index ≡ cond (ltb k (i + 1)) (goal k place (start place.index)) (start place.index)
+stepped components i start mid after goal so_far here others k place found = elim (same_or_not k i) [
+      | inl same ↦ grind (here place (grind (found, same)), so_far k place found, same)
+      | inr apart ↦
+          let as_before : ltb k (i + 1) ≡ ltb k i = grind (apart) in
+          grind (others k place found apart, so_far k place found, as_before)
+      ]
+
+pub apply-apply_components-loop-i-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.apply-apply_components-loop-i-preserved-goal {𝓁}
+apply-apply_components-loop-i-preserved g known =
+    let i = known.loop-i.i in
+    let components = known.args.archetype.now.components in
+    let none : get_elem? components i ≡ None = grind (known.place_of-place.ensures.there, known.in-None.is) in
+    absurd (grind (at_some components i (omega (known.loop-i-test.is, known.len.ensures.value,
+      ap length known.components.ensures.value)), none))
+
+pub apply-apply_components-loop-i-preserved-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.apply-apply_components-loop-i-preserved-2-goal {𝓁}
+apply-apply_components-loop-i-preserved-2 g known =
+    let i = known.loop-i.i in
+    let codecs = known.args.available.now in
+    let ends = known.this-call.ends in
+    let entity = known.args.entity in
+    let components = known.args.archetype.now.components in
+    let state = data_of known.args.state in
+    let start = known.args.registry.old in
+    let mid = known.loop-i.registry in
+    let here = known.in-Some.field-0.now in
+    let found_here : get_elem? components i ≡ Some here = known.place_of-place.ensures.at known.in-Some.field-0 known.in-Some.is in
+    let are = known.requires.are_of in
+    let own_id = (are i here found_here).0 in
+    let words : World → ℕ → Option (List ℕ) = λ world index. g.C-Components.words_in codecs ends world index entity in
+    let all_words : World → ℕ → Entity → Option (List ℕ) = g.C-Components.words_in codecs ends in
+    let goal : ℕ → ArchetypeComponent → Option (List ℕ) → Option (List ℕ) =
+          λ k place before. applied_words (g.C-Components.requantized codecs) state known.args.components known.args.applied
+            k place before in
+    let present = shifted_down known.args.state.present i in
+    let wanted = shifted_down known.args.components i in
+    let had = shifted_down known.args.applied i in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.len.ensures.value, known.wide_words.address_space,
+            known.ranges.archetype-invariant.few_components, ap length known.components.ensures.value)) in
+    let Done : Type 0 =
+          ((k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place → alive start entity ≡ true
+            → words known.if-present-ne0.registry place.index
+              ≡ cond (ltb k ((i + 1) % address_space known.target)) (goal k place (words start place.index))
+                  (words start place.index))
+          × KeptOutside components start known.if-present-ne0.registry
+          × KeepsOthers components entity (all_words start) (all_words known.if-present-ne0.registry) in
+    let finish : (after : World) → known.if-present-ne0.registry ≡ after
+            → (alive mid entity ≡ true → words after here.index ≡ goal i here (words mid here.index))
+            → ((k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place → (k ≡ i → ⊥)
+                → words after place.index ≡ words mid place.index)
+            → KeptOutside components mid after → KeepsOthers components entity (all_words mid) (all_words after) → Done =
+          λ after is at_it others outside beside.
+            (λ k place found was_alive.
+              ap (λ world. words world place.index) is
+              ∙ stepped components i (words start) (words mid) (words after) goal
+                  (λ k' place' found'. known.loop-i.invariant.0 k' place' found' was_alive)
+                  (λ place' found'. grind (at_it (grind (was_alive, known.loop-i.invariant.1.1)), found', found_here)) others k place found
+              ∙ ap (λ n. cond (ltb k n) (goal k place (words start place.index)) (words start place.index)) (sym next),
+            subst (KeptOutside components start) (sym is)
+              (kept_then components start mid after known.loop-i.invariant.1 outside),
+            subst (λ world. KeepsOthers components entity (all_words start) (all_words world)) (sym is)
+              (λ k place found other apart. beside k place found other apart ∙ known.loop-i.invariant.2 k place found other apart)) in
+    let unchanged : known.if-present-ne0.registry ≡ mid → goal i here (words mid here.index) ≡ words mid here.index → Done =
+          λ is same. finish mid is (λ _. sym same) (λ _ _ _ _. refl) (kept_same components mid) (λ _ _ _ _ _. refl) in
+    let changed : (after : World) → known.if-present-ne0.registry ≡ after
+            → (alive mid entity ≡ true → words after here.index ≡ goal i here (words mid here.index))
+            → ((at : ℕ) → (at ≡ here.id.index → ⊥) → after.components at ≡ mid.components at)
+            → after.entities ≡ mid.entities
+            → ((other : Entity) → (other.index ≡ entity.index → ⊥)
+                → all_words after here.index other ≡ all_words mid here.index other) → Done =
+          λ after is at_it storage same_entities beside.
+            let elsewhere = others_kept (g.C-Components.ids codecs) (g.C-Components.words_in codecs)
+                  (g.C-Components.words_in_local codecs) components known.ranges.archetype-invariant.apart
+                  (λ p one at. (are p one at).0) i here found_here ends mid after storage same_entities in
+            finish after is at_it (elsewhere entity)
+              (λ at outside. storage at (λ same. outside i here found_here same), same_entities)
+              (λ k place found other apart. elim (same_or_not k i) [
+                | inl same ↦ grind (beside other apart, found, same, found_here)
+                | inr differs ↦ elsewhere other k place found differs
+                ]) in
+    elim known.if-present-ne0.branch [
+    | inl way ↦ elim way.if-components-ne0.branch [
+        | inl given ↦
+            changed given.borrow-apply.new (way.registry-is ∙ given.registry-is)
+              (λ live.
+                grind (given.apply.ensures.applies (given.apply.ensures.when_alive ∙ live), given.index.ensures.value,
+                  present, way.if-present-ne0.is, wanted, given.if-components-ne0.is))
+              (given.apply.ensures.others here.id own_id) given.apply.ensures.entities given.apply.ensures.other_entities
+        | inr kept ↦
+            unchanged (way.registry-is ∙ kept.registry-is)
+              (grind (present, way.if-present-ne0.is, wanted, kept.if-components-ne0.is))
+        ]
+    | inr way ↦ elim way.if-applied-ne0.branch [
+        | inl gone ↦
+            changed gone.borrow-remove.new (way.registry-is ∙ gone.registry-is)
+              (λ _. grind (gone.remove.ensures.removes, present, way.if-present-ne0.is, had, gone.if-applied-ne0.is))
+              (gone.remove.ensures.others here.id own_id) gone.remove.ensures.entities gone.remove.ensures.other_entities
+        | inr kept ↦
+            unchanged (way.registry-is ∙ kept.registry-is)
+              (grind (present, way.if-present-ne0.is, had, kept.if-applied-ne0.is))
+        ]
+    ]
+
+pub apply-apply_components-returns-clause-each {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.apply-apply_components-returns-clause-each-goal {𝓁}
+apply-apply_components-returns-clause-each g known i place found was_alive =
+    let components = known.args.archetype.now.components in
+    let below : ltb i known.loop-i.i ≡ true =
+          grind (at_bound components i found, known.loop-i-test.is, known.len.ensures.value, known.components.ensures.value) in
+    grind (known.loop-i.invariant.0 i place found was_alive, below, known.end-registry)

@@ -1,8 +1,8 @@
 use std::marker::PhantomData;
 
 use bit_buffer::BitBuffer;
-use component::{Components, Frames, NoReferences, SyncCodec, Words};
-use schema::Input;
+use component::{Capacity, Components, Frames, NoReferences, SyncCodec, Words};
+use schema::{Input, InputRing};
 use wire::{
     ACK_COUNT_BITS, INPUT_COUNT_BITS, MAX_ACK_COUNT, MAX_INPUT_COUNT, Message, Protocol, write_flag, write_message,
     write_number,
@@ -22,9 +22,7 @@ pub(crate) struct Inputs<C: Components> {
     /// Which component the input is, and how many words it has.
     component: usize,
     size: usize,
-    /// The frame that is stored at each place, or 0. A frame's place is its number modulo the length.
-    frames: Vec<u32>,
-    words: Vec<u32>,
+    kept: InputRing,
     latest: Vec<u32>,
     has_latest: bool,
     last_recorded: u32,
@@ -40,7 +38,7 @@ pub(crate) struct Inputs<C: Components> {
     payload: BitBuffer,
     codecs: PhantomData<C>,
     ghost is_input: { get_elem? C-Components.sizes component ≡ Some size },
-    ghost ring: { 0 < length frames × length words ≡ length frames * size },
+    ghost width: { kept.inputs.width ≡ size },
     ghost sized: { (length latest ≡ size) × (length baseline ≡ size) },
 }
 
@@ -72,20 +70,14 @@ impl Span {
 }
 
 impl<C: Components> Inputs<C> {
-    /// `capacity` is a power of two. None if it is 0, or if the inputs of so many frames don't fit in memory.
-    pub fn new(input: Input, capacity: usize) -> Option<Inputs<C>>
+    pub fn new(input: Input, capacity: Capacity) -> Inputs<C>
         requires { specs.IsInput C-Components.sizes input }
     {
-        if capacity == 0 {
-            return None;
-        }
         let Input { component, words: size } = input;
-        let words = capacity.checked_mul(size)?;
-        Some(Inputs {
+        Inputs {
             component,
             size,
-            frames: vec![0; capacity],
-            words: vec![0; words],
+            kept: InputRing::new(input, capacity),
             latest: vec![0; size],
             has_latest: false,
             last_recorded: 0,
@@ -96,7 +88,7 @@ impl<C: Components> Inputs<C> {
             has_gap: false,
             payload: BitBuffer::new(),
             codecs: PhantomData,
-        })
+        }
     }
 
     pub fn component(&self) -> usize
@@ -125,13 +117,6 @@ impl<C: Components> Inputs<C> {
         self.has_latest = true;
     }
 
-    fn place(&self, frame: u32) -> usize
-        ensures { result < length self.now.frames }
-        ensures small { result < 2 ^ 32 }
-    {
-        frame as usize & (self.frames.len() - 1)
-    }
-
     /// The input for a frame that has just come due. It isn't recorded if the server had inputs for that frame already.
     pub fn used_for(&self, frame: u32) -> Option<&[u32]>
         ensures { specs.IfSome (λ words. specs.IsSize C-Components.sizes self.now.component words.now) result }
@@ -145,12 +130,7 @@ impl<C: Components> Inputs<C> {
     pub fn stored(&self, frame: u32) -> Option<&[u32]>
         ensures { specs.IfSome (λ words. specs.IsSize C-Components.sizes self.now.component words.now) result }
     {
-        let place = self.place(frame);
-        if frame != 0 && self.frames[place] == frame {
-            Some(input_at(&self.words, place, self.size))
-        } else {
-            None
-        }
+        self.kept.get(frame)
     }
 
     /// Records the latest input as that of this frame, unless the server has one for it.
@@ -158,12 +138,11 @@ impl<C: Components> Inputs<C> {
         if !self.has_latest || frame <= self.acknowledged {
             return;
         }
-        let place = self.place(frame);
-        if self.frames[place] != frame && self.frames[place] > self.acknowledged {
+        let overwritten = self.kept.frame_in_place_of(frame);
+        if overwritten != frame && overwritten > self.acknowledged {
             self.has_gap = true;
         }
-        self.frames[place] = frame;
-        input_at_mut(&mut self.words, place, self.size).copy_from_slice(&self.latest);
+        self.kept.put(frame, &self.latest);
         self.last_recorded = self.last_recorded.max(frame);
     }
 
@@ -173,7 +152,7 @@ impl<C: Components> Inputs<C> {
         if !self.has_latest || frame < first {
             return;
         }
-        let capacity = self.frames.len().min(u32::MAX as usize) as u32;
+        let capacity = self.kept.capacity().frames() as u32;
         if frame - first >= capacity {
             first = frame - capacity + 1;
             self.has_gap = true;
@@ -188,10 +167,10 @@ impl<C: Components> Inputs<C> {
         if frame <= self.acknowledged || frame > self.last_recorded {
             return;
         }
-        let place = self.place(frame);
-        self.has_baseline = self.frames[place] == frame;
-        if self.has_baseline {
-            self.baseline.copy_from_slice(input_at(&self.words, place, self.size));
+        let known = self.kept.get(frame);
+        self.has_baseline = known.is_some();
+        if let Some(known) = known {
+            self.baseline.copy_from_slice(known);
         }
         self.acknowledged = frame;
     }
@@ -333,9 +312,9 @@ impl<C: Components> Inputs<C> {
     }
 
     fn serialize(&mut self, components: &C, frame: u32, is_first: bool) {
-        let current = input_at(&self.words, self.place(frame), self.size);
+        let current = self.kept.at(frame);
         let baseline = if !is_first {
-            Some(input_at(&self.words, self.place(frame.wrapping_sub(1)), self.size))
+            Some(self.kept.at(frame.wrapping_sub(1)))
         } else if self.must_be_full(frame) {
             None
         } else {
@@ -351,21 +330,4 @@ fn bits_before_inputs(ack_bits: usize, first_is_full: bool) -> usize
 {
     let first_bits = if first_is_full { 1 + FRAME_BITS } else { 1 };
     MESSAGE_BITS + ACK_COUNT_BITS + ack_bits + FRAME_BITS + first_bits + INPUT_COUNT_BITS
-}
-
-/// The input at a place of the ring.
-fn input_at(words: &[u32], place: usize, size: usize) -> &[u32]
-    requires { (place + 1) * size ≤ length words.now }
-    requires small { place < 2 ^ 32 }
-    ensures { length result.now ≡ size }
-{
-    &words[place * size..(place + 1) * size]
-}
-
-fn input_at_mut(words: &mut [u32], place: usize, size: usize) -> &mut [u32]
-    requires { (place + 1) * size ≤ length words.old }
-    requires small { place < 2 ^ 32 }
-    ensures { length result.old ≡ size }
-{
-    &mut words[place * size..(place + 1) * size]
 }

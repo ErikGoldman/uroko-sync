@@ -242,10 +242,30 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   gives the value back, whatever comes after them. For a quantized float, that is the float of its step. The same
   holds of `trace`'s records and headers. For components and cues, the library proves it from each codec's laws, and
   each codec proves its own.
+- **An entity's state arrives as it was sent.** `record`'s writers say which slots they choose and every bit that they
+  append, for a whole state (as a mask or as a list) and for a delta. Its readers, given those bits, are proved to
+  return the same slots, the sender's tags and the sender's words for every component sent, and to leave the bits that
+  follow. A component left out of a delta because it hadn't changed is the sender's too. This assumes that each value
+  can be sent by its codec (`portable`), that the client has the baseline that the server encoded against, and that
+  no bit of `present` is past the archetype's components. The contracts of `server` and `client` don't prove those.
+- **What the client keeps.**
+  - Its names for entities agree: a wire id, a local entity or the id of an entity that outlived its wire id leads
+    either nowhere or to the entity that has it, no free index is in use, and there is a replica for each name.
+  - A state that the server may still use as a baseline outlasts the frames that come after it.
+  - After a buffered entity's state arrives, every frame since the last one is known, as far back as the buffer goes
+    (for states of the archetype's size, which a decoded state has).
+  - A prediction that is kept, and that the server's state doesn't roll back, had its tags and components. Whether each value was near enough is the
+    codec's `should_roll_back`.
+  - A rollback goes back at least as far as each mispredicted entity needs, and leaves none on the list.
+  - An answer from a server that comes late can't undo a ready connection.
 - **Other contracts.** For example: an archetype that a schema defines names only the schema's components, at their
   sizes; the clock keeps its lags below its buffers' capacities and its time dilation within its limits, whatever
-  times it is given; the link's queue stays in the order of delivery. The server and the client have few contracts
-  about what they send and show; that is checked by the tests and the differential tests.
+  times it is given; the link's queue stays in the order of delivery.
+
+Only tested, for the server and the client: which entities and cues are sent when, what a tick writes to the registry,
+that simulating again after a rollback gives the right state, and what the display shows. The first needs a model of
+both ends and of lost packets. The others need contracts for what the registry holds after a write and for the host's
+simulation.
 
 Only checked at run time, by panics in `#[partial]` functions:
 

@@ -1,0 +1,90 @@
+-- A part of a list that is replaced: it is what was put there, and the parts before and after it stay the same.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Sequences.Slice use between
+from native.List use drop, drop-nil, length-append, length-drop, length-take, take, take-append-drop
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+mod _ {A : Type 0} where
+  take_front : (xs ys : List A) (n : ℕ) → n ≤ length xs → take n (xs ++ ys) ≡ take n xs
+  take_front xs ys zero _ = refl
+  take_front [] ys (suc n) fits = absurd (omega (fits))
+  take_front (x ∷ xs) ys (suc n) fits = ap (λ it. x ∷ it) (take_front xs ys n (omega (fits)))
+
+  in_front : (xs ys : List A) (start end : ℕ) → end ≤ length xs → between (xs ++ ys) start end ≡ between xs start end
+  in_front xs ys start end fits = ap (drop start) (take_front xs ys end fits)
+
+  pub in_back : (xs ys : List A) (start end : ℕ) → length xs ≤ start
+      → between (xs ++ ys) start end ≡ between ys (start - length xs) (end - length xs)
+  in_back [] ys start end _ = grind
+  in_back (x ∷ xs) ys zero end past = absurd (omega (past))
+  in_back (x ∷ xs) ys (suc start) zero past = grind (drop-nil (start - length xs))
+  in_back (x ∷ xs) ys (suc start) (suc end) past = grind (in_back xs ys start end (omega (past)))
+
+  whole_part : (part back : List A) (n : ℕ) → n ≡ length part → take n (part ++ back) ≡ part
+  whole_part [] back zero _ = refl
+  whole_part [] back (suc n) same = absurd (omega (same))
+  whole_part (x ∷ part) back zero same = absurd (omega (same))
+  whole_part (x ∷ part) back (suc n) same = ap (λ it. x ∷ it) (whole_part part back n (omega (same)))
+
+  -- What a list is after its part from `start` to `end` was replaced.
+  abbrev pub replaced : (whole part : List A) (start end : ℕ) → List A
+  replaced whole part start end = (take start (take end whole) ++ part) ++ drop end whole
+
+  front_length : (whole : List A) (start end : ℕ) → start ≤ end → end ≤ length whole
+      → length (take start (take end whole)) ≡ start
+  front_length whole start end order fits =
+      omega only (order, fits, length-take start (take end whole), length-take end whole)
+
+  pub replaced_here : (whole part : List A) (start end : ℕ) → start ≤ end → end ≤ length whole
+      → length part ≡ end - start → between (replaced whole part start end) start end ≡ part
+  replaced_here whole part start end order fits size =
+      let front = take start (take end whole) in
+      let long : length front ≡ start = front_length whole start end order fits in
+      ap (λ it. between it start end) (append_assoc front part (drop end whole))
+      ∙ in_back front (part ++ drop end whole) start end (omega only (long))
+      ∙ ap (λ it. between (part ++ drop end whole) it (end - length front))
+          (let same : start - length front ≡ 0 = omega only (long) in same)
+      ∙ whole_part part (drop end whole) (end - length front) (omega only (long, size, order))
+
+  -- The list is what it is with its own part put in place of that part.
+  pub itself : (whole : List A) (start end : ℕ) → replaced whole (between whole start end) start end ≡ whole
+  itself whole start end =
+      ap (λ it. it ++ drop end whole) (take-append-drop start (take end whole)) ∙ take-append-drop end whole
+
+  before_it : (whole part : List A) (start end from to : ℕ) → start ≤ end → end ≤ length whole → to ≤ start
+      → between (replaced whole part start end) from to ≡ between (take start (take end whole)) from to
+  before_it whole part start end from to order fits before =
+      let front = take start (take end whole) in
+      ap (λ it. between it from to) (append_assoc front part (drop end whole))
+      ∙ in_front front (part ++ drop end whole) from to
+          (omega only (front_length whole start end order fits, before))
+
+  after_it : (whole part : List A) (start end from to : ℕ) → start ≤ end → end ≤ length whole
+      → length part ≡ end - start → end ≤ from
+      → between (replaced whole part start end) from to ≡ between (drop end whole) (from - end) (to - end)
+  after_it whole part start end from to order fits size after =
+      let front = take start (take end whole) in
+      let head : length (front ++ part) ≡ end =
+            omega only (front_length whole start end order fits, size, order, length-append front part) in
+      in_back (front ++ part) (drop end whole) from to (omega only (head, after))
+      ∙ ap (λ it. between (drop end whole) (from - it) (to - it)) head
+
+  pub replaced_apart : (whole part : List A) (start end from to : ℕ) → start ≤ end → end ≤ length whole
+      → length part ≡ end - start → (to ≤ start) ⊎ (end ≤ from)
+      → between (replaced whole part start end) from to ≡ between whole from to
+  replaced_apart whole part start end from to order fits size beside =
+      let own = between whole start end in
+      let own_size : length own ≡ end - start =
+            omega only (order, fits, length-drop start (take end whole), length-take end whole) in
+      elim beside [
+        | inl before ↦
+            before_it whole part start end from to order fits before
+            ∙ sym (before_it whole own start end from to order fits before)
+        | inr after ↦
+            after_it whole part start end from to order fits size after
+            ∙ sym (after_it whole own start end from to order fits own_size after)
+      ]
+      ∙ ap (λ it. between it from to) (itself whole start end)

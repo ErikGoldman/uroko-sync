@@ -1,4 +1,5 @@
 use bandwidth::BandwidthOptions;
+use component::Capacity;
 use wire::Protocol;
 
 /// How a server sends. The time between frames is the schema's.
@@ -9,11 +10,14 @@ pub struct ServerOptions {
     pub bandwidth: Option<BandwidthOptions>,
     pub mtu_bytes: usize,
     pub protocol: Protocol,
+    /// For how many of the last packets to a client an acknowledgement is still taken. One of an earlier packet is
+    /// ignored. At most as many as there are packet ids, so that no two of them have the same.
+    pub max_pending_acks: u32,
     /// How long to wait for the answer to a connect response before it is sent again. 0 sends it once.
     pub connect_resend_seconds: f64,
     /// How long a client may be silent. 0 is for ever.
     pub idle_timeout_seconds: f64,
-    /// For how many frames inputs are kept. A power of two.
+    /// For how many frames inputs are kept. A power of two, up to 65536.
     pub input_capacity_frames: usize,
     /// How many ticks go by before the host is asked again how to send an entity with unsent changes. 0 asks at every
     /// tick.
@@ -34,6 +38,7 @@ impl ServerOptions {
             bandwidth: None,
             mtu_bytes: 1200,
             protocol,
+            max_pending_acks: 255,
             connect_resend_seconds: 0.25,
             idle_timeout_seconds: 0.0,
             input_capacity_frames: 64,
@@ -52,9 +57,11 @@ impl ServerOptions {
         bandwidth_is_valid
             && self.bytes_per_tick > 0
             && self.mtu_bytes > 0
+            && self.max_pending_acks > 0
+            && self.max_pending_acks <= self.protocol.max_packet_id()
             && is_duration(self.connect_resend_seconds)
             && is_duration(self.idle_timeout_seconds)
-            && self.input_capacity_frames.is_power_of_two()
+            && Capacity::of(self.input_capacity_frames).is_some()
             && self.max_budget_refusals > 0
     }
 

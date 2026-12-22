@@ -1,0 +1,241 @@
+-- Each client's id leads to its place, and no two clients have the same id.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Clients ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.core.specs.Lemmas.Lists use at_replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_end, at_front, at_set, at_set_other, at_set_same, at_take, same_or_not
+from Rattle.server.crate.needs use
+    clients-impl-Clients-C-add-invariant_of-self-goal, clients-impl-Clients-C-identity-returns-goal, clients-impl-Clients-C-new-invariant_of-result-goal,
+    clients-impl-Clients-C-remove-invariant_of-self-goal
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from Rattle.server.specs use ArePlaced, IsAt, IsFree
+from Rattle.server.types use clients-Identity as Identity
+from Rattle.core.specs.Sequences.Slice use Gets
+from RattleOwnership.References use RefValue
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, length-append, length-replicate, length-set, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev Places : Type 0
+Places = List (Option ℕ)
+
+none_placed : (count : ℕ) → ArePlaced [] (replicate count None)
+none_placed count =
+    ((λ place who found. absurd (grind (found))),
+     λ id place found.
+       let cases : (id < count) ⊎ (count ≤ id) = omega in
+       absurd (elim cases [
+         | inl inside ↦ grind (found, at_replicate count id None inside)
+         | inr past ↦ 
+             let nothing : get_elem? (replicate {A = Option ℕ} count None) id ≡ None =
+                   get_elem?-eq-none (replicate count None) (omega (past, length-replicate {A = Option ℕ} count None)) in
+             grind (found, nothing)
+         ]))
+
+same_place : (places : Places) (id one other : ℕ) → get_elem? places id ≡ Some (Some one)
+    → get_elem? places id ≡ Some (Some other) → one ≡ other
+same_place places id one other is is' = grind (is, is')
+
+-- A client is added at the end.
+added : (identities : List Identity) (places : Places) (who : Identity) → ArePlaced identities places
+    → IsFree places who.id → who.id < length places
+    → ArePlaced (identities ++ [ who ]) (set places who.id (Some (length identities)))
+added identities places who placed free inside = (forth, back)
+  where
+    forth : (place : ℕ) (it : Identity) → get_elem? (identities ++ [ who ]) place ≡ Some it
+        → get_elem? (set places who.id (Some (length identities))) it.id ≡ Some (Some place)
+    forth place it found =
+        let below : place < length (identities ++ [ who ]) = at_bound _ place found in
+        let cases : (place < (length identities)) ⊎ (place ≡ (length identities)) = omega (below, length-append identities [ who ]) in
+        elim cases [
+          | inl front ↦
+              let old : get_elem? identities place ≡ Some it = sym (at_front identities [ who ] place front) ∙ found in
+              let known = placed.0 place it old in
+              let apart : it.id ≡ who.id → ⊥ = λ same. absurd (grind (known, same, free)) in
+              at_set_other places who.id it.id (Some (length identities)) apart ∙ known
+          | inr last ↦
+              let is : it ≡ who = grind (found, last, at_end identities who) in
+              grind (is, last, at_set_same places who.id (Some (length identities)) inside)
+          ]
+
+    back : (id place : ℕ) → get_elem? (set places who.id (Some (length identities))) id ≡ Some (Some place)
+        → IsAt (identities ++ [ who ]) place id
+    back id place found = elim (at_set places who.id id (Some (length identities)) found) [
+      | inl (is, value) ↦
+          let there : place ≡ (length identities) = grind (value) in
+          (who, ap (get_elem? (identities ++ [ who ])) there ∙ at_end identities who, sym is)
+      | inr (_, old) ↦
+          let (it, there, same) = placed.1 id place old in
+          (it, at_front identities [ who ] place (at_bound identities place there) ∙ there, same)
+      ]
+
+-- What `remove` leaves: the last client in the place of the one that is gone.
+mod _ (identities : List Identity) (places : Places) (place : ℕ) (gone : Identity)
+    (placed : ArePlaced identities places) (found : get_elem? identities place ≡ Some gone)
+    (new : List Identity) (is : new ≡ swap_remove identities place gone) (sized : length identities ≡ length new + 1) where
+  abbrev without : Places
+  without = set places gone.id None
+
+  at_new : (k : ℕ) → k < length new → (k ≡ place → ⊥) → get_elem? new k ≡ get_elem? identities k
+  at_new k below apart =
+      let last : length identities - 1 ≡ length new = omega only (sized) in
+      ap (λ it. get_elem? it k) is
+      ∙ at_take _ (length identities - 1) k (omega only (last, below))
+      ∙ at_set_other identities place k _ apart
+
+  moved : place < length new → get_elem? new place ≡ get_elem? identities (length new)
+  moved below =
+      let last : length identities - 1 ≡ length new = omega only (sized) in
+      ap (λ it. get_elem? it place) is
+      ∙ at_take _ (length identities - 1) place (omega only (last, below))
+      ∙ at_set_same identities place _ (at_bound identities place found)
+      ∙ sym (get_elem?-eq-get_or identities gone (omega only (sized)))
+      ∙ ap (get_elem? identities) last
+
+  -- Ids of clients at other places are other ids.
+  apart_ids : (one other : ℕ) (who it : Identity) → get_elem? identities one ≡ Some who
+      → get_elem? identities other ≡ Some it → (one ≡ other → ⊥) → who.id ≡ it.id → ⊥
+  apart_ids one other who it at_one at_other apart same =
+      apart (same_place places it.id one other
+        (subst (λ id. get_elem? places id ≡ Some (Some one)) same (placed.0 one who at_one)) (placed.0 other it at_other))
+
+  gone_inside : gone.id < length places
+  gone_inside = at_bound places gone.id (placed.0 place gone found)
+
+  was_last : length new ≤ place → ArePlaced new without
+  was_last at_end =
+      ((λ k who there.
+          let below = at_bound new k there in
+          let apart : k ≡ place → ⊥ = λ same. absurd (omega only (same, below, at_end)) in
+          let old = sym (at_new k below apart) ∙ there in
+          at_set_other places gone.id who.id None (apart_ids k place who gone old found apart) ∙ placed.0 k who old),
+       λ id k there. elim (at_set places gone.id id None there) [
+         | inl (_, never) ↦ absurd (grind (never))
+         | inr (not_gone, old) ↦
+             let (it, at_k, same) = placed.1 id k old in
+             let apart : k ≡ place → ⊥ = λ here. not_gone (sym same ∙ grind (here, at_k, found)) in
+             let below = at_bound identities k at_k in
+             (it, at_new k (omega only (below, apart, sized, at_end, at_bound identities place found)) apart ∙ at_k, same)
+         ])
+
+  was_inside : (last : Identity) → place < length new → get_elem? new place ≡ Some last
+      → ArePlaced new (set without last.id (Some place))
+  was_inside last inside at_place =
+      let at_last = sym (moved inside) ∙ at_place in
+      let not_same : last.id ≡ gone.id → ⊥ =
+            apart_ids (length new) place last gone at_last found (λ same. absurd (omega only (same, inside))) in
+      ((λ k who there.
+          let below = at_bound new k there in
+          let cases : (k ≡ place) ⊎ (k ≡ place → ⊥) = same_or_not k place in
+          elim cases [
+            | inl here ↦
+                let it : who ≡ last = grind (there, here, at_place) in
+                let long = length-set places gone.id None in
+                let has = at_bound places last.id (placed.0 (length new) last at_last) in
+                grind (it, here, at_set_same without last.id (Some place) (omega only (long, has)))
+            | inr apart ↦
+                let old = sym (at_new k below apart) ∙ there in
+                at_set_other without last.id who.id (Some place)
+                  (apart_ids k (length new) who last old at_last (λ same. absurd (omega only (same, below))))
+                ∙ at_set_other places gone.id who.id None (apart_ids k place who gone old found apart)
+                ∙ placed.0 k who old
+            ]),
+       λ id k there. elim (at_set without last.id id (Some place) there) [
+         | inl (is_last, value) ↦
+             let here : k ≡ place = grind (value) in
+             (last, ap (get_elem? new) here ∙ at_place, sym is_last)
+         | inr (not_last, before) ↦ elim (at_set places gone.id id None before) [
+             | inl (_, never) ↦ absurd (grind (never))
+             | inr (not_gone, old) ↦
+                 let (it, at_k, same) = placed.1 id k old in
+                 let apart : k ≡ place → ⊥ = λ here. not_gone (sym same ∙ grind (here, at_k, found)) in
+                 let not_end : k ≡ length new → ⊥ = λ here. not_last (sym same ∙ grind (here, at_k, at_last)) in
+                 let below = at_bound identities k at_k in
+                 (it, at_new k (omega only (below, not_end, sized)) apart ∙ at_k, same)
+             ]
+         ])
+
+pub clients-impl-Clients-C-new-invariant_of-result {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → clients-impl-Clients-C-new-invariant_of-result-goal {𝓁}
+clients-impl-Clients-C-new-invariant_of-result generics known = record {
+  paired = grind (known.new.ensures.value, known.new-2.ensures.value);
+  few = grind (known.new.ensures.value);
+  placed = subst (λ it. ArePlaced it (replicate 256 None)) (sym known.new-2.ensures.value) (none_placed 256);
+}
+
+pub clients-impl-Clients-C-identity-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → clients-impl-Clients-C-identity-returns-goal {𝓁}
+clients-impl-Clients-C-identity-returns generics known = go known.get.result refl
+  where
+    go : (at : Option (RefValue Identity)) → known.get.result ≡ at
+        → known.copied.result ≡ get_elem? known.args.self.now.identities known.args.place
+    go (Some who) is =
+        let (_, picked) = subst (Gets _ _) is known.get.ensures.value in
+        grind (known.copied.ensures.value, is, picked, known.deref.ensures.value)
+    go None is =
+        let outside = subst (Gets _ _) is known.get.ensures.value in
+        let past : length known.args.self.now.identities ≤ known.args.place =
+              grind (outside, known.deref.ensures.value) in
+        grind (known.copied.ensures.value, is, get_elem?-eq-none known.args.self.now.identities past)
+
+pub clients-impl-Clients-C-add-invariant_of-self {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → clients-impl-Clients-C-add-invariant_of-self-goal {𝓁}
+clients-impl-Clients-C-add-invariant_of-self generics known =
+    let old = known.args.self.old in
+    let who = known.args.who in
+    let before = known.ranges.self-invariant in
+    let paired : length old.identities ≡ known.len-count.result = before.paired ∙ sym known.len-count.ensures.value in
+    record {
+      paired = grind (known.push.ensures.value, known.push-2.ensures.value, before.paired,
+        length-append old.identities [ who ], length-append old.all [ known.args.client ]);
+      few = grind (known.push-2.ensures.value, known.if-count.is, known.len-count.ensures.value,
+        length-append old.all [ known.args.client ]);
+      placed = subst (λ it. ArePlaced it (set old.places who.id (Some known.len-count.result))) (sym known.push.ensures.value)
+        (subst (λ it. ArePlaced (old.identities ++ [ who ]) (set old.places who.id (Some it))) paired
+          (added old.identities old.places who before.placed known.requires
+            (at_bound old.places who.id known.requires)));
+    }
+
+pub clients-impl-Clients-C-remove-invariant_of-self {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → clients-impl-Clients-C-remove-invariant_of-self-goal {𝓁}
+clients-impl-Clients-C-remove-invariant_of-self generics known =
+    let old = known.args.self.old in
+    let place = known.args.place in
+    let gone = known.swap_remove-who.result in
+    let new = known.borrow-swap_remove-2.new in
+    let before = known.ranges.self-invariant in
+    let rest = known.swap_remove-who.ensures in
+    record {
+      paired = omega only (before.paired, rest.len, known.swap_remove-client.ensures.len);
+      few = omega only (before.few, known.swap_remove-client.ensures.len);
+      placed = elim known.if-place-len-2.branch [
+        | inl way ↦
+            subst (ArePlaced new) (sym way.self-places-is)
+              (was_inside old.identities old.places place gone before.placed rest.value new rest.rest rest.len
+                way.element-value.value (grind (way.if-place-len-2.is, known.len-2.ensures.value))
+                (grind (way.element-value.is, way.deref.ensures.value)))
+        | inr way ↦
+            subst (ArePlaced new) (sym way.self-places-is)
+              (was_last old.identities old.places place gone before.placed rest.value new rest.rest rest.len
+                (grind (way.if-place-len-2.is, known.len-2.ensures.value)))
+        ];
+    }

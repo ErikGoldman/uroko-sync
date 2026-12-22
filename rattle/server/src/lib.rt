@@ -7,6 +7,7 @@
 mod changes;
 mod clients;
 mod connection;
+mod cues;
 mod destroys;
 mod display;
 mod dissect;
@@ -17,8 +18,11 @@ mod inputs;
 mod network_ids;
 mod options;
 mod packets;
+mod pending_cues;
 mod replication;
+mod sending;
 mod server;
+mod slot_set;
 mod slots;
 mod subscribers;
 #[cfg(test)]
@@ -27,11 +31,12 @@ mod tracing;
 mod tracked;
 mod world;
 
-pub use changes::ChangedSlots;
+pub use slot_set::SlotSet;
 pub use display::{Display, Shown};
 pub use host::{Decision, Destroyed, Event, FrameBatch, Host, PacketProblem, PeerId, SimulatedFrame};
 pub use inputs::InputStats;
 pub use options::ServerOptions;
-pub use server::{BandwidthStats, Server, ServerStats};
+pub use sending::BandwidthStats;
+pub use server::{Server, ServerStats};
 pub use slots::Slots;
 pub use subscribers::{Changes, SubscriberId};

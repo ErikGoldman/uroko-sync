@@ -1,7 +1,4 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use bandwidth::{BandwidthOptions, Budget};
+use bandwidth::{BandwidthOptions, SharedBudget};
 use bit_buffer::BitBuffer;
 use component::{ClientId, EntityReference, NetworkId, References};
 use storage::Entity;
@@ -13,8 +10,9 @@ use crate::host::PeerId;
 use crate::network_ids::NetworkIds;
 use crate::options::ServerOptions;
 use crate::packets::{SentPacket, SentPackets};
+use crate::slot_set::SlotSet;
 use crate::slots::Slots;
-use crate::tracked::{PendingCue, Tracked};
+use crate::tracked::Tracked;
 use crate::world::World;
 
 ghost { from Rattle.component.specs use no_reference };
@@ -27,7 +25,7 @@ pub(crate) struct Replication {
     pub entities: Entities,
     pub destroys: Destroys,
     pub packets: SentPackets,
-    pub budget: Rc<RefCell<Budget>>,
+    pub budget: SharedBudget,
     /// Whether the budget is shared, so that the caller says when to send and how much.
     pub shares_budget: bool,
     /// How often this client was flushed.
@@ -39,8 +37,8 @@ pub(crate) struct Replication {
 pub(crate) struct Entities {
     pub tracked: Vec<Tracked>,
     pub ids: NetworkIds,
-    /// The slots whose `listed` is set.
-    pub queue: Vec<u32>,
+    /// The slots that have an unsent change, and those that were sent since the last flush began.
+    pub queue: SlotSet,
     /// The slots that have cues, and maybe some that had.
     with_cues: Vec<u32>,
     /// The slots that got a wire id since this was last reported.
@@ -50,8 +48,8 @@ pub(crate) struct Entities {
 impl Replication {
     pub fn new(client: ClientId, peer: PeerId, options: &ServerOptions, world: &World, frame: u32) -> Replication {
         let budget = match &options.bandwidth {
-            Some(bandwidth) => Budget::new(bandwidth),
-            None => Budget::new(&BandwidthOptions::default()),
+            Some(bandwidth) => SharedBudget::new(bandwidth),
+            None => SharedBudget::new(&BandwidthOptions::default()),
         };
         let mut replication = Replication {
             client,
@@ -59,13 +57,13 @@ impl Replication {
             entities: Entities {
                 tracked: Vec::new(),
                 ids: NetworkIds::new(),
-                queue: Vec::new(),
+                queue: SlotSet::new(),
                 with_cues: Vec::new(),
                 newly_named: Vec::new(),
             },
             destroys: Destroys::new(),
-            packets: SentPackets::new(options.protocol.max_packet_id(), options.protocol.max_pending_acks()),
-            budget: Rc::new(RefCell::new(budget)),
+            packets: SentPackets::new(options.protocol.max_packet_id(), options.max_pending_acks),
+            budget,
             shares_budget: false,
             flushes: 0,
         };
@@ -122,10 +120,7 @@ impl Replication {
             all_awaited = all_awaited && awaited;
         }
         if let Some(bandwidth) = &options.bandwidth {
-            // Nothing else holds the budget while the server runs, so this always gets it.
-            if let Ok(mut budget) = self.budget.try_borrow_mut() {
-                budget.packet_acked(bandwidth, packet.frame, frame, packet.charged_bytes);
-            }
+            self.budget.with(|budget| budget.packet_acked(bandwidth, packet.frame, frame, packet.charged_bytes));
         }
         self.packets.recycle(packet);
         all_awaited
@@ -133,17 +128,15 @@ impl Replication {
 
     /// Gives up the packets that say nothing any more that the client could still acknowledge.
     pub fn drop_superseded_packets(&mut self, frame: u32, options: &ServerOptions, slots: &Slots) {
-        let mut i = 0;
-        // Each turn keeps a packet or drops one, so there are as many turns as packets.
-        for _ in 0..self.packets.pending.len() {
-            let Some(packet) = self.packets.pending.get(i) else {
-                break;
+        for place in 0..self.packets.places() {
+            let Some(packet) = self.packets.at(place) else {
+                continue;
             };
             if self.says_something_awaited(packet, slots) {
-                i += 1;
-            } else {
-                let packet = self.packets.pending.remove(i);
-                self.count_as_lost(packet, frame, options);
+                continue;
+            }
+            if let Some(superseded) = self.packets.take_at(place) {
+                self.count_as_lost(superseded, frame, options);
             }
         }
     }
@@ -168,9 +161,7 @@ impl Replication {
 
     pub fn count_as_lost(&mut self, packet: SentPacket, frame: u32, options: &ServerOptions) {
         if let Some(bandwidth) = &options.bandwidth {
-            if let Ok(mut budget) = self.budget.try_borrow_mut() {
-                budget.packet_lost(bandwidth, frame, packet.charged_bytes);
-            }
+            self.budget.with(|budget| budget.packet_lost(bandwidth, frame, packet.charged_bytes));
         }
         self.packets.recycle(packet);
     }
@@ -200,10 +191,7 @@ impl Entities {
             return;
         };
         tracked.mark_dirty(frame, frames);
-        if !tracked.listed {
-            tracked.listed = true;
-            self.queue.push(slot);
-        }
+        self.queue.add(slot);
     }
 
     fn acknowledge(&mut self, slot: u32, frame: u32, frames: &mut FramePool) -> bool {
@@ -221,31 +209,25 @@ impl Entities {
     }
 
     pub fn unlist_sent(&mut self) {
-        let tracked = &mut self.tracked;
-        self.queue.retain(|&slot| match tracked.get_mut(slot as usize) {
-            Some(entry) => {
-                entry.listed = entry.queued;
-                entry.queued
-            }
-            None => false,
-        });
+        let tracked = &self.tracked;
+        self.queue.retain(|slot| tracked.get(slot as usize).is_some_and(|entry| entry.queued));
     }
 
-    pub fn add_cue(&mut self, slot: u32, cue: PendingCue) {
+    pub fn add_cue(&mut self, slot: u32, frame: u32, expires: u32, kind: u16, value: &BitBuffer) {
         let Some(tracked) = self.tracked.get_mut(slot as usize) else {
             return;
         };
         if tracked.cues.is_empty() {
             self.with_cues.push(slot);
         }
-        tracked.cues.push(cue);
+        tracked.cues.add(frame, expires, kind, value);
     }
 
     pub fn expire_cues(&mut self, frame: u32) {
         let tracked = &mut self.tracked;
         self.with_cues.retain(|&slot| match tracked.get_mut(slot as usize) {
             Some(entry) => {
-                entry.cues.retain(|cue| frame <= cue.expires);
+                entry.cues.expire(frame);
                 !entry.cues.is_empty()
             }
             None => false,

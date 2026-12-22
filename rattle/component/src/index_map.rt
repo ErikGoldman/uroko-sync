@@ -1,0 +1,60 @@
+use std::marker::Model;
+
+use storage::NO_INDEX;
+
+/// A position for each of some small numbers. It is what `storage` finds the members of a component with, which it
+/// doesn't export.
+#[derive(Drop)]
+pub struct IndexMap {
+    positions: Vec<u32>,
+}
+
+impl Model for IndexMap {
+    ghost Value = { specs.IndexMap };
+    ghost IndexMap = { λ positions. specs.positions_in positions };
+}
+
+impl IndexMap {
+    pub fn new() -> IndexMap
+        ensures { result ≡ specs.no_positions }
+    {
+        IndexMap { positions: Vec::new() }
+    }
+
+    pub fn get(&self, index: u32) -> Option<usize>
+        ensures { result ≡ self.now index }
+    {
+        let slot = index as usize;
+        if slot < self.positions.len() && self.positions[slot] != NO_INDEX {
+            return Some(self.positions[slot] as usize);
+        }
+        None
+    }
+
+    pub fn set(&mut self, index: u32, position: usize)
+        requires { position < specs.no_position }
+        ensures { self.new ≡ specs.updated self.old index (Some position) }
+    {
+        let slot = index as usize;
+        if slot >= self.positions.len() {
+            self.positions.resize_with_copies(slot + 1, NO_INDEX);
+        }
+        self.positions[slot] = position as u32;
+    }
+
+    pub fn clear(&mut self, index: u32)
+        ensures { self.new ≡ specs.updated self.old index None }
+    {
+        let slot = index as usize;
+        if slot < self.positions.len() {
+            self.positions[slot] = NO_INDEX;
+        }
+    }
+
+    /// Clears the positions of all.
+    pub fn clear_all(&mut self)
+        ensures { self.new ≡ specs.no_positions }
+    {
+        self.positions.fill(NO_INDEX);
+    }
+}

@@ -17,7 +17,7 @@ use sample::{
 };
 use server::{Decision, Host, PeerId, Server, ServerOptions};
 use storage::Entity;
-use wire::Protocol;
+use wire::{NetworkIdWidth, Protocol};
 
 #[derive(Drop)]
 struct Steps {
@@ -234,7 +234,9 @@ fn main() {
     archetypes.push(sample::define_delta(&registry, &mut schema, Interpolation::Step, false));
     schema.set_input(DELTA);
 
-    let mut options = ServerOptions::new(Protocol::default());
+    let packet_id_bits = [8, 12][steps.below(2) as usize];
+    let mut options = ServerOptions::new(Protocol::new(NetworkIdWidth::standard(), packet_id_bits).unwrap());
+    options.max_pending_acks = options.protocol.max_packet_id();
     options.bytes_per_tick = [200, 600, 2000, 100_000][steps.below(4) as usize];
     options.mtu_bytes = [150, 500, 1200][steps.below(3) as usize];
     options.decision_interval_frames = steps.below(5) as u32;

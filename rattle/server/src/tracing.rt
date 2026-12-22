@@ -6,6 +6,7 @@ use codec::DecodeError;
 use component::{ArchetypeId, ClientId, Components, NO_CLIENT, NetworkId};
 use cue::Cues;
 use registry::Registry;
+use schema::guarded;
 use storage::Entity;
 use trace::{Capture, Event, EventKind, OUTGOING, PayloadSource, Role, Subject, Tracer};
 use wire::{ACK_COUNT_BITS, INPUT_COUNT_BITS, Message, Pong, Protocol, read_flag, read_number};
@@ -14,7 +15,7 @@ use crate::destroys::Destroy;
 use crate::dissect::{Dissection, Dissector};
 use crate::flush::Flush;
 use crate::frames::FrameId;
-use crate::host::Host;
+use crate::host::{Host, PeerId};
 use crate::clients::Client;
 use crate::packets::SentRecord;
 use crate::replication::Replication;
@@ -57,7 +58,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
                 self.tracer.trace(&Event {
                     subject: subject(entry.entity, entry.archetype, NetworkId::NONE),
                     component: component.id,
-                    name: name_of(registry, component.id),
+                    name: guarded::name_of(registry, component.id),
                     text: text.as_bytes(),
                     ..Event::new(EventKind::FrameComponent, Role::Server, NO_CLIENT, self.frame)
                 });
@@ -125,7 +126,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         let Some(place) = self.clients.place_of(owner) else {
             return;
         };
-        let Some(Client { inputs: Some(inputs), .. }) = self.clients.all.get(place) else {
+        let Some(Client { inputs: Some(inputs), .. }) = self.clients.get(place) else {
             return;
         };
         let component = inputs.component();
@@ -142,7 +143,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         let of_input = Event {
             subject,
             component: id,
-            name: name_of(registry, id),
+            name: guarded::name_of(registry, id),
             ..Event::new(EventKind::FrameComponent, Role::Server, owner, self.frame)
         };
         let used = inputs.selected_frame();
@@ -169,15 +170,11 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    pub(crate) fn log_pong(&mut self, place: usize, pong: Pong) {
-        let Some(client) = self.clients.all.get(place) else {
-            return;
-        };
-        let id = client.id;
+    pub(crate) fn log_pong(&mut self, peer: PeerId, id: ClientId, pong: Pong) {
         if T::ENABLED && self.tracer.wants(EventKind::PacketLog, id) {
             let text = format!(
                 "direction=out,message=server_pong,client={id},peer={},sequence={},server_receive_frame={},server_frame={}",
-                client.peer, pong.sequence, pong.received.frame, pong.sent.frame,
+                peer, pong.sequence, pong.received.frame, pong.sent.frame,
             );
             self.log_packet(id, &text);
         }
@@ -294,7 +291,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             push_field(&mut text, &format!("payload_kind=component,wire_bits={bits},wire_bytes={}", bits.div_ceil(8)));
             let mut sent = Event {
                 component: component.id,
-                name: name_of(self.registry, component.id),
+                name: guarded::name_of(self.registry, component.id),
                 text: text.as_bytes(),
                 ..event
             };
@@ -500,11 +497,4 @@ fn push_listed(text: &mut String, number: u64) {
         text.push(',');
     }
     text.push_str(&number.to_string());
-}
-
-/// Panics if the registry hasn't the component, as it has if the schema was made for it.
-#[partial]
-fn name_of(registry: &Registry, id: Entity) -> &[u8] {
-    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
-    registry.name_of(id).as_bytes()
 }

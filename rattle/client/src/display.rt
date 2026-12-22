@@ -1,23 +1,24 @@
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
-use component::{Archetype, ArchetypeComponent, ArchetypeId, Components, FrameView, Interpolation, NetworkId, SyncCodec};
+use component::{
+    Archetype, ArchetypeComponent, ArchetypeId, Components, FrameView, Interpolation, NetworkId, Samples,
+    SyncCodec,
+};
 use cue::Cues;
 use registry::Registry;
-use trace::Tracer;
 use storage::Entity;
+use trace::Tracer;
 
 use crate::client::Client;
 use crate::errors::Errors;
 use crate::float::{plain, plain_single};
 use crate::host::load_value;
-use crate::layout::{place_of, sized_archetype, stride_of, take_lowest};
+use crate::layout::{place_of, sized_archetype, take_lowest};
 use crate::options::Mode;
 use crate::replica::{Displayed, Following, Predicted, Replica, existing};
 
 ghost { from native.List use get_elem? };
-
-const NOWHERE: u32 = u32::MAX;
 
 /// Where a sample is from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,7 +45,7 @@ pub struct Sample {
     /// The frame that it was sampled in, and how far toward the next one.
     pub frame: u32,
     pub alpha: f32,
-    /// Whether the next frame was there to interpolate to.
+    /// Whether the next frame was there to interpolate to. `alpha` is 0 if not.
     pub has_next: bool,
     /// The components of the archetype that were sampled.
     present: u64,
@@ -52,20 +53,11 @@ pub struct Sample {
     offset: usize,
 }
 
-/// The samples of all entities at one moment.
-#[derive(Drop)]
-struct Samples {
-    entities: Vec<Sample>,
-    words: Vec<u32>,
-    /// Where each entity's sample is.
-    places: Vec<u32>,
-}
-
 /// What is shown, and memory to sample the next moment.
 #[derive(Drop)]
 pub(crate) struct Shown {
-    current: Samples,
-    next: Samples,
+    current: Samples<Sample>,
+    next: Samples<Sample>,
     /// Memory for the error of one component.
     error: Vec<u32>,
 }
@@ -73,13 +65,13 @@ pub(crate) struct Shown {
 /// The entities as they are to be shown.
 #[derive(Clone, Copy)]
 pub struct Display<'a> {
-    samples: &'a Samples,
+    samples: &'a Samples<Sample>,
     archetypes: &'a [Archetype],
 }
 
 impl<'a> Display<'a> {
     pub fn samples(self) -> &'a [Sample] {
-        &self.samples.entities
+        self.samples.all()
     }
 
     /// The value of the component with this index in the schema's components, whose codec this has to be. None if the
@@ -91,52 +83,10 @@ impl<'a> Display<'a> {
             let place = &components[i];
             if place.index == component && sample.present >> i & 1 != 0 {
                 let start = sample.offset.checked_add(place.offset)?;
-                return Some(load_value(codec, self.samples.words.get(start..start.checked_add(place.words)?)?));
+                return Some(load_value(codec, self.samples.words(start, place.words)?));
             }
         }
         None
-    }
-}
-
-impl Samples {
-    fn new() -> Samples {
-        Samples { entities: Vec::new(), words: Vec::new(), places: Vec::new() }
-    }
-
-    fn clear(&mut self) {
-        self.places.fill(NOWHERE);
-        self.entities.clear();
-        self.words.clear();
-    }
-
-    /// Adds a sample whose values are the last so many words.
-    fn add(&mut self, index: u32, sample: Sample) {
-        if index as usize >= self.places.len() {
-            self.places.resize(index as usize + 1, NOWHERE);
-        }
-        self.places[index as usize] = u32::try_from(self.entities.len()).unwrap_or(NOWHERE);
-        self.entities.push(sample);
-    }
-
-    fn find(&self, index: u32, id: NetworkId) -> Option<&Sample> {
-        let place = *self.places.get(index as usize)?;
-        let sample = self.entities.get(place as usize)?;
-        if sample.id == id { Some(sample) } else { None }
-    }
-
-    /// The values of a sample, unless they aren't there in full.
-    fn words_of(&self, sample: &Sample, archetypes: &[Archetype]) -> Option<&[u32]> {
-        let archetype = archetypes.get(sample.archetype.0 as usize)?;
-        self.words.get(sample.offset..sample.offset.checked_add(archetype.words())?)
-    }
-
-    /// Makes room for the values of an entity, and returns where.
-    fn add_words(&mut self, archetype: &Archetype) -> usize
-        ensures { result + archetype.now.words ≤ length self.new.words }
-    {
-        let offset = self.words.len();
-        self.words.resize(offset + stride_of(archetype), 0);
-        offset
     }
 }
 
@@ -200,7 +150,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let mut next = std::mem::replace(&mut self.shown.next, Samples::new());
         next.clear();
         let is_complete = self.sample_all(registry, moment_at(frame), &mut next);
-        if is_complete || self.shown.current.entities.is_empty() {
+        if is_complete || self.shown.current.all().is_empty() {
             std::mem::swap(&mut self.shown.current, &mut next);
         }
         self.shown.next = next;
@@ -209,8 +159,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     fn shrink_errors(&mut self, seconds: f32) {
         // Each turn takes an entity off the list or goes on to the next.
         let mut place = 0;
-        for _ in 0..self.entities.with_errors.len() {
-            let Some(index) = self.entities.with_errors.get(place) else {
+        for _ in 0..self.entities.with_errors().len() {
+            let Some(index) = self.entities.with_errors().get(place) else {
                 break;
             };
             if self.shrink_errors_of(index, seconds) {
@@ -233,10 +183,10 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     /// False if there is a buffered entity that can't be shown.
-    fn sample_all(&mut self, registry: &Registry, moment: Option<Moment>, out: &mut Samples) -> bool {
-        let mut is_complete = moment.is_some() || self.entities.buffered.is_empty();
-        for place in 0..self.entities.all.len() {
-            let Some(index) = self.entities.all.get(place) else {
+    fn sample_all(&mut self, registry: &Registry, moment: Option<Moment>, out: &mut Samples<Sample>) -> bool {
+        let mut is_complete = moment.is_some() || self.entities.buffered().is_empty();
+        for place in 0..self.entities.all().len() {
+            let Some(index) = self.entities.all().get(place) else {
                 break;
             };
             let Some(replica) = self.entities.get(index) else {
@@ -244,7 +194,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             };
             if replica.mode() == Mode::Buffered {
                 is_complete = self.sample_buffered(index, moment, out) == Outcome::Sampled && is_complete;
-            } else if self.entities.is_shown(registry, index) {
+            } else if self.entities.local_alive(registry, index).is_some() {
                 if !self.sample_predicted(index, out) {
                     self.sample_live(registry, index, out);
                 }
@@ -253,7 +203,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         is_complete
     }
 
-    fn sample_buffered(&self, index: u32, moment: Option<Moment>, out: &mut Samples) -> Outcome {
+    fn sample_buffered(&self, index: u32, moment: Option<Moment>, out: &mut Samples<Sample>) -> Outcome {
         let Some(replica) = self.entities.get(index) else {
             return Outcome::Sampled;
         };
@@ -279,11 +229,12 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         if !received.exists && moment.is_none_or(|moment| moment.frame >= received.frame) {
             return Outcome::Missing;
         }
-        if let Some(previous) = self.shown.current.find(index, replica.id) {
-            if let Some(words) = self.shown.current.words_of(previous, self.schema.archetypes()) {
-                let offset = out.words.len();
-                out.words.extend_from_slice(words);
-                out.add(index, Sample { source: SampleSource::Previous, has_next: false, offset, ..*previous });
+        let id = self.entities.names().identity(index).map(|who| who.id);
+        if let Some(previous) = self.shown.current.at(index).filter(|previous| Some(previous.id) == id) {
+            if let Some(words) = self.words_shown(previous) {
+                let (offset, copy) = out.add_words(words.len());
+                copy.copy_from_slice(words);
+                out.add(index, Sample { source: SampleSource::Previous, offset, ..*previous });
             }
             return Outcome::Sampled;
         }
@@ -301,6 +252,14 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         Outcome::Sampled
     }
 
+    /// The values of a sample that is shown now.
+    fn words_shown(&self, sample: &Sample) -> Option<&[u32]>
+        ensures { (words : _) → result ≡ Some words → length words.now ≤ 18900 }
+    {
+        let archetype = self.schema.archetype(sample.archetype)?;
+        self.shown.current.words(sample.offset, archetype.words())
+    }
+
     /// Adds a sample of the entity, unless it has no component that is displayed.
     fn sample_states(
         &self,
@@ -309,9 +268,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         frame: u32,
         between: Between<'_>,
         errors: Option<&Errors>,
-        out: &mut Samples,
+        out: &mut Samples<Sample>,
     ) {
-        let Some(replica) = self.entities.get(index) else {
+        let (Some(who), Some(replica)) = (self.entities.names().identity(index), self.entities.get(index)) else {
             return;
         };
         let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
@@ -324,8 +283,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         if present == 0 {
             return;
         }
-        let offset = out.add_words(archetype);
-        let words = &mut out.words[offset..];
+        let (offset, words) = out.add_words(archetype.words());
         let mut left = present;
         for _ in 0..left.count_ones() {
             let i = take_lowest(&mut left);
@@ -349,8 +307,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         out.add(
             index,
             Sample {
-                id: replica.id,
-                entity: replica.local.entity,
+                id: who.id,
+                entity: who.local,
                 archetype: replica.archetype,
                 mode: replica.mode(),
                 source,
@@ -381,7 +339,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     /// Samples between the last two predicted frames. False if the entity isn't predicted, or not yet.
-    fn sample_predicted(&mut self, index: u32, out: &mut Samples) -> bool {
+    fn sample_predicted(&mut self, index: u32, out: &mut Samples<Sample>) -> bool {
         let Some(last) = self.prediction.last else {
             return false;
         };
@@ -429,18 +387,20 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         true
     }
 
-    fn sample_live(&self, registry: &Registry, index: u32, out: &mut Samples) {
+    fn sample_live(&self, registry: &Registry, index: u32, out: &mut Samples<Sample>) {
         let Some(replica) = self.entities.get(index) else {
             return;
         };
-        let Some(entity) = replica.local.entity else {
+        let Some(who) = self.entities.names().identity(index) else {
+            return;
+        };
+        let Some(entity) = who.local else {
             return;
         };
         let Some(archetype) = sized_archetype(&self.schema, replica.archetype) else {
             return;
         };
-        let offset = out.add_words(archetype);
-        let words = &mut out.words[offset..];
+        let (offset, words) = out.add_words(archetype.words());
         let mut present = 0;
         let mut left = archetype.displayed();
         for _ in 0..left.count_ones() {
@@ -457,7 +417,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         out.add(
             index,
             Sample {
-                id: replica.id,
+                id: who.id,
                 entity: Some(entity),
                 archetype: replica.archetype,
                 mode: replica.mode(),

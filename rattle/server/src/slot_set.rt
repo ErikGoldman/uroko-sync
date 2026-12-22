@@ -1,0 +1,67 @@
+use std::marker::Unconditional;
+
+ghost { from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of };
+ghost { from native.List use get_or };
+
+/// Slots, each listed once.
+#[derive(Drop)]
+pub struct SlotSet {
+    pub listed: Vec<u32>,
+    is_listed: Vec<bool>,
+    /// Memory for `retain`.
+    spare: Vec<u32>,
+    ghost once: { NoneTwice listed },
+    ghost marks: { (slot : ℕ) → get_or is_listed slot false ≡ is_some (place_of listed slot) },
+}
+
+impl SlotSet {
+    pub fn new() -> SlotSet
+        ensures { result.listed ≡ [] }
+    {
+        SlotSet { listed: Vec::new(), is_listed: Vec::new(), spare: Vec::new() }
+    }
+
+    pub fn add(&mut self, slot: u32)
+        ensures { self.new.listed ≡ cond (is_some (place_of self.old.listed slot)) self.old.listed (self.old.listed ++ [ slot ]) }
+    {
+        let place = slot as usize;
+        while self.is_listed.len() <= place {
+            self.is_listed.push(false);
+        }
+        if !self.is_listed[place] {
+            self.is_listed[place] = true;
+            self.listed.push(slot);
+        }
+    }
+
+    pub fn contains(&self, slot: u32) -> bool
+        ensures { result ≡ is_some (place_of self.now.listed slot) }
+    {
+        self.is_listed.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    pub fn clear(&mut self)
+        ensures { self.new.listed ≡ [] }
+    {
+        for &slot in &self.listed {
+            self.is_listed[slot as usize] = false;
+        }
+        self.listed.clear();
+    }
+
+    /// Takes out the slots that `keep` refuses. The others stay in their order.
+    pub fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(u32) -> bool + Unconditional + Drop,
+    {
+        std::mem::swap(&mut self.listed, &mut self.spare);
+        self.listed.clear();
+        for &slot in &self.spare {
+            if keep(slot) {
+                self.listed.push(slot);
+            } else {
+                self.is_listed[slot as usize] = false;
+            }
+        }
+    }
+}

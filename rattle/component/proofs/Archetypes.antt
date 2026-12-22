@@ -5,6 +5,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     List, Some, [], false, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌^◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.core.specs.Lemmas.Auto use with_elements
 from Rattle.component.crate.needs use
     archetype-impl-Archetype-add_component-invariant_of-self-goal,
     archetype-impl-Archetype-add_component-overflow_add-error_words-goal,
@@ -12,19 +13,22 @@ from Rattle.component.crate.needs use
     archetype-impl-Archetype-add_component-returns-clause-are_of-goal,
     archetype-impl-Archetype-add_tag-returns-clause-are_tags-goal,
     archetype-impl-Archetype-add_tag-invariant_of-self-goal,
+    archetype-impl-Archetype-component-returns-clause-there-goal,
+    archetype-impl-Archetype-component-returns-clause-within-goal,
+    archetype-impl-Archetype-words-returns-clause-few-goal,
     archetype-impl-Archetype-is_predictable-loop-i-preserved-goal,
     archetype-impl-Archetype-is_predictable-returns-goal,
     archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back-goal
 from Rattle.component.specs use AreOf, AreTags, Apart, Laid, TagsApart, TagsNotComponents, all_roll_back, counted
 from std.Logic use inl, inr, ◌⊎◌
-from Rattle.component.specs.Lemmas.Laid use each_push, laid_grows, laid_push
+from Rattle.component.specs.Lemmas.Laid use each_push, laid_grows, laid_push, laid_within
 from Rattle.component.types use
     archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
 from RattleLanguage.Target use address_space
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 from Rattle.registry.specs use IsTag
 from Rattle.std.contracts use string-String-read-Hidden
-from native.List use get_elem?, length-append, take, take_of_length-le
+from native.List use get_elem?, get_elem?-eq-none, length-append, take, take_of_length-le
 from native.Nat use mod-eq_of_lt
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -231,3 +235,35 @@ archetype-impl-Archetype-add_tag-invariant_of-self known =
       tags_not_components = λ i j one component at_tag at_component same.
         absurd (grind only (at_component, none));
     }
+
+pub archetype-impl-Archetype-words-returns-clause-few {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → archetype-impl-Archetype-words-returns-clause-few-goal {𝓁}
+archetype-impl-Archetype-words-returns-clause-few known =
+    let it = known.args.self.now in
+    let grows = laid_grows 0 0 it.components it.words it.error_words known.ranges.self-invariant.laid in
+    omega only (grows.1, known.ranges.self-invariant.few_components)
+
+pub archetype-impl-Archetype-component-returns-clause-within {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-component-returns-clause-within-goal {𝓁}
+archetype-impl-Archetype-component-returns-clause-within known place found =
+    let it = known.args.self.now in
+    elim known.if-i-len.branch [
+      | inl way ↦
+          let at : get_elem? it.components known.args.i ≡ Some place.now =
+                grind (with_elements, found, way.value-is, way.element-value.is, way.deref.ensures.value) in
+          let within = laid_within 0 0 it.components it.words it.error_words known.ranges.self-invariant.laid
+                known.args.i place.now at in
+          (within.1, within.3)
+      | inr way ↦ absurd (grind only (found, way.value-is))
+      ]
+
+pub archetype-impl-Archetype-component-returns-clause-there {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → archetype-impl-Archetype-component-returns-clause-there-goal {𝓁}
+archetype-impl-Archetype-component-returns-clause-there known = elim known.if-i-len.branch [
+    | inl way ↦ grind (with_elements, way.value-is, way.element-value.is, way.deref.ensures.value)
+    | inr way ↦
+        grind (way.value-is, get_elem?-eq-none known.args.self.now.components {n = known.args.i}
+          (omega (way.if-i-len.is, known.len.ensures.value)))
+    ]

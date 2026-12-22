@@ -19,7 +19,6 @@ use crate::fixtures::{Fixture, Kind, Sink, fixture, options, traced_fixture};
 use crate::server_cases::TICK_SIZES;
 use crate::timer::Filter;
 
-
 /// Counts the events, as the C++ tracing cases' callback does.
 #[derive(Drop)]
 struct Counter {

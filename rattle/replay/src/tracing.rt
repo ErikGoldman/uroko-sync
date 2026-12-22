@@ -5,6 +5,7 @@ use bit_buffer::BitBuffer;
 use codec::DecodeError;
 use component::{ArchetypeId, Components};
 use cue::Cues;
+use schema::guarded;
 use server::SimulatedFrame;
 use storage::Entity;
 use trace::{Capture, Event, EventKind, NO_CLIENT, PayloadSource, Role, Subject, Tracer};
@@ -111,8 +112,7 @@ fn read_component<'a, C: Components, Q: Cues>(
     let Some(component) = simulated.schema.archetype(archetype).and_then(|it| it.components().get(index as usize)) else {
         return Err(DecodeError::Invalid);
     };
-    assert!(simulated.registry.is_component(component.id), "the registry isn't the one that the schema was made for");
-    parts.skip(simulated.registry.name_of(component.id).as_bytes(), bits as usize)?;
+    parts.skip(guarded::name_of(simulated.registry, component.id), bits as usize)?;
     parts.end(record);
     Ok(())
 }

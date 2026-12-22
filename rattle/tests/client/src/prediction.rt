@@ -200,3 +200,54 @@ fn a_predicted_entity_that_the_server_destroys_is_removed_at_once() {
     assert!(!player.world.registry.is_alive(local));
     assert_eq!(player.client.entity_count(), 0);
 }
+
+/// Where a buffered rock that moves is shown in each frame, and how many buffered frames came due, if the walker's
+/// prediction is `pushed` off in one of them.
+fn buffered_rock(pushed: bool) -> (Vec<Option<i32>>, u64) {
+    let mut game = Match::with_options(1, |options| options.rollback_scope = RollbackScope::All);
+    game.player(1).side.choice = Choice::PerArchetype([Mode::Predicted, Mode::Buffered, Mode::Buffered, Mode::Buffered]);
+    let walker = game.spawn_walking(0, 1);
+    let rock = game.spawn(ROCK, 0);
+    let mut seen = Vec::new();
+    for i in 0..16 {
+        game.world.set_pos(rock, i * 100, 0);
+        if pushed && i == 10 {
+            game.world.set_pos(walker, 5000, 0);
+        }
+        game.frame();
+        let client = &game.player(1).client;
+        if let Some(shown) = client.buffered_frame() {
+            assert_eq!(shown, client.clock().buffered_frame());
+        }
+        seen.push(game.pos_on(1, rock).map(|pos| pos.x));
+    }
+    let stats = game.player(1).client.stats();
+    assert_eq!(stats.rollbacks != 0, pushed);
+    (seen, stats.buffered_frames_due)
+}
+
+#[test]
+fn a_rollback_leaves_the_buffered_entities_where_they_are() {
+    assert_eq!(buffered_rock(true), buffered_rock(false));
+}
+
+/// With `Affected`, each entity starts from its own frame, but all are simulated from the earliest one, as in C++.
+#[test]
+#[ignore]
+fn an_entity_that_goes_back_less_far_than_another_is_not_simulated_too_often() {
+    let mut game = predicting(RollbackScope::Affected);
+    let first = game.spawn_walking(0, 1);
+    let second = game.spawn_walking(100, 2);
+    game.frames(3);
+    let next = game.server.frame() as i32 + 1;
+    game.world.set_pos(first, 50, 0);
+    game.frame_held_back(1);
+    game.world.set_pos(first, next, 0);
+    game.world.set_pos(second, 500, 0);
+    game.frame_held_back(1);
+    game.client_frame(1);
+
+    let ahead = predicted_frame(&game) as i32 - game.server.frame() as i32;
+    let second_x = game.world.pos(second).unwrap().x;
+    assert_eq!(game.pos_on(1, second), Some(Pos { x: second_x + 2 * ahead, y: 0 }));
+}

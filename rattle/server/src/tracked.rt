@@ -1,9 +1,9 @@
+use std::collections::VecDeque;
 use std::num::MaybeNan;
-
-use bit_buffer::BitBuffer;
 
 use crate::frames::{FrameId, FramePool, PooledFrame};
 use crate::network_ids::WireId;
+use crate::pending_cues::PendingCues;
 
 /// A frame that was sent and that the client hasn't acknowledged.
 #[derive(Clone, Copy)]
@@ -12,15 +12,6 @@ pub(crate) struct SentFrame {
     pub frame: u32,
     /// The entity's `baseline_epoch` then.
     pub epoch: u32,
-}
-
-/// A cue that is sent with every update of its entity until the client acknowledges one, or it expires.
-#[derive(Drop)]
-pub(crate) struct PendingCue {
-    pub frame: u32,
-    pub expires: u32,
-    pub kind: u16,
-    pub value: BitBuffer,
 }
 
 /// What one client has of one entity.
@@ -35,8 +26,6 @@ pub(crate) struct Tracked {
     pub dirty_frame: u32,
     pub clean_frame: u32,
     pub queued: bool,
-    /// Whether the client's list of queued entities names it, which it may do for a while after it is sent.
-    pub listed: bool,
     /// Another entity's update refers to this one, so the client should learn of it soon.
     pub referred_to: bool,
     /// The last decision on how often to send it. None if there was none yet.
@@ -44,8 +33,8 @@ pub(crate) struct Tracked {
     /// The components that the last decision lets through.
     pub component_mask: u64,
     pub waited: MaybeNan<f32>,
-    pub sent: Vec<SentFrame>,
-    pub cues: Vec<PendingCue>,
+    pub sent: VecDeque<SentFrame>,
+    pub cues: PendingCues,
 }
 
 impl Tracked {
@@ -57,17 +46,16 @@ impl Tracked {
             dirty_frame: 0,
             clean_frame: 0,
             queued: false,
-            listed: false,
             referred_to: false,
             priority: None,
             component_mask: u64::MAX,
             waited: MaybeNan::<f32>::new(0.0),
-            sent: Vec::new(),
-            cues: Vec::new(),
+            sent: VecDeque::new(),
+            cues: PendingCues::new(),
         }
     }
 
-    /// Forgets all of it, except that it may still be listed.
+    /// Forgets all of it.
     pub fn clear(&mut self, frames: &mut FramePool) {
         self.release_baseline(frames);
         for i in 0..self.sent.len() {
@@ -124,9 +112,11 @@ impl Tracked {
         self.dirty_frame = frame;
         self.waited = MaybeNan::<f32>::new(0.0);
         self.referred_to = false;
-        self.sent.push(SentFrame { data, frame, epoch: self.baseline_epoch });
+        self.sent.push_back(SentFrame { data, frame, epoch: self.baseline_epoch });
         if self.sent.len() > limit {
-            frames.release(self.sent.remove(0).data);
+            if let Some(oldest) = self.sent.pop_front() {
+                frames.release(oldest.data);
+            }
         }
     }
 
@@ -167,7 +157,7 @@ impl Tracked {
             }
         }
         self.sent.retain(|sent| sent.frame > frame);
-        self.cues.retain(|cue| cue.frame > frame);
+        self.cues.acknowledge(frame);
         true
     }
 }

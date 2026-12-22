@@ -1,0 +1,72 @@
+use bit_buffer::BitBuffer;
+
+/// A cue that is sent with every update of its entity until the client acknowledges one, or it expires.
+#[derive(Drop)]
+pub(crate) struct PendingCue {
+    pub frame: u32,
+    pub expires: u32,
+    pub kind: u16,
+    pub value: BitBuffer,
+}
+
+/// The cues of one entity that a client may still need, in the order in which they were emitted.
+#[derive(Drop)]
+pub(crate) struct PendingCues {
+    /// The pending ones, and after them old ones whose buffers are free to be used again.
+    all: Vec<PendingCue>,
+    pending: usize,
+    ghost within: { pending ≤ length all },
+}
+
+impl PendingCues {
+    pub fn new() -> PendingCues {
+        PendingCues { all: Vec::new(), pending: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending == 0
+    }
+
+    pub fn as_slice(&self) -> &[PendingCue] {
+        &self.all[..self.pending]
+    }
+
+    pub fn add(&mut self, frame: u32, expires: u32, kind: u16, value: &BitBuffer) {
+        if self.pending == self.all.len() {
+            self.all.push(PendingCue { frame, expires, kind, value: BitBuffer::new() });
+        }
+        let cue = &mut self.all[self.pending];
+        cue.frame = frame;
+        cue.expires = expires;
+        cue.kind = kind;
+        cue.value.clear();
+        cue.value.write_buffer_bits(value);
+        self.pending += 1;
+    }
+
+    /// The client has all that was emitted up to this frame.
+    pub fn acknowledge(&mut self, frame: u32) {
+        self.retain(|cue| cue.frame > frame);
+    }
+
+    pub fn expire(&mut self, frame: u32) {
+        self.retain(|cue| frame <= cue.expires);
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = 0;
+    }
+
+    fn retain<F: Fn(&PendingCue) -> bool + std::marker::Unconditional + Drop>(&mut self, keep: F) {
+        let mut kept = 0;
+        for i in 0..self.pending {
+            if keep(&self.all[i]) {
+                if kept != i {
+                    self.all.swap(kept, i);
+                }
+                kept += 1;
+            }
+        }
+        self.pending = kept;
+    }
+}

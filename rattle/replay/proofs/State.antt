@@ -16,7 +16,7 @@ from Rattle.wire.specs use Buffer
 from Prim.Native.Nat use pred, suc, zero
 from native.List use get_elem?
 use Rattle.replay.crate.needs as needs
-from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.component.specs.Lemmas.Kept use others_kept
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.std.contracts use string-String-read-Hidden
@@ -30,7 +30,7 @@ from Rattle.replay.specs use PlacesApart, Readable, words_at
 from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
 from std.Path use subst
 from RattleGenerated.Prelude use Option, cond, eqb
-from Rattle.replay.crate.proofs.Tags use contains_kept
+from Rattle.component.specs.Lemmas.Kept use contains_kept
 
 bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
 bool_cases true = inl refl
@@ -77,7 +77,7 @@ replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back generics kn
   let (ok, left, applied) = known.apply_components.ensures.reads_back entries rest length_is readable_here apart initial in
   let entity = known.in-Some-entity.field-0 in
   let invariant = known.ranges-archetype.archetype-invariant in
-  let after_tags = known.borrow-apply_tags.new in
+  let after_tags = known.borrow-set_tags.new in
   let after_components = known.borrow-apply_components-3.new in
   let alive_here : alive known.args.registry.old entity ≡ true = grind (was_alive, entity_is) in
   (refl,
@@ -87,7 +87,7 @@ replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back generics kn
      let outside : (p : ℕ) (one : ArchetypeComponent) → get_elem? chosen.now.components p ≡ Some one
            → tag.tag.index ≡ one.id.index → ⊥ =
            λ p one at_one same. invariant.tags_not_components place p tag one at_chosen at_one same in
-     let set_now = known.apply_tags.ensures.sets place tag at_chosen alive_here in
+     let set_now = known.set_tags.ensures.sets place tag at_chosen alive_here in
      let kept_components = contains_kept after_tags after_components tag.tag entity
            (known.apply_components.ensures.storage tag.tag.index outside) known.apply_components.ensures.entities in
      let kept_removal = contains_kept after_components known.args.registry.new tag.tag entity

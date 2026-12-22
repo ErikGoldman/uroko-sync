@@ -1,16 +1,19 @@
--- Changing one of an archetype's components leaves what the entity has of the others.
-
-mod Frame where
+-- What the registry has of an entity after a change to something else.
 
 from RattleGenerated.Prelude use List, Option, Some, refl, ℕ, ◌≡◌
-from std.Path use ◌∙◌
-from native.List use get_elem?
-from RattleOwnership.Ends use Ends
-from Rattle.registry.specs use World
-from Rattle.storage.types use entity-Entity as Entity
-from Rattle.component.specs use Apart, ReadsOwn
-from Rattle.replay.specs use KeptOutside
+from Rattle.component.specs.Archetypes use Apart
+from Rattle.component.specs.Local use KeptOutside, ReadsOwn
 from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.registry.specs use World, contains
+from Rattle.storage.types use entity-Entity as Entity
+from RattleOwnership.Ends use Ends
+from native.List use get_elem?
+from std.Path use ◌∙◌
+
+-- What decides whether an entity has a component is that component's storage and which entities are alive.
+pub contains_kept : (old new : World) (id entity : Entity) → new.components id.index ≡ old.components id.index
+    → new.entities ≡ old.entities → contains new id entity ≡ contains old id entity
+contains_kept old new id entity storage alive = grind (storage, alive)
 
 -- `changed` is the component at `place`, and only its storage changed; `ids` and `words_in` are the components'.
 pub others_kept : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → ReadsOwn ids words_in

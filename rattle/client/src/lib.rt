@@ -4,6 +4,7 @@
 #![targets("x86_64-linux")]
 #![total]
 
+mod apply;
 mod client;
 mod display;
 mod entities;
@@ -12,7 +13,9 @@ mod float;
 mod host;
 mod inputs;
 mod layout;
+mod link;
 mod members;
+mod names;
 mod options;
 mod prediction;
 mod replica;
@@ -23,7 +26,6 @@ mod stats;
 mod tests;
 mod tracing;
 mod update;
-mod world;
 
 pub use client::{Client, ClientError, ModeError};
 pub use display::{Display, Sample, SampleSource};

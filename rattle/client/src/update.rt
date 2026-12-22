@@ -2,21 +2,24 @@ use std::num::casts::FloatCast;
 
 use bit_buffer::BitBuffer;
 use clock::ServerUpdate;
-use component::{ArchetypeId, Components, Frames, NetworkId, changed_components};
+use component::{Archetype, ArchetypeId, Components, FrameView, Frames, NetworkId, changed_components};
 use cue::Cues;
-use record::{StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind};
+use record::{ReceivedCue, StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind};
 use registry::Registry;
 use trace::{EventKind, Tracer};
 use wire::{BASELINE_RETENTION, UpdateHeader, read_update_header};
 
 use crate::client::Client;
-use crate::entities::ReceivedReferences;
+use crate::names::ReceivedReferences;
 use crate::float::plain;
-use crate::host::{Connection, Host, NewEntity, PacketProblem};
+use crate::host::{Host, NewEntity, PacketProblem};
 use crate::layout::sized_archetype;
 use crate::options::Mode;
 use crate::replica::{Buffered, Following, Predicted, Replica, StateOf};
 use crate::session::ReceiveTimes;
+
+ghost { from Rattle.client.types use These };
+ghost { from native.List use get_elem? };
 
 /// Which components of a state are different from the last one that came.
 #[derive(Clone, Copy)]
@@ -24,6 +27,27 @@ enum Changed {
     /// These, since the update was relative to that one.
     These(u64),
     Unknown,
+}
+
+impl Changed {
+    /// The components of the state that may be different from the last one that came. All if there is none.
+    fn mask(self, archetype: &Archetype, previous: Option<FrameView<'_>>, state: FrameView<'_>) -> u64
+        ensures covers {
+            ((before : _) (components : ℕ) → specs.data_in previous ≡ Some before → self ≡ These components
+                → specs.CoversChanges archetype.now before (specs.data_of state) components)
+            → specs.CoversSince archetype.now (specs.data_in previous) (specs.data_of state) result
+        }
+    {
+        match previous {
+            Some(previous) if previous.words.len() == archetype.words() && state.words.len() == archetype.words() => {
+                match self {
+                    Changed::These(components) => components,
+                    Changed::Unknown => changed_components(archetype, previous, state),
+                }
+            }
+            _ => u64::MAX,
+        }
+    }
 }
 
 impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
@@ -52,6 +76,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         times: ReceiveTimes,
         host: &mut H,
     ) -> Result<(), PacketProblem> {
+        if !self.session.link.is_accepted() {
+            return Err(PacketProblem::NotAccepted);
+        }
         if header.frame == 0 {
             return Err(PacketProblem::Malformed);
         }
@@ -66,7 +93,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         }
 
         self.session.acks.push(header.packet_id);
-        self.set_connection(Connection::Ready, Vec::new(), host);
+        let from = self.session.link.connection();
+        self.session.link.take_update();
+        self.report_connection(from, Vec::new(), host);
         self.last_server_frame = Some(header.frame);
         if let Some(inputs) = &mut self.inputs {
             inputs.retire(header.frame);
@@ -87,7 +116,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             buffered_frame: times.buffered_frame,
             predicted_frame: times.predicted_frame,
             last_recorded_input_frame: self.last_recorded_input(),
-            has_buffered_entities: !self.entities.buffered.is_empty(),
+            has_buffered_entities: !self.entities.buffered().is_empty(),
         });
         let lead = self.clock.stats().prediction_lead;
         let through = self.prediction.input_needed(server_frame, prefill, lead.target, lead.current);
@@ -112,7 +141,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         }
         self.record_inputs_through(registry, through);
         self.prediction.schedule_catch_up(server_frame, through);
-        if self.entities.predicted.is_empty() {
+        if self.entities.predicted().is_empty() {
             self.clock.advance_predicted_frame_to(through);
         }
         self.clock.record_prediction_lead(server_frame, through);
@@ -134,7 +163,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         if kind.destroys {
             return self.destroy(registry, kind.network_id, frame);
         }
-        let known = self.entities.find_wire(kind.network_id);
+        let known = self.entities.names().find_wire(kind.network_id);
         if let Some(index) = known {
             if self.entities.get(index).is_some_and(|replica| frame <= replica.received.frame) {
                 return Err(PacketProblem::Stale);
@@ -182,7 +211,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         archetype_id: ArchetypeId,
         frame: u32,
     ) -> Result<u64, PacketProblem> {
-        if self.entities.was_destroyed_since(wire_id, frame) {
+        if self.entities.names().was_destroyed_since(wire_id, frame) {
             return Err(PacketProblem::Stale);
         }
         let archetype = sized_archetype(&self.schema, archetype_id).ok_or(PacketProblem::UnknownArchetype)?;
@@ -192,8 +221,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             }
         }
         let references = ReceivedReferences {
-            entities: &self.entities,
-            client: self.id,
+            names: self.entities.names(),
+            client: self.id(),
             width: self.options.protocol.network_ids(),
         };
         let slots = read_full(packet, &self.schema.components, archetype, frame, &references, &mut self.decoded)?;
@@ -207,7 +236,16 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         index: u32,
         baseline_frame: u32,
         frame: u32,
-    ) -> Result<u64, PacketProblem> {
+    ) -> Result<u64, PacketProblem>
+        ensures same { (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema) }
+        ensures covers {
+            (slots : ℕ) (replica : _) (archetype : _) (before : _) → result ≡ Ok slots
+            → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.received_at replica.received baseline_frame ≡ Some before
+            → specs.CoversChanges archetype before self.new.decoded (slots / 2)
+        }
+    {
         let replica = self.entities.get(index).ok_or(PacketProblem::UnknownEntity)?;
         let archetype = sized_archetype(&self.schema, replica.archetype).ok_or(PacketProblem::UnknownArchetype)?;
         let baseline = replica.received.state_at(baseline_frame).ok_or(PacketProblem::MissingBaseline)?;
@@ -215,8 +253,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             return Err(PacketProblem::MissingBaseline);
         }
         let references = ReceivedReferences {
-            entities: &self.entities,
-            client: self.id,
+            names: self.entities.names(),
+            client: self.id(),
             width: self.options.protocol.network_ids(),
         };
         let frames = Frames { current: frame, baseline: baseline_frame };
@@ -233,10 +271,15 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         Ok(slots)
     }
 
-    fn read_cues(&mut self, packet: &mut BitBuffer, frame: u32) -> Result<(), PacketProblem> {
+    fn read_cues(&mut self, packet: &mut BitBuffer, frame: u32) -> Result<(), PacketProblem>
+        ensures {
+            (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema)
+            × (self.new.decoded ≡ self.old.decoded)
+        }
+    {
         let references = ReceivedReferences {
-            entities: &self.entities,
-            client: self.id,
+            names: self.entities.names(),
+            client: self.id(),
             width: self.options.protocol.network_ids(),
         };
         self.decoded_cues.clear();
@@ -259,7 +302,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         frame: u32,
         host: &mut H,
     ) -> Result<u32, PacketProblem> {
-        let id = self.entities.id_of_wire(self.id, wire_id);
+        let id = self.entities.names().id_of_wire(self.id(), wire_id);
         let archetype = sized_archetype(&self.schema, archetype_id).ok_or(PacketProblem::UnknownArchetype)?;
         let chosen = host.choose_mode(NewEntity { id, archetype_id, archetype, frame, state: self.decoded.view() });
         let following = match chosen.unwrap_or(self.options.default_mode) {
@@ -270,11 +313,18 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
                 Following::Predicted(Predicted::new(self.limits.predicted_capacity, archetype))
             }
         };
-        self.entities.add(Replica::new(id, archetype_id, archetype, following)).ok_or(PacketProblem::Malformed)
+        self.entities.add(id, Replica::new(archetype_id, archetype, following)).ok_or(PacketProblem::Malformed)
     }
 
     #[partial]
-    fn take_state(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed) {
+    fn take_state(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed)
+        requires covers {
+            (replica : _) (archetype : _) (before : _) (components : ℕ) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype → changed ≡ These components
+            → specs.received_at replica.received replica.received.frame ≡ Some before
+            → specs.CoversChanges archetype before self.old.decoded components
+        }
+    {
         let Some(replica) = self.entities.get(index) else {
             return;
         };
@@ -286,7 +336,42 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     #[partial]
-    fn take_snap_state(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed) {
+    fn take_snap_state(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed)
+        requires covers {
+            (replica : _) (archetype : _) (before : _) (components : ℕ) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype → changed ≡ These components
+            → specs.received_at replica.received replica.received.frame ≡ Some before
+            → specs.CoversChanges archetype before self.old.decoded components
+        }
+    {
+        self.show_received(registry, index, frame, changed);
+        let now = plain(self.clock.estimated_server_frame());
+        self.play_decoded_cues(registry, index, now);
+    }
+
+    /// Keeps the state that was just decoded as the last one, and shows it.
+    #[partial]
+    fn show_received(&mut self, registry: &mut Registry, index: u32, frame: u32, changed: Changed)
+        requires covers {
+            (replica : _) (archetype : _) (before : _) (components : ℕ) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype → changed ≡ These components
+            → specs.received_at replica.received replica.received.frame ≡ Some before
+            → specs.CoversChanges archetype before self.old.decoded components
+        }
+        ensures shows {
+            (replica : _) (archetype : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype → (frame ≡ 0 → ⊥)
+            → length self.old.decoded.words ≡ archetype.words → replica.received.states.words.width ≡ archetype.words
+            → ((entity : _) → specs.shown_in self.old.entities registry.old index ≡ Some entity
+                → specs.HasLastReceived (C-Components.requantized self.old.schema.components) archetype replica
+                    (λ at. C-Components.words_in self.old.schema.components this-call.ends registry.old at entity))
+            → specs.IsShownAs (C-Components.requantized self.old.schema.components)
+                (λ entity at. C-Components.words_in self.old.schema.components this-call.ends registry.new at entity)
+                archetype self.old.decoded self.new.entities registry.new index
+              × ((now : _) × (specs.replica_at self.new.entities index ≡ Some now) × (now.applied ≡ self.old.decoded.present)
+                × (specs.received_at now.received now.received.frame ≡ Some self.old.decoded))
+        }
+    {
         let components = &self.schema.components;
         let Some(replica) = self.entities.get_mut(index) else {
             return;
@@ -295,14 +380,10 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             return;
         };
         let state = self.decoded.view();
-        let mut mask = u64::MAX;
+        let mask = changed.mask(archetype, replica.received.latest(), state);
         replica.errors.keep(state.present);
         if let Some(previous) = replica.received.latest() {
             if previous.words.len() == archetype.words() && state.words.len() == archetype.words() {
-                mask = match changed {
-                    Changed::These(components) => components,
-                    Changed::Unknown => changed_components(archetype, previous, state),
-                };
                 let jumping = mask & archetype.displayed() & previous.present & state.present;
                 replica.errors.note_between(components, archetype, previous, state, jumping);
             }
@@ -310,12 +391,11 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         replica.received.put(frame, state);
         self.entities.note_errors(index);
         self.show(registry, index, StateOf::Received(frame), mask);
-        let now = plain(self.clock.estimated_server_frame());
-        self.play_decoded_cues(registry, index, now);
     }
 
     #[partial]
     fn take_buffered_state(&mut self, registry: &mut Registry, index: u32, frame: u32) {
+        let is_shown = self.entities.names().local_of(index).is_some();
         let Some(replica) = self.entities.get_mut(index) else {
             return;
         };
@@ -323,7 +403,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             return;
         };
         let state = self.decoded.view();
-        replica.buffer_through(&self.schema.components, archetype, frame, Some(state));
+        replica.buffer_through(&self.schema.components, archetype, is_shown, frame, Some(state));
         replica.received.put(frame, state);
         let applied = self.buffered_frame;
         if applied.is_some_and(|applied| frame <= applied) {
@@ -349,7 +429,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     #[partial]
     fn take_predicted_state(&mut self, registry: &mut Registry, index: u32, frame: u32) {
         let components = &self.schema.components;
-        let is_first = !self.entities.is_shown(registry, index);
+        let is_first = self.entities.local_alive(registry, index).is_none();
         let Some(replica) = self.entities.get_mut(index) else {
             return;
         };
@@ -391,10 +471,10 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     #[partial]
     fn destroy(&mut self, registry: &mut Registry, wire_id: u32, frame: u32) -> Result<(), PacketProblem> {
-        if self.entities.was_destroyed_since(wire_id, frame) {
+        if self.entities.names().was_destroyed_since(wire_id, frame) {
             return Err(PacketProblem::Stale);
         }
-        if let Some(index) = self.entities.find_wire(wire_id) {
+        if let Some(index) = self.entities.names().find_wire(wire_id) {
             if self.entities.get(index).is_some_and(|replica| frame <= replica.received.frame) {
                 return Err(PacketProblem::Stale);
             }
@@ -413,11 +493,12 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Notes that the buffered entity is gone in this frame, which hasn't been shown yet.
     fn buffer_destroyed(&mut self, index: u32, frame: u32) {
+        let is_shown = self.entities.names().local_of(index).is_some();
         let Some(replica) = self.entities.get_mut(index) else {
             return;
         };
         if let Some(archetype) = sized_archetype(&self.schema, replica.archetype) {
-            replica.buffer_through(&self.schema.components, archetype, frame, None);
+            replica.buffer_through(&self.schema.components, archetype, is_shown, frame, None);
         }
         replica.received.put_nothing(frame);
     }
@@ -428,8 +509,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         self.buffered_frame = Some(frame);
         // Each turn takes an entity off the list or goes on to the next.
         let mut place = 0;
-        for _ in 0..self.entities.buffered.len() {
-            let Some(index) = self.entities.buffered.get(place) else {
+        for _ in 0..self.entities.buffered().len() {
+            let Some(index) = self.entities.buffered().get(place) else {
                 break;
             };
             if self.is_gone_in(index, frame) {
@@ -463,18 +544,35 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Whether the entity should have a state in this frame, rather than being from before or after it.
     fn is_expected_in(&self, index: u32, frame: u32) -> bool {
-        let Some(replica) = self.entities.get(index) else {
+        let (Some(who), Some(replica)) = (self.entities.names().identity(index), self.entities.get(index)) else {
             return false;
         };
         let received = &replica.received;
-        let is_yet_to_come = received.exists && frame < received.frame && replica.id.version() > 1;
+        let is_yet_to_come = received.exists && frame < received.frame && who.id.version() > 1;
         let is_long_gone = !received.exists && frame > received.frame;
-        replica.local.entity.is_some() || !(is_yet_to_come || is_long_gone)
+        who.local.is_some() || !(is_yet_to_come || is_long_gone)
     }
 
     /// False if there is no state for this frame.
     #[partial]
-    fn show_buffered(&mut self, registry: &mut Registry, index: u32, frame: u32) -> bool {
+    pub(crate) fn show_buffered(&mut self, registry: &mut Registry, index: u32, frame: u32) -> bool
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures shows {
+            (replica : _) (archetype : _) (ring : _) (given : _) (past : _)
+            → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.buffered_of replica.following ≡ Some ring → specs.existing_in ring frame ≡ Some given
+            → length given.words ≡ archetype.words → specs.KnowsChanges archetype ring past
+            → ((entity : _) → specs.shown_in self.old.entities registry.old index ≡ Some entity
+                → specs.IsAsLeft (C-Components.requantized self.old.schema.components) archetype replica ring frame
+                    (λ at. C-Components.words_in self.old.schema.components this-call.ends registry.old at entity))
+            → specs.IsShownAs (C-Components.requantized self.old.schema.components)
+                (λ entity at. C-Components.words_in self.old.schema.components this-call.ends registry.new at entity)
+                archetype given self.new.entities registry.new index
+              × ((now : _) × (specs.replica_at self.new.entities index ≡ Some now) × (now.applied ≡ given.present)
+                × (specs.buffered_of now.following ≡ Some ring) × (specs.shown_frame_of now.following ≡ frame))
+        }
+    {
         let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) else {
             return false;
         };
@@ -487,23 +585,23 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     fn play_cues_of_buffered_frame(&mut self, registry: &mut Registry, index: u32, frame: u32) {
-        let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) else {
+        let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get(index) else {
             return;
         };
-        if buffered.cues.is_empty() {
-            return;
+        for _ in 0..buffered.cues.len() {
+            let Some(cue) = self.take_cue_of(index, frame) else {
+                return;
+            };
+            self.play_cue(registry, index, cue, 0.0, true);
         }
-        let mut waiting = std::mem::take(&mut buffered.cues);
-        let mut later = Vec::new();
-        for cue in waiting.drain(..) {
-            if cue.frame == frame {
-                self.play_cue(registry, index, cue, 0.0, true);
-            } else {
-                later.push(cue);
-            }
-        }
-        if let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) {
-            buffered.cues = later;
-        }
+    }
+
+    /// The next waiting cue of a buffered entity that is to be played in this frame.
+    fn take_cue_of(&mut self, index: u32, frame: u32) -> Option<ReceivedCue<Q::Value>> {
+        let Some(Replica { following: Following::Buffered(buffered), .. }) = self.entities.get_mut(index) else {
+            return None;
+        };
+        let place = buffered.cues.iter().position(|cue| cue.frame == frame)?;
+        Some(buffered.cues.remove(place))
     }
 }

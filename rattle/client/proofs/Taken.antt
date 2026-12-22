@@ -1,0 +1,92 @@
+-- The state that is made of what an entity has is what it has.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Taken ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, bit_or, cond, eqb, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌, ◌≡◌, ◌||◌, ◌⊎◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.specs use HasTaken, part
+from Rattle.component.specs use Reads
+from Rattle.component.specs.Archetypes use Laid
+from Rattle.component.specs.Lemmas.Laid use laid_apart, laid_within
+from Rattle.component.specs.Lemmas.Parts use replaced, replaced_apart, replaced_here
+from Rattle.component.specs.Lemmas.Slots use length-between, set_in
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from RattleLanguage.Target use address_space
+from native.Bits use test_bit
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+no_bits : (i : ℕ) → test_bit 0 i ≡ false
+unfolding test_bit
+no_bits i = grind
+
+-- One more component is taken: its own words are written, or left if the entity hasn't got it, and no others.
+taken_next : (components : List ArchetypeComponent) (end error_end : ℕ) → Laid 0 0 components end error_end
+    → (has : ℕ → Option (List ℕ)) (i present : ℕ) (old : List ℕ) (here : ArchetypeComponent) (written : List ℕ) (is_there : Bool)
+    → get_elem? components i ≡ Some here → end ≤ length old → length written ≡ here.words
+    → HasTaken components i present old has → Reads (has here.index) is_there (part old here) written
+    → HasTaken components (i + 1) (cond is_there (bit_or present (2 ^ i)) present)
+        (replaced old written here.offset (here.offset + here.words)) has
+taken_next components end error_end laid has i present old here written is_there found long size (so_far, none_above) reads =
+    let within = laid_within 0 0 components end error_end laid i here found in
+    let fits : here.offset + here.words ≤ length old = omega only (within, long) in
+    let next : ℕ = cond is_there (bit_or present (2 ^ i)) present in
+    let sized : length written ≡ (here.offset + here.words) - here.offset = omega only size in
+    let new = replaced old written here.offset (here.offset + here.words) in
+    let own : part new here ≡ written = replaced_here old written here.offset (here.offset + here.words) (omega) fits sized in
+    let beside : (k : ℕ) → (k ≡ i → ⊥) → test_bit next k ≡ test_bit present k = λ k apart. grind (set_in present i k, apart, is_there) in
+    let itself : test_bit next i ≡ is_there = grind (set_in present i i, none_above i (omega), is_there) in
+    ((λ k place at below. elim (same_or_not k i) [
+        | inl same ↦ grind (reads, own, itself, same, at, found, has here.index)
+        | inr apart ↦
+            let kept : part new place ≡ part old place = replaced_apart old written here.offset (here.offset + here.words)
+                  place.offset (place.offset + place.words) (omega) fits sized
+                  (laid_apart 0 0 components end error_end laid k i place here at found apart) in
+            grind (so_far k place at (omega only (below, apart)), beside k apart, kept)
+        ]),
+      λ k above. beside k (λ same. absurd (omega only (same, above))) ∙ none_above k (omega only above))
+
+pub apply-quantize_components-loop-i-init {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.apply-quantize_components-loop-i-init-goal {𝓁}
+apply-quantize_components-loop-i-init g known =
+    (known.requires.fits, (λ i place _ below. absurd (omega only below), λ i _. no_bits i))
+
+pub apply-quantize_components-loop-i-preserved-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.apply-quantize_components-loop-i-preserved-2-goal {𝓁}
+apply-quantize_components-loop-i-preserved-2 g known =
+    let i = known.loop-i.i in
+    let archetype = known.args.archetype.now in
+    let here = known.in-Some.field-0.now in
+    let found : get_elem? archetype.components i ≡ Some here = known.place_of-place.ensures.at known.in-Some.field-0 known.in-Some.is in
+    let has : ℕ → Option (List ℕ) =
+          λ index. g.C-Components.words_in known.args.available.now known.this-call.ends known.args.registry.now index known.args.entity in
+    let (long, taken) = known.loop-i.invariant in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.len.ensures.value, known.wide_words.address_space,
+            known.ranges.archetype-invariant.few_components, ap length known.components.ensures.value)) in
+    let written = known.borrow.new in
+    let present_is : known.if-quantize.present ≡ cond known.quantize.result (bit_or known.loop-i.present (2 ^ i)) known.loop-i.present =
+          elim known.if-quantize.branch [
+            | inl way ↦ grind (way, one_shifted i 64 (omega only (known.place_of-place.ensures.few known.in-Some.field-0 known.in-Some.is)))
+            | inr way ↦ grind (way)
+            ] in
+    let words_are : known.borrow-index.new ≡ replaced known.loop-i.words written here.offset (here.offset + here.words) =
+          grind (known.index.ensures.value, known.end-value, known.ranges-returned-value) in
+    let laid = known.ranges.archetype-invariant.laid in
+    let within = laid_within 0 0 archetype.components archetype.words archetype.error_words laid i here found in
+    let fits : here.offset + here.words ≤ length known.loop-i.words = omega only (within, long) in
+    let size : length written ≡ here.words = grind (known.index.ensures.value, known.end-value, known.index.range-last_length,
+          length-between known.loop-i.words here.offset here.words fits) in
+    let after = taken_next archetype.components archetype.words archetype.error_words laid has i known.loop-i.present
+          known.loop-i.words here written known.quantize.result found (omega only long) size taken
+          (grind (known.quantize.ensures.reads)) in
+    grind (after, next, present_is, words_are, known.index.ensures.value)

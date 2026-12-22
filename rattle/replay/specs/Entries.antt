@@ -43,13 +43,6 @@ AppliedUpTo words_now requantized entries count =
     (k : ℕ) (entry : Entry) → k < count → get_elem? entries k ≡ Some entry
     → words_now entry.1.index ≡ Some (requantized entry.1.index entry.2)
 
--- Only the storage of the archetype's components changed, and no entity was made or destroyed.
-abbrev pub KeptOutside : List ArchetypeComponent → (old new : World) → Type 0
-KeptOutside components old new =
-    ((at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? components place ≡ Some one → at ≡ one.id.index → ⊥)
-      → new.components at ≡ old.components at)
-    × (new.entities ≡ old.entities)
-
 -- The entries are the archetype's components whose bit in `present` is set: one for each, and no other.
 abbrev pub CoversPresent : List ArchetypeComponent → (present : ℕ) → List Entry → Type 0
 CoversPresent components present entries =

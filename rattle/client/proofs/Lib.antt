@@ -1,14 +1,85 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Apply
+pub mod Buffered
 pub mod Entities
 pub mod Errors
 pub mod Layout
+pub mod Members
+pub mod Names
+pub mod Predicted
+pub mod Ring
+pub mod Shown
+pub mod Taken
 
-pub from Entities use entities-impl-Entities-V-get-returns-then-index-len, entities-impl-Entities-V-wire-returns
+pub from Apply use
+    apply-apply_components-loop-i-preserved, apply-apply_components-loop-i-preserved-2,
+    apply-apply_components-returns-clause-each
+pub from Buffered use
+    update-impl-Changed-mask-returns-clause-covers,
+    replica-impl-Buffered-V-changed_since_previous-returns,
+    replica-impl-Replica-V-buffer_through-returns-clause-knows_changes
+pub from Members use
+    members-impl-Members-get-returns, members-impl-Members-insert-invariant_of-self,
+    members-impl-Members-remove-invariant_of-self, members-impl-Members-remove-returns-clause-gone,
+    members-impl-Members-remove-returns-clause-others, members-impl-Members-remove-swap_remove-allowed
+
+pub from Entities use
+    entities-impl-Entities-V-get-returns-then-index-len,
+    entities-impl-Entities-V-get_mut-invariant_of-self,
+    entities-impl-Entities-V-get_mut-returns-then-index-len-clause-there,
+    entities-impl-Entities-V-get_mut-returns-clause-borrows,
+    entities-impl-Entities-V-show-returns-clause-shows,
+    entities-impl-Entities-V-add-invariant_of-self,
+    entities-impl-Entities-V-add-invariant_of-self-2,
+    entities-impl-Entities-V-forget-invariant_of-self,
+    entities-impl-Entities-V-forget-returns
 pub from Errors use errors-impl-Errors-get-overflow_add-result
 pub from Layout use
-    inputs-impl-Inputs-C-component-returns-clause-within, layout-component_at-returns-clause-within,
-    layout-place_of-returns-clause-indexed, layout-place_of-returns-clause-is_place, layout-stride_of-returns-clause-few
+    inputs-impl-Inputs-C-component-returns-clause-within,
+    layout-place_of-returns-clause-indexed, layout-place_of-returns-clause-is_place
+pub from Names use
+    names-impl-Names-identity-returns,
+    names-impl-Names-wire-returns,
+    names-impl-Names-local_slot-returns-then-place-len-clause-none,
+    names-impl-Names-take_vacant-invariant_of-self,
+    names-impl-Names-take_vacant-returns-in-Some-clause-taken,
+    names-impl-Names-take_vacant-invariant_of-self-2,
+    names-impl-Names-take_vacant-returns-clause-taken,
+    names-make_room_for_wire-returns-clause-same,
+    names-make_room_for_local-returns-clause-same,
+    names-impl-Names-find-returns-clause-leads,
+    names-impl-Names-set_wire-invariant_of-self,
+    names-impl-Names-set_wire-returns-clause-wires,
+    names-impl-Names-set_wire-returns-clause-others,
+    names-impl-Names-add-invariant_of-self,
+    names-impl-Names-add-set_wire-requires,
+    names-impl-Names-add-returns-clause-added,
+    names-impl-Names-remove-invariant_of-self,
+    names-impl-Names-remove-returns-clause-gone,
+    names-impl-Names-remove-returns-clause-others,
+    names-impl-Names-clear_local-invariant_of-self,
+    names-impl-Names-clear_local-returns,
+    names-impl-Names-set_local-invariant_of-self,
+    names-impl-Names-set_local-returns-clause-there, names-impl-Names-set_local-returns-clause-local,
+    names-impl-Names-retire_wire-invariant_of-self
+
+pub from Shown use
+    client-impl-Client-C-Q-T-show-returns-else-sized_archetype-clause-shows,
+    client-impl-Client-C-Q-T-show-returns-else-sized_archetype-clause-applied,
+    client-impl-Client-C-Q-T-show-returns-clause-shows,
+    client-impl-Client-C-Q-T-show-returns-clause-applied,
+    update-impl-Client-C-Q-T-show_buffered-returns-clause-shows,
+    update-impl-Client-C-Q-T-show_received-returns-clause-shows,
+    update-impl-Client-C-Q-T-process_record-take_state-in-DeltaFrom-requires-clause-covers
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Taken use apply-quantize_components-loop-i-init, apply-quantize_components-loop-i-preserved-2
+pub from Predicted use
+    prediction-impl-Client-C-Q-T-correct_past-returns-clause-replays,
+    prediction-impl-Client-C-Q-T-show_whole-returns-clause-shows,
+    prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows,
+    prediction-impl-Client-C-Q-T-resimulate_frame-returns-clause-runs,
+    prediction-impl-Client-C-Q-T-resimulate_frames-returns-clause-runs,
+    prediction-impl-Client-C-Q-T-keep_prediction-returns-clause-keeps

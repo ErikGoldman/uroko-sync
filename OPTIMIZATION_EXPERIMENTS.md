@@ -1607,3 +1607,58 @@ time. The tradeoff is that the scratch buffer now retains roughly one additional
 sample frame of component capacity (about 416 KiB for this inline case or 800
 KiB for this overflow case at 4096 entities) until the entity/component count
 shrinks or the client is destroyed.
+
+## Experiment 36: The Rattle Server's Sent Packets, Sent Frames and Pending Cues
+
+The first experiment on the Rattle crates. Rationale: for each client the server searched its unacknowledged packets for
+an id twice per packet and moved the rest up when one left; it moved up to 64 sent frames per entity for every send to
+a client that doesn't acknowledge; and it allocated a buffer for each cue and client. Packets now have their place from
+their id, in a `VecDeque` with gaps (`server/src/packets.rt`), sent frames are a `VecDeque`, and an entity's pending
+cues use their buffers again (`server/src/pending_cues.rt`).
+
+Command, before (commit `c9cb5e7` with the new cases) and after, alternating, best of 3 runs (5 for the cues), on a
+machine that was not idle:
+
+```sh
+cd rattle && bazel build //bench:sync_benchmark
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) BM_ServerTickAckedCues BM_ServerTickStressScheduler
+```
+
+- `BM_ServerTickAckedCues/64/1/64`: `865 us` to `662 us`; `/64/1/1024`: `82.8 ms` to `44.3 ms`; `/64/8/64`: `6.41 ms`
+  to `5.36 ms`; `/1024/8/64`: `125.5 ms` to `94.5 ms`.
+- `BM_ServerTickStressScheduler/4096/4`: `2112 us` to `1552 us`.
+- `BM_ServerTickPackedMtuLimited/16384/1`: `2494 us` to `2100 us`; `/16384/8`: `13.9 ms` to `13.2 ms`.
+- `BM_ServerProcessAckPacket` and `BM_ServerTickFullBudget`: within 3%.
+- `BM_MemoryServerSteadyState/16384/8`: `1852` to `1980` retained bytes per entity, 16 for each client.
+
+A first version swapped each kept cue with itself, which made the cue cases 3–14% slower than before.
+
+Conclusion: accepted. The server difftest driver prints the same before and after for 1,500 seeds of 400 steps.
+Still open, and now measured: `BM_ServerTickAckedCues` takes longer per tick the more ticks there are, since a slot can
+be in `with_cues` more than once, and `BM_ServerProcessDestroyAcks` is quadratic (`74 us` for 1024, `21 ms` for 16384).
+
+## Experiment 37: What the Client's and the Codec's Proofs Cost
+
+Rationale: to prove that a state arrives as it was sent, `record`'s writer goes through all of an archetype's components
+and tests each one's bit, instead of jumping from set bit to set bit. To prove that the client's names for entities
+agree, `client/src/names.rt` keeps them in one place and also takes a destroyed entity's outlived id away.
+
+Commands, for commit `c9cb5e7` with the new cases and for the tree with Experiment 36 and the proofs, alternating, best
+of 3 to 12 runs, after other jobs had ended:
+
+```sh
+cd rattle && bazel build //bench:sync_benchmark
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) NAMES
+```
+
+- Faster: `BM_ClientReceivePredict` 10–19%; `BM_ClientReceiveSnap` 2–13%; `BM_ServerTickSerializedDelta/16384/1` 22%;
+  `BM_ServerTickPackedFullBudget/16384/1` 20%.
+- Slower: `BM_ClientReceiveDestroySnap` 10–16% (`144.5 us` to `159.6 us` for 4096); `BM_ClientReceiveDestroyBuffered`
+  1–6%; with 8 clients and 16384 entities, `BM_ServerTickMutatingAckedDelta` and `BM_ServerTickSerializedDelta` 7%,
+  of which the writer's loop is about 0% and 3%.
+- `BM_ServerTickMutatingAckedDelta/65536/8` varied too much between runs to say.
+- Tried and taken back: skipping the write of a slot's number when it has no bits made
+  `BM_ServerTickSerializedDelta/16384/8` a further 8% slower.
+
+Conclusion: accepted for the proofs. Most of the 7% with 8 clients was there before the proofs, after
+Experiment 36 and the refactoring that followed it, and its cause isn't known.

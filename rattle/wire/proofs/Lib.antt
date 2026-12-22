@@ -15,6 +15,7 @@ pub from Fields use
     network_id-write_network_id-returns
 pub from Messages use
     messages-bits_for-returns-clause-holds,
+    messages-bits_for-returns-clause-is,
     messages-impl-Protocol-max_packet_id-returns,
     messages-impl-Protocol-update_header_bits-returns,
     messages-read_text-returns-clause-reads_back,

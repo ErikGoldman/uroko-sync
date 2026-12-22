@@ -1,4 +1,4 @@
-//! The cases of the C++ `ashiato_sync_benchmark`, with the same names and sizes.
+//! The cases of the C++ `ashiato_sync_benchmark`, with the same names and sizes, and some of our own.
 //!
 //!     sync_benchmark [PART_OF_A_NAME...]
 

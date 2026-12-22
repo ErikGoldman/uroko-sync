@@ -1,0 +1,270 @@
+-- What a ring keeps of each frame.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ring ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌<◌, ◌≡◌
+from Rattle.client.crate.needs use
+    ring-impl-Ring-M-new-returns-clause-empty-goal, ring-impl-Ring-M-put-returns-clause-kept-goal,
+    ring-impl-Ring-M-put-returns-clause-others-goal, ring-impl-Ring-M-put_nothing-returns-clause-kept-goal,
+    ring-impl-Ring-M-put_nothing-returns-clause-others-goal, ring-impl-Ring-M-rewrite-returns-clause-kept-goal,
+    ring-impl-Ring-M-rewrite-returns-clause-lent-goal, ring-impl-Ring-M-rewrite-returns-clause-others-goal,
+    ring-impl-Ring-M-rewrite-returns-clause-rest-goal,
+    ring-impl-Ring-M-write-returns-clause-blank-goal, ring-impl-Ring-M-write-returns-clause-kept-goal,
+    ring-impl-Ring-M-write-returns-clause-others-goal, ring-impl-Ring-M-put-returns-clause-displaced-goal,
+    ring-impl-Ring-M-put_nothing-returns-clause-displaced-goal
+from Rattle.client.crate.needs use
+    ring-impl-Ring-M-put-known-9, ring-impl-Ring-M-put_nothing-known-2, ring-impl-Ring-M-rewrite-known-4,
+    ring-impl-Ring-M-write-known-4
+from Rattle.client.specs use DisplacesOne, KeepsNear, KeptState, is_absent, kept_in
+from Rattle.client.types use ring-Entry as Entry, ring-Ring as Ring
+from Rattle.component.specs use row
+from Rattle.component.specs.Lemmas.Places use apart_when_near
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_or_not
+from Rattle.core.specs.Lemmas.Traits.Clone use clone_of_repeated, equal_copies
+from native.List use get_elem?, replicate, set
+from std.Path use ap, sym, ◌∙◌
+
+mod _ {M : Type 0} (old new : Ring M) (frame : ℕ) where
+  abbrev place : ℕ
+  place = frame % old.capacity.frames
+
+  -- An entry was put in the frame's place, and its words were written, and nothing else.
+  record Placed (entry : Entry M) : Type 0 where
+    capacity : new.capacity ≡ old.capacity
+    entries : new.entries ≡ set old.entries place entry
+    others : (other : ℕ) → (other ≡ place → ⊥) → row new.words other ≡ row old.words other
+
+  near : (entry : Entry M) → Placed entry → KeepsNear old new frame
+  near entry placed other not_it after before =
+      let there = other % old.capacity.frames in
+      let apart : there ≡ place → ⊥ = apart_when_near frame other old.capacity.frames not_it after before in
+      grind only (placed.capacity, placed.entries, placed.others there apart,
+        at_set_other old.entries place there entry apart)
+
+  here : (entry : Entry M) → Placed entry → place < length old.entries → get_elem? new.entries place ≡ Some entry
+  here entry placed inside = ap (λ it. get_elem? it place) placed.entries ∙ at_set_same old.entries place entry inside
+
+  displaces : (entry : Entry M) → Placed entry → entry.frame ≡ frame → place < length old.entries
+      → DisplacesOne old new frame
+  displaces entry placed same_frame inside other not_it =
+      let there = other % old.capacity.frames in
+      elim (same_or_not there place) [
+      | inl same_place ↦
+        let found : get_elem? new.entries there ≡ Some entry =
+              ap (get_elem? new.entries) same_place ∙ here entry placed inside in
+        inr (grind only (placed.capacity, found, same_frame, not_it), same_place)
+      | inr apart ↦
+        inl (grind only (placed.capacity, placed.entries, placed.others there apart,
+          at_set_other old.entries place there entry apart))
+      ]
+
+mod _ {M : Type 0} where
+  state_of : (ring : Ring M) (frame : ℕ) → Entry M → KeptState M
+  state_of ring frame entry = record {
+    exists = entry.exists; tags = entry.tags; present = entry.present;
+    words = row ring.words (frame % ring.capacity.frames); extra = entry.extra
+  }
+
+  kept_at : (ring : Ring M) (frame : ℕ) (entry : Entry M) → (frame ≡ 0 → ⊥)
+      → get_elem? ring.entries (frame % ring.capacity.frames) ≡ Some entry → entry.frame ≡ frame
+      → kept_in ring frame ≡ Some (state_of ring frame entry)
+  unfolding state_of
+  kept_at ring frame entry not_0 found same = grind (not_0, found, same)
+
+  -- What is kept of a frame is in its place.
+  entry_of : (ring : Ring M) (frame : ℕ) (entry : Entry M) (state : KeptState M)
+      → get_elem? ring.entries (frame % ring.capacity.frames) ≡ Some entry → kept_in ring frame ≡ Some state
+      → (frame ≡ 0 → ⊥) × (entry.frame ≡ frame) × (state ≡ state_of ring frame entry)
+  unfolding state_of
+  entry_of ring frame entry state found kept = grind (found, kept)
+
+  put_there : (old new : Ring M) (frame : ℕ) (entry : Entry M) → Placed old new frame entry
+      → frame % old.capacity.frames < length old.entries → (frame ≡ 0 → ⊥) → entry.frame ≡ frame
+      → kept_in new frame ≡ Some (state_of new frame entry)
+  put_there old new frame entry placed inside not_0 same =
+      kept_at new frame entry not_0
+        (ap (λ it. get_elem? new.entries (frame % it.frames)) placed.capacity ∙ here old new frame entry placed inside) same
+
+pub ring-impl-Ring-M-new-returns-clause-empty {𝓁} : ring-impl-Ring-M-new-returns-clause-empty-goal {𝓁}
+ring-impl-Ring-M-new-returns-clause-empty generics known frame =
+    go (get_elem? known.vec!from_elem.result (frame % known.args.capacity.frames)) refl
+  where
+    go : (at : Option (Entry generics.M.Value))
+        → get_elem? known.vec!from_elem.result (frame % known.args.capacity.frames) ≡ at
+        → kept_in (record {
+            entries = known.vec!from_elem.result; words = known.new.result; capacity = known.args.capacity
+          }) frame ≡ None
+    go None nothing_there = grind (nothing_there)
+    go (Some entry) there =
+        let clone = clone_of_repeated _ known.vec!frames.result _ known.vec!from_elem.result
+              known.vec!from_elem.ensures.elements (frame % known.args.capacity.frames) entry there in
+        let unused : entry.frame ≡ 0 = elim clone [ | inl same ↦ ap (λ it. it.frame) same | inr fields ↦ grind (fields) ] in
+        grind (there, unused)
+
+mod _ {𝓁} (generics : _) (known : ring-impl-Ring-M-put_nothing-known-2 {𝓁} generics) where
+  nothing : Entry generics.M.Value
+  nothing = record { frame = known.args.frame; exists = false; tags = 0; present = 0; extra = known.args.extra }
+
+  nothing_placed : Placed known.args.self.old known.args.self.new known.args.frame nothing
+  unfolding nothing
+  nothing_placed = record {
+    capacity = ap (λ it. it.capacity) known.end-self;
+    entries = grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+      known.place_of.ensures.value);
+    others = λ other _. ap (λ it. row it.words other) known.end-self;
+  }
+
+pub ring-impl-Ring-M-put_nothing-returns-clause-kept {𝓁} : ring-impl-Ring-M-put_nothing-returns-clause-kept-goal {𝓁}
+unfolding nothing state_of
+ring-impl-Ring-M-put_nothing-returns-clause-kept generics known not_0 =
+    ap is_absent (put_there known.args.self.old known.args.self.new known.args.frame (nothing generics known)
+      (nothing_placed generics known) (grind (known.place_of.ensures, known.ranges.self-invariant.sized)) not_0 refl)
+
+pub ring-impl-Ring-M-put_nothing-returns-clause-others {𝓁} : ring-impl-Ring-M-put_nothing-returns-clause-others-goal {𝓁}
+ring-impl-Ring-M-put_nothing-returns-clause-others generics known =
+    near known.args.self.old known.args.self.new known.args.frame (nothing generics known) (nothing_placed generics known)
+
+pub ring-impl-Ring-M-put_nothing-returns-clause-displaced {𝓁} : ring-impl-Ring-M-put_nothing-returns-clause-displaced-goal {𝓁}
+unfolding nothing
+ring-impl-Ring-M-put_nothing-returns-clause-displaced generics known =
+    displaces known.args.self.old known.args.self.new known.args.frame (nothing generics known) (nothing_placed generics known) refl
+      (grind (known.place_of.ensures, known.ranges.self-invariant.sized))
+
+mod _ {𝓁} (generics : _) (known : ring-impl-Ring-M-put-known-9 {𝓁} generics) where
+  given : Entry generics.M.Value
+  given = record {
+    frame = known.args.frame; exists = true; tags = known.args.state.tags; present = known.args.state.present;
+    extra = known.args.extra
+  }
+
+  given_placed : Placed known.args.self.old known.args.self.new known.args.frame given
+  unfolding given
+  given_placed = record {
+    capacity = ap (λ it. it.capacity) known.end-self;
+    entries = grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+      known.place_of-place.ensures.value);
+    others = λ other apart. ap (λ it. row it.words other) known.end-self
+      ∙ known.row_mut.ensures.others other (λ same. apart (same ∙ known.place_of-place.ensures.value));
+  }
+
+pub ring-impl-Ring-M-put-returns-clause-kept {𝓁} : ring-impl-Ring-M-put-returns-clause-kept-goal {𝓁}
+unfolding given state_of
+ring-impl-Ring-M-put-returns-clause-kept generics known not_0 _ =
+    put_there known.args.self.old known.args.self.new known.args.frame (given generics known) (given_placed generics known)
+      (grind (known.place_of-place.ensures, known.ranges.self-invariant.sized)) not_0 refl
+    ∙ grind (known.end-self, known.row_mut.ensures.after, known.end-value-2, known.copy_from_slice.ensures.value,
+        known.place_of-place.ensures.value)
+
+pub ring-impl-Ring-M-put-returns-clause-others {𝓁} : ring-impl-Ring-M-put-returns-clause-others-goal {𝓁}
+ring-impl-Ring-M-put-returns-clause-others generics known =
+    near known.args.self.old known.args.self.new known.args.frame (given generics known) (given_placed generics known)
+
+pub ring-impl-Ring-M-put-returns-clause-displaced {𝓁} : ring-impl-Ring-M-put-returns-clause-displaced-goal {𝓁}
+unfolding given
+ring-impl-Ring-M-put-returns-clause-displaced generics known =
+    displaces known.args.self.old known.args.self.new known.args.frame (given generics known) (given_placed generics known) refl
+      (grind (known.place_of-place.ensures, known.ranges.self-invariant.sized))
+
+mod _ {𝓁} (generics : _) (known : ring-impl-Ring-M-write-known-4 {𝓁} generics) where
+  blank : Entry generics.M.Value
+  blank = record { frame = known.args.frame; exists = true; tags = 0; present = 0; extra = known.default.result }
+
+  -- The ring once the entry is put and its words are cleared.
+  cleared : Ring generics.M.Value
+  cleared = record {
+    entries = known.borrow-deref_mut.new; words = known.borrow-row_mut.new; capacity = known.args.self.old.capacity
+  }
+
+  blank_placed : Placed known.args.self.old cleared known.args.frame blank
+  unfolding blank cleared
+  blank_placed = record {
+    capacity = refl;
+    entries = grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+      known.place_of-place.ensures.value);
+    others = λ other apart. known.row_mut.ensures.others other
+      (λ same. apart (same ∙ known.place_of-place.ensures.value));
+  }
+
+  blank_kept : (known.args.frame ≡ 0 → ⊥)
+      → kept_in cleared known.args.frame ≡ Some (state_of cleared known.args.frame blank)
+  unfolding blank
+  blank_kept not_0 =
+      put_there known.args.self.old cleared known.args.frame blank blank_placed
+        (grind (known.place_of-place.ensures, known.ranges.self-invariant.sized)) not_0 refl
+
+pub ring-impl-Ring-M-write-returns-clause-blank {𝓁} : ring-impl-Ring-M-write-returns-clause-blank-goal {𝓁}
+unfolding blank cleared state_of
+ring-impl-Ring-M-write-returns-clause-blank generics known not_0 =
+    let lent = known.rewrite.ensures.lent (state_of (cleared generics known) known.args.frame (blank generics known))
+          (blank_kept generics known not_0) in
+    let zeros = equal_copies (replicate (length known.row_mut.result.old) 0) known.borrow.new known.fill.ensures.value in
+    (lent.0, lent.1,
+     lent.2 ∙ ap (row known.borrow-row_mut.new) (sym known.place_of-place.ensures.value) ∙ known.row_mut.ensures.after
+     ∙ known.end-value-2 ∙ zeros ∙ ap (λ it. replicate it 0) known.row_mut.ensures.size)
+
+pub ring-impl-Ring-M-write-returns-clause-kept {𝓁} : ring-impl-Ring-M-write-returns-clause-kept-goal {𝓁}
+unfolding blank cleared state_of
+ring-impl-Ring-M-write-returns-clause-kept generics known not_0 =
+    ap (λ it. kept_in it known.args.frame) known.end-self
+    ∙ known.rewrite.ensures.kept (state_of (cleared generics known) known.args.frame (blank generics known))
+        (blank_kept generics known not_0)
+
+pub ring-impl-Ring-M-write-returns-clause-others {𝓁} : ring-impl-Ring-M-write-returns-clause-others-goal {𝓁}
+unfolding cleared
+ring-impl-Ring-M-write-returns-clause-others generics known other not_it after before =
+    ap (λ it. kept_in it other) known.end-self
+    ∙ known.rewrite.ensures.others other not_it after before
+    ∙ near known.args.self.old (cleared generics known) known.args.frame (blank generics known)
+        (blank_placed generics known) other not_it after before
+
+mod _ {𝓁} (generics : _) (known : ring-impl-Ring-M-rewrite-known-4 {𝓁} generics) where
+  rewritten_placed : Placed known.args.self.old known.args.self.new known.args.frame known.borrow-entry.new
+  rewritten_placed = record {
+    capacity = ap (λ it. it.capacity) known.end-self;
+    entries = grind (known.end-self, known.deref_mut-entry.ensures.before, known.deref_mut-entry.ensures.after,
+      known.end-value, known.place_of-place.ensures.value);
+    others = λ other apart. ap (λ it. row it.words other) known.end-self
+      ∙ known.row_mut-words.ensures.others other (λ same. apart (same ∙ known.place_of-place.ensures.value));
+  }
+
+  lent_entry : get_elem? known.args.self.old.entries (known.args.frame % known.args.self.old.capacity.frames)
+      ≡ Some known.element-value.value
+  lent_entry = grind (known.element-value.is, known.deref_mut-entry.ensures.before, known.place_of-place.ensures.value)
+
+pub ring-impl-Ring-M-rewrite-returns-clause-lent {𝓁} : ring-impl-Ring-M-rewrite-returns-clause-lent-goal {𝓁}
+unfolding state_of
+ring-impl-Ring-M-rewrite-returns-clause-lent generics known state kept =
+    let (_, _, is) = entry_of known.args.self.old known.args.frame known.element-value.value state
+          (lent_entry generics known) kept in
+    (ap (λ it. it.tags) (sym is), ap (λ it. it.present) (sym is),
+     known.row_mut-words.ensures.before ∙ ap (row known.args.self.old.words) known.place_of-place.ensures.value
+     ∙ ap (λ it. it.words) (sym is))
+
+pub ring-impl-Ring-M-rewrite-returns-clause-kept {𝓁} : ring-impl-Ring-M-rewrite-returns-clause-kept-goal {𝓁}
+unfolding state_of
+ring-impl-Ring-M-rewrite-returns-clause-kept generics known state kept =
+    let (not_0, same, is) = entry_of known.args.self.old known.args.frame known.element-value.value state
+          (lent_entry generics known) kept in
+    put_there known.args.self.old known.args.self.new known.args.frame known.borrow-entry.new
+      (rewritten_placed generics known) (grind (known.place_of-place.ensures, known.ranges.self-invariant.sized)) not_0
+      (ap (λ it. it.frame) known.end-entry ∙ same)
+    ∙ grind (known.end-self, known.end-entry, known.row_mut-words.ensures.after, known.end-words,
+        known.place_of-place.ensures.value, is)
+
+pub ring-impl-Ring-M-rewrite-returns-clause-others {𝓁} : ring-impl-Ring-M-rewrite-returns-clause-others-goal {𝓁}
+ring-impl-Ring-M-rewrite-returns-clause-others generics known =
+    near known.args.self.old known.args.self.new known.args.frame known.borrow-entry.new
+      (rewritten_placed generics known)
+
+pub ring-impl-Ring-M-rewrite-returns-clause-rest {𝓁} : ring-impl-Ring-M-rewrite-returns-clause-rest-goal {𝓁}
+unfolding state_of
+ring-impl-Ring-M-rewrite-returns-clause-rest generics known state other kept not_it =
+    let old = known.args.self.old in
+    let (_, same, _) = entry_of old known.args.frame known.element-value.value state (lent_entry generics known) kept in
+    elim (displaces old known.args.self.new known.args.frame known.borrow-entry.new (rewritten_placed generics known)
+        (ap (λ it. it.frame) known.end-entry ∙ same)
+        (grind (known.place_of-place.ensures, known.ranges.self-invariant.sized)) other not_it) [
+      | inl stays ↦ stays
+      | inr (gone, same_place) ↦ gone ∙ sym (grind (lent_entry generics known, same, same_place, not_it))
+      ]

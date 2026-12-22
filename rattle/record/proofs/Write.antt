@@ -2,28 +2,28 @@ from RattleGenerated.Prelude use ThisTarget
 mod Write ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use
-    List, Some, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from Rattle.record.crate.needs use
-    write-write_delta-in_bounds-value-2-goal, write-write_delta-index-2-requires-goal,
-    write-write_delta-index-3-requires-goal, write-write_delta-index-requires-goal,
-    write-write_delta-index-then-present-ne0-requires-goal, write-write_delta-overflow_add-end-2-goal,
-    write-write_delta-overflow_add-end-goal, write-write_delta-serialize-requires-clause-baseline-goal,
-    write-write_delta-serialize-requires-clause-unnamed-1-goal, write-write_full-index-words-requires-goal,
-    write-write_full-overflow_add-words-goal, write-write_full-serialize-requires-clause-unnamed-1-goal
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, not, refl, true, ℕ, ◌%◌, ◌+◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌++◌
+use Rattle.record.crate.needs as needs
 from Rattle.component.specs use AreSized, IsSize, Laid
 from Rattle.component.specs.Lemmas.Laid use laid_within
 from Rattle.component.specs.Lemmas.Slots use length-between
-from Rattle.component.types use
-    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
-from Rattle.core.specs.Numbers.Bits use TrailingZeros
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
 from Rattle.core.specs.Sequences.Slice use between
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 from RattleLanguage.Target use address_space
-from native.List use get_elem?
-from native.Bits use two-pow-le-two-pow
-from native.Nat use div-eq_of_lt
+from native.List use drop_of_length-le, get_elem?
+from native.Bits use bit_and-le_left, test_bit, test_bit-bit_and
+from native.Nat use mod-eq_of_lt
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.record.specs use append, bits_for, component_bits, full_bits, low_bits, sent_count, slot_count, state_bits
+from Rattle.record.specs.Lemmas.Changes use
+    changes_can_be_sent, counted, mask_of, marked, marked_after, marked_first, marked_small, same_bits, same_count,
+    same_low_bits
+from Rattle.record.specs.Lemmas.States use append_none, is_sent, isnt_sent, its_bits, later, no_bits, numbered
+from Rattle.wire.specs.Lemmas.Stream use append_then, append_twice
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- A component's words, where its archetype lays them, are within a frame of that archetype, and as many as its
@@ -41,151 +41,238 @@ place_within sizes error_sizes archetype listed i place words sized is laid foun
     let size = (sized i place (ap (λ list. get_elem? list i) (sym is) ∙ found)).0 in
     (within, size ∙ ap Some (sym (length-between words place.offset place.words within)))
 
--- The lowest one of a number is one of its low bits.
-pub lowest_one_below : (n width count : ℕ) → ¬ (n ≡ 0) → n < 2 ^ width → TrailingZeros 64 n count → count < width
-lowest_one_below n width count some small zeros =
-    elim (ltb count width) as (λ t. ltb count width ≡ t → count < width) [
-    | true ↦ λ is. grind only is
-    | false ↦ λ is.
-        let wide : 2 ^ width ≤ 2 ^ count = two-pow-le-two-pow width count (grind only is) in
-        let gone : n / 2 ^ count ≡ 0 = div-eq_of_lt (omega only (small, wide)) in
-        absurd (grind only ((zeros.below_one (omega only some)).1, gone))
-    ] refl
-
--- ---- write_full
-
-pub write-write_full-overflow_add-words {𝓁} :
+pub write-impl-StateWriter-a-C-write_component-overflow_add-end {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_full-overflow_add-words-goal {𝓁}
-write-write_full-overflow_add-words g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
-      known.requires.sized (known.components-place.ensures.value) known.components-place.ensures.laid
-      known.element-value.is known.requires.fits in
-    omega only (p.0, known.ranges.current-data-words-length)
+    → needs.write-impl-StateWriter-a-C-write_component-overflow_add-end-goal {𝓁}
+write-impl-StateWriter-a-C-write_component-overflow_add-end g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.self.archetype.now
+          known.components-place.result.now known.args.component known.element-value.value known.args.current.words.now
+          known.ranges.self-invariant.sized known.components-place.ensures.value known.components-place.ensures.laid
+          known.element-value.is known.requires.fits in
+    omega only (p.0, known.ranges.current-words-length)
 
-pub write-write_full-index-words-requires {𝓁} :
+pub write-impl-StateWriter-a-C-write_component-index-requires {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_full-index-words-requires-goal {𝓁}
-write-write_full-index-words-requires g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
-      known.requires.sized (known.components-place.ensures.value) known.components-place.ensures.laid
-      known.element-value.is known.requires.fits in
-    (omega, p.0)
-
-pub write-write_full-serialize-requires-clause-unnamed-1 {𝓁} :
-    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_full-serialize-requires-clause-unnamed-1-goal {𝓁}
-write-write_full-serialize-requires-clause-unnamed-1 g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
-      known.requires.sized (known.components-place.ensures.value) known.components-place.ensures.laid
-      known.element-value.is known.requires.fits in
-    subst (IsSize g.C-Components.sizes known.element-value.value.index) (sym known.index-words.ensures.value) p.1
-
--- ---- write_delta: which components changed
-
-pub write-write_delta-overflow_add-end {𝓁} :
-    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-overflow_add-end-goal {𝓁}
-write-write_delta-overflow_add-end g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
-      known.requires.sized known.components-place.ensures.value known.components-place.ensures.laid
-      known.element-value.is known.requires.fits in
-    omega only (p.0, known.ranges.current-data-words-length)
-
-pub write-write_delta-index-requires {𝓁} :
-    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-index-requires-goal {𝓁}
-write-write_delta-index-requires g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place.result.now known.loop-i.i known.element-value.value known.args.current.data.words.now
-      known.requires.sized known.components-place.ensures.value known.components-place.ensures.laid
-      known.element-value.is known.requires.fits in
+    → needs.write-impl-StateWriter-a-C-write_component-index-requires-goal {𝓁}
+write-impl-StateWriter-a-C-write_component-index-requires g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.self.archetype.now
+          known.components-place.result.now known.args.component known.element-value.value known.args.current.words.now
+          known.ranges.self-invariant.sized known.components-place.ensures.value known.components-place.ensures.laid
+          known.element-value.is known.requires.fits in
     (omega only (known.end.is), omega only (p.0, known.end.is))
 
-pub write-write_delta-index-then-present-ne0-requires {𝓁} :
+pub write-impl-StateWriter-a-C-write_component-serialize-requires-clause-unnamed-1 {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-index-then-present-ne0-requires-goal {𝓁}
-write-write_delta-index-then-present-ne0-requires g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place.result.now known.loop-i.i known.element-value.value known.args.baseline.data.words.now
-      known.requires.sized known.components-place.ensures.value known.components-place.ensures.laid
-      known.element-value.is known.requires.baseline_fits in
-    (omega only (known.end.is), omega only (p.0, known.end.is))
+    → needs.write-impl-StateWriter-a-C-write_component-serialize-requires-clause-unnamed-1-goal {𝓁}
+write-impl-StateWriter-a-C-write_component-serialize-requires-clause-unnamed-1 g known =
+    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.self.archetype.now
+          known.components-place.result.now known.args.component known.element-value.value known.args.current.words.now
+          known.ranges.self-invariant.sized known.components-place.ensures.value known.components-place.ensures.laid
+          known.element-value.is known.requires.fits in
+    subst (IsSize g.C-Components.sizes known.element-value.value.index)
+        (sym (known.index.ensures.value ∙ ap (between _ _) known.end.is)) p.1
 
--- ---- write_delta: the values of those
-
-pub write-write_delta-in_bounds-value-2 {𝓁} :
+pub write-impl-StateWriter-a-C-write_components-loop-i-preserved {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-in_bounds-value-2-goal {𝓁}
-write-write_delta-in_bounds-value-2 g known =
-    subst (λ list. known.trailing_zeros.result < length list) {x = known.args.archetype.now.components}
-      {y = known.components-place-2.result.now} (sym known.components-place-2.ensures.value)
-      (lowest_one_below known.loop-changed.changed _ _ known.loop-changed-test.is known.loop-changed.invariant
-        known.trailing_zeros.ensures.value)
+    → needs.write-impl-StateWriter-a-C-write_components-loop-i-preserved-goal {𝓁}
+write-impl-StateWriter-a-C-write_components-loop-i-preserved g known can =
+    let i = known.loop-i.i in
+    let components = known.args.self.archetype.now.components in
+    let below : i < length components =
+          omega only (known.loop-i-test.is, known.len.ensures.value, ap length known.components.ensures.value) in
+    let (place, found) = has_some components i below in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let words = known.args.current.words.now in
+    let bits : ℕ → List Bool = λ n. component_bits encoded known.args.baseline known.args.self.number_bits words
+        known.args.sent n (drop n components) in
+    let next : i + 1 ≡ (i + 1) % address_space known.target =
+          sym (mod-eq_of_lt (omega (below, known.components.ensures.few, ap length known.components.ensures.value,
+              known.wide_words))) in
+    known.loop-i.invariant can ∙ elim known.if-sent-ne0.branch [
+      | inl way ↦
+          let there = is_sent known.args.sent i way.if-sent-ne0.is in
+          let (portable, serves) = can i place found there in
+          let more = later encoded known.args.baseline known.args.self.number_bits words known.args.sent components i
+              place found in
+          let numbers = numbered encoded known.args.baseline known.args.self.number_bits words known.args.sent
+              components i place found in
+          let wrote : known.if-sent-ne0.out ≡ append known.loop-i.out numbers =
+                way.out-is ∙ append_then known.loop-i.out _ _ way.write_unsigned_bits.ensures.appends
+                  (way.write_component.ensures.encodes place found portable serves) in
+          ap (append known.loop-i.out) (its_bits encoded known.args.baseline known.args.self.number_bits words
+              known.args.sent components i place found there)
+          ∙ sym (append_twice known.loop-i.out numbers more)
+          ∙ ap (λ it. append it more) (sym wrote) ∙ ap (λ n. append known.if-sent-ne0.out (bits n)) next
+      | inr way ↦
+          ap (append known.loop-i.out) (no_bits encoded known.args.baseline known.args.self.number_bits words
+              known.args.sent components i place found
+            (isnt_sent known.args.sent i way.if-sent-ne0.is))
+          ∙ ap (λ it. append it (bits (i + 1))) (sym way.out-is) ∙ ap (λ n. append known.if-sent-ne0.out (bits n)) next
+      ]
 
-pub write-write_delta-overflow_add-end-2 {𝓁} :
+pub write-impl-StateWriter-a-C-write_components-returns-clause-encodes {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-overflow_add-end-2-goal {𝓁}
-write-write_delta-overflow_add-end-2 g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.current.data.words.now
-      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
-      known.element-value.is known.requires.fits in
-    omega only (p.0, known.ranges.current-data-words-length)
+    → needs.write-impl-StateWriter-a-C-write_components-returns-clause-encodes-goal {𝓁}
+write-impl-StateWriter-a-C-write_components-returns-clause-encodes g known can =
+    let components = known.args.self.archetype.now.components in
+    let done : length components ≤ known.loop-i.i =
+          omega only (known.loop-i-test.is, known.len.ensures.value, ap length known.components.ensures.value) in
+    known.end-out
+    ∙ sym (append_none known.loop-i.out)
+    ∙ ap (λ it. append known.loop-i.out (component_bits (λ index. g.C-Components.encoded
+        known.args.self.components.now index known.args.self.frames)
+        known.args.baseline known.args.self.number_bits known.args.current.words.now known.args.sent known.loop-i.i it))
+        (sym (drop_of_length-le components done))
+    ∙ sym (known.loop-i.invariant can)
 
-pub write-write_delta-index-2-requires {𝓁} :
+pub write-write_delta-returns-clause-encodes {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-index-2-requires-goal {𝓁}
-write-write_delta-index-2-requires g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.baseline.data.words.now
-      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
-      known.element-value.is known.requires.baseline_fits in
-    (omega only (known.end.is), omega only (p.0, known.end.is))
+    → needs.write-write_delta-returns-clause-encodes-goal {𝓁}
+write-write_delta-returns-clause-encodes g known can =
+    let components = known.args.archetype.now.components in
+    let baseline = known.args.baseline.data in
+    let current = known.args.current.data in
+    let changed = known.changed_components-changed.result in
+    let changes = known.changed_components-changed.ensures.value in
+    let few : length components ≤ 63 = known.ranges.archetype-invariant.few_components in
+    let portable = g.C-Components.portable known.args.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index
+              (record { current = known.args.current.frame; baseline = known.args.baseline.frame }) in
+    let differ = not (eqb current.tags baseline.tags) in
+    let its = marked (length components) few changed differ in
+    let flagged : test_bit its 0 ≡ differ = marked_first (length components) few changed differ in
+    let tags = low_bits (length known.args.archetype.now.tags) current.tags in
+    let mask_wrote : known.borrow-write_unsigned_bits.new ≡ append known.args.out.old
+        (low_bits (length components + 1) its) =
+          known.write_unsigned_bits.ensures.appends
+          ∙ ap (λ n. append known.args.out.old (low_bits n (mask_of changed known.tags_changed.result)))
+              known.slots.ensures.value
+          ∙ ap (λ it. append known.args.out.old (low_bits (length components + 1) (mask_of changed it)))
+              known.tags_changed.is
+          ∙ ap (append known.args.out.old) (same_low_bits (length components + 1) (mask_of changed differ)) in
+    let before_tags = known.borrow-write_unsigned_bits.new in
+    let tags_wrote : known.if-tags_changed.out
+            ≡ append known.borrow-write_unsigned_bits.new (cond (test_bit its 0) tags []) =
+          elim known.if-tags_changed.branch [
+            | inl way ↦
+                way.out-is ∙ way.write_unsigned_bits-then-tags_changed.ensures.appends
+                ∙ ap (λ n. append before_tags (low_bits n current.tags))
+                    (way.len.ensures.value ∙ ap length way.tags.ensures.value)
+                ∙ ap (λ it. append before_tags (cond it tags []))
+                    (sym way.if-tags_changed.is ∙ known.tags_changed.is ∙ sym flagged)
+            | inr way ↦
+                way.out-is ∙ sym (append_none before_tags)
+                ∙ ap (λ it. append before_tags (cond it tags []))
+                    (sym way.if-tags_changed.is ∙ known.tags_changed.is ∙ sym flagged)
+            ] in
+    (its,
+      (marked_small (length components) few changed differ, flagged,
+        λ i below. marked_after (length components) few changed differ i below ∙ changes i),
+      append_then known.args.out.old (low_bits (length components + 1) its) _ mask_wrote
+        (append_then known.borrow-write_unsigned_bits.new (cond (test_bit its 0) tags []) _ tags_wrote
+          (known.write_components.ensures.encodes (changes_can_be_sent portable components baseline current
+              known.args.mask changed changes can)
+            ∙ ap (append known.if-tags_changed.out)
+                (sym (same_bits encoded (Some baseline) 0 current.words.now (its / 2) changed 0 components
+                  (λ i below. marked_after (length components) few changed differ i (omega only below)))))))
 
-pub write-write_delta-index-3-requires {𝓁} :
+either_form : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (tag_count : ℕ) (components : List ArchetypeComponent)
+    (as_mask : Bool) (slots tags : ℕ) (words : List ℕ)
+    → (as_mask ∷ cond as_mask (low_bits (length components + 1) slots) (low_bits 16 (slot_count slots components)))
+        ++ state_bits encoded None (cond as_mask 0 (bits_for (length components))) tag_count components slots tags words
+      ≡ full_bits encoded tag_count components as_mask slots tags words
+either_form _ _ _ true _ _ _ = refl
+either_form _ _ _ false _ _ _ = refl
+
+pub write-write_full-returns-clause-encodes {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-index-3-requires-goal {𝓁}
-write-write_delta-index-3-requires g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.current.data.words.now
-      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
-      known.element-value.is known.requires.fits in
-    (omega only (known.end.is), omega only (p.0, known.end.is))
-
-pub write-write_delta-serialize-requires-clause-unnamed-1 {𝓁} :
-    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-serialize-requires-clause-unnamed-1-goal {𝓁}
-write-write_delta-serialize-requires-clause-unnamed-1 g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.current.data.words.now
-      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
-      known.element-value.is known.requires.fits in
-    subst (IsSize g.C-Components.sizes known.element-value.value.index) (sym (known.index-3.ensures.value ∙ ap (between _ _) known.end.is)) p.1
-
-pub write-write_delta-serialize-requires-clause-baseline {𝓁} :
-    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → write-write_delta-serialize-requires-clause-baseline-goal {𝓁}
-write-write_delta-serialize-requires-clause-baseline g known =
-    let p = place_within g.C-Components.sizes g.C-Components.error_sizes known.args.archetype.now
-      known.components-place-2.result.now known.trailing_zeros.result known.element-value.value known.args.baseline.data.words.now
-      known.requires.sized known.components-place-2.ensures.value known.components-place-2.ensures.laid
-      known.element-value.is known.requires.baseline_fits in
-    subst (IsSize g.C-Components.sizes known.element-value.value.index) (sym (known.index-2.ensures.value ∙ ap (between _ _) known.end.is)) p.1
-
+    → needs.write-write_full-returns-clause-encodes-goal {𝓁}
+write-write_full-returns-clause-encodes g known within can =
+    let components = known.args.archetype.now.components in
+    let count = length components in
+    let current = known.args.current.data in
+    let few : count ≤ 63 = known.ranges.archetype-invariant.few_components in
+    let sent = known.sent.result in
+    let has_tags = known.has_tags.result in
+    let its = marked count few sent has_tags in
+    let as_mask = known.as_mask.result in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index
+              (record { current = known.args.current.frame; baseline = 0 }) in
+    let sent_within : sent < 2 ^ count =
+          omega only (within, known.sent.is, bit_and-le_left current.present known.args.mask) in
+    let tagged : has_tags ≡ ltb 0 (length known.args.archetype.now.tags) = known.has_tags.is
+          ∙ grind only (known.is_empty.ensures.value, ap length known.tags.ensures.value) in
+    let number_bits = known.if-as_mask-2.number_bits in
+    let first = known.if-as_mask.out in
+    let flagged = known.borrow-write_flag.new in
+    let number = cond (test_bit its 0) 1 0 + sent_count (its / 2) 0 components in
+    let counts : known.count.result ≡ number = known.count.is
+          ∙ omega only (
+              known.count_ones.ensures.value.0, counted sent components (omega only few) sent_within,
+              same_count sent (its / 2) 0 components (λ i below. sym
+                  (marked_after count few sent has_tags i (omega only below))),
+              ap {B = ℕ} (λ it. cond it 1 0) (marked_first count few sent has_tags)) in
+    let first_wrote : first ≡ append known.args.out.old (as_mask ∷ (cond as_mask (low_bits (count + 1) its)
+              (low_bits 16 number))) =
+          append_then known.args.out.old [ as_mask ] _ known.write_flag.ensures.value (elim known.if-as_mask.branch [
+            | inl way ↦
+                way.out-is ∙ way.write_unsigned_bits.ensures.appends
+                ∙ ap (λ n. append flagged (low_bits n (mask_of sent has_tags))) known.slots-slots.ensures.value
+                ∙ ap (append flagged) (same_low_bits (count + 1) (mask_of sent has_tags))
+                ∙ ap (λ it. append flagged (cond it (low_bits (count + 1) its) (low_bits 16 number)))
+                    (sym way.if-as_mask.is)
+            | inr way ↦
+                way.out-is ∙ way.write_number.ensures.value ∙ ap (λ n. append flagged (low_bits 16 n)) counts
+                ∙ ap (λ it. append flagged (cond it (low_bits (count + 1) its) (low_bits 16 number)))
+                    (sym way.if-as_mask.is)
+            ]) in
+    let numbers : number_bits ≡ cond as_mask 0 (bits_for count) = elim known.if-as_mask-2.branch [
+          | inl way ↦ way.number_bits-is ∙ ap (λ it. cond it 0 (bits_for count)) (sym way.if-as_mask-2.is)
+          | inr way ↦
+              way.number_bits-is ∙ known.bits_for-slot_bits.ensures.is
+              ∙ ap bits_for (omega only (known.slots-slots.ensures.value))
+              ∙ ap (λ it. cond it 0 (bits_for count)) (sym way.if-as_mask-2.is)
+          ] in
+    let tags = low_bits (length known.args.archetype.now.tags) current.tags in
+    let tags_wrote : known.if-has_tags.out ≡ append first (cond (test_bit its 0) (low_bits number_bits 0 ++ tags) []) =
+          elim known.if-has_tags.branch [
+            | inl way ↦
+                let there : true ≡ test_bit its 0 = sym way.if-has_tags.is ∙ sym (marked_first count few sent has_tags) in
+                way.out-is
+                ∙ append_then first (low_bits number_bits 0) _ way.write_unsigned_bits-then-has_tags.ensures.appends
+                    (way.write_unsigned_bits-then-has_tags-2.ensures.appends
+                      ∙ ap (λ n. append way.borrow-write_unsigned_bits-then-has_tags.new (low_bits n current.tags))
+                          (way.len.ensures.value ∙ ap length way.tags-then-has_tags.ensures.value))
+                ∙ ap (λ it. append first (cond it (low_bits number_bits 0 ++ tags) [])) there
+            | inr way ↦
+                way.out-is ∙ sym (append_none first)
+                ∙ ap (λ it. append first (cond it (low_bits number_bits 0 ++ tags) []))
+                    (sym way.if-has_tags.is ∙ sym (marked_first count few sent has_tags))
+            ] in
+    (its, (marked_small count few sent has_tags, marked_first count few sent has_tags ∙ tagged,
+        λ i below. marked_after count few sent has_tags i below ∙ ap (λ it. test_bit it i) known.sent.is),
+      as_mask,
+      append_then known.args.out.old _ _ first_wrote
+        (append_then first _ _ tags_wrote
+          (known.write_components.ensures.encodes
+              (λ i place found there. can i place found (grind only (there, ap (λ it. test_bit it i) known.sent.is,
+                test_bit-bit_and current.present known.args.mask i)))
+            ∙ ap (append known.if-has_tags.out)
+                (sym (same_bits encoded None number_bits current.words.now (its / 2) sent 0 components
+                  (λ i below. marked_after count few sent has_tags i (omega only below))))))
+      ∙ ap (λ n. append known.args.out.old ((as_mask ∷ cond as_mask (low_bits (count + 1) its) (low_bits 16 number))
+          ++ state_bits encoded None n (length known.args.archetype.now.tags) components its current.tags
+              current.words.now)) numbers
+      ∙ ap (append known.args.out.old)
+          (either_form encoded (length known.args.archetype.now.tags) components as_mask its current.tags
+              current.words.now))

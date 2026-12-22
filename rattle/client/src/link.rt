@@ -1,0 +1,80 @@
+use component::{ClientId, NO_CLIENT};
+
+use crate::host::Connection;
+
+/// How far the client is with connecting, and who it is to the server. A client that is ready stays so, as the same one.
+#[derive(Drop)]
+pub(crate) struct Link {
+    connection: Connection,
+    client: ClientId,
+}
+
+impl Link {
+    /// For a client that has to ask first.
+    pub fn connecting() -> Link
+        ensures { result.connection ≡ specs.Connecting }
+    {
+        Link { connection: Connection::Connecting, client: NO_CLIENT }
+    }
+
+    pub fn ready(client: ClientId) -> Link
+        ensures { specs.IsReadyAs client result }
+    {
+        Link { connection: Connection::Ready, client }
+    }
+
+    pub fn connection(&self) -> Connection
+        ensures { result ≡ self.now.connection }
+    {
+        self.connection
+    }
+
+    /// `NO_CLIENT` until the server has accepted the client.
+    pub fn client(&self) -> ClientId
+        ensures { result ≡ self.now.client }
+    {
+        self.client
+    }
+
+    /// Whether the server has accepted the client.
+    pub fn is_accepted(&self) -> bool
+        ensures { result ≡ true ↔ specs.IsAccepted self.now.connection }
+    {
+        matches!(self.connection, Connection::Accepted | Connection::Ready)
+    }
+
+    /// The server has answered a request to connect: with the client's id, or None if it refuses. A ready client asks no
+    /// more, so an answer to it is one that came late:
+    /// nothing changes, and this is false.
+    pub fn answer(&mut self, client: Option<ClientId>) -> bool
+        ensures { result ≡ false ↔ self.old.connection ≡ specs.Ready }
+        ensures ready { self.old.connection ≡ specs.Ready → self.new ≡ self.old }
+        ensures accepted {
+            (id : _) → client ≡ Some id → (self.old.connection ≡ specs.Ready → ⊥)
+            → (self.new.connection ≡ specs.Accepted) × (self.new.client ≡ id)
+        }
+        ensures refused {
+            client ≡ None → (self.old.connection ≡ specs.Ready → ⊥) → self.new.connection ≡ specs.Rejected
+        }
+    {
+        if self.connection == Connection::Ready {
+            return false;
+        }
+        *self = match client {
+            Some(client) => Link { connection: Connection::Accepted, client },
+            None => Link { connection: Connection::Rejected, client: NO_CLIENT },
+        };
+        true
+    }
+
+    /// The server sends updates, so it knows that the client has its answer. Means nothing before that has come.
+    pub fn take_update(&mut self)
+        ensures client { self.new.client ≡ self.old.client }
+        ensures ready { specs.IsAccepted self.old.connection → self.new.connection ≡ specs.Ready }
+        ensures others { (specs.IsAccepted self.old.connection → ⊥) → self.new ≡ self.old }
+    {
+        if self.is_accepted() {
+            self.connection = Connection::Ready;
+        }
+    }
+}

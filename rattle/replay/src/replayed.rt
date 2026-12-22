@@ -3,7 +3,7 @@ use codec::DecodeError;
 use component::{Archetype, ArchetypeId, Components, EntityReference, Frames, NetworkId, References, Replicated};
 use cue::Cues;
 use registry::Registry;
-use schema::Schema;
+use schema::{Schema, guarded};
 use storage::Entity;
 use wire::NetworkIdWidth;
 
@@ -203,7 +203,7 @@ impl ReplayedEntities {
         let Some(entity) = self.entity(state.id) else {
             return Err(DecodeError::Invalid);
         };
-        apply_tags(registry, archetype, entity, state.tags);
+        guarded::set_tags(registry, archetype, entity, state.tags);
         self.apply_components(registry, schema, network_ids, archetype, entity, frames, state.components, input)?;
         remove_absent(registry, schema, archetype, entity, state.present);
         Ok(())
@@ -240,8 +240,7 @@ impl Replayed {
     #[partial]
     fn destroy(&mut self, registry: &mut Registry) {
         if self.entity != Entity::default() {
-            assert!(!registry.is_component(self.entity), "the registry isn't the one that the entities were made in");
-            registry.destroy(self.entity);
+            guarded::destroy(registry, self.entity);
             self.entity = Entity::default();
         }
     }
@@ -386,39 +385,6 @@ fn remove_absent<C: Components, Q: Cues>(
         if present >> i & 1 == 0 {
             schema.components.remove(components[i].index, registry, entity);
         }
-    }
-}
-
-#[partial]
-fn apply_tags(registry: &mut Registry, archetype: &Archetype, entity: Entity, tags: u64)
-    ensures sets {
-        (place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag → alive registry.old entity ≡ true
-          → contains registry.new tag.tag entity ≡ test_bit tags place
-    }
-    ensures others {
-        (at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
-          → registry.new.components at ≡ registry.old.components at
-    }
-    ensures entities { registry.new.entities ≡ registry.old.entities }
-{
-    let replicated = archetype.tags();
-    for i in 0..replicated.len() {
-        set_tag(registry, replicated[i].tag, entity, tags >> i & 1 != 0);
-    }
-}
-
-#[partial]
-fn set_tag(registry: &mut Registry, tag: Entity, entity: Entity, on: bool)
-    ensures others { (at : ℕ) → (at ≡ tag.index → ⊥) → registry.new.components at ≡ registry.old.components at }
-    ensures entities { registry.new.entities ≡ registry.old.entities }
-    ensures sets { alive registry.old entity ≡ true → contains registry.new tag entity ≡ on }
-{
-    assert!(registry.is_tag(tag), "the registry isn't the one that the schema was made for");
-    registry.show_valid();
-    if on {
-        registry.add_tag(tag, entity);
-    } else {
-        registry.remove_by_id(tag, entity);
     }
 }
 

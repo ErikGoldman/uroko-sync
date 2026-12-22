@@ -1,19 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use Some, false, length, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, false, length, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.contracts use inputs-Inputs-invariant-as-written
-from Rattle.server.crate.given use changes-impl-ChangedSlots-add-given, changes-impl-ChangedSlots-clear-given,
+from Rattle.server.crate.given use slot_set-impl-SlotSet-add-given, slot_set-impl-SlotSet-clear-given,
+    slot_set-impl-SlotSet-retain-given, display-impl-Snapshot-add-given, component-samples-Samples-is_parametric-goal,
     subscribers-impl-Subscribers-add-given, changes-impl-CountChange-for-OwnerChange-count-given,
     changes-each_changed-given, changes-impl-Watch-count_changes-given, changes-impl-Watched-send_in-given,
     changes-impl-Watch-new-given, changes-impl-Arrivals-collect-given, slots-impl-Slots-add-given,
     server-impl-Server-C-Q-T-take_arrivals-given,
+    packets-impl-SentPackets-forget_oldest_taken-given, pending_cues-impl-PendingCues-retain-given,
     subscribers-impl-Changes-note-given, subscribers-impl-Subscribers-note-given, inputs-impl-Inputs-C-read-given, world-impl-World-quantize-given
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
 from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
     collections-hash_map-map-HashMap-read-Hidden
-from native.List use get_elem?, get_or
+from native.List use get_elem?, get_or, length-map
 from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of
 from Rattle.server.specs use Announced, ArrivedUpTo, Released, Distinct, Entity, Holds, marked_indices, slot_of_index, ComponentsWatched, TagsWatched, WatchesUpTo, Counted, CountsDirty, IsListed, Keeps, Notes, SameShape, archetypes_of, sends
 from Rattle.storage.specs.Sets use is_dirty_at, latest_in
@@ -40,16 +43,23 @@ world-impl-World-quantize generics = record {
     × (length now.self.old.scratch.words ≡ now.args.archetype.now.words);
 }
 
-abbrev pub changes-impl-ChangedSlots-add {𝓁} : changes-impl-ChangedSlots-add-given {𝓁, _}
-changes-impl-ChangedSlots-add = record {
+abbrev pub slot_set-impl-SlotSet-add {𝓁} : slot_set-impl-SlotSet-add-given {𝓁, _}
+slot_set-impl-SlotSet-add = record {
   loop-self = λ now. (k : ℕ) → get_or now.self.old.is_listed k false ≡ get_or now.args.self.old.is_listed k false;
   loop-self-measure = λ now. now.place + 1 - length now.self.is_listed;
 }
 
-abbrev pub changes-impl-ChangedSlots-clear {𝓁} : changes-impl-ChangedSlots-clear-given {𝓁, _}
-changes-impl-ChangedSlots-clear = record {
+abbrev pub slot_set-impl-SlotSet-clear {𝓁} : slot_set-impl-SlotSet-clear-given {𝓁, _}
+slot_set-impl-SlotSet-clear = record {
   loop-slot = λ now. NoneTwice now.slot-iterator
     × ((k : ℕ) → get_or now.self.old.is_listed k false ≡ is_some (place_of now.slot-iterator k));
+}
+
+-- The slots kept so far and those still to be looked at are the ones flagged.
+abbrev pub slot_set-impl-SlotSet-retain {𝓁} : (generics : _) → slot_set-impl-SlotSet-retain-given {𝓁, _} generics
+slot_set-impl-SlotSet-retain generics = record {
+  loop-slot = λ now. NoneTwice (now.self.old.listed ++ now.slot-iterator)
+    × ((k : ℕ) → get_or now.self.old.is_listed k false ≡ is_some (place_of (now.self.old.listed ++ now.slot-iterator) k));
 }
 
 abbrev pub subscribers-impl-Subscribers-add {𝓁} : subscribers-impl-Subscribers-add-given {𝓁, _}
@@ -206,4 +216,29 @@ server-impl-Server-C-Q-T-take_arrivals generics = record {
     × Released now.args.self.old.arrivals.gone now.args.self.old.arrivals.marked now.self.old.world.slots
         (length now.args.self.old.arrivals.gone)
     × (now.self.old.subscribers ≡ now.args.self.old.subscribers);
+}
+
+abbrev pub packets-impl-SentPackets-forget_oldest_taken {𝓁} : packets-impl-SentPackets-forget_oldest_taken-given {𝓁, _}
+packets-impl-SentPackets-forget_oldest_taken = record {
+  loop-self = λ now. length now.self.old.window ≤ length now.args.self.old.window;
+}
+
+abbrev pub pending_cues-impl-PendingCues-retain {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → (generics : _) → pending_cues-impl-PendingCues-retain-given {𝓁, _} generics
+pending_cues-impl-PendingCues-retain generics = record {
+  loop-i = λ now. (now.kept ≤ now.i) × (length now.self.old.all ≡ length now.args.self.old.all);
+}
+
+pub component-samples-Samples-is_parametric {𝓁} :
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ → component-samples-Samples-is_parametric-goal {𝓁}
+component-samples-Samples-is_parametric = grind length-map
+
+abbrev pub display-impl-Snapshot-add {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → display-impl-Snapshot-add-given {𝓁, _} generics
+display-impl-Snapshot-add generics = record {
+  loop-i = λ now. length now.words.old ≡ now.archetype.now.words;
 }

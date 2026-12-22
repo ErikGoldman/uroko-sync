@@ -4,7 +4,7 @@
 use bit_buffer::BitBuffer;
 use fixture::{NetworkedPosition, Position, SECONDS_PER_FRAME, message_of};
 use server::ServerOptions;
-use wire::{Message, NetworkIdWidth, Protocol};
+use wire::{Message, Protocol};
 
 use crate::generate::Random;
 use crate::peers::{ClientSide, PEER, ServerSide};
@@ -29,8 +29,13 @@ impl Sequence {
     /// A server and client that will be sent forged packets, and forged updates, acknowledgements and connect responses
     /// only if `forges_state`.
     fn new(forges_state: bool) -> Sequence {
-        let protocol = Protocol::new(NetworkIdWidth::standard(), MAX_PENDING_ACKS).unwrap();
-        let options = ServerOptions { bytes_per_tick: BYTES, mtu_bytes: BYTES, ..ServerOptions::new(protocol) };
+        let protocol = Protocol::default();
+        let options = ServerOptions {
+            bytes_per_tick: BYTES,
+            mtu_bytes: BYTES,
+            max_pending_acks: MAX_PENDING_ACKS,
+            ..ServerOptions::new(protocol)
+        };
         let mut server = ServerSide::fresh(options);
         assert!(server.server.add_client(PEER, &mut server.host));
         server.spawn(Position { x: 0.0, y: 0.0 });

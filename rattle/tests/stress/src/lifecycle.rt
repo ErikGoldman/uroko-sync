@@ -1,10 +1,12 @@
 use bit_buffer::BitBuffer;
 use client::ClientOptions;
+use component::ArchetypeId;
 use fixture::{
     ClientHost, PlainClient, PlainServer, Position, SECONDS_PER_FRAME, ServerHost, UpdateRecord, World, define_position_actor,
     message_of, read_update,
 };
 use server::ServerOptions;
+use storage::Entity;
 use wire::{Message, Protocol};
 
 const CLIENT: u8 = 1;
@@ -18,9 +20,30 @@ struct Pair {
     client_world: World,
     client: PlainClient,
     client_host: ClientHost,
+    archetype: ArchetypeId,
 }
 
 impl Pair {
+    /// A server without entities, and a client that is connected to it.
+    fn new(protocol: Protocol) -> Pair {
+        let (mut server_world, mut schema) = World::new();
+        let archetype = define_position_actor(&server_world, &mut schema);
+        let mut server = PlainServer::new(&mut server_world.registry, schema, ServerOptions::new(protocol));
+        let mut server_host = ServerHost::default();
+        assert!(server.add_client(CLIENT, &mut server_host));
+        let (mut client_world, mut schema) = World::new();
+        define_position_actor(&client_world, &mut schema);
+        let options = ClientOptions::connected(protocol, CLIENT);
+        let client = PlainClient::new(&mut client_world.registry, schema, options).ok().unwrap();
+        Pair { server_world, server, server_host, client_world, client, client_host: ClientHost::default(), archetype }
+    }
+
+    fn spawn(&mut self, position: Position) -> Entity {
+        let entity = self.server_world.spawn(self.server.schema(), self.archetype);
+        self.server_world.set_position(entity, position);
+        entity
+    }
+
     fn tick_one_packet(&mut self) -> BitBuffer {
         assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, &mut self.server_host));
         let mut sent = self.server_host.take_sent();
@@ -34,9 +57,17 @@ impl Pair {
 
     /// Sends the server what the client acknowledges, and returns how many packets that took.
     fn acknowledge(&mut self) -> usize {
+        let acks = self.take_acks();
+        self.deliver_acks(&acks)
+    }
+
+    fn take_acks(&mut self) -> Vec<BitBuffer> {
         assert!(self.client.tick(&mut self.client_world.registry, 0.0, &mut self.client_host));
         let sent = std::mem::take(&mut self.client_host.sent);
-        let acks: Vec<BitBuffer> = sent.into_iter().filter(|packet| message_of(packet) == Some(Message::ClientAck)).collect();
+        sent.into_iter().filter(|packet| message_of(packet) == Some(Message::ClientAck)).collect()
+    }
+
+    fn deliver_acks(&mut self, acks: &[BitBuffer]) -> usize {
         for ack in acks.iter() {
             assert!(self.server.process(CLIENT as u64, &mut ack.clone(), &mut self.server_host));
         }
@@ -46,22 +77,12 @@ impl Pair {
 
 #[test]
 fn an_entity_id_used_again_refuses_every_packet_about_its_earlier_lives() {
-    let (mut server_world, mut schema) = World::new();
-    let archetype = define_position_actor(&server_world, &mut schema);
-    let mut server = PlainServer::new(&mut server_world.registry, schema, ServerOptions::new(Protocol::default()));
-    let mut server_host = ServerHost::default();
-    assert!(server.add_client(CLIENT, &mut server_host));
-    let (mut client_world, mut schema) = World::new();
-    define_position_actor(&client_world, &mut schema);
-    let options = ClientOptions::connected(Protocol::default(), CLIENT);
-    let client = PlainClient::new(&mut client_world.registry, schema, options).ok().unwrap();
-    let mut pair = Pair { server_world, server, server_host, client_world, client, client_host: ClientHost::default() };
+    let mut pair = Pair::new(Protocol::default());
 
     let mut stale = Vec::new();
     let mut reused_wire_id = None;
     for generation in 1..=GENERATIONS {
-        let entity = pair.server_world.spawn(pair.server.schema(), archetype);
-        pair.server_world.set_position(entity, Position { x: generation as f32, y: generation as f32 });
+        let entity = pair.spawn(Position { x: generation as f32, y: generation as f32 });
         let full = pair.tick_one_packet();
         let update = read_update(&full, pair.server.schema());
         let [UpdateRecord::Full { wire_id, .. }] = update.records.as_slice() else {
@@ -98,23 +119,9 @@ fn an_entity_id_used_again_refuses_every_packet_about_its_earlier_lives() {
 #[test]
 #[ignore]
 fn a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on() {
-    let (mut server_world, mut schema) = World::new();
-    let archetype = define_position_actor(&server_world, &mut schema);
-    let mut server = PlainServer::new(&mut server_world.registry, schema, ServerOptions::new(Protocol::default()));
-    let mut server_host = ServerHost::default();
-    assert!(server.add_client(CLIENT, &mut server_host));
-    let (mut client_world, mut schema) = World::new();
-    define_position_actor(&client_world, &mut schema);
-    let options = ClientOptions::connected(Protocol::default(), CLIENT);
-    let client = PlainClient::new(&mut client_world.registry, schema, options).ok().unwrap();
-    let mut pair = Pair { server_world, server, server_host, client_world, client, client_host: ClientHost::default() };
-    let mut spawn = |pair: &mut Pair, x: f32| {
-        let entity = pair.server_world.spawn(pair.server.schema(), archetype);
-        pair.server_world.set_position(entity, Position { x, y: 0.0 });
-        entity
-    };
+    let mut pair = Pair::new(Protocol::default());
 
-    let first = spawn(&mut pair, 1.0);
+    let first = pair.spawn(Position { x: 1.0, y: 0.0 });
     let full = pair.tick_one_packet();
     assert!(pair.receive(&full));
     pair.acknowledge();
@@ -123,7 +130,7 @@ fn a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on(
     assert!(pair.receive(&destroy));
     assert_eq!(pair.acknowledge(), 1);
 
-    let second = spawn(&mut pair, 2.0);
+    let second = pair.spawn(Position { x: 2.0, y: 0.0 });
     let overtaken = pair.tick_one_packet();
     assert!(pair.server_world.registry.destroy(second));
     let destroy = pair.tick_one_packet();
@@ -131,11 +138,34 @@ fn a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on(
     assert_eq!(pair.acknowledge(), 1);
     assert!(!pair.receive(&overtaken));
 
-    let third = spawn(&mut pair, 3.0);
+    let third = pair.spawn(Position { x: 3.0, y: 0.0 });
     let full = pair.tick_one_packet();
     assert!(pair.receive(&full));
     let id = pair.server.network_id_of(CLIENT, third);
     assert_eq!(id.version(), 3);
     let local = pair.client.local_entity(id);
     assert!(local.is_some(), "the client calls it {:?}", pair.client.network_id_of_wire(id.wire_id()));
+}
+
+/// If it were taken for that of a later packet that was lost, the server would take that one's state for one that the
+/// client has, and the client would refuse every delta from it.
+#[test]
+fn an_acknowledgement_of_a_packet_that_the_server_has_given_up_is_ignored() {
+    let mut pair = Pair::new(Protocol::default());
+    let entity = pair.spawn(Position { x: 0.0, y: 0.0 });
+    let full = pair.tick_one_packet();
+    assert!(pair.receive(&full));
+    let late = pair.take_acks();
+
+    for lost in 1..=pair.server.options().max_pending_acks {
+        pair.server_world.set_position(entity, Position { x: lost as f32, y: 0.0 });
+        pair.tick_one_packet();
+    }
+    for ack in late.iter() {
+        assert!(!pair.server.process(CLIENT as u64, &mut ack.clone(), &mut pair.server_host));
+    }
+
+    pair.server_world.set_position(entity, Position { x: 300.0, y: 0.0 });
+    let next = pair.tick_one_packet();
+    assert!(pair.receive(&next));
 }

@@ -16,8 +16,8 @@ from Rattle.wire.specs use Buffer
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?
 use Rattle.replay.crate.needs as needs
-from Rattle.replay.crate.proofs.Frame use kept_then
-from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.component.specs.Lemmas.Kept use kept_then
+from Rattle.component.specs.Lemmas.Kept use others_kept
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.std.contracts use string-String-read-Hidden

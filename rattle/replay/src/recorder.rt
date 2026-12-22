@@ -2,6 +2,7 @@ use bit_buffer::BitBuffer;
 use component::{Archetype, ArchetypeComponent, Components, EntityReference, Frames, References};
 use cue::{Cues, MAX_CUE_BITS};
 use registry::Registry;
+use schema::guarded;
 use server::{Changes, Server, SimulatedFrame, Slots, SubscriberId};
 use storage::Entity;
 use trace::{NoTrace, Tracer};
@@ -207,7 +208,7 @@ impl<T: Tracer> Recorder<T> {
             StateHead {
                 id: id_of_slot(slot),
                 archetype: id.0,
-                tags: present_tags(simulated.registry, archetype, entity),
+                tags: guarded::tags_of(simulated.registry, archetype, entity),
                 present,
                 components: present.count_ones(),
             },
@@ -274,30 +275,11 @@ fn present_components(registry: &Registry, archetype: &Archetype, entity: Entity
     let components = archetype.components();
     let mut present = 0;
     for i in 0..components.len() {
-        if has(registry, components[i].id, entity) {
+        if guarded::has(registry, components[i].id, entity) {
             present |= 1 << i;
         }
     }
     present
-}
-
-#[partial]
-fn present_tags(registry: &Registry, archetype: &Archetype, entity: Entity) -> u64 {
-    let tags = archetype.tags();
-    let mut present = 0;
-    for i in 0..tags.len() {
-        if has(registry, tags[i].tag, entity) {
-            present |= 1 << i;
-        }
-    }
-    present
-}
-
-/// Whether the entity has the component or tag.
-#[partial]
-fn has(registry: &Registry, id: Entity, entity: Entity) -> bool {
-    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
-    registry.contains(id, entity)
 }
 
 /// Names entities by their slots.

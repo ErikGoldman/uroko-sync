@@ -1,0 +1,158 @@
+-- Putting a number into a list of members, or taking it out, leaves the others.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Members ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.client.crate.needs use
+    members-impl-Members-get-returns-goal, members-impl-Members-insert-invariant_of-self-goal,
+    members-impl-Members-remove-invariant_of-self-goal, members-impl-Members-remove-returns-clause-gone-goal,
+    members-impl-Members-remove-returns-clause-others-goal, members-impl-Members-remove-swap_remove-allowed-goal
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.storage.specs.Lemmas.Lists use
+    inverse_after_push, inverse_after_swap_remove, last_of, swap_remove_is, updated_other, updated_same, without_at_place
+from Rattle.storage.specs.Lists use is_some, updated
+from Rattle.storage.specs.Sets use AreInverse, IndexMap
+from native.List use get_elem?, get_elem?-eq-none, length-append
+from std.Path use ap, sym, ◌∙◌
+
+-- `moved` was the last member, and takes the place of the one that is taken out.
+mod _ (members new : List ℕ) (places : IndexMap) (member place taken moved : ℕ) (inverse : AreInverse members places)
+    (found : get_elem? members place ≡ Some member) (is : new ≡ swap_remove members place taken)
+    (len : length members ≡ length new + 1) (at : get_elem? new place ≡ Some moved) where
+  was_last : places moved ≡ Some (length members - 1)
+  was_last =
+      let inside = at_bound members place found in
+      let (last, at_last) = last_of members place inside in
+      let below : place < length members - 1 = omega (at_bound new place at, len) in
+      let same : Some last ≡ Some moved =
+            sym (without_at_place members place last below at_last)
+            ∙ ap (λ it. get_elem? it place) (sym (is ∙ swap_remove_is members place taken inside)) ∙ at in
+      (inverse moved (length members - 1)).1 (at_last ∙ same)
+
+  not_taken : member ≡ moved → ⊥
+  not_taken same =
+      let placed = (inverse member place).1 found in
+      absurd (grind (placed, was_last, same, at_bound new place at, len))
+
+  left_out : is_some (updated (updated places member None) moved (Some place) member) ≡ false
+  left_out = grind (updated_other (updated places member None) moved (Some place) member not_taken,
+      updated_same places member None)
+
+  others_stay : (other : ℕ) → (other ≡ member → ⊥)
+      → is_some (updated (updated places member None) moved (Some place) other) ≡ is_some (places other)
+  others_stay other apart = elim (same_or_not other moved) [
+      | inl same ↦ grind (same, was_last, updated_same (updated places member None) moved (Some place))
+      | inr not_moved ↦
+          grind (updated_other (updated places member None) moved (Some place) other not_moved,
+            updated_other places member None other apart)
+      ]
+
+pub members-impl-Members-get-returns {𝓁} : ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → members-impl-Members-get-returns-goal {𝓁}
+members-impl-Members-get-returns known = elim known.if-place-len.branch [
+    | inl way ↦ grind (with_elements, way.value-is, way.element-value.is, way.deref.ensures.value)
+    | inr way ↦
+        let nothing : get_elem? known.args.self.now.members known.args.place ≡ None =
+              get_elem?-eq-none known.args.self.now.members (omega (way.if-place-len.is, known.len.ensures.value)) in
+        grind (nothing, way.value-is)
+    ]
+
+pub members-impl-Members-insert-invariant_of-self {𝓁} : ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → members-impl-Members-insert-invariant_of-self-goal {𝓁}
+members-impl-Members-insert-invariant_of-self known =
+    let old = known.args.self.old in
+    let before = known.ranges.self-invariant in
+    elim known.after-if-is_none.branch [
+      | inl way ↦
+          let is_new : old.places known.args.member ≡ None =
+                grind (known.is_none.ensures.value, way.if-is_none.is, known.get.ensures.value) in
+          record {
+            few = grind (way.self-members-is, way.push.ensures.value, length-append old.members [ known.args.member ],
+              known.len-place.ensures.value, way.if-place.is);
+            inverse = λ n place.
+              let after = inverse_after_push old.members old.places known.args.member before.inverse is_new n place in
+              grind (after, way.self-members-is, way.self-places-is, way.push.ensures.value, way.set.ensures.value,
+                known.len-place.ensures.value);
+          }
+      | inr way ↦
+          record {
+            few = grind (way.self-members-is, before.few);
+            inverse = λ n place. grind (way.self-members-is, way.self-places-is, before.inverse n place);
+          }
+      ]
+
+pub members-impl-Members-remove-swap_remove-allowed {𝓁} :
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → members-impl-Members-remove-swap_remove-allowed-goal {𝓁}
+members-impl-Members-remove-swap_remove-allowed known past =
+    let there = (known.ranges.self-invariant.inverse known.args.member known.in-Some.field-0).0
+          (sym known.get-place.ensures.value ∙ known.in-Some.is) in
+    absurd (omega (at_bound known.args.self.old.members known.in-Some.field-0 there, past))
+
+pub members-impl-Members-remove-invariant_of-self {𝓁} : ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → members-impl-Members-remove-invariant_of-self-goal {𝓁}
+members-impl-Members-remove-invariant_of-self known =
+    let old = known.args.self.old in
+    let place = known.in-Some.field-0 in
+    let new = known.borrow-swap_remove.new in
+    let before = known.ranges.self-invariant in
+    let found = (before.inverse known.args.member place).0 (sym known.get-place.ensures.value ∙ known.in-Some.is) in
+    let is = known.swap_remove.ensures.rest
+          ∙ swap_remove_is old.members place known.swap_remove.result (at_bound old.members place found) in
+    record {
+      few = omega (before.few, known.swap_remove.ensures.len);
+      inverse = inverse_after_swap_remove old.members new old.places known.if-place-len.self-places known.args.member place
+        before.inverse found is
+        (elim known.if-place-len.branch [
+        | inl way ↦
+            inl (way.element-value.value, grind (with_elements, way.element-value.is, way.deref.ensures.value),
+              way.self-places-is ∙ way.set.ensures.value
+              ∙ ap (λ map. updated map way.element-value.value (Some place)) known.clear.ensures.value)
+        | inr way ↦
+            inr (omega (way.if-place-len.is, known.len.ensures.value), way.self-places-is ∙ known.clear.ensures.value)
+        ]);
+    }
+
+pub members-impl-Members-remove-returns-clause-gone {𝓁} :
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → members-impl-Members-remove-returns-clause-gone-goal {𝓁}
+members-impl-Members-remove-returns-clause-gone known =
+    let old = known.args.self.old in
+    let place = known.in-Some.field-0 in
+    let inverse = known.ranges.self-invariant.inverse in
+    let found = (inverse known.args.member place).0 (sym known.get-place.ensures.value ∙ known.in-Some.is) in
+    elim known.if-place-len.branch [
+      | inl way ↦
+          grind (left_out old.members known.borrow-swap_remove.new old.places known.args.member place
+              known.swap_remove.result way.element-value.value inverse found known.swap_remove.ensures.rest
+              known.swap_remove.ensures.len (grind (with_elements, way.element-value.is, way.deref.ensures.value)),
+            way.self-places-is, way.set.ensures.value, known.clear.ensures.value, known.end-self)
+      | inr way ↦
+          grind (updated_same old.places known.args.member None, way.self-places-is, known.clear.ensures.value,
+            known.end-self)
+      ]
+
+pub members-impl-Members-remove-returns-clause-others {𝓁} :
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → members-impl-Members-remove-returns-clause-others-goal {𝓁}
+members-impl-Members-remove-returns-clause-others known other apart =
+    let old = known.args.self.old in
+    let place = known.in-Some.field-0 in
+    let inverse = known.ranges.self-invariant.inverse in
+    let found = (inverse known.args.member place).0 (sym known.get-place.ensures.value ∙ known.in-Some.is) in
+    elim known.if-place-len.branch [
+      | inl way ↦
+          grind (others_stay old.members known.borrow-swap_remove.new old.places known.args.member place
+              known.swap_remove.result way.element-value.value inverse found known.swap_remove.ensures.rest
+              known.swap_remove.ensures.len (grind (with_elements, way.element-value.is, way.deref.ensures.value))
+              other apart,
+            way.self-places-is, way.set.ensures.value, known.clear.ensures.value, known.end-self)
+      | inr way ↦
+          grind (updated_other old.places known.args.member None other apart, way.self-places-is,
+            known.clear.ensures.value, known.end-self)
+      ]

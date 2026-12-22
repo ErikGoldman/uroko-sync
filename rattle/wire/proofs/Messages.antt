@@ -5,7 +5,7 @@ mod Messages ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use log2, suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, Ok, Result, Some, inl, inr, length, refl, ◌≤◌, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌
+    Bool, List, Ok, Result, Some, cond, false, inl, inr, length, refl, true, ◌≤◌, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌
 from Rattle.bit_buffer.specs use bits_of, low_bits
 from Rattle.codec.specs.Lemmas.Reading use never_both, same_ok
 use Rattle.wire.crate.needs as needs
@@ -45,6 +45,15 @@ messages-bits_for-returns-clause-holds known = elim known.if-max-eq0.branch [
     let count = way.leading_zeros.ensures.value.above_one (omega only way.if-max-eq0.is) in
     subst (λ width. known.args.max < 2 ^ width) {x = suc (log2 known.args.max)} (omega only (count, way.value-is))
       (lt-log2_self known.args.max)
+]
+
+pub messages-bits_for-returns-clause-is {𝓁} : needs.messages-bits_for-returns-clause-is-goal {𝓁}
+messages-bits_for-returns-clause-is known = elim known.if-max-eq0.branch [
+  | inl way ↦ way.value-is ∙ ap (λ it. cond it 1 (suc (log2 known.args.max))) {x = true} (grind only (way.if-max-eq0.is))
+  | inr way ↦
+    let count = way.leading_zeros.ensures.value.above_one (omega only way.if-max-eq0.is) in
+    (omega only (count, way.value-is))
+    ∙ ap (λ it. cond it 1 (suc (log2 known.args.max))) {x = false} (grind only (way.if-max-eq0.is))
 ]
 
 -- What is left of a word of ones after a shift is ones too.

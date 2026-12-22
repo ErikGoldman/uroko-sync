@@ -1,13 +1,13 @@
 use component::{Archetype, ClientId, Components, FrameData, audience_includes};
 use cue::Cues;
 use registry::Registry;
-use schema::Schema;
-use storage::{Entity, SparseSet};
+use schema::{Schema, guarded};
+use storage::Entity;
 
 use crate::frames::{FrameId, FramePool};
 use crate::slots::{Slot, Slots};
 
-ghost { from Rattle.registry.specs use is_alive, members_at };
+ghost { from Rattle.registry.specs use is_alive };
 
 /// What the server knows of the replicated entities apart from any client.
 #[derive(Drop)]
@@ -128,7 +128,7 @@ impl World {
         }
         for i in 0..archetype.components().len() {
             let place = &archetype.components()[i];
-            if !audience_includes(place.audience, owner, client) || !contains(registry, place.id, entity) {
+            if !audience_includes(place.audience, owner, client) || !guarded::has(registry, place.id, entity) {
                 continue;
             }
             let generation = generation(entry, i + 1);
@@ -179,27 +179,11 @@ fn visible_tags(
     let mut visible = 0;
     for i in 0..archetype.tags().len() {
         let tag = &archetype.tags()[i];
-        if audience_includes(tag.audience, owner, client) && contains(registry, tag.tag, entity) {
+        if audience_includes(tag.audience, owner, client) && guarded::has(registry, tag.tag, entity) {
             visible |= 1 << i;
         }
     }
     visible
-}
-
-/// The members of a component. Panics if the registry hasn't the component, as it has if the schema was made for it.
-#[partial]
-pub(crate) fn entities_with(registry: &Registry, id: Entity) -> &SparseSet
-    ensures { Some result.now ≡ members_at registry.now id }
-{
-    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
-    registry.entities_with(id)
-}
-
-/// Whether the entity has the component. Panics as `entities_with` does.
-#[partial]
-pub(crate) fn contains(registry: &Registry, id: Entity, entity: Entity) -> bool {
-    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
-    registry.contains(id, entity)
 }
 
 /// The live entity at this index. Panics if there is none, as there is for each member of a component.

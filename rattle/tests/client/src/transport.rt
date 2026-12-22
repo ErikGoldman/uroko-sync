@@ -90,6 +90,33 @@ fn the_handshake_asks_with_the_token_and_acknowledges_the_id_until_the_first_upd
 }
 
 #[test]
+fn an_answer_that_comes_late_leaves_a_ready_client_as_it_is() {
+    for late in [accepted_as(1), accepted_as(9), rejected_because(b"late")] {
+        let mut game = Match::connecting(1, |_| {});
+        game.until_ready();
+        let id = game.player(1).client.id();
+        game.player(1).take_events();
+        assert!(game.player(1).process(&late));
+        assert_eq!((game.player(1).client.connection(), game.player(1).client.id()), (Connection::Ready, id));
+        assert_eq!(connection_events(&game.player(1).take_events()), vec![]);
+    }
+}
+
+#[test]
+fn an_update_doesnt_make_a_client_ready_that_the_server_hasnt_accepted() {
+    let mut game = Match::new(1);
+    game.spawn(ROCK, 1);
+    game.server_frame();
+    let update = game.player(1).inbox[0].clone();
+    let mut player = connecting_player();
+    assert!(!player.process(&update));
+    assert_eq!(player.client.connection(), Connection::Connecting);
+    assert!(player.process(&accepted_as(1)));
+    assert!(player.process(&update));
+    assert_eq!(player.client.connection(), Connection::Ready);
+}
+
+#[test]
 fn a_rejection_keeps_its_reason() {
     let mut player = connecting_player();
     assert!(player.process(&rejected_because(b"bad token")));

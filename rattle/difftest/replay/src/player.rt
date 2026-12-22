@@ -44,7 +44,7 @@ pub fn play(seed: u64, frames: Vec<RecordedFrame>) {
     let mut steps = Steps::new(seed + 1_000_000);
     let (mut setup, schema) = schemas::set_up();
     let mut server =
-        Server::new(&mut setup.registry, schema, ServerOptions::new(Protocol::new(network_ids, 255).unwrap()));
+        Server::new(&mut setup.registry, schema, ServerOptions::new(Protocol::new(network_ids, 8).unwrap()));
     let last = match frames.last() {
         Some(last) => last.frame,
         None => 0,

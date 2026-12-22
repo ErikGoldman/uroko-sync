@@ -7,9 +7,9 @@ from Rattle.component.crate.given use
     archetype-impl-Archetype-add_component-given, archetype-impl-Archetype-add_tag-given, archetype-impl-Archetype-is_predictable-given,
     archetype-impl-Archetype-new-given, frame-changed_components-given,
     words-impl-Words-for-i32-N-load-given,
-    words-impl-Words-for-i32-N-store-given
+    words-impl-Words-for-i32-N-store-given, samples-Samples-is_parametric-goal
 from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
-from native.List use get_elem?
+from native.List use get_elem?, length-map
 from RattleGenerated.Prelude use Some, ℕ, ◌<◌, ◌-◌
 from Rattle.component.specs use AreOf, AreTags, FilledTo, all_roll_back, has_changed, signed, test_bit, unsigned
 from Rattle.registry.contracts use registry-Registry-read-Hidden
@@ -69,3 +69,6 @@ archetype-impl-Archetype-add_tag = record {
   loop-i = λ now. (j : ℕ) (one : ReplicateTag) → j < now.i → get_elem? now.self.old.tags j ≡ Some one
       → one.tag.index ≡ now.tag.tag.index → ⊥;
 }
+
+pub samples-Samples-is_parametric {𝓁} : samples-Samples-is_parametric-goal {𝓁}
+samples-Samples-is_parametric = grind length-map

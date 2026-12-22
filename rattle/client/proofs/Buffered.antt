@@ -1,0 +1,147 @@
+-- Each buffered state is kept with what is different from the frame before.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Buffered ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.client.specs use
+    CoversChanges, DisplacesOne, KeptState, KnowsChanges, data_in, data_of, existing_in, existing_of, kept_in, part, present_as, state_of
+from Rattle.client.types use ring-Ring as Ring
+from Rattle.component.specs use has_changed, same_words, test_bit, words_at
+use Rattle.component.specs.Lemmas.Stored as Stored
+from Rattle.component.specs.Lemmas.Slots use every_bit
+from Rattle.component.types use archetype-Archetype as Archetype, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub some_same : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+some_same same = grind only (same)
+
+-- A mask of the components that have changed leaves out only those that both states have with the same words.
+pub unchanged_kept : (archetype : Archetype) (one next : FrameView) (mask : ℕ)
+    → ((i : ℕ) → test_bit mask i ≡ has_changed archetype.components one next i)
+    → CoversChanges archetype (data_of one) (data_of next) mask
+unchanged_kept archetype one next mask is i place at has not_in =
+    let equal : test_bit one.present i && same_words (words_at one archetype.components i) (words_at next archetype.components i) ≡ true =
+          grind (is i, has, not_in) in
+    (grind (equal), Stored.same_words (part one.words.now place) (part next.words.now place) (grind (equal, at, has)))
+
+-- The next frame is put after all that the ring has.
+knows_next : (archetype : Archetype) (mid new : Ring ℕ) (frame : ℕ) → KnowsChanges archetype mid frame
+    → DisplacesOne mid new frame
+    → ((kept : KeptState ℕ) (before : FrameData) → kept_in new frame ≡ Some kept → kept.exists ≡ true
+        → (frame ≡ 0 → ⊥) → existing_in new (frame - 1) ≡ Some before → CoversChanges archetype before (state_of kept) kept.extra)
+    → KnowsChanges archetype new (frame + 1)
+knows_next archetype mid new frame knows displaced here at kept found = elim (same_or_not at frame) [
+      | inl is ↦
+          let found_here : kept_in new frame ≡ Some kept = ap (kept_in new) (sym is) ∙ found in
+          (omega only (is), λ before exists there.
+            here kept before found_here exists (λ zero_now. absurd (grind (found_here, zero_now)))
+              (ap (λ it. existing_in new (it - 1)) (sym is) ∙ there))
+      | inr apart ↦ elim (displaced at apart) [
+          | inr (gone, _) ↦ absurd (grind only (gone, found))
+          | inl same ↦
+              let (earlier, covers) = knows at kept (sym same ∙ found) in
+              (omega only (earlier), λ before exists there.
+                elim (displaced (at - 1) (λ is. absurd (omega only (is, earlier)))) [
+                  | inr (gone, _) ↦ absurd (grind (gone, there))
+                  | inl same_before ↦ covers before exists (ap existing_of (sym same_before) ∙ there)
+                  ])
+          ]
+      ]
+
+pub replica-impl-Buffered-V-changed_since_previous-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → needs.replica-impl-Buffered-V-changed_since_previous-returns-goal {𝓁}
+replica-impl-Buffered-V-changed_since_previous-returns generics known before not_0 there i place at has not_in =
+    elim known.after-match-existing.branch [
+      | inl way ↦
+          let from = way.in-Some.field-0 in
+          let same : data_of from ≡ before =
+                let step : known.wrapping_sub.result ≡ known.args.frame - 1 =
+                      grind (known.wrapping_sub.ensures.value, not_0, known.ranges) in
+                some_same (sym (ap data_in way.in-Some.is) ∙ known.existing.ensures.value
+                  ∙ ap existing_of known.get.ensures.value ∙ ap (existing_in known.args.self.now.states) step ∙ there) in
+          let covers = unchanged_kept known.args.archetype.now from known.args.state way.changed_components.result
+                way.changed_components.ensures.value in
+          let (had, equal) = covers i place at has (grind (way.value-is, not_in)) in
+          (grind (had, same), ap (λ it. part it.words place) (sym same) ∙ equal)
+      | inr way ↦ absurd (grind (way, has, not_in))
+      ]
+
+pub replica-impl-Replica-V-buffer_through-returns-clause-knows_changes {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replica-impl-Replica-V-buffer_through-returns-clause-knows_changes-goal {𝓁}
+replica-impl-Replica-V-buffer_through-returns-clause-knows_changes generics known old new is_old is_new later wide wide' knows =
+    let archetype = known.args.archetype.now in
+    let frame = known.args.frame in
+    let mid = known.after-match-latest.buffered.states in
+    let before : KnowsChanges archetype mid frame × (mid.words.width ≡ old.words.width) =
+          elim known.after-match-latest.branch [
+            | inl way ↦
+                let (shape, _, in_order, still_knows) = way.loop-current.invariant in
+                let as_wide : length way.in-Some.field-0.words.now ≡ old.words.width =
+                      grind (wide, known.latest.ensures.value, way.in-Some.is) in
+                let at_end : way.loop-current.current ≡ frame =
+                      omega only (way.loop-current-test.is, in_order later) in
+                (grind (still_knows later (grind (as_wide, is_old, known.in-Buffered.is)) (grind (knows, is_old, known.in-Buffered.is)),
+                   at_end, way.buffered-is),
+                 grind (shape, way.buffered-is, is_old, known.in-Buffered.is))
+            | inr way ↦
+                (λ at kept found.
+                  let (earlier, covers) = knows at kept (grind (found, way, is_old, known.in-Buffered.is)) in
+                  (omega only (earlier, later), grind (covers, way, is_old, known.in-Buffered.is)),
+                 grind (way, is_old, known.in-Buffered.is))
+            ] in
+    elim known.match-state.branch [
+      | inl way ↦
+          let state = way.in-Some-state.field-0 in
+          let not_0 : frame ≡ 0 → ⊥ = λ is. absurd (omega only (is, later)) in
+          let mask = way.changed_since_previous-changed.result in
+          let put_there : kept_in way.borrow-put.new frame ≡ Some (present_as state mask) =
+                way.put.ensures.kept not_0 (grind (wide', way.in-Some-state.is, before.1)) in
+          let new_is : new ≡ way.borrow-put.new = some_same (sym is_new ∙ grind (known.end-self, known.end-value, way.end-buffered)) in
+          subst (λ ring. KnowsChanges archetype ring (frame + 1)) (sym new_is)
+            (knows_next archetype mid way.borrow-put.new frame before.0 way.put.ensures.displaced (λ kept previous found _ _ there.
+              let is : kept ≡ present_as state mask = some_same (sym found ∙ put_there) in
+              let was : existing_in mid (frame - 1) ≡ Some previous =
+                    elim (way.put.ensures.displaced (frame - 1) (λ same. absurd (omega only (same, later)))) [
+                      | inl same ↦ ap existing_of (sym same) ∙ there
+                      | inr (gone, _) ↦ absurd (grind (gone, there))
+                      ] in
+              subst (λ it. CoversChanges archetype previous (state_of it) it.extra) (sym is)
+                (way.changed_since_previous-changed.ensures.value previous not_0 was)))
+      | inr way ↦
+          let not_0 : frame ≡ 0 → ⊥ = λ is. absurd (omega only (is, later)) in
+          let absent = way.put_nothing-in-None.ensures.kept not_0 in
+          let new_is : new ≡ way.borrow-put_nothing-in-None.new =
+                some_same (sym is_new ∙ grind (known.end-self, known.end-value, way.end-buffered)) in
+          subst (λ ring. KnowsChanges archetype ring (frame + 1)) (sym new_is)
+            (knows_next archetype mid way.borrow-put_nothing-in-None.new frame before.0 way.put_nothing-in-None.ensures.displaced
+              (λ kept _ found exists _ _. absurd (grind (absent, found, exists))))
+      ]
+
+pub update-impl-Changed-mask-returns-clause-covers {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → needs.update-impl-Changed-mask-returns-clause-covers-goal {𝓁}
+update-impl-Changed-mask-returns-clause-covers known known_these i place at has left_out = elim known.after-match-previous.branch [
+      | inr all ↦ absurd (grind (all, left_out, every_bit i (omega only (at_bound known.args.archetype.now.components i at,
+          known.ranges.archetype-invariant.few_components))))
+      | inl way ↦ elim way.match-self.branch [
+          | inl these ↦
+              let last = data_of way.in-Some.field-0 in
+              let is : data_in known.args.previous ≡ Some last = ap data_in way.in-Some.is in
+              let (had, equal) = known_these last these.in-These.field-0 is these.in-These.is i place at has
+                    (grind (left_out, way.value-is, these)) in
+              (last, is, had, equal)
+          | inr unknown ↦
+              let last = data_of way.in-Some.field-0 in
+              let (had, equal) = unchanged_kept known.args.archetype.now way.in-Some.field-0 known.args.state
+                    unknown.changed_components.result unknown.changed_components.ensures.value i place at has
+                    (grind (left_out, way.value-is, unknown)) in
+              (last, ap data_in way.in-Some.is, had, equal)
+          ]
+      ]

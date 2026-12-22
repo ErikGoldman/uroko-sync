@@ -3,17 +3,21 @@
 pub mod Lemmas
 
 from RattleGenerated.Prelude use
-    Bool, List, Ok, Result, cond, drop, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+    Bool, List, Ok, Result, cond, drop, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
 pub from Rattle.bit_buffer.specs use Buffer, append, low_bits
 from Rattle.bit_buffer.specs use bits_of
 from Rattle.wire.types use
     messages-Message as Message, messages-Moment as Moment, messages-Pong as Pong, messages-UpdateHeader as UpdateHeader
 from Rattle.wire.types use
     ConnectAck, ConnectRequest, ConnectResponse, ClientAck, Input, Ping, ServerUpdate, Pong as Answer
+from Prim.Native.Nat use log2, suc
 from native.List use get_or
 
 abbrev pub unread : Buffer → List Bool
 unread buffer = drop buffer.cursor buffer.bits
+
+abbrev pub bits_for : (max : ℕ) → ℕ
+bits_for max = cond (eqb max 0) 1 (suc (log2 max))
 
 abbrev pub Any : {A : Type 0} → A → Type 0
 Any _ = record {}

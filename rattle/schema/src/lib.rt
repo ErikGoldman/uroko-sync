@@ -3,6 +3,13 @@
 #![targets("x86_64-linux")]
 #![total]
 
+pub mod guarded;
+mod input_ring;
+#[cfg(test)]
+mod tests;
+
+pub use input_ring::InputRing;
+
 use std::rc::Rc;
 
 use component::{
@@ -12,11 +19,9 @@ use cue::{CueQueue, Cues};
 use registry::{Key, NameTaken, Registry, SingletonKey};
 use storage::Entity;
 
-#[cfg(test)]
-mod tests;
-
 ghost { from native.List use get_elem? };
 ghost { from Rattle.component.specs use now_of };
+ghost { from Rattle.registry.specs use value_at_index };
 
 /// The frame that is simulated, for jobs to read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
@@ -51,6 +56,8 @@ pub struct Schema<C: Components, Q: Cues> {
     input: Option<Input>,
     seconds_per_frame: f64,
     ghost few_archetypes: { length archetypes < 2 ^ 32 },
+    /// So a state's masks have a bit for each.
+    ghost few_components: { specs.Each (λ archetype. length archetype.components ≤ 63) archetypes },
     ghost sized: { specs.AllSized C-Components.sizes C-Components.error_sizes archetypes },
     ghost of_components: { specs.Each (λ archetype. specs.AreOf (C-Components.ids components) C-Components.sizes C-Components.error_sizes archetype.components) archetypes },
     ghost is_input: { specs.IfSome (specs.IsInput C-Components.sizes) input },
@@ -126,8 +133,7 @@ impl<C: Components, Q: Cues> Schema<C, Q> {
     {
         assert!(component < C::count(), "the input is one of the components");
         let words = self.components.traits(component).words;
-        // A count of `usize::MAX` may stand for more.
-        assert!(words < usize::MAX, "the input fits in memory");
+        assert!(words < 1 << 32, "the input fits in memory");
         self.input = Some(Input { component, words });
     }
 
@@ -194,7 +200,9 @@ impl<C: Components, Q: Cues> Schema<C, Q> {
     }
 
     #[partial]
-    pub fn set_frame(&self, registry: &mut Registry, info: FrameInfo) {
+    pub fn set_frame(&self, registry: &mut Registry, info: FrameInfo)
+        ensures { value_at_index self.now.frame this-call.ends registry.new registry.new.holder.index ≡ Some info }
+    {
         assert!(registry.owns_singleton(&self.frame));
         *registry.write_singleton(&self.frame) = info;
     }

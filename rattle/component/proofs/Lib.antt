@@ -2,9 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Archetypes
+pub mod Capacity
 pub mod Components
 pub mod Frames
+pub mod IndexMap
 pub mod References
+pub mod Rows
+pub mod Samples
 pub mod Words
 
 pub from Archetypes use
@@ -13,9 +17,18 @@ pub from Archetypes use
     archetype-impl-Archetype-add_component-overflow_add-words,
     archetype-impl-Archetype-add_component-returns-clause-are_of,
     archetype-impl-Archetype-add_tag-returns-clause-are_tags, archetype-impl-Archetype-add_tag-invariant_of-self,
+    archetype-impl-Archetype-component-returns-clause-there,
+    archetype-impl-Archetype-component-returns-clause-within, archetype-impl-Archetype-words-returns-clause-few,
     archetype-impl-Archetype-is_predictable-loop-i-preserved,
     archetype-impl-Archetype-is_predictable-returns,
     archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back
+pub from Capacity use capacity-impl-Capacity-place_of-returns
+pub from IndexMap use
+    index_map-impl-IndexMap-clear-returns, index_map-impl-IndexMap-clear_all-returns, index_map-impl-IndexMap-get-returns,
+    index_map-impl-IndexMap-set-returns
+pub from Samples use
+    samples-impl-Samples-S-add-invariant_of-self, samples-impl-Samples-S-add-returns-clause-others,
+    samples-impl-Samples-S-add-returns-clause-there
 pub from Components use
     components-impl-Components-for-Entry-C-Rest-quantize-returns,
     components-impl-Components-for-Entry-C-Rest-deserialize-returns,
@@ -33,6 +46,8 @@ pub from Frames use
     frame-impl-FrameView-a-has-returns
 pub from References use
     references-write_reference-returns
+pub from Rows use
+    rows-impl-Rows-row_mut-returns-clause-after, rows-impl-Rows-row_mut-returns-clause-others
 pub from Words use
     words-impl-Words-for-i32-N-load-loop-i-preserved, words-impl-Words-for-i32-N-load-returns,
     words-impl-Words-for-i32-N-store-loop-i-preserved, words-impl-Words-for-i32-N-store-returns

@@ -1,9 +1,20 @@
--- The bits that start a record, and those of a cue.
+-- The bits of a record: those that start it, those of a cue, and those of an entity's state.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
-pub from Rattle.component.specs use AreSized, IfSome, IsSize, Laid
-pub from Rattle.wire.specs use Any, Buffer, ReadsBack, append, earlier_frame, low_bits, network_id
-from Rattle.record.types use cues-ReceivedCue as ReceivedCue, start-RecordKind as RecordKind, start-StateKind as StateKind, DeltaFrom, Full
+pub mod Lemmas
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, length, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌++◌,
+    ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌||◌
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.component.specs.Lemmas.Parts use replaced
+from Rattle.core.specs.Sequences.Slice use between
+
+from native.List use get_elem?, replicate
+pub from Rattle.component.specs use test_bit, AreSized, IfOk, IfSome, IsSize, Laid, has_changed
+pub from Rattle.wire.specs use Any, Buffer, ReadsBack, append, bits_for, earlier_frame, low_bits, network_id, unread
+from Rattle.record.types use
+    cues-ReceivedCue as ReceivedCue, start-RecordKind as RecordKind, start-StateKind as StateKind, DeltaFrom, Full
 
 abbrev pub record_kind : (short_bits : ℕ) → RecordKind → List Bool
 record_kind short_bits kind = kind.destroys ∷ network_id short_bits kind.network_id
@@ -46,3 +57,136 @@ abbrev pub CueFits : {V : Type 0} (kind_of : V → ℕ) (portable : V → Bool) 
 CueFits _ _ None = record {}
 CueFits kind_of portable (Some received) =
     (received.frame < 2 ^ 32) × (kind_of received.value < 2 ^ 16) × (portable received.value ≡ true)
+
+-- ---- An entity's state
+
+abbrev pub data_of : FrameView → FrameData
+data_of frame = record { tags = frame.tags; present = frame.present; words = frame.words.now }
+
+abbrev pub part : List ℕ → ArchetypeComponent → List ℕ
+part words place = between words place.offset (place.offset + place.words)
+
+-- What a component is encoded against, if there is a baseline and it has the component.
+abbrev pub part_before : Option FrameView → (i : ℕ) → ArchetypeComponent → Option (List ℕ)
+part_before None _ _ = None
+part_before (Some frame) i place = cond (test_bit frame.present i) (Some (part frame.words.now place)) None
+
+-- The components from the one at `i` on, those of them that are in `sent`. If they come with their numbers, each of
+-- those has `number_bits`; if not, that is 0.
+abbrev pub component_bits : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView)
+    (number_bits : ℕ) (words : List ℕ) (sent i : ℕ) → List ArchetypeComponent → List Bool
+component_bits _ _ _ _ _ _ [] = []
+component_bits encoded baseline number_bits words sent i (place ∷ rest) =
+    cond (test_bit sent i)
+      (low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) (part words place)) []
+    ++ component_bits encoded baseline number_bits words sent (i + 1) rest
+
+-- A component can be read with this baseline, or without one.
+abbrev pub Serves : (portable : ℕ → List ℕ → Bool) (baseline : Option FrameView) (i : ℕ) → ArchetypeComponent → Type 0
+Serves _ None _ _ = ⊤
+Serves portable (Some frame) i place =
+    (test_bit frame.present i ≡ true) × (portable place.index (part frame.words.now place) ≡ true)
+
+abbrev pub CanSend : (portable : ℕ → List ℕ → Bool) (baseline : Option FrameView) (words : List ℕ) (sent : ℕ)
+    → List ArchetypeComponent → Type 0
+CanSend portable baseline words sent components =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit sent i ≡ true
+    → (portable place.index (part words place) ≡ true) × Serves portable baseline i place
+
+-- The components in `sent` can be sent, and the others are what the reader has already.
+abbrev pub Carries : (portable : ℕ → List ℕ → Bool) (baseline : Option FrameView) (start words : List ℕ) (sent : ℕ)
+    → List ArchetypeComponent → Type 0
+Carries portable baseline start words sent components =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+    → (test_bit sent i ≡ true → (portable place.index (part words place) ≡ true) × Serves portable baseline i place)
+      × (test_bit sent i ≡ false → part words place ≡ part start place)
+
+-- An entity's tags if they are in `slots`, where they are the first, and then its components, all numbered alike.
+abbrev pub state_bits : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView)
+    (number_bits tag_count : ℕ) → List ArchetypeComponent → (slots tags : ℕ) (words : List ℕ) → List Bool
+state_bits encoded baseline number_bits tag_count components slots tags words =
+    cond (test_bit slots 0) (low_bits number_bits 0 ++ low_bits tag_count tags) []
+    ++ component_bits encoded baseline number_bits words (slots / 2) 0 components
+
+-- `slots` has all that differs from what the reader has.
+abbrev pub CarriesAll : (portable : ℕ → List ℕ → Bool) (baseline : Option FrameView) (start : FrameData) (tag_count : ℕ)
+    → List ArchetypeComponent → (slots tags : ℕ) (words : List ℕ) → Type 0
+CarriesAll portable baseline start tag_count components slots tags words =
+    (length words ≡ length start.words)
+    × (test_bit slots 0 ≡ true → (0 < tag_count) × (tags < 2 ^ tag_count))
+    × (test_bit slots 0 ≡ false → tags ≡ start.tags)
+    × Carries portable baseline start.words words (slots / 2) components
+
+-- Whatever the entity has now can be sent against this baseline.
+abbrev pub CanSendAll : (portable : ℕ → List ℕ → Bool) (baseline : Option FrameView) (current : FrameView)
+    → List ArchetypeComponent → Type 0
+CanSendAll portable baseline current components =
+    CanSend portable baseline current.words.now current.present components
+
+-- `slots` are those that differ, of the tags and of the components in `mask`.
+abbrev pub AreChanges : List ArchetypeComponent → (baseline current : FrameView) (mask slots : ℕ) → Type 0
+AreChanges components baseline current mask slots =
+    (slots < 2 ^ (length components + 1))
+    × (test_bit slots 0 ≡ not (eqb current.tags baseline.tags))
+    × ((i : ℕ) → i < length components
+        → test_bit (slots / 2) i
+          ≡ has_changed components baseline (record current { present = bit_and current.present mask }) i)
+
+-- How many components from the one at `i` on are in `sent`.
+abbrev pub sent_count : (sent i : ℕ) → List ArchetypeComponent → ℕ
+sent_count _ _ [] = 0
+sent_count sent i (_ ∷ rest) = cond (test_bit sent i) 1 0 + sent_count sent (i + 1) rest
+
+abbrev pub slot_count : (slots : ℕ) → List ArchetypeComponent → ℕ
+slot_count slots components = cond (test_bit slots 0) 1 0 + sent_count (slots / 2) 0 components
+
+-- How many slots there are, and then each one's number and its value.
+abbrev pub listed_bits : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (tag_count : ℕ) → List ArchetypeComponent
+    → (slots tags : ℕ) (words : List ℕ) → List Bool
+listed_bits encoded tag_count components slots tags words =
+    low_bits 16 (slot_count slots components)
+    ++ state_bits encoded None (bits_for (length components)) tag_count components slots tags words
+
+-- A mask of the slots that there are, and then their values.
+abbrev pub masked_bits : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (tag_count : ℕ) → List ArchetypeComponent
+    → (slots tags : ℕ) (words : List ℕ) → List Bool
+masked_bits encoded tag_count components slots tags words =
+    low_bits (length components + 1) slots ++ state_bits encoded None 0 tag_count components slots tags words
+
+-- A whole state is in one form or the other.
+abbrev pub full_bits : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (tag_count : ℕ) → List ArchetypeComponent
+    → (as_mask : Bool) (slots tags : ℕ) (words : List ℕ) → List Bool
+full_bits encoded tag_count components as_mask slots tags words =
+    as_mask ∷ cond as_mask (masked_bits encoded tag_count components slots tags words)
+      (listed_bits encoded tag_count components slots tags words)
+
+-- A frame with no component in it yet.
+abbrev pub no_components : (tags words : ℕ) → FrameData
+no_components tags words = record { tags = tags; present = 0; words = replicate words 0 }
+
+-- `slots` are those that there are, of the tags and of the components in `mask`.
+abbrev pub AreThere : List ArchetypeComponent → (tag_count : ℕ) (current : FrameView) (mask slots : ℕ) → Type 0
+AreThere components tag_count current mask slots =
+    (slots < 2 ^ (length components + 1))
+    × (test_bit slots 0 ≡ ltb 0 tag_count)
+    × ((i : ℕ) → i < length components → test_bit (slots / 2) i ≡ test_bit (bit_and current.present mask) i)
+
+abbrev pub with_part : FrameData → (i : ℕ) → ArchetypeComponent → List ℕ → FrameData
+with_part frame i place words = record {
+  tags = frame.tags;
+  present = bit_or frame.present (2 ^ i);
+  words = replaced frame.words words place.offset (place.offset + place.words);
+}
+
+-- Of the first `count` components, only those in `sent` may be different.
+abbrev pub KeptUnsent : List ArchetypeComponent → (old new : FrameData) → (sent count : ℕ) → Type 0
+KeptUnsent components old new sent count =
+    (k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place
+    → (ltb k count && test_bit sent k) ≡ false
+    → (test_bit new.present k ≡ test_bit old.present k) × (part new.words place ≡ part old.words place)
+
+-- The frame now has these words, and the first `count` components in `sent` besides those that it had.
+abbrev pub Received : (old new : FrameData) (words : List ℕ) (sent count : ℕ) → Type 0
+Received old new words sent count =
+    (new.words ≡ words) × (new.tags ≡ old.tags)
+    × ((k : ℕ) → test_bit new.present k ≡ (test_bit old.present k || (ltb k count && test_bit sent k)))

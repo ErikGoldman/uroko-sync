@@ -1,27 +1,24 @@
-use bandwidth::{Budget, Flushed};
 use bit_buffer::BitBuffer;
-use component::{ClientId, Components, NO_CLIENT, NetworkId};
-use cue::{Cues, Emitted, MAX_CUE_BITS, Played};
+use component::{Capacity, ClientId, Components, NO_CLIENT, NetworkId};
+use cue::{Cues, Emitted};
 use registry::Registry;
-use schema::{FrameInfo, Schema};
-use std::cell::RefCell;
+use schema::{FrameInfo, Schema, guarded};
 use std::collections::HashMap;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
-use std::rc::Rc;
 use storage::Entity;
 use trace::{EventKind, NoTrace, Tracer};
 
-use crate::changes::{Arrivals, ChangedSlots, Watch};
-use crate::clients::{Client, Clients};
-use crate::flush::{Flush, FlushBuffers};
+use crate::changes::{Arrivals, Watch};
+use crate::clients::{Client, Clients, Identity};
+use crate::flush::FlushBuffers;
 use crate::host::{Destroyed, Event, FrameBatch, Host, PeerId, SimulatedFrame};
 use crate::inputs::{InputStats, Inputs};
 use crate::options::ServerOptions;
-use crate::replication::{ClientReferences, Replication};
+use crate::replication::Replication;
+use crate::slot_set::SlotSet;
 use crate::subscribers::{SubscriberId, Subscribers};
-use crate::tracked::PendingCue;
-use crate::world::{World, entities_with, entity_at};
+use crate::world::{World, entity_at};
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.storage.specs.Lists use is_some };
@@ -42,23 +39,13 @@ pub struct ServerStats {
     pub long_ticks: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub struct BandwidthStats {
-    /// Whether the server finds out what the connection can take, rather than to send a fixed amount.
-    pub adapts: bool,
-    pub target_bytes_per_second: f64,
-    pub available_bytes: f64,
-    pub in_flight_bytes: usize,
-    pub delivered_bytes: u64,
-    pub loss_rate: f32,
-}
-
 /// Sends a registry's replicated entities to clients, as they change.
 #[derive(Drop)]
 #[keyed_by(Components, Cues)]
 pub struct Server<C: Components, Q: Cues, T: Tracer = NoTrace> {
     pub(crate) schema: Schema<C, Q>,
     pub(crate) options: ServerOptions,
+    input_capacity: Capacity,
     pub(crate) world: World,
     pub(crate) clients: Clients<C>,
     pub(crate) frame: u32,
@@ -72,12 +59,12 @@ pub struct Server<C: Components, Q: Cues, T: Tracer = NoTrace> {
     arrivals: Arrivals,
     has_looked: bool,
     subscribers: Subscribers,
-    changed: ChangedSlots,
+    changed: SlotSet,
     destroyed: Vec<Destroyed>,
     /// The cues of the last frame.
     pub(crate) cues: Vec<Emitted<Q::Value>>,
     pub(crate) cue_value: BitBuffer,
-    buffers: FlushBuffers,
+    pub(crate) buffers: FlushBuffers,
     pub(crate) tracer: T,
 }
 
@@ -99,12 +86,16 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         options: ServerOptions,
         tracer: T,
     ) -> Server<C, Q, T> {
-        assert!(options.is_valid());
+        assert!(options.is_valid(), "the options are valid");
+        let Some(input_capacity) = Capacity::of(options.input_capacity_frames) else {
+            panic!("valid options have an input capacity");
+        };
         schema.set_frame(registry, FrameInfo { frame: 0, authoritative: true });
         let watch = Watch::new(&schema);
         Server {
             schema,
             options,
+            input_capacity,
             world: World::new(),
             clients: Clients::new(),
             frame: 0,
@@ -116,7 +107,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             arrivals: Arrivals::new(),
             has_looked: false,
             subscribers: Subscribers::new(),
-            changed: ChangedSlots::new(),
+            changed: SlotSet::new(),
             destroyed: Vec::new(),
             cues: Vec::new(),
             cue_value: BitBuffer::new(),
@@ -262,9 +253,9 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             return;
         }
         let owners = self.schema.owner.id();
-        let owned = entities_with(registry, owners).len();
+        let owned = guarded::entities_with(registry, owners).len();
         for position in 0..owned {
-            let Some(&index) = entities_with(registry, owners).members().get(position) else {
+            let Some(&index) = guarded::entities_with(registry, owners).members().get(position) else {
                 break;
             };
             let entity = entity_at(registry, index);
@@ -402,126 +393,6 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         self.clients.destroy(slot, entity, self.frame, &mut self.world.frames);
     }
 
-    #[partial]
-    fn publish_cue(&mut self, registry: &mut Registry, index: usize) {
-        let Some(cue) = self.cues.get(index) else {
-            return;
-        };
-        let entity = cue.entity;
-        let kind = self.schema.cue_kind(&cue.value);
-        let Some(slot) = self.world.slots.of_entity(entity) else {
-            return;
-        };
-        self.trace_cue_emitted(slot, index);
-        let owner = self.schema.owner_of(registry, entity);
-        for i in 0..self.clients.all.len() {
-            let (Some(cue), Some(client)) = (self.cues.get(index), self.clients.all.get_mut(i)) else {
-                continue;
-            };
-            if cue.only_to_owner && owner != client.id {
-                continue;
-            }
-            if client.is_local {
-                let played = Played { frame: cue.frame, late_seconds: 0.0 };
-                self.schema.cues.play(registry, cue.entity, &cue.value, played);
-                continue;
-            }
-            let Some(replication) = &mut client.replication else {
-                continue;
-            };
-            let mut references = ClientReferences {
-                slots: &self.world.slots,
-                entities: &mut replication.entities,
-                width: self.options.protocol.network_ids(),
-                source: slot,
-            };
-            self.cue_value.clear();
-            self.schema.cues.serialize(&cue.value, &mut references, &mut self.cue_value);
-            assert!(self.cue_value.bit_size() <= MAX_CUE_BITS);
-            let value = self.cue_value.clone();
-            let pending = PendingCue { frame: cue.frame, expires: cue.expires, kind, value };
-            replication.entities.add_cue(slot, pending);
-            replication.entities.mark_dirty(slot, self.frame, &self.world.frames);
-            let id = client.id;
-            self.trace_cue_payload(id, slot, index);
-        }
-    }
-
-    #[partial]
-    fn flush_all<H: Host>(&mut self, registry: &Registry, host: &mut H) {
-        for i in 0..self.clients.all.len() {
-            if self.clients.flushes_itself(i) {
-                self.begin_budget(i);
-                self.flush_at(registry, i, usize::MAX, host);
-            }
-        }
-    }
-
-    /// Adds a tick's worth to the client's budget, and returns what there is then. For a client that shares its budget
-    /// with another server's, the caller does this once for both, and then flushes each. 0 if there is no such client.
-    pub fn begin_bandwidth_tick(&mut self, client: ClientId) -> usize {
-        match self.clients.place_of(client) {
-            Some(place) => self.begin_budget(place),
-            None => 0,
-        }
-    }
-
-    fn begin_budget(&mut self, place: usize) -> usize {
-        let Some(Client { replication: Some(replication), .. }) = self.clients.all.get(place) else {
-            return 0;
-        };
-        let Ok(mut budget) = replication.budget.try_borrow_mut() else {
-            return 0;
-        };
-        match &self.options.bandwidth {
-            Some(bandwidth) => budget.begin_tick(bandwidth, self.schema.seconds_per_frame()),
-            None => budget.begin_fixed_tick(self.options.bytes_per_tick),
-        }
-    }
-
-    /// Sends one client what it may have of what it lacks, up to `allowance` bytes. Does nothing if there is no such
-    /// client, or if it isn't ready.
-    #[partial]
-    pub fn flush<H: Host>(
-        &mut self,
-        registry: &Registry,
-        client: ClientId,
-        allowance: usize,
-        host: &mut H,
-    ) -> Flushed {
-        match self.clients.place_of(client) {
-            Some(place) => self.flush_at(registry, place, allowance, host),
-            None => Flushed::default(),
-        }
-    }
-
-    #[partial]
-    fn flush_at<H: Host>(&mut self, registry: &Registry, place: usize, allowance: usize, host: &mut H) -> Flushed {
-        let client_count = self.clients.all.len();
-        let Some(client) = self.clients.all.get_mut(place) else {
-            return Flushed::default();
-        };
-        let input_ack = client.acknowledged_input();
-        let Some(replication) = &mut client.replication else {
-            return Flushed::default();
-        };
-        let remaining = replication.budget.borrow().sendable_bytes().min(allowance);
-        let flush = Flush {
-            registry,
-            schema: &self.schema,
-            options: &self.options,
-            world: &mut self.world,
-            host,
-            tracer: &mut self.tracer,
-            buffers: &mut self.buffers,
-            frame: self.frame,
-            input_ack,
-            client_count,
-            remaining,
-        };
-        flush.run(replication)
-    }
-
     /// Connects a client that needs no handshake, with its id as its peer. False if it is there already.
     pub fn add_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool {
         self.connect(client as PeerId, client, true, host)
@@ -533,7 +404,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             return None;
         }
         let id = self.clients.free_id()?;
-        if !self.clients.add(Client::local(id, self.new_inputs())) {
+        if !self.clients.add(Identity { id, peer: None }, Client::new(self.new_inputs(), MaybeNan::new(0.0))) {
             return None;
         }
         self.trace_connection(EventKind::ClientConnected, id);
@@ -550,11 +421,11 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             return false;
         }
         let since_response = MaybeNan::new(self.options.connect_resend_seconds);
-        let mut client = Client::remote(id, peer, self.new_inputs(), since_response);
+        let mut client = Client::new(self.new_inputs(), since_response);
         if ready {
             client.replication = Some(self.new_replication(id, peer));
         }
-        if !self.clients.add(client) {
+        if !self.clients.add(Identity { id, peer: Some(peer) }, client) {
             return false;
         }
         self.stats.accepted = self.stats.accepted.saturating_add(1);
@@ -567,7 +438,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     }
 
     fn new_inputs(&self) -> Option<Inputs<C>> {
-        Inputs::new(self.schema.input()?, self.options.input_capacity_frames)
+        Some(Inputs::new(self.schema.input()?, self.input_capacity))
     }
 
     pub(crate) fn new_replication(&self, client: ClientId, peer: PeerId) -> Replication {
@@ -579,15 +450,15 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         let Some(place) = self.clients.place_of(client) else {
             return false;
         };
-        let Some(mut removed) = self.clients.remove(place) else {
+        let Some((who, mut removed)) = self.clients.remove(place) else {
             return false;
         };
         if let Some(replication) = &mut removed.replication {
             replication.clear(&mut self.world.frames);
         }
-        if !removed.is_local {
+        if let Some(peer) = who.peer {
             self.stats.removed = self.stats.removed.saturating_add(1);
-            host.event(Event::Removed { peer: removed.peer, client });
+            host.event(Event::Removed { peer, client });
         }
         self.trace_connection(EventKind::ClientDisconnected, client);
         true
@@ -598,15 +469,11 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     }
 
     pub fn client_count(&self) -> usize {
-        self.clients.all.len()
+        self.clients.len()
     }
 
     pub fn client_ids(&self) -> Vec<ClientId> {
-        let mut ids = Vec::new();
-        for client in &self.clients.all {
-            ids.push(client.id);
-        }
-        ids
+        self.clients.ids()
     }
 
     /// What the client calls the entity, or `NONE` if it was never told of it.
@@ -617,8 +484,13 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    fn replication_of(&self, client: ClientId) -> Option<&Replication> {
-        self.clients.all.get(self.clients.place_of(client)?)?.replication.as_ref()
+    pub(crate) fn replication_of(&self, client: ClientId) -> Option<&Replication> {
+        self.clients.get(self.clients.place_of(client)?)?.replication.as_ref()
+    }
+
+    pub(crate) fn client_mut(&mut self, client: ClientId) -> Option<&mut Client<C>> {
+        let place = self.clients.place_of(client)?;
+        self.clients.get_mut(place)
     }
 
     pub fn is_replicated(&self, entity: Entity) -> bool {
@@ -653,61 +525,11 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
 
     pub fn input_stats(&self, client: ClientId) -> InputStats {
         match self.clients.place_of(client) {
-            Some(place) => match self.clients.all.get(place) {
+            Some(place) => match self.clients.get(place) {
                 Some(client) => client.input_stats(),
                 None => InputStats::default(),
             },
             None => InputStats::default(),
         }
-    }
-
-    pub fn bandwidth_stats(&self, client: ClientId) -> BandwidthStats {
-        if !self.has_client(client) {
-            return BandwidthStats::default();
-        }
-        if self.options.bandwidth.is_none() {
-            let bytes: MaybeNan<f64> = self.options.bytes_per_tick.cast();
-            let per_second = bytes / MaybeNan::new(self.schema.seconds_per_frame());
-            return BandwidthStats {
-                target_bytes_per_second: f64::from_bits(per_second.to_bits()),
-                available_bytes: f64::from_bits(bytes.to_bits()),
-                ..BandwidthStats::default()
-            };
-        }
-        match self.replication_of(client) {
-            Some(replication) => {
-                let Ok(budget) = replication.budget.try_borrow() else {
-                    return BandwidthStats::default();
-                };
-                BandwidthStats {
-                    adapts: true,
-                    target_bytes_per_second: f64::from_bits(budget.target_bytes_per_second().to_bits()),
-                    available_bytes: f64::from_bits(budget.available_bytes().to_bits()),
-                    in_flight_bytes: budget.in_flight_bytes(),
-                    delivered_bytes: budget.delivered_bytes(),
-                    loss_rate: f32::from_bits(budget.loss_rate().to_bits()),
-                }
-            }
-            None => BandwidthStats::default(),
-        }
-    }
-
-    pub fn budget(&self, client: ClientId) -> Option<Rc<RefCell<Budget>>> {
-        Some(self.replication_of(client)?.budget.clone())
-    }
-
-    /// Lets the client share a budget with others, such as its replay from another server. `tick` doesn't send to it
-    /// from then on: call `begin_bandwidth_tick` for one of them, and then `flush` for all, with what
-    /// `bandwidth::Sharing::run` allots to each. Give each of them the same budget. False if there is no such client, or if it isn't ready.
-    pub fn share_budget(&mut self, client: ClientId, budget: Rc<RefCell<Budget>>) -> bool {
-        let Some(place) = self.clients.place_of(client) else {
-            return false;
-        };
-        let Some(Client { replication: Some(replication), .. }) = self.clients.all.get_mut(place) else {
-            return false;
-        };
-        replication.budget = budget;
-        replication.shares_budget = true;
-        true
     }
 }

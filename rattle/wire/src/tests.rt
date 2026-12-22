@@ -82,18 +82,19 @@ fn messages_read_back_from_three_bits() {
 
 #[test]
 #[partial]
-fn packet_ids_take_as_many_bits_as_the_pending_acks_need() {
+fn packet_ids_go_up_to_the_largest_that_fits_their_bits() {
     for (most, bits) in [(0, 1), (1, 1), (2, 2), (3, 2), (255, 8), (256, 9), (u32::MAX, 32)] {
         assert!(bits_for(most) == bits);
     }
-    assert!(Protocol::new(NetworkIdWidth::standard(), 0).is_none());
-    for (pending, bits, last) in [(1, 1, 1), (255, 8, 255), (256, 9, 511), (u32::MAX, 32, u32::MAX)] {
-        let protocol = Protocol::new(NetworkIdWidth::standard(), pending).unwrap();
+    for bits in [0, 33] {
+        assert!(Protocol::new(NetworkIdWidth::standard(), bits).is_none());
+    }
+    for (bits, last) in [(1, 1), (8, 255), (9, 511), (32, u32::MAX)] {
+        let protocol = Protocol::new(NetworkIdWidth::standard(), bits).unwrap();
         assert!(protocol.packet_id_bits() == bits);
         assert!(protocol.max_packet_id() == last);
-        assert!(protocol.max_pending_acks() == pending);
     }
-    assert!(Protocol::new(NetworkIdWidth::standard(), 255) == Some(Protocol::default()));
+    assert!(Protocol::new(NetworkIdWidth::standard(), 12) == Some(Protocol::default()));
 }
 
 #[test]

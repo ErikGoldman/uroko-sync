@@ -2,8 +2,8 @@ use std::marker::PhantomData;
 
 use bit_buffer::BitBuffer;
 use codec::DecodeError;
-use component::{Components, Frames, NoReferences};
-use schema::Input;
+use component::{Capacity, Components, Frames, NoReferences};
+use schema::{Input, InputRing};
 use wire::{INPUT_COUNT_BITS, read_flag, read_number};
 
 ghost { from native.List use get_elem? };
@@ -26,9 +26,7 @@ pub(crate) struct Inputs<C: Components> {
     /// Which component the input is, and how many words it has.
     component: usize,
     size: usize,
-    /// The frame that is stored at each place, or 0. A frame's place is its number modulo the length.
-    frames: Vec<u32>,
-    words: Vec<u32>,
+    kept: InputRing,
     latest: Vec<u32>,
     applied: Vec<u32>,
     acknowledged: u32,
@@ -40,27 +38,21 @@ pub(crate) struct Inputs<C: Components> {
     stats: InputStats,
     codecs: PhantomData<C>,
     ghost is_input: { get_elem? C-Components.sizes component ≡ Some size },
-    ghost ring: { 0 < length frames × length words ≡ length frames * size },
+    ghost width: { kept.inputs.width ≡ size },
     ghost sized: {
         (length latest ≡ size) × (length applied ≡ size) × (length decoded ≡ size) × (length previous ≡ size)
     },
 }
 
 impl<C: Components> Inputs<C> {
-    /// `capacity` is a power of two. None if it is 0, or if the inputs of so many frames don't fit in memory.
-    pub fn new(input: Input, capacity: usize) -> Option<Inputs<C>>
+    pub fn new(input: Input, capacity: Capacity) -> Inputs<C>
         requires { specs.IsInput C-Components.sizes input }
     {
-        if capacity == 0 {
-            return None;
-        }
         let Input { component, words: size } = input;
-        let words = capacity.checked_mul(size)?;
-        Some(Inputs {
+        Inputs {
             component,
             size,
-            frames: vec![0; capacity],
-            words: vec![0; words],
+            kept: InputRing::new(input, capacity),
             latest: vec![0; size],
             applied: vec![0; size],
             acknowledged: 0,
@@ -71,7 +63,7 @@ impl<C: Components> Inputs<C> {
             previous: vec![0; size],
             stats: InputStats::default(),
             codecs: PhantomData,
-        })
+        }
     }
 
     /// The latest frame that the client needn't send again.
@@ -83,23 +75,11 @@ impl<C: Components> Inputs<C> {
         self.stats
     }
 
-    fn place(&self, frame: u32) -> usize
-        ensures { result < length self.now.frames }
-        ensures small { result < 2 ^ 32 }
-    {
-        frame as usize & (self.frames.len() - 1)
-    }
-
-    fn stored(&self, frame: u32) -> Option<&[u32]> {
-        let place = self.place(frame);
-        if frame != 0 && self.frames[place] == frame { Some(input_at(&self.words, place, self.size)) } else { None }
-    }
-
     /// Takes the input of the client that is on the server itself. Panics if it hasn't the input's size.
     #[partial]
     pub fn set_local(&mut self, frame: u32, input: &[u32]) {
         assert!(input.len() == self.size, "an input has the size of its component");
-        put(&mut self.frames, &mut self.words, self.size, frame, input);
+        self.kept.put(frame, input);
         self.latest.copy_from_slice(input);
         self.has_latest = true;
         self.acknowledged = self.acknowledged.max(frame);
@@ -138,9 +118,8 @@ impl<C: Components> Inputs<C> {
             self.decoded.fill(0);
             return true;
         }
-        let place = self.place(frame);
-        if self.frames[place] == frame {
-            self.decoded.copy_from_slice(input_at(&self.words, place, self.size));
+        if let Some(known) = self.kept.get(frame) {
+            self.decoded.copy_from_slice(known);
             return true;
         }
         let is_latest = self.has_latest && frame == self.acknowledged;
@@ -173,7 +152,7 @@ impl<C: Components> Inputs<C> {
             return Err(DecodeError::Invalid);
         }
         if frame > self.acknowledged {
-            put(&mut self.frames, &mut self.words, self.size, frame, &self.decoded);
+            self.kept.put(frame, &self.decoded);
             self.latest.copy_from_slice(&self.decoded);
             self.has_latest = true;
             self.acknowledged = frame;
@@ -190,8 +169,7 @@ impl<C: Components> Inputs<C> {
             self.stats.starved = self.stats.starved.saturating_add(1);
         }
         if newest != 0 {
-            let place = self.place(newest);
-            self.applied.copy_from_slice(input_at(&self.words, place, self.size));
+            self.applied.copy_from_slice(self.kept.at(newest));
             self.applied_frame = newest;
             self.has_applied = true;
             self.stats.latest_applied = newest;
@@ -207,8 +185,7 @@ impl<C: Components> Inputs<C> {
     /// The newest frame up to this one that has an input and is after the one applied last, or 0. Only frames that the
     /// ring still holds are looked at.
     fn newest_unused(&self, frame: u32) -> u32 {
-        let window = self.frames.len().min(u32::MAX as usize) as u32;
-        for back in 0..window {
+        for back in 0..self.kept.capacity().frames() as u32 {
             if back >= frame {
                 break;
             }
@@ -216,7 +193,7 @@ impl<C: Components> Inputs<C> {
             if candidate <= self.applied_frame {
                 break;
             }
-            if self.stored(candidate).is_some() {
+            if self.kept.get(candidate).is_some() {
                 return candidate;
             }
         }
@@ -240,23 +217,4 @@ impl<C: Components> Inputs<C> {
     {
         self.component
     }
-}
-
-/// The input at a place of the ring.
-fn input_at(words: &[u32], place: usize, size: usize) -> &[u32]
-    requires { (place + 1) * size ≤ length words.now }
-    requires small { place < 2 ^ 32 }
-    ensures { length result.now ≡ size }
-{
-    &words[place * size..(place + 1) * size]
-}
-
-/// Stores an input in the ring.
-fn put(frames: &mut Vec<u32>, words: &mut Vec<u32>, size: usize, frame: u32, input: &[u32])
-    requires { 0 < length frames.old × length words.old ≡ length frames.old * size × length input.now ≡ size }
-    ensures { length frames.new ≡ length frames.old × length words.new ≡ length words.old }
-{
-    let place = frame as usize & (frames.len() - 1);
-    frames[place] = frame;
-    words[place * size..(place + 1) * size].copy_from_slice(input);
 }

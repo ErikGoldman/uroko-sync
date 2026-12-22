@@ -6,16 +6,15 @@ from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.replay.crate.given use
     recorder-impl-Recorder-T-write_entity-given, recorder-impl-Recorder-T-write_records-given,
-    replayed-impl-ReplayedEntities-2-apply_components-given, replayed-remove_absent-given, replayed-apply_tags-given,
+    replayed-impl-ReplayedEntities-2-apply_components-given, replayed-remove_absent-given,
     recording-impl-Recording-first_after-given, recording-impl-Recording-last_full-given
 from Rattle.std.contracts use string-String-read-Hidden
-from Rattle.component.specs use test_bit
-from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+from Rattle.component.specs use KeptOutside, test_bit
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
 from native.List use get_elem?
 from RattleGenerated.Prelude use Option, Some, ◌<◌, true, false
-from Rattle.replay.specs use AppliedUpTo, Entry, KeptOutside, PlacesApart, Readable, entries_bits
+from Rattle.replay.specs use AppliedUpTo, Entry, PlacesApart, Readable, entries_bits
 from Rattle.wire.specs use unread
-from Rattle.registry.specs use alive, contains
 
 abbrev pub recording-impl-Recording-first_after {𝓁} : recording-impl-Recording-first_after-given {𝓁, _}
 recording-impl-Recording-first_after = record {
@@ -65,15 +64,4 @@ replayed-remove_absent generics = record {
     × ((place : ℕ) (component : ArchetypeComponent) → get_elem? now.archetype.now.components place ≡ Some component
       → test_bit now.present place ≡ true → words_now component.index ≡ words_before component.index))
     × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old;
-}
-
--- The tags before `i` are set as their bits say; nothing else that the archetype doesn't tag has changed.
-abbrev pub replayed-apply_tags {𝓁} : replayed-apply_tags-given {𝓁, _}
-replayed-apply_tags = record {
-  loop-i = λ now.
-    ((place : ℕ) (tag : ReplicateTag) → place < now.i → get_elem? now.archetype.now.tags place ≡ Some tag
-      → alive now.args.registry.old now.entity ≡ true → contains now.registry.old tag.tag now.entity ≡ test_bit now.tags place)
-    × ((at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? now.archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
-      → now.registry.old.components at ≡ now.args.registry.old.components at)
-    × (now.registry.old.entities ≡ now.args.registry.old.entities);
 }

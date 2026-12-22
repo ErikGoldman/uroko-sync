@@ -1,0 +1,76 @@
+use storage::NO_INDEX;
+
+use crate::IndexMap;
+
+/// What is shown of each entity at one moment, and in one buffer the words of all of them.
+#[derive(Drop)]
+pub struct Samples<S> {
+    all: Vec<S>,
+    words: Vec<u32>,
+    /// Where the sample of each entity index is.
+    places: IndexMap,
+    ghost within: { (index place : ℕ) → places index ≡ Some place → place < length all },
+}
+
+impl<S> Samples<S> {
+    pub fn new() -> Samples<S>
+        ensures { (index : ℕ) → specs.sample_at result.all result.places index ≡ None }
+    {
+        Samples { all: Vec::new(), words: Vec::new(), places: IndexMap::new() }
+    }
+
+    pub fn clear(&mut self)
+    where
+        S: Drop,
+        ensures { (index : ℕ) → specs.sample_at self.new.all self.new.places index ≡ None }
+    {
+        self.places.clear_all();
+        self.all.clear();
+        self.words.clear();
+    }
+
+    pub fn all(&self) -> &[S]
+        ensures { result.now ≡ self.now.all }
+    {
+        &self.all
+    }
+
+    /// The sample of the entity with this index.
+    pub fn at(&self, index: u32) -> Option<&S>
+        ensures { specs.now_of result ≡ specs.sample_at self.now.all self.now.places index }
+    {
+        self.all.get(self.places.get(index)?)
+    }
+
+    /// Makes room for so many words, which start as 0, and says where they are.
+    pub fn add_words(&mut self, count: usize) -> (usize, &mut [u32])
+        requires { count < 2 ^ 32 }
+        ensures { length result.1.old ≡ count }
+        ensures samples { (index : ℕ) → specs.sample_at self.new.all self.new.places index ≡ specs.sample_at self.old.all self.old.places index }
+    {
+        let offset = self.words.len();
+        self.words.resize(offset + count, 0);
+        (offset, &mut self.words[offset..])
+    }
+
+    /// None if there aren't so many words there.
+    pub fn words(&self, offset: usize, count: usize) -> Option<&[u32]>
+        ensures { (words : _) → result ≡ Some words → length words.now ≡ count }
+    {
+        self.words.get(offset..offset.checked_add(count)?)
+    }
+
+    /// Adds the sample of the entity with this index. It isn't found again if there are 2^32 - 1 before it.
+    pub fn add(&mut self, index: u32, sample: S)
+        ensures there { length self.old.all < specs.no_position → specs.sample_at self.new.all self.new.places index ≡ Some sample }
+        ensures others {
+            (other : ℕ) → (other ≡ index → ⊥) → specs.sample_at self.new.all self.new.places other ≡ specs.sample_at self.old.all self.old.places other
+        }
+    {
+        let place = self.all.len();
+        if place < NO_INDEX as usize {
+            self.places.set(index, place);
+        }
+        self.all.push(sample);
+    }
+}

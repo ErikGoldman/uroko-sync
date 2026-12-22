@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Cues
+pub mod Read
 pub mod Start
 pub mod Write
 
@@ -10,11 +11,42 @@ pub from Cues use
     cues-write_cue-returns, cues-read_cue-returns-in_err-frame-clause-reads_back,
     cues-read_cue-returns-in_err-read_number-clause-reads_back, cues-read_cue-returns-in_err-value-clause-reads_back,
     cues-read_cue-returns-clause-reads_back
+pub from Read use
+    read-impl-StateReader-a-C-R-read_component-returns-clause-others,
+    read-impl-StateReader-a-C-R-read_components-loop-i-preserved,
+    read-impl-StateReader-a-C-R-read_components-returns-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_components-returns-in_err-read_component-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_tags-returns-in_err-tags-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_tags-returns-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_masked-returns-in_err-read_tags-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_masked-returns-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_tags,
+    read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_component,
+    read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_tags,
+    read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_component,
+    read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_tags,
+    read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_component,
+    read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_tags,
+    read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_component,
+    read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_tags,
+    read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_component,
+    read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_number-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_listed-loop-self-init,
+    read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_numbered-clause-reads_back,
+    read-impl-StateReader-a-C-R-read_listed-loop-self-preserved,
+    read-impl-StateReader-a-C-R-read_listed-returns-clause-reads_back,
+    read-read_delta-returns-in_err-changed-clause-reads_back,
+    read-read_delta-returns-in_err-read_masked-clause-reads_back,
+    read-read_delta-returns-clause-reads_back,
+    read-read_full-returns-in_err-slots-clause-reads_back,
+    read-read_full-returns-in_err-read_masked-clause-reads_back,
+    read-read_full-returns-clause-reads_back
 pub from Start use start-write_destroy-returns, start-write_update_start-returns
 pub from Write use
-    write-write_delta-in_bounds-value-2, write-write_delta-index-2-requires, write-write_delta-index-3-requires,
-    write-write_delta-index-requires, write-write_delta-index-then-present-ne0-requires,
-    write-write_delta-overflow_add-end-2, write-write_delta-overflow_add-end,
-    write-write_delta-serialize-requires-clause-baseline, write-write_delta-serialize-requires-clause-unnamed-1,
-    write-write_full-index-words-requires, write-write_full-overflow_add-words,
-    write-write_full-serialize-requires-clause-unnamed-1
+    write-impl-StateWriter-a-C-write_component-overflow_add-end,
+    write-impl-StateWriter-a-C-write_component-index-requires,
+    write-impl-StateWriter-a-C-write_component-serialize-requires-clause-unnamed-1,
+    write-impl-StateWriter-a-C-write_components-loop-i-preserved,
+    write-impl-StateWriter-a-C-write_components-returns-clause-encodes,
+    write-write_delta-returns-clause-encodes,
+    write-write_full-returns-clause-encodes

@@ -7,7 +7,7 @@ use std::num::casts::FloatCast;
 use bit_buffer::BitBuffer;
 use codec::DecodeError;
 use component::{Archetype, Components, FrameView, NO_CLIENT};
-use schema::Schema;
+use schema::{Schema, guarded};
 use cue::Cues;
 use registry::Registry;
 use storage::Entity;
@@ -21,7 +21,6 @@ use crate::layout::{place_of, sized_archetype};
 use crate::options::Mode;
 use crate::replica::{Contradiction, Replica, StateOf};
 use crate::session::ReceiveTimes;
-use crate::world;
 
 ghost { from native.List use get_elem? };
 
@@ -47,20 +46,35 @@ pub(crate) enum Traced {
 
 impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     fn wants(&self, kind: EventKind) -> bool {
-        T::ENABLED && self.tracer.wants(kind, self.id)
+        T::ENABLED && self.tracer.wants(kind, self.id())
     }
 
     /// An event with nothing but the entity that it is about.
     fn event_about(&self, kind: EventKind, index: u32, frame: u32) -> Event<'static> {
         let event = self.event(kind, frame);
         match self.entities.get(index) {
-            Some(replica) => Event { subject: subject_of(replica), mode: traced_mode(replica.mode()), ..event },
+            Some(replica) => Event { subject: self.subject(index), mode: traced_mode(replica.mode()), ..event },
             None => event,
         }
     }
 
+    pub(crate) fn subject(&self, index: u32) -> Subject {
+        let (Some(who), Some(replica)) = (self.entities.names().identity(index), self.entities.get(index)) else {
+            return Subject::none();
+        };
+        Subject {
+            // The server's own name for the entity isn't known here.
+            server_entity: Entity::from_bits(who.id.to_bits()),
+            local_entity: who.local.unwrap_or(Entity::default()),
+            client_network_id: who.id.to_bits(),
+            wire_network_id: who.id.wire_id(),
+            network_version: who.id.version(),
+            archetype: replica.archetype.0,
+        }
+    }
+
     fn event(&self, kind: EventKind, frame: u32) -> Event<'static> {
-        Event::new(kind, Role::Client, self.id, frame)
+        Event::new(kind, Role::Client, self.id(), frame)
     }
 
     pub(crate) fn trace_entity(&mut self, kind: EventKind, index: u32, frame: u32) {
@@ -87,7 +101,12 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Reports the state and the cues that were just decoded. Slot 0 is the tags.
     #[partial]
-    pub(crate) fn trace_received(&mut self, registry: &Registry, index: u32, slots: u64, frame: u32) {
+    pub(crate) fn trace_received(&mut self, registry: &Registry, index: u32, slots: u64, frame: u32)
+        ensures {
+            (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema)
+            × (self.new.decoded ≡ self.old.decoded)
+        }
+    {
         if !T::ENABLED {
             return;
         }
@@ -132,14 +151,19 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             let event = self.event_about(EventKind::ComponentReceived, index, frame);
             self.tracer.trace(&Event {
                 component: component.id,
-                name: world::name_of(registry, component.id),
+                name: guarded::name_of(registry, component.id),
                 text: text.as_bytes(),
                 ..event
             });
         }
     }
 
-    fn trace_received_cues(&mut self, index: u32, frame: u32) {
+    fn trace_received_cues(&mut self, index: u32, frame: u32)
+        ensures {
+            (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema)
+            × (self.new.decoded ≡ self.old.decoded)
+        }
+    {
         let logs_packets = self.wants(EventKind::PacketLog);
         let wants_cues = self.wants(EventKind::CueReceived);
         if !logs_packets && !wants_cues {
@@ -176,16 +200,19 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         }
         let replica = self.entities.get(index)?;
         let archetype = self.schema.archetype(replica.archetype)?;
-        let tags = match replica.local.entity {
-            Some(entity) => world::tags_of(registry, archetype, entity),
+        let tags = match self.entities.names().local_of(index) {
+            Some(entity) => guarded::tags_of(registry, archetype, entity),
             None => 0,
         };
-        Some(Presence { tags, components: replica.local.applied })
+        Some(Presence { tags, components: replica.applied })
     }
 
     /// Reports the tags that came or went and the components that went.
     #[partial]
-    pub(crate) fn trace_changed_presence(&mut self, registry: &Registry, index: u32, before: Presence, frame: u32) {
+    pub(crate) fn trace_changed_presence(&mut self, registry: &Registry, index: u32, before: Presence, frame: u32)
+        ensures entities { self.new.entities ≡ self.old.entities }
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         let Some(after) = self.traced_presence(registry, index) else {
             return;
         };
@@ -215,7 +242,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
                 let event = self.event_about(EventKind::ComponentRemoved, index, frame);
                 self.tracer.trace(&Event {
                     component: id,
-                    name: world::name_of(registry, id),
+                    name: guarded::name_of(registry, id),
                     remove: true,
                     ..event
                 });
@@ -244,7 +271,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let Some(component) = place_of::<C>(archetype, i) else {
             return;
         };
-        let event = Event { component: component.id, name: world::name_of(registry, component.id), ..event };
+        let event = Event { component: component.id, name: guarded::name_of(registry, component.id), ..event };
         let decoded = self.decoded.view();
         if decoded.words.len() != archetype.words() {
             return;
@@ -267,7 +294,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     /// Reports a cue that the simulation emitted.
-    pub(crate) fn trace_emitted_cue(&mut self, index: u32, frame: u32, value: &Q::Value) {
+    pub(crate) fn trace_emitted_cue(&mut self, index: u32, frame: u32, value: &Q::Value)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         if self.wants(EventKind::CueEmitted) {
             let event = self.event_about(EventKind::CueEmitted, index, frame);
             report_cue(&mut self.tracer, &self.schema, event, value, "local_prediction", "");
@@ -275,7 +304,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     /// Reports what became of the cue at this place among those that the entity has played.
-    pub(crate) fn trace_played_cue(&mut self, kind: EventKind, index: u32, place: usize, is_confirmed: bool) {
+    pub(crate) fn trace_played_cue(&mut self, kind: EventKind, index: u32, place: usize, is_confirmed: bool)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         let Some(cue) = self.entities.get(index).and_then(|replica| replica.played.get(place)) else {
             return;
         };
@@ -288,7 +319,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Reports the components of the entities as they are now in the registry.
     #[partial]
-    pub(crate) fn trace_frame(&mut self, registry: &Registry, frame: u32, traced: Traced) {
+    pub(crate) fn trace_frame(&mut self, registry: &Registry, frame: u32, traced: Traced)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         let kind = if traced == Traced::Corrected {
             EventKind::ResimulatedFrameComponent
         } else {
@@ -299,8 +332,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         }
         let mut words = Vec::new();
         let mut text = String::new();
-        for place in 0..self.entities.all.len() {
-            let Some(index) = self.entities.all.get(place) else {
+        for place in 0..self.entities.all().len() {
+            let Some(index) = self.entities.all().get(place) else {
                 break;
             };
             let Some(replica) = self.entities.get(index) else {
@@ -311,7 +344,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
                 Traced::Predicted => replica.mode() == Mode::Predicted,
                 Traced::Corrected => self.prediction.is_corrected(index),
             };
-            let Some(entity) = replica.local.entity else {
+            let Some(entity) = self.entities.names().local_of(index) else {
                 continue;
             };
             if !is_traced || !registry.is_alive(entity) {
@@ -334,7 +367,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
                 let event = self.event_about(kind, index, frame);
                 self.tracer.trace(&Event {
                     component: component.id,
-                    name: world::name_of(registry, component.id),
+                    name: guarded::name_of(registry, component.id),
                     text: text.as_bytes(),
                     ..event
                 });
@@ -345,7 +378,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     /// Reports the input that a frame is simulated with, for each entity that will be given it.
     #[partial]
     pub(crate) fn trace_input(&mut self, registry: &Registry, frame: u32) {
-        if !self.wants(EventKind::FrameComponent) || !self.tracer.wants_frame_data() || self.id == NO_CLIENT {
+        if !self.wants(EventKind::FrameComponent) || !self.tracer.wants_frame_data() || self.id() == NO_CLIENT {
             return;
         }
         let Some(inputs) = &self.inputs else {
@@ -359,14 +392,14 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let mut text = String::new();
         self.schema.components.describe(component, words, &mut text);
         let owner = self.schema.owner.id();
-        for position in 0..world::count_with(registry, owner) {
-            let Some(entity) = world::member_at(registry, owner, position) else {
+        for position in 0..guarded::entities_with(registry, owner).len() {
+            let Some(entity) = guarded::member_at(registry, owner, position) else {
                 break;
             };
-            if self.schema.owner_of(registry, entity) != self.id {
+            if self.schema.owner_of(registry, entity) != self.id() {
                 continue;
             }
-            let event = match self.entities.find_local(entity) {
+            let event = match self.entities.names().find_local(entity) {
                 Some(index) => self.event_about(EventKind::FrameComponent, index, frame),
                 None => Event {
                     subject: Subject { local_entity: entity, ..Subject::none() },
@@ -375,7 +408,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             };
             self.tracer.trace(&Event {
                 component: id,
-                name: world::name_of(registry, id),
+                name: guarded::name_of(registry, id),
                 text: text.as_bytes(),
                 ..event
             });
@@ -418,13 +451,13 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             self.prediction.held_lead,
             self.prediction.catch_up_to,
             self.prediction.catch_up_since,
-            !self.entities.predicted.is_empty() as u32,
+            !self.entities.predicted().is_empty() as u32,
             self.prediction.last.is_some() as u32,
         );
         let event = self.event(EventKind::ClockSkew, whole_frame(estimated));
         self.tracer.trace(&Event {
             subject: Subject {
-                local_entity: Entity::from_bits(if self.id == NO_CLIENT { 0 } else { self.id as u64 }),
+                local_entity: Entity::from_bits(if self.id() == NO_CLIENT { 0 } else { self.id() as u64 }),
                 ..Subject::none()
             },
             component: Entity::from_bits(CLOCK),
@@ -466,7 +499,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let text = format!(
             "direction=in,message=server_update,client={},sequence={},server_frame={},input_ack={},record_count={},\
              applied={}{failure},cues=[{}]",
-            self.id,
+            self.id(),
             header.packet_id,
             header.frame,
             header.input_ack,
@@ -495,7 +528,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
                 Some(inputs) if sent.is_input => self.schema.components.id(inputs.component()),
                 _ => Entity::default(),
             };
-            let name = if sent.is_input { world::name_of(registry, component) } else { b"".as_slice() };
+            let name = if sent.is_input { guarded::name_of(registry, component) } else { b"".as_slice() };
             self.tracer.trace(&Event {
                 component,
                 name,
@@ -639,18 +672,6 @@ fn component_of<'a>(archetype: &Archetype, state: FrameView<'a>, i: usize) -> Op
     }
 {
     if i < archetype.components().len() && state.words.len() == archetype.words() { state.component(archetype, i) } else { None }
-}
-
-pub(crate) fn subject_of<V: Drop>(replica: &Replica<V>) -> Subject {
-    Subject {
-        // The server's own name for the entity isn't known here.
-        server_entity: Entity::from_bits(replica.id.to_bits()),
-        local_entity: replica.local.entity.unwrap_or(Entity::default()),
-        client_network_id: replica.id.to_bits(),
-        wire_network_id: replica.id.wire_id(),
-        network_version: replica.id.version(),
-        archetype: replica.archetype.0,
-    }
 }
 
 fn note_cue(noted: &mut String, entity: u64, frame: u32, kind: usize, data: &str) {

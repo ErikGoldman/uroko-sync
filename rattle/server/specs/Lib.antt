@@ -3,7 +3,7 @@
 pub from Rattle.component.specs use AreSized, IsSize
 pub from Rattle.schema.specs use IsInput
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, ◌⊎◌, eqb, false, length, not, true, ℕ, ◌≡◌, ◌-◌, ◌<◌, ◌^◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, ◌⊎◌, eqb, false, length, ltb, not, true, ℕ, ◌≡◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from native.List use get_elem?, get_or
 from Rattle.storage.specs.Lists use is_some, place_of
 from Rattle.storage.specs.Sets use is_dirty
@@ -12,7 +12,8 @@ pub from Rattle.storage.types use entity-Entity as Entity
 from Rattle.component.types use builtin-Replicated as Replicated, archetype-ArchetypeId as ArchetypeId, archetype-Archetype as Archetype,
     archetype-ReplicateTag as ReplicateTag, archetype-ArchetypeComponent as ArchetypeComponent
 from Rattle.server.types use slots-Slot as Slot, slots-Slots as Slots, subscribers-Subscribers as Subscribers, subscribers-Changes as Changes,
-    host-Destroyed as Destroyed, changes-Watched as Watched
+    host-Destroyed as Destroyed, changes-Watched as Watched,
+    clients-Identity as Identity, packets-SentPackets as SentPackets
 from std.List use map
 
 -- The entity in a slot and its archetype, if the slot is in use.
@@ -187,3 +188,28 @@ HeardDirty world id counts by_index old new =
     (set : _) → members_at world id ≡ Some set → (index : ℕ) → is_dirty set index ≡ true
     → (slot : ℕ) → slot_of_index by_index index ≡ Some slot → counts slot ≡ true
     → Heard old new (λ changes. IsListed changes.changed.listed slot)
+
+-- ---- Which client is where
+
+-- No client has the id.
+abbrev pub IsFree : (places : List (Option ℕ)) → (id : ℕ) → Type 0
+IsFree places id = get_elem? places id ≡ Some None
+
+-- The client with the id is at the place.
+abbrev pub IsAt : List Identity → (place id : ℕ) → Type 0
+IsAt identities place id = (who : Identity) × (get_elem? identities place ≡ Some who) × (who.id ≡ id)
+
+-- Each id's place is that of the client that has it, so no two clients have the same id.
+abbrev pub ArePlaced : List Identity → (places : List (Option ℕ)) → Type 0
+ArePlaced identities places =
+    ((place : ℕ) (who : Identity) → get_elem? identities place ≡ Some who → get_elem? places who.id ≡ Some (Some place))
+    × ((id place : ℕ) → get_elem? places id ≡ Some (Some place) → IsAt identities place id)
+
+-- The id of the packet that was sent so many packets ago, where the last one was 1 packet ago. Ids go from 1 to `max_id`.
+abbrev pub id_ago : (next_id max_id age : ℕ) → ℕ
+id_ago next_id max_id age = cond (ltb age next_id) (next_id - age) (max_id + next_id - age)
+
+-- The id is that of the packet at this place among the last ones.
+abbrev pub IsPacketAt : SentPackets → (id place : ℕ) → Type 0
+IsPacketAt packets id place =
+    (place < length packets.window) × (id ≡ id_ago packets.next_id packets.max_id (length packets.window - place))

@@ -8,11 +8,15 @@
 
 mod archetype;
 mod builtin;
+mod capacity;
 mod codec;
 mod components;
 mod frame;
 mod ids;
+mod index_map;
 mod references;
+mod rows;
+mod samples;
 #[cfg(test)]
 mod tests;
 mod words;
@@ -22,9 +26,13 @@ pub use archetype::{
     MAX_ARCHETYPE_TAGS, Replicate, ReplicateTag,
 };
 pub use builtin::{NetworkOwner, OwnerCodec, Replicated};
+pub use capacity::Capacity;
 pub use codec::{Frames, SyncCodec};
 pub use components::{Components, Entry, Traits};
 pub use frame::{FrameData, FrameView, changed_components};
 pub use ids::{ClientId, NO_CLIENT, NetworkId, audience_includes};
+pub use index_map::IndexMap;
 pub use references::{EntityReference, NoReferences, References, read_reference, write_reference};
+pub use rows::Rows;
+pub use samples::Samples;
 pub use words::Words;

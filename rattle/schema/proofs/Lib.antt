@@ -1,11 +1,24 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Guarded
+pub mod InputRing
+pub mod Tagging
+pub mod Tags
+pub from Guarded use guarded-set_tag-returns-clause-sets
+pub from Tags use
+    guarded-set_tags-loop-i-preserved, guarded-set_tags-returns-clause-sets, guarded-tags_of-loop-i-init,
+    guarded-tags_of-loop-i-preserved, guarded-tags_of-returns, impl-Schema-C-Q-set_frame-returns
+pub from InputRing use
+    input_ring-impl-InputRing-frame_in_place_of-returns, input_ring-impl-InputRing-put-returns-clause-kept,
+    input_ring-impl-InputRing-put-returns-clause-others
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use List, Some, [], inl, inr, length, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Rattle.component.specs use AreOf, Each
+from Rattle.component.types use archetype-Archetype as Archetype
 from Rattle.schema.specs use AllSized
 from Rattle.schema.crate.needs use impl-Schema-C-Q-archetype-returns-goal, impl-Schema-C-Q-define-invariant_of-self-goal
 from Rattle.std.contracts use string-String-read-Hidden
@@ -53,6 +66,9 @@ impl-Schema-C-Q-define-invariant_of-self generics known =
     let archetype = known.in_ok-archetype.field-0 in
     record {
       few_archetypes = grind (pushed, known.len.ensures.value, known.if-len.is, length-append);
+      few_components = subst (Each (λ archetype. length archetype.components ≤ 63)) (sym pushed)
+        (each_pushed (λ (it : Archetype). length it.components ≤ 63) known.args.self.old.archetypes archetype old.few_components
+          known.ranges-value-field-0.value-invariant.few_components);
       sized = subst (AllSized generics.C-Components.sizes generics.C-Components.error_sizes) (sym pushed)
         (each_pushed _ known.args.self.old.archetypes archetype old.sized
           (known.new-archetype.ensures.sized archetype known.in_ok-archetype.is));

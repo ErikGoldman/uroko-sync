@@ -1,0 +1,61 @@
+/// Rows of words that all have the same width, in one buffer.
+#[derive(Clone, Debug, Drop)]
+pub struct Rows {
+    words: Vec<u32>,
+    width: usize,
+    count: usize,
+    ghost sized: { length words ≡ count * width },
+}
+
+impl Rows {
+    /// All words start as 0.
+    pub fn new(count: usize, width: usize) -> Rows
+        requires { count * width < 2 ^ 64 }
+        ensures shape { (result.count ≡ count) × (result.width ≡ width) }
+    {
+        Rows { words: vec![0; count * width], width, count }
+    }
+
+    pub fn count(&self) -> usize
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    pub fn width(&self) -> usize
+        ensures { result ≡ self.now.width }
+    {
+        self.width
+    }
+
+    /// Where a row starts.
+    fn start(&self, row: usize) -> usize
+        requires { row < self.now.count }
+        ensures { result ≡ row * self.now.width }
+        ensures inside { result + self.now.width ≤ length self.now.words }
+    {
+        row * self.width
+    }
+
+    pub fn row(&self, row: usize) -> &[u32]
+        requires { row < self.now.count }
+        ensures { result.now ≡ specs.row self.now row }
+        ensures size { length result.now ≡ self.now.width }
+    {
+        let start = self.start(row);
+        &self.words[start..start + self.width]
+    }
+
+    /// Lends a row to be written. The others stay as they are.
+    pub fn row_mut(&mut self, row: usize) -> &mut [u32]
+        requires { row < self.old.count }
+        ensures before { result.old ≡ specs.row self.old row }
+        ensures size { length result.old ≡ self.old.width }
+        ensures shape { specs.SameSize self.old self.new }
+        ensures after { specs.row self.new row ≡ result.new }
+        ensures others { (other : ℕ) → (other ≡ row → ⊥) → specs.row self.new other ≡ specs.row self.old other }
+    {
+        let start = self.start(row);
+        &mut self.words[start..start + self.width]
+    }
+}

@@ -4,7 +4,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Apply ⦃this_target : ThisTarget⦄ where
 
 use Rattle.replay.crate.needs as needs
-from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.component.specs.Lemmas.Kept use others_kept
 from Rattle.codec.specs.Lemmas.Reading use same_ok
 from RattleGenerated.Prelude use None, Some, refl, length, ◌≤◌, ◌<◌, ◌++◌, ◌≡◌, []
 from std.Path use ap, sym, ◌∙◌

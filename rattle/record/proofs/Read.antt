@@ -1,0 +1,790 @@
+-- Reading a state gives what was written.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Read ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌/◌, ◌<◌,
+    ◌++◌, ◌^◌, ◌≡◌, [], bit_and, bit_or, cond, eqb, ltb, not, ◌%◌, ◌*◌, ◌&&◌, ◌||◌
+use Rattle.record.crate.needs as needs
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use low_bit
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.record.specs.Lemmas.Listed use SomeTaken, begins, ends, few_slots, step
+from Rattle.record.specs.Lemmas.States use Reading, is_sent, isnt_sent, reading_ends, reads_next, skips, takes
+from Rattle.bit_buffer.specs use Buffer, Read, number
+from Rattle.bit_buffer.types use error-BitBufferError as BitBufferError
+from Rattle.record.specs use
+    Carries, CarriesAll, IfOk, Received, ReadsBack, bits_for, component_bits, data_of, listed_bits, low_bits,
+    masked_bits, no_components, part, slot_count, state_bits, with_part
+from Rattle.wire.specs use unread
+from Rattle.wire.specs.Lemmas.Stream use read_number_field, read_number_unread
+from Rattle.component.specs.Lemmas.Laid use laid_apart, laid_within
+from Rattle.component.specs.Lemmas.Parts use replaced_apart
+from Rattle.component.specs.Lemmas.Slots use set_in
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData, frame-FrameView as FrameView
+from RattleLanguage.Target use address_space
+from native.Bits use eq_of_test_bit-eq, test_bit, test_bit-zero, two-pow-le-two-pow
+from native.Nat use mod-eq_of_lt
+from native.List use get_elem?
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+first_bit : (slots : ℕ) → not (eqb (bit_and slots 1) 0) ≡ test_bit slots 0
+first_bit slots = grind only (low_bit slots, test_bit-zero slots)
+
+first_there : (slots : ℕ) → ¬ (bit_and slots 1 ≡ 0) → test_bit slots 0 ≡ true
+first_there slots some = sym (first_bit slots) ∙ grind only (some)
+
+first_not_there : (slots : ℕ) → bit_and slots 1 ≡ 0 → test_bit slots 0 ≡ false
+first_not_there slots none = sym (first_bit slots) ∙ grind only (none)
+
+with_tags : (slots count tags : ℕ) (later rest : List Bool) → test_bit slots 0 ≡ true
+    → (cond (test_bit slots 0) (low_bits count tags) [] ++ later) ++ rest ≡ low_bits count tags ++ (later ++ rest)
+with_tags slots count tags later rest there =
+    ap (λ it. (cond it (low_bits count tags) [] ++ later) ++ rest) there ∙ append_assoc (low_bits count tags) later rest
+
+pub read-impl-StateReader-a-C-R-read_components-loop-i-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_components-loop-i-preserved-goal {𝓁}
+read-impl-StateReader-a-C-R-read_components-loop-i-preserved g known =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let baseline = known.args.baseline in
+    let start = known.args.out.old in
+    let sent = known.args.sent in
+    let first = known.args.input.old in
+    let i = known.loop-i.i in
+    let now = known.if-sent-ne0 in
+    let below : i < length components = omega only (known.loop-i-test.is, known.len.ensures.value, ap length
+        known.components.ensures.value) in
+    let (place, found) = has_some components i below in
+    let (long, reading, unsent) = known.loop-i.invariant in
+    let fits = known.requires.fits in
+    let next : i + 1 ≡ (i + 1) % address_space known.target =
+          sym (mod-eq_of_lt (omega (below, known.components.ensures.few, ap length known.components.ensures.value,
+              known.wide_words))) in
+    let After : ℕ → Buffer → FrameData → Type 0 = Reading portable encoded baseline 0 start sent components
+        archetype.words archetype.error_words first in
+    elim known.if-sent-ne0.branch [
+    | inl way ↦
+        let there = is_sent sent i way.if-sent-ne0.is in
+        let new = way.borrow-read_component-then-sent-ne0.new in
+        let after = way.borrow-read_component.new in
+        let read = reads_next portable encoded baseline 0 start sent components archetype.words archetype.error_words
+            first i
+              place found known.loop-i.input known.loop-i.out fits reading tt way.read_component.result new after there
+              (λ its more. way.read_component.ensures.reads_back place its more found) in
+        (ap (λ it. length it.words) way.out-is ∙ way.read_component.ensures.fits,
+          subst (λ n. After n now.input now.out) next (subst (λ it. After (i + 1) it now.out) (sym way.input-is)
+            (subst (After (i + 1) new) (sym way.out-is)
+              (takes portable encoded baseline 0 start sent components archetype.words archetype.error_words first i
+                  place found
+                known.loop-i.input known.loop-i.out fits reading new after there
+                (λ words rest same carries is. let (_, now, left) = read words rest same carries is in (now, left))))),
+          λ k one at left_out.
+            let left_out_so_far : (ltb k i && test_bit sent k) ≡ false = grind (left_out, next) in
+            let apart : k ≡ i → ⊥ = λ is. absurd (grind (left_out, next, there, is)) in
+            let (bit, words) = way.read_component.ensures.others k one at apart in
+            let (bit', words') = unsent k one at left_out_so_far in
+            (grind (way.out-is, bit, bit'), ap (λ it. part it.words one) way.out-is ∙ words ∙ words'))
+    | inr way ↦
+        (ap (λ it. length it.words) way.out-is ∙ long,
+          subst (λ n. After n now.input now.out) next (subst (λ it. After (i + 1) it now.out) (sym way.input-is)
+            (subst (After (i + 1) known.loop-i.input) (sym way.out-is)
+              (skips portable encoded baseline 0 start sent components archetype.words archetype.error_words first i
+                  place found
+                known.loop-i.input known.loop-i.out fits reading (isnt_sent sent i way.if-sent-ne0.is)))),
+          λ k one at left_out.
+            let left_out_so_far : (ltb k i && test_bit sent k) ≡ false = grind (left_out, next) in
+            let (bit', words') = unsent k one at left_out_so_far in
+            (grind (way.out-is, bit'), ap (λ it. part it.words one) way.out-is ∙ words'))
+    ]
+
+pub read-impl-StateReader-a-C-R-read_components-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_components-returns-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_components-returns-clause-reads_back g known words rest same carries is =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let baseline = known.args.baseline in
+    let start = known.args.out.old in
+    let sent = known.args.sent in
+    let first = known.args.input.old in
+    let done : known.loop-i.i ≡ length components =
+          omega only (known.loop-i-test.is, known.loop-i.is-between, known.len.ensures.value, ap length
+              known.components.ensures.value) in
+    let (received, left) = reading_ends portable encoded baseline 0 start sent components archetype.words
+        archetype.error_words
+          first known.loop-i.input known.loop-i.out known.requires.fits
+          (subst (λ n. Reading portable encoded baseline 0 start sent components archetype.words archetype.error_words
+              first n known.loop-i.input known.loop-i.out)
+            done known.loop-i.invariant.1) words rest same carries is in
+    (refl, subst (λ it. Received start it words sent (length components)) (sym known.end-out) received, ap unread
+        known.end-input ∙ left)
+
+pub read-impl-StateReader-a-C-R-read_components-returns-in_err-read_component-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_components-returns-in_err-read_component-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_components-returns-in_err-read_component-clause-reads_back g known words rest same
+    carries is =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let baseline = known.args.baseline in
+    let start = known.args.out.old in
+    let sent = known.args.sent in
+    let first = known.args.input.old in
+    let i = known.loop-i.i in
+    let below : i < length components = omega only (known.loop-i-test.is, known.len.ensures.value, ap length
+        known.components.ensures.value) in
+    let (place, found) = has_some components i below in
+    let read = reads_next portable encoded baseline 0 start sent components archetype.words archetype.error_words first i
+          place found known.loop-i.input known.loop-i.out known.requires.fits known.loop-i.invariant.1 tt
+              known.read_component.result
+          known.borrow-read_component-then-sent-ne0.new known.borrow-read_component.new
+          (is_sent sent i known.if-sent-ne0.is)
+          (λ its more. known.read_component.ensures.reads_back place its more found) words rest same carries is in
+    absurd (grind only (read.0, known.in_err-read_component.is))
+
+pub read-impl-StateReader-a-C-R-read_tags-returns-in_err-tags-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_tags-returns-in_err-tags-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_tags-returns-in_err-tags-clause-reads_back g known tags rest some small is =
+    let count = length known.args.self.archetype.now.tags in
+    let counted : known.len.result ≡ count = known.len.ensures.value ∙ ap length known.tags-2.ensures.value in
+    let (read, left) = read_number_unread known.len.result tags rest known.args.input.old known.args.input.new _
+          (subst (λ n. tags < 2 ^ n) (sym counted) small) (omega only (some, counted))
+          (is ∙ ap (λ n. low_bits n tags ++ rest) (sym counted)) known.read_unsigned_bits-tags.ensures.reads in
+    absurd (grind only (read, known.in_err-tags.is))
+
+pub read-impl-StateReader-a-C-R-read_tags-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_tags-returns-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_tags-returns-clause-reads_back g known tags rest some small is =
+    let count = length known.args.self.archetype.now.tags in
+    let counted : known.len.result ≡ count = known.len.ensures.value ∙ ap length known.tags-2.ensures.value in
+    let (read, left) = read_number_unread known.len.result tags rest known.args.input.old known.args.input.new _
+          (subst (λ n. tags < 2 ^ n) (sym counted) small) (omega only (some, counted))
+          (is ∙ ap (λ n. low_bits n tags ++ rest) (sym counted)) known.read_unsigned_bits-tags.ensures.reads in
+    let its : known.in_ok-tags.field-0 ≡ tags = grind only (read, known.in_ok-tags.is) in
+    (refl, known.end-out ∙ ap (λ it. record known.args.out.old { tags = it }) its, left)
+
+pub read-impl-StateReader-a-C-R-read_masked-returns-in_err-read_tags-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_masked-returns-in_err-read_tags-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_masked-returns-in_err-read_tags-clause-reads_back g known tags words rest
+    (same, are_tags, no_tags, carries) is =
+    let slots = known.args.slots in
+    let archetype = known.args.self.archetype.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let later = component_bits encoded known.args.baseline 0 words (slots / 2) 0 archetype.components in
+    let there = first_there slots known.if-slots-ne0.is in
+    let (some, small) = are_tags there in
+    let read = known.read_tags.ensures.reads_back tags (later ++ rest) some small
+          (is ∙ with_tags slots (length archetype.tags) tags later rest there) in
+    absurd (grind only (read.0, known.in_err-read_tags.is))
+
+pub read-impl-StateReader-a-C-R-read_masked-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_masked-returns-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_masked-returns-clause-reads_back g known tags words rest
+    (same, are_tags, no_tags, carries) is =
+    let slots = known.args.slots in
+    let archetype = known.args.self.archetype.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let later = component_bits encoded known.args.baseline 0 words (slots / 2) 0 archetype.components in
+    let now = known.if-slots-ne0 in
+    let tagged = record known.args.out.old { tags = tags } in
+    let (next, bits) : (now.out ≡ tagged) × (unread now.input ≡ later ++ rest) = elim now.branch [
+          | inl way ↦
+              let there = first_there slots way.if-slots-ne0.is in
+              let (some, small) = are_tags there in
+              let (_, out_is, left) = way.read_tags.ensures.reads_back tags (later ++ rest) some small
+                    (is ∙ with_tags slots (length archetype.tags) tags later rest there) in
+              (way.out-is ∙ out_is, ap unread way.input-is ∙ left)
+          | inr way ↦
+              let not_there = first_not_there slots way.if-slots-ne0.is in
+              (way.out-is ∙ ap (λ it. record known.args.out.old { tags = it }) (sym (no_tags not_there)),
+                ap unread way.input-is ∙ is
+                ∙ ap (λ it. (cond it (low_bits (length archetype.tags) tags) [] ++ later) ++ rest) not_there)
+          ] in
+    let components = archetype.components in
+    let (is_ok, (words_are, tags_are, marked), left) = known.read_components.ensures.reads_back words rest
+          (same ∙ ap (λ it. length it.words) (sym next))
+          (subst (λ it. Carries (g.C-Components.portable known.args.self.components.now) known.args.baseline it.words
+              words (slots / 2) components)
+            (sym next) carries) bits in
+    (is_ok, (words_are, tags_are ∙ ap (λ it. it.tags) next,
+      λ k. marked k ∙ ap (λ it. test_bit it.present k || (ltb k (length components) && test_bit (slots / 2) k)) next),
+          left)
+
+-- A slot's number is read as it was written.
+number_first : {E : Type 0} (count asked max slot : ℕ) (more rest : List Bool) (old new : Buffer) (result : Result ℕ E)
+    → asked ≡ bits_for max → max ≡ count → slot ≤ max → max < 2 ^ asked
+    → ReadsBack (low_bits asked) (λ value. value < 2 ^ asked) old new result
+    → unread old ≡ (low_bits (bits_for count) slot ++ more) ++ rest
+    → (result ≡ Ok slot) × (unread new ≡ more ++ rest)
+number_first count asked max slot more rest old new result asks most within holds reads is =
+    read_number_field asked old new result reads slot more rest (omega only (within, holds))
+      (is ∙ ap (λ n. (low_bits n slot ++ more) ++ rest) (sym (asks ∙ ap bits_for most)))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_tags {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_tags-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_tags g known tags rest some small is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = low_bits (length archetype.tags) tags in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) 0 value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is omega known.bits_for.ensures.holds known.read_number.ensures.reads_back is in
+    absurd (grind only (read, known.in_err-read_number.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_component {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_component-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_number-clause-reads_component g known i place words rest
+    found can long is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = g.C-Components.encoded known.args.self.components.now place.index known.args.self.frames None words in
+    let there = at_bound archetype.components i found in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) (i + 1) value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is (omega only (there, max_is)) known.bits_for.ensures.holds
+              known.read_number.ensures.reads_back is in
+    absurd (grind only (read, known.in_err-read_number.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_tags {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_tags-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_tags g known tags rest some small is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = low_bits (length archetype.tags) tags in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) 0 value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is omega known.bits_for.ensures.holds known.read_number.ensures.reads_back is in
+    absurd (grind only ((known.read_tags.ensures.reads_back tags rest some small left).0, known.in_err-read_tags.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_component {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_component-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_tags-clause-reads_component g known i place words rest
+    found can long is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = g.C-Components.encoded known.args.self.components.now place.index known.args.self.frames None words in
+    let there = at_bound archetype.components i found in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) (i + 1) value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is (omega only (there, max_is)) known.bits_for.ensures.holds
+              known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ i + 1 = grind only (read, known.in_ok-read_number.is) in
+    absurd (omega only (its, known.slot.is, known.if-slot-eq0.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_tags {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_tags-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_tags g known tags rest some small
+    is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = low_bits (length archetype.tags) tags in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) 0 value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is omega known.bits_for.ensures.holds known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ 0 = grind only (read, known.in_ok-read_number.is) in
+    absurd (omega only (its, known.slot.is, known.if-slot-eq0.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_component {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_component-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-in_err-read_component-clause-reads_component g known i place words
+    rest found can long is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = g.C-Components.encoded known.args.self.components.now place.index known.args.self.frames None words in
+    let there = at_bound archetype.components i found in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) (i + 1) value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is (omega only (there, max_is)) known.bits_for.ensures.holds
+              known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ i + 1 = grind only (read, known.in_ok-read_number.is) in
+    let its_component : known.slot.result - 1 ≡ i = omega only (its, known.slot.is) in
+    let read_it = known.read_component.ensures.reads_back place words rest
+          (ap (get_elem? archetype.components) its_component ∙ found) can tt long left in
+    absurd (grind only (read_it.0, known.in_err-read_component.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_tags {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_tags-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_tags g known tags rest some small is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = low_bits (length archetype.tags) tags in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) 0 value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is omega known.bits_for.ensures.holds known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ 0 = grind only (read, known.in_ok-read_number.is) in
+    absurd (omega only (its, known.slot.is, known.if-slot-eq0.is))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_component {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_component-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-else-slot-slots-clause-reads_component g known i place words rest
+    found can long is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = g.C-Components.encoded known.args.self.components.now place.index known.args.self.frames None words in
+    let there = at_bound archetype.components i found in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) (i + 1) value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is (omega only (there, max_is)) known.bits_for.ensures.holds
+              known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ i + 1 = grind only (read, known.in_ok-read_number.is) in
+    absurd (omega only (its, there, known.slot.is, known.if-slot-slots.is, known.slots-else-slot-eq0.ensures.value))
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_tags {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_tags-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_tags g known tags rest some small is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = low_bits (length archetype.tags) tags in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) 0 value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is omega known.bits_for.ensures.holds known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ 0 = grind only (read, known.in_ok-read_number.is) in
+    elim known.if-slot-eq0.branch [
+      | inl way ↦
+          let (_, now, end) = way.read_tags.ensures.reads_back tags rest some small left in
+          (ap Ok (known.slot.is ∙ its), now, end)
+      | inr way ↦ absurd (omega only (its, known.slot.is, way.if-slot-eq0.is))
+      ]
+
+pub read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_component {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_component-goal {𝓁}
+read-impl-StateReader-a-C-R-read_numbered-returns-clause-reads_component g known i place words rest found can long is =
+    let archetype = known.args.self.archetype.now in
+    let count = length archetype.components in
+    let max_is : known.slots.result - 1 ≡ count = omega only (known.slots.ensures.value) in
+    let value = g.C-Components.encoded known.args.self.components.now place.index known.args.self.frames None words in
+    let there = at_bound archetype.components i found in
+    let (read, left) = number_first count known.bits_for.result (known.slots.result - 1) (i + 1) value rest
+        known.args.input.old known.borrow-read_number.new _
+          known.bits_for.ensures.is max_is (omega only (there, max_is)) known.bits_for.ensures.holds
+              known.read_number.ensures.reads_back is in
+    let its : known.in_ok-read_number.field-0 ≡ i + 1 = grind only (read, known.in_ok-read_number.is) in
+    elim known.if-slot-eq0.branch [
+      | inl way ↦ absurd (omega only (its, known.slot.is, way.if-slot-eq0.is))
+      | inr way ↦
+          let its_component : known.slot.result - 1 ≡ i = omega only (its, known.slot.is) in
+          let (_, now, end) = way.read_component.ensures.reads_back place words rest
+                (ap (get_elem? archetype.components) its_component ∙ found) can tt long left in
+          (ap Ok (known.slot.is ∙ its), now ∙ ap (λ n. with_part known.args.out.old n place words) its_component, end)
+      ]
+
+one_shifted : (slot : ℕ) → slot ≤ 63 → 1 * 2 ^ slot % 2 ^ 64 ≡ 2 ^ slot
+one_shifted slot few =
+    ap (λ n. n % 2 ^ 64) {x = 1 * 2 ^ slot} {y = 2 ^ slot} omega
+    ∙ mod-eq_of_lt (omega only (two-pow-le-two-pow slot 63 few))
+
+count_first : {E : Type 0} (slots : ℕ) (components : List ArchetypeComponent) (more rest : List Bool) (old new : Buffer)
+    (result : Result ℕ E) → length components ≤ 63
+    → ReadsBack (low_bits 16) (λ value. value < 2 ^ 16) old new result
+    → unread old ≡ (low_bits 16 (slot_count slots components) ++ more) ++ rest
+    → (result ≡ Ok (slot_count slots components)) × (unread new ≡ more ++ rest)
+count_first slots components more rest old new result few reads =
+    read_number_field 16 old new result reads (slot_count slots components) more rest
+        (omega only (few, few_slots slots components))
+
+pub read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_number-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_number-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_number-clause-reads_back g known slots tags words rest
+    small carries is =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let few = known.ranges.self-archetype-invariant.few_components in
+    let more = state_bits encoded None (bits_for (length components)) (length archetype.tags) components slots tags
+        words in
+    let (counts, left) = count_first slots components more rest known.args.input.old known.borrow-read_number.new _ few
+          known.read_number.ensures.reads_back is in
+    absurd (grind only (counts, known.in_err-read_number.is))
+
+pub read-impl-StateReader-a-C-R-read_listed-loop-self-init {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_listed-loop-self-init-goal {𝓁}
+read-impl-StateReader-a-C-R-read_listed-loop-self-init g known =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let few = known.ranges.self-archetype-invariant.few_components in
+    (known.requires.fits, λ fits slots tags words rest small carries is.
+      let more = state_bits encoded None (bits_for (length components)) (length archetype.tags) components slots tags
+          words in
+      let (counts, left) = count_first slots components more rest known.args.input.old known.borrow-read_number.new _ few
+            known.read_number.ensures.reads_back is in
+      (grind only (counts, known.in_ok-read_number.is),
+        begins portable encoded (bits_for (length components)) (length archetype.tags) known.args.out.old components
+            archetype.words
+          archetype.error_words fits slots tags words rest known.borrow-read_number.new carries
+              known.ranges.self-archetype-invariant.laid left))
+
+pub read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_numbered-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_numbered-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_listed-returns-in_err-read_numbered-clause-reads_back g known slots tags words rest
+    small carries is =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let few = known.ranges.self-archetype-invariant.few_components in
+    let fits = known.requires.fits in
+    let (counts, state) = known.loop-self.invariant.1 fits slots tags words rest small carries is in
+    let (slot, read, _) = step portable encoded (bits_for (length components)) (length archetype.tags)
+        known.args.out.old components archetype.words
+          archetype.error_words fits slots tags words rest known.loop-self.for-counter known.loop-self.slots
+              known.loop-self.input
+          known.borrow-read_numbered-2.new known.loop-self.out known.borrow-read_numbered.new known.read_numbered.result
+          (omega only (counts, known.loop-self-test.is)) carries known.ranges.self-archetype-invariant.laid
+          known.read_numbered.ensures.reads_tags known.read_numbered.ensures.reads_component state in
+    absurd (grind only (read, known.in_err-read_numbered.is))
+
+pub read-impl-StateReader-a-C-R-read_listed-loop-self-preserved {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_listed-loop-self-preserved-goal {𝓁}
+read-impl-StateReader-a-C-R-read_listed-loop-self-preserved g known =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let few = known.ranges.self-archetype-invariant.few_components in
+    (known.read_numbered.ensures.fits, λ fits slots tags words rest small carries is.
+    let (counts, state) = known.loop-self.invariant.1 fits slots tags words rest small carries is in
+    let (slot, read, next) = step portable encoded (bits_for (length components)) (length archetype.tags)
+        known.args.out.old components archetype.words
+          archetype.error_words fits slots tags words rest known.loop-self.for-counter known.loop-self.slots
+              known.loop-self.input
+          known.borrow-read_numbered-2.new known.loop-self.out known.borrow-read_numbered.new known.read_numbered.result
+          (omega only (counts, known.loop-self-test.is)) carries known.ranges.self-archetype-invariant.laid
+          known.read_numbered.ensures.reads_tags known.read_numbered.ensures.reads_component state in
+    let its : known.in_ok-read_numbered.field-0 ≡ slot = grind only (read, known.in_ok-read_numbered.is) in
+    let slot_within : known.in_ok-read_numbered.field-0 ≤ length components =
+          subst (IfOk (λ n. n ≤ length components)) known.in_ok-read_numbered.is known.read_numbered.ensures.is_slot in
+    let SomeNow : (taken known : ℕ) → Type 0 = λ taken now.
+          SomeTaken portable encoded (bits_for (length components)) (length archetype.tags) known.args.out.old
+              components archetype.words
+            archetype.error_words fits slots tags words rest taken now known.borrow-read_numbered-2.new
+                known.borrow-read_numbered.new in
+    let after_one : known.loop-self.for-counter + 1 ≡ (known.loop-self.for-counter + 1) % 2 ^ 32 =
+          sym (mod-eq_of_lt (omega only (counts, known.loop-self-test.is, few_slots slots components, few))) in
+    (counts, subst (SomeNow _) (sym (known.slots.is ∙ ap (bit_or known.loop-self.slots)
+        (one_shifted known.in_ok-read_numbered.field-0 (omega only (few, slot_within)) ∙ ap (λ n. 2 ^ n) its)))
+      (subst (λ n. SomeNow n (bit_or known.loop-self.slots (2 ^ slot))) after_one next)))
+
+pub read-impl-StateReader-a-C-R-read_listed-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_listed-returns-clause-reads_back-goal {𝓁}
+read-impl-StateReader-a-C-R-read_listed-returns-clause-reads_back g known slots tags words rest small carries is =
+    let archetype = known.args.self.archetype.now in
+    let components = archetype.components in
+    let portable = g.C-Components.portable known.args.self.components.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.self.components.now index known.args.self.frames in
+    let few = known.ranges.self-archetype-invariant.few_components in
+    let fits = known.requires.fits in
+    let (counts, state) = known.loop-self.invariant.1 fits slots tags words rest small carries is in
+    let (same_slots, received, left) = ends portable encoded (bits_for (length components)) (length archetype.tags)
+        known.args.out.old
+          components archetype.words archetype.error_words fits slots tags words rest known.loop-self.for-counter
+              known.loop-self.slots
+          known.loop-self.input known.loop-self.out small carries
+              (omega only (counts, known.loop-self-test.is, known.loop-self.is-between)) state in
+    (ap Ok same_slots,
+      subst (λ it. Received (record known.args.out.old { tags = tags }) it words (slots / 2) (length components))
+          (sym known.end-out) received,
+      ap unread known.end-input ∙ left)
+
+-- What is sent against a baseline is of components that the baseline has.
+none_new : (portable : ℕ → List ℕ → Bool) (frame : FrameView) (start words : List ℕ) (sent : ℕ)
+    (components : List ArchetypeComponent)
+    → Carries portable (Some frame) start words sent components
+    → (k : ℕ) → (test_bit frame.present k || (ltb k (length components) && test_bit sent k)) ≡ test_bit frame.present k
+none_new portable frame start words sent components carries k = go (ltb k (length components)) (test_bit sent k) refl refl
+  where
+    go : (within there : Bool) → ltb k (length components) ≡ within → test_bit sent k ≡ there
+        → (test_bit frame.present k || (within && there)) ≡ test_bit frame.present k
+    go true true is_within is_there =
+        let (place, found) = has_some components k (grind only is_within) in
+        grind only (((carries k place found).0 is_there).1.0)
+    go true false _ _ = grind only
+    go false _ _ _ = grind only
+
+delta_starts : (count asked slots : ℕ) (more rest : List Bool) (old new : Buffer) (result : Result ℕ BitBufferError)
+    → asked ≡ count + 1 → slots < 2 ^ (count + 1) → unread old ≡ (low_bits (count + 1) slots ++ more) ++ rest
+    → Read asked old new result (λ value bits. value ≡ number bits)
+    → (result ≡ Ok slots) × (unread new ≡ more ++ rest)
+delta_starts count asked slots more rest old new result asks small is read =
+    read_number_unread asked slots (more ++ rest) old new result (subst (λ n. slots < 2 ^ n) (sym asks) small)
+        (omega only asks)
+      (is ∙ append_assoc (low_bits (count + 1) slots) more rest ∙ ap (λ n. low_bits n slots ++ (more ++ rest))
+          (sym asks)) read
+
+pub read-read_delta-returns-in_err-changed-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-read_delta-returns-in_err-changed-clause-reads_back-goal {𝓁}
+read-read_delta-returns-in_err-changed-clause-reads_back g known slots tags words rest small
+    (same, are_tags, no_tags, carries) is =
+    let archetype = known.args.archetype.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index known.args.frames in
+    let more = state_bits encoded (Some known.args.baseline) 0 (length archetype.tags) archetype.components slots tags
+        words in
+    let (read, left) = delta_starts _ _ slots more rest known.args.input.old known.borrow-read_unsigned_bits.new _
+        known.slots.ensures.value small is
+          known.read_unsigned_bits-changed.ensures.reads in
+    absurd (grind only (read, known.in_err-changed.is))
+
+pub read-read_delta-returns-in_err-read_masked-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-read_delta-returns-in_err-read_masked-clause-reads_back-goal {𝓁}
+read-read_delta-returns-in_err-read_masked-clause-reads_back g known slots tags words rest small
+    (same, are_tags, no_tags, carries) is =
+    let archetype = known.args.archetype.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index known.args.frames in
+    let more = state_bits encoded (Some known.args.baseline) 0 (length archetype.tags) archetype.components slots tags
+        words in
+    let (read, left) = delta_starts _ _ slots more rest known.args.input.old known.borrow-read_unsigned_bits.new _
+        known.slots.ensures.value small is
+          known.read_unsigned_bits-changed.ensures.reads in
+    let its : known.in_ok-changed.field-0 ≡ slots = grind only (read, known.in_ok-changed.is) in
+    let copied = known.copy_from.ensures.value in
+    let portable = g.C-Components.portable known.args.components.now in
+    let (is_ok, (words_are, tags_are, marked), end) = known.read_masked.ensures.reads_back tags words rest
+          (subst (λ it. CarriesAll portable (Some known.args.baseline) it (length archetype.tags) archetype.components
+              known.in_ok-changed.field-0 tags words)
+            (sym copied)
+            (subst (λ it. CarriesAll portable (Some known.args.baseline) (data_of known.args.baseline)
+                (length archetype.tags) archetype.components it tags words)
+              (sym its) (same, are_tags, no_tags, carries)))
+          (left ∙ ap (λ it. state_bits encoded (Some known.args.baseline) 0 (length archetype.tags)
+              archetype.components it tags words ++ rest) (sym its)) in
+    absurd (grind only (is_ok, known.in_err-read_masked.is))
+
+pub read-read_delta-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-read_delta-returns-clause-reads_back-goal {𝓁}
+read-read_delta-returns-clause-reads_back g known slots tags words rest small (same, are_tags, no_tags, carries) is =
+    let archetype = known.args.archetype.now in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index known.args.frames in
+    let more = state_bits encoded (Some known.args.baseline) 0 (length archetype.tags) archetype.components slots tags
+        words in
+    let (read, left) = delta_starts _ _ slots more rest known.args.input.old known.borrow-read_unsigned_bits.new _
+        known.slots.ensures.value small is
+          known.read_unsigned_bits-changed.ensures.reads in
+    let its : known.in_ok-changed.field-0 ≡ slots = grind only (read, known.in_ok-changed.is) in
+    let copied = known.copy_from.ensures.value in
+    let portable = g.C-Components.portable known.args.components.now in
+    let (is_ok, (words_are, tags_are, marked), end) = known.read_masked.ensures.reads_back tags words rest
+          (subst (λ it. CarriesAll portable (Some known.args.baseline) it (length archetype.tags) archetype.components
+              known.in_ok-changed.field-0 tags words)
+            (sym copied)
+            (subst (λ it. CarriesAll portable (Some known.args.baseline) (data_of known.args.baseline)
+                (length archetype.tags) archetype.components it tags words)
+              (sym its) (same, are_tags, no_tags, carries)))
+          (left ∙ ap (λ it. state_bits encoded (Some known.args.baseline) 0 (length archetype.tags)
+              archetype.components it tags words ++ rest) (sym its)) in
+    let present_is : known.args.out.new.present ≡ known.args.baseline.present =
+          eq_of_test_bit-eq _ _ λ k.
+            marked k ∙ ap (λ it. test_bit it.present k || (ltb k (length archetype.components) && test_bit
+                (known.in_ok-changed.field-0 / 2) k)) copied
+            ∙ ap (λ it. test_bit known.args.baseline.present k ||
+                (ltb k (length archetype.components) && test_bit (it / 2) k)) its
+            ∙ none_new portable known.args.baseline (data_of known.args.baseline).words words (slots / 2)
+                archetype.components carries k in
+    (ap Ok its, λ i. record { tags = tags_are i; present = present_is i; words = words_are i }, end)
+
+pub read-read_full-returns-in_err-slots-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-read_full-returns-in_err-slots-clause-reads_back-goal {𝓁}
+read-read_full-returns-in_err-slots-clause-reads_back g known as_mask slots tags words rest small carries is =
+    let archetype = known.args.archetype.now in
+    let components = archetype.components in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index
+              (record { current = known.args.frame; baseline = 0 }) in
+    let portable = g.C-Components.portable known.args.components.now in
+    let start = known.reset.ensures.value in
+    let either : Bool → List Bool = λ it.
+          cond it (masked_bits encoded (length archetype.tags) components slots tags words)
+            (listed_bits encoded (length archetype.tags) components slots tags words) in
+    let (flag, left) = known.read_flag.ensures.reads_back as_mask (either as_mask ++ rest) (record {}) is in
+    let flag_is : known.in_ok-read_flag.field-0 ≡ as_mask = grind only (flag, known.in_ok-read_flag.is) in
+    let masked : as_mask ≡ true = sym flag_is ∙ known.if-read_flag.is in
+    let more = state_bits encoded None 0 (length archetype.tags) components slots tags words in
+    let (read, after) = delta_starts _ _ slots more rest known.borrow-read_flag.new known.borrow-read_unsigned_bits.new _
+          known.slots.ensures.value small (left ∙ ap (λ it. either it ++ rest) masked)
+              known.read_unsigned_bits-slots.ensures.reads in
+    absurd (grind only (read, known.in_err-slots.is))
+
+pub read-read_full-returns-in_err-read_masked-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-read_full-returns-in_err-read_masked-clause-reads_back-goal {𝓁}
+read-read_full-returns-in_err-read_masked-clause-reads_back g known as_mask slots tags words rest small carries is =
+    let archetype = known.args.archetype.now in
+    let components = archetype.components in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index
+              (record { current = known.args.frame; baseline = 0 }) in
+    let portable = g.C-Components.portable known.args.components.now in
+    let start = known.reset.ensures.value in
+    let either : Bool → List Bool = λ it.
+          cond it (masked_bits encoded (length archetype.tags) components slots tags words)
+            (listed_bits encoded (length archetype.tags) components slots tags words) in
+    let (flag, left) = known.read_flag.ensures.reads_back as_mask (either as_mask ++ rest) (record {}) is in
+    let flag_is : known.in_ok-read_flag.field-0 ≡ as_mask = grind only (flag, known.in_ok-read_flag.is) in
+    let masked : as_mask ≡ true = sym flag_is ∙ known.if-read_flag.is in
+    let more = state_bits encoded None 0 (length archetype.tags) components slots tags words in
+    let (read, after) = delta_starts _ _ slots more rest known.borrow-read_flag.new known.borrow-read_unsigned_bits.new _
+          known.slots.ensures.value small (left ∙ ap (λ it. either it ++ rest) masked)
+              known.read_unsigned_bits-slots.ensures.reads in
+    let its : known.in_ok-slots.field-0 ≡ slots = grind only (read, known.in_ok-slots.is) in
+    let (is_ok, _, end) = known.read_masked.ensures.reads_back tags words rest
+          (subst (λ it. CarriesAll portable None it (length archetype.tags) components known.in_ok-slots.field-0 tags
+              words) (sym start)
+            (subst (λ it. CarriesAll portable None (no_components 0 archetype.words) (length archetype.tags)
+                components it tags words) (sym its) carries))
+          (after ∙ ap (λ it. state_bits encoded None 0 (length archetype.tags) components it tags words ++ rest)
+              (sym its)) in
+    absurd (grind only (is_ok, known.in_err-read_masked.is))
+
+pub read-read_full-returns-clause-reads_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-read_full-returns-clause-reads_back-goal {𝓁}
+read-read_full-returns-clause-reads_back g known as_mask slots tags words rest small carries is =
+    let archetype = known.args.archetype.now in
+    let components = archetype.components in
+    let encoded : ℕ → Option (List ℕ) → List ℕ → List Bool =
+          λ index. g.C-Components.encoded known.args.components.now index
+              (record { current = known.args.frame; baseline = 0 }) in
+    let portable = g.C-Components.portable known.args.components.now in
+    let start = known.reset.ensures.value in
+    let either : Bool → List Bool = λ it.
+          cond it (masked_bits encoded (length archetype.tags) components slots tags words)
+            (listed_bits encoded (length archetype.tags) components slots tags words) in
+    let (flag, left) = known.read_flag.ensures.reads_back as_mask (either as_mask ++ rest) (record {}) is in
+    let flag_is : known.in_ok-read_flag.field-0 ≡ as_mask = grind only (flag, known.in_ok-read_flag.is) in
+    elim known.if-read_flag.branch [
+      | inl way ↦
+          let masked : as_mask ≡ true = sym flag_is ∙ way.if-read_flag.is in
+          let more = state_bits encoded None 0 (length archetype.tags) components slots tags words in
+          let (read, after) = delta_starts _ _ slots more rest known.borrow-read_flag.new
+              way.borrow-read_unsigned_bits.new _
+                way.slots.ensures.value small (left ∙ ap (λ it. either it ++ rest) masked)
+                    way.read_unsigned_bits-slots.ensures.reads in
+          let its : way.in_ok-slots.field-0 ≡ slots = grind only (read, way.in_ok-slots.is) in
+          let (is_ok, received, end) = way.read_masked.ensures.reads_back tags words rest
+                (subst (λ it. CarriesAll portable None it (length archetype.tags) components way.in_ok-slots.field-0
+                    tags words) (sym start)
+                  (subst (λ it. CarriesAll portable None (no_components 0 archetype.words) (length archetype.tags)
+                      components it tags words) (sym its) carries))
+                (after ∙ ap (λ it. state_bits encoded None 0 (length archetype.tags) components it tags words ++ rest)
+                    (sym its)) in
+          (way.value-is ∙ ap Ok its,
+            subst (λ it. Received (no_components tags archetype.words) known.args.out.new words (it / 2)
+                (length components)) its
+              (subst (λ it. Received (record it { tags = tags }) known.args.out.new words
+                  (way.in_ok-slots.field-0 / 2) (length components)) start received), end)
+      | inr way ↦
+          let listed : as_mask ≡ false = sym flag_is ∙ way.if-read_flag.is in
+          let (is_ok, received, end) = way.read_listed.ensures.reads_back slots tags words rest small
+                (subst (λ it. CarriesAll portable None it (length archetype.tags) components slots tags words)
+                    (sym start) carries)
+                (left ∙ ap (λ it. either it ++ rest) listed) in
+          (way.value-is ∙ is_ok, (subst (λ it. Received (record it { tags = tags }) known.args.out.new words
+              (slots / 2) (length components)) start received), end)
+      ]
+
+pub read-impl-StateReader-a-C-R-read_component-returns-clause-others {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.read-impl-StateReader-a-C-R-read_component-returns-clause-others-goal {𝓁}
+read-impl-StateReader-a-C-R-read_component-returns-clause-others g known k one at apart =
+    let archetype = known.args.self.archetype.now in
+    let component = known.args.component in
+    let old = known.args.out.old in
+    let (here, found, (_, written)) = known.component_mut-words.ensures.value in
+    let beside = laid_apart 0 0 archetype.components archetype.words archetype.error_words
+          known.ranges.self-archetype-invariant.laid k component one here at found apart in
+    let (_, ends_within, _, _) = laid_within 0 0 archetype.components archetype.words archetype.error_words
+          known.ranges.self-archetype-invariant.laid component here found in
+    let size : length known.component_mut-words.result.new ≡ here.offset + here.words - here.offset = grind (known, found) in
+    (ap (λ it. test_bit it k) known.component_mut-words.ensures.marks ∙ set_in old.present component k ∙ grind (apart),
+     ap (λ it. between it one.offset (one.offset + one.words)) written
+     ∙ replaced_apart old.words known.component_mut-words.result.new here.offset (here.offset + here.words)
+         one.offset (one.offset + one.words) (omega only) (omega only (ends_within, known.requires.fits)) size beside)

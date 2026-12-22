@@ -4,13 +4,20 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 pub mod Changes
+pub mod Clients
 pub mod Arrivals
 pub mod Counting
 pub mod Lists
+pub mod SlotSet
 pub mod Slots
 pub mod Subscribers
 pub mod Takes
-pub from Changes use changes-impl-ChangedSlots-contains-returns
+pub from Clients use
+    clients-impl-Clients-C-add-invariant_of-self, clients-impl-Clients-C-identity-returns,
+    clients-impl-Clients-C-new-invariant_of-result, clients-impl-Clients-C-remove-invariant_of-self
+pub from SlotSet use
+    slot_set-impl-SlotSet-contains-returns, slot_set-impl-SlotSet-retain-in_bounds-value,
+    slot_set-impl-SlotSet-retain-invariant_of-self, slot_set-impl-SlotSet-retain-loop-slot-preserved
 
 from Rattle.server.crate.needs use inputs-impl-Inputs-C-component-returns-clause-within-goal
 from Rattle.std.contracts use string-String-read-Hidden

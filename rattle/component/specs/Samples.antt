@@ -1,0 +1,13 @@
+-- What is shown at one moment.
+
+from RattleGenerated.Prelude use List, None, Option, Some, ℕ
+from Rattle.storage.specs.Sets use IndexMap
+from native.List use get_elem?
+
+-- The sample of the entity with an index, from all samples and where each entity's is.
+abbrev pub sample_at : {S : Type 0} → (all : List S) (places : IndexMap) (index : ℕ) → Option S
+sample_at all places index =
+    elim (places index) [
+    | Some place ↦ get_elem? all place
+    | None ↦ None
+    ]

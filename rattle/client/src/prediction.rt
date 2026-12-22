@@ -3,17 +3,20 @@ use cue::{Cues, Emitted};
 use record::ReceivedCue;
 use registry::Registry;
 use trace::Tracer;
-use schema::FrameInfo;
+use schema::{FrameInfo, guarded};
 use storage::Entity;
 
+ghost { from Rattle.registry.specs use value_at_index };
+ghost { from native.List use get_elem?, length };
+
+use crate::apply::quantize_components;
 use crate::client::Client;
 use crate::float::plain;
 use crate::host::{Host, Rollback};
-use crate::layout::{place_of, sized_archetype};
+use crate::layout::sized_archetype;
 use crate::options::{Mode, RollbackScope};
 use crate::replica::{Following, Replica, StateOf, existing};
 use crate::tracing::Traced;
-use crate::world;
 
 /// How far ahead of the server the client has simulated.
 #[derive(Drop)]
@@ -125,12 +128,14 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
                 predicted.states.put(frame, state, version);
             }
         }
-        if self.entities.predicted.is_empty() || self.prediction.last.is_none() {
+        if self.entities.predicted().is_empty() || self.prediction.last.is_none() {
             self.start_prediction_at(registry, frame, frame);
         }
     }
 
-    fn next_version(&mut self) -> u64 {
+    fn next_version(&mut self) -> u64
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         self.prediction.version = self.prediction.version.wrapping_add(1);
         self.prediction.version
     }
@@ -139,7 +144,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     #[partial]
     pub(crate) fn enter_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, host: &mut H) {
         self.record_input(registry, frame);
-        if self.entities.predicted.is_empty() {
+        if self.entities.predicted().is_empty() {
             return;
         }
         if let Some(last) = self.prediction.last {
@@ -158,8 +163,8 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         self.play_emitted_cues(registry);
         self.stats.predicted_frames = self.stats.predicted_frames.wrapping_add(1);
         let version = self.next_version();
-        for place in 0..self.entities.predicted.len() {
-            if let Some(index) = self.entities.predicted.get(place) {
+        for place in 0..self.entities.predicted().len() {
+            if let Some(index) = self.entities.predicted().get(place) {
                 self.keep_prediction(registry, index, frame, version);
             }
         }
@@ -173,7 +178,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let start = self.clock.predicted_frame();
         let goal = self.prediction.catch_up_to;
         let has_to = self.options.clock.fast_recovery
-            && !self.entities.predicted.is_empty()
+            && !self.entities.predicted().is_empty()
             && self.prediction.last.is_some()
             && goal > start;
         if has_to {
@@ -200,8 +205,21 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// If something was predicted wrongly, sets it back to what the server says and simulates again from there.
     #[partial]
-    fn correct_past<H: Host>(&mut self, registry: &mut Registry, host: &mut H) {
-        let Some(begin) = self.first_misprediction() else {
+    fn correct_past<H: Host>(&mut self, registry: &mut Registry, host: &mut H)
+        ensures replays {
+            (last : ℕ) → self.old.prediction.last ≡ Some last
+            → (host.new ≡ host.old)
+              ⊎ ((begin : ℕ) × (entities : List _) × (start : _)
+                × specs.GoesBackFor self.old.entities (length self.old.entities.to_correct.members) begin
+                × specs.RanFrames
+                    (λ before start frame after end. H-Host.Resimulates before start frame
+                      (specs.to_resimulate self.old.options.rollback_scope entities) after end)
+                    (λ world frame. value_at_index self.old.schema.frame this-call.ends world world.holder.index
+                      ≡ Some (record { frame = frame; authoritative = false }))
+                    (begin + 1) (last - begin) start host.new)
+        }
+    {
+        let Some(begin) = self.entities.first_misprediction() else {
             return;
         };
         let last = self.prediction.last.unwrap_or(begin);
@@ -217,8 +235,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             if last <= begin {
                 self.keep_corrected(registry, last);
             } else {
-                for i in 0..last - begin {
-                    self.resimulate_frame(registry, begin + 1 + i, &entities, host);
+                self.resimulate_frames(registry, begin + 1, last - begin, &entities, host);
+                if self.options.rollback_scope == RollbackScope::All {
+                    self.show_present_surroundings(registry);
                 }
             }
         }
@@ -226,51 +245,25 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
         self.roll_back_missing_cues(registry, begin, last);
         self.blend_corrections(last);
-        self.clear_rollbacks();
+        self.entities.clear_rollbacks();
     }
 
-    /// Forgets the rollbacks that were just done, which takes the entities off the list of those to correct.
-    fn clear_rollbacks(&mut self) {
-        for _ in 0..self.entities.to_correct.len() {
-            let Some(index) = self.entities.to_correct.get(0) else {
-                break;
-            };
-            if let Some(Replica { following: Following::Predicted(predicted), .. }) = self.entities.get_mut(index) {
-                predicted.rollback = 0;
-            }
-            self.entities.note_rollback(index);
-        }
-    }
-
-    /// The first frame that some entity has to go back to.
-    fn first_misprediction(&self) -> Option<u32> {
-        let mut first = None;
-        for place in 0..self.entities.to_correct.len() {
-            if let Some(index) = self.entities.to_correct.get(place) {
-                let rollback = self.rollback_of(index);
-                first = Some(first.unwrap_or(rollback).min(rollback));
-            }
-        }
-        first
-    }
-
-    fn rollback_of(&self, index: u32) -> u32 {
-        match self.entities.get(index) {
-            Some(Replica { following: Following::Predicted(predicted), .. }) => predicted.rollback,
-            _ => 0,
-        }
-    }
-
-    fn pick_corrected(&mut self) {
+    fn pick_corrected(&mut self)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures entities { self.new.entities ≡ self.old.entities }
+    {
         let picked = match self.options.rollback_scope {
-            RollbackScope::All => &self.entities.predicted,
-            RollbackScope::Affected => &self.entities.to_correct,
+            RollbackScope::All => self.entities.predicted(),
+            RollbackScope::Affected => self.entities.to_correct(),
         };
         self.prediction.corrected.clear();
         self.prediction.corrected.extend_from_slice(picked.as_slice());
     }
 
-    fn remember_states(&mut self, frame: u32) {
+    fn remember_states(&mut self, frame: u32)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures entities { self.new.entities ≡ self.old.entities }
+    {
         let before = &mut self.prediction.before;
         before.states.clear();
         before.words.clear();
@@ -285,7 +278,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     /// Gives the entities the state from before the frames that will be simulated again: the server's, or else what was
     /// predicted.
     #[partial]
-    fn set_back(&mut self, registry: &mut Registry, begin: u32) {
+    fn set_back(&mut self, registry: &mut Registry, begin: u32)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         self.prediction.corrected_entities.clear();
         for i in 0..self.prediction.corrected.len() {
             let Some(&index) = self.prediction.corrected.get(i) else {
@@ -293,35 +288,115 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             };
             let own = match self.options.rollback_scope {
                 RollbackScope::All => begin,
-                RollbackScope::Affected => self.rollback_of(index),
+                RollbackScope::Affected => self.entities.rollback_of(index),
             };
-            for state in [StateOf::Received(own), StateOf::Received(begin), StateOf::Predicted(begin)] {
-                if self.show_whole(registry, index, state) {
-                    break;
-                }
-            }
-            if let Some(entity) = self.entities.local_of(index) {
-                if registry.is_alive(entity) {
-                    self.prediction.corrected_entities.push(entity);
-                }
+            self.set_entity_back(registry, index, own, begin);
+            if let Some(entity) = self.entities.local_alive(registry, index) {
+                self.prediction.corrected_entities.push(entity);
             }
         }
     }
 
+    /// Shows what the server says of the entity's own frame, or else of that from which all are simulated again, or else
+    /// what was predicted for that.
     #[partial]
-    fn show_whole(&mut self, registry: &mut Registry, index: u32, state: StateOf) -> bool {
+    fn set_entity_back(&mut self, registry: &mut Registry, index: u32, own: u32, begin: u32)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures shows {
+            (replica : _) (archetype : _) (state : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.to_go_back_to replica own begin ≡ Some state → length state.words ≡ archetype.words
+            → ((entity : _) → specs.shown_in self.old.entities registry.old index ≡ Some entity
+                → specs.HasOnlyApplied archetype replica.applied
+                    (λ at. C-Components.words_in self.old.schema.components this-call.ends registry.old at entity))
+            → specs.IsShownAs (C-Components.requantized self.old.schema.components)
+                (λ entity at. C-Components.words_in self.old.schema.components this-call.ends registry.new at entity)
+                archetype state self.new.entities registry.new index
+        }
+    {
+        if self.show_whole(registry, index, StateOf::Received(own)) {
+            return;
+        }
+        if self.show_whole(registry, index, StateOf::Received(begin)) {
+            return;
+        }
+        self.show_whole(registry, index, StateOf::Predicted(begin));
+    }
+
+    /// False, with nothing done, if there is no such state.
+    #[partial]
+    fn show_whole(&mut self, registry: &mut Registry, index: u32, state: StateOf) -> bool
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures there {
+            (replica : _) (archetype : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → result ≡ specs.is_some (specs.state_in replica.received replica.following state)
+        }
+        ensures nothing {
+            result ≡ false → (self.new.entities ≡ self.old.entities) × (registry.new ≡ registry.old)
+        }
+        ensures shows {
+            (replica : _) (archetype : _) (given : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.state_in replica.received replica.following state ≡ Some given → length given.words ≡ archetype.words
+            → ((entity : _) → specs.shown_in self.old.entities registry.old index ≡ Some entity
+                → specs.HasOnlyApplied archetype replica.applied
+                    (λ at. C-Components.words_in self.old.schema.components this-call.ends registry.old at entity))
+            → specs.IsShownAs (C-Components.requantized self.old.schema.components)
+                (λ entity at. C-Components.words_in self.old.schema.components this-call.ends registry.new at entity)
+                archetype given self.new.entities registry.new index
+        }
+    {
         self.show(registry, index, state, u64::MAX)
     }
 
+    /// Simulates `count` frames again, from `first` on.
     #[partial]
-    fn resimulate_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, entities: &[Entity], host: &mut H) {
-        let corrects_all = self.options.rollback_scope == RollbackScope::All;
-        if corrects_all {
-            self.show_surroundings(registry, frame);
+    fn resimulate_frames<H: Host>(
+        &mut self,
+        registry: &mut Registry,
+        first: u32,
+        count: u32,
+        entities: &[Entity],
+        host: &mut H,
+    )
+        requires { first + count ≤ 2 ^ 32 }
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures runs {
+            specs.RanFrames
+              (λ before start frame after end. H-Host.Resimulates before start frame
+                (specs.to_resimulate self.old.options.rollback_scope entities.now) after end)
+              (λ world frame. value_at_index self.old.schema.frame this-call.ends world world.holder.index
+                ≡ Some (record { frame = frame; authoritative = false }))
+              first count host.old host.new
+        }
+    {
+        for i in 0..count {
+            self.resimulate_frame(registry, first + i, entities, host);
+        }
+    }
+
+    #[partial]
+    fn resimulate_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, entities: &[Entity], host: &mut H)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures runs {
+            (start : _) × (end : _)
+            × (value_at_index self.old.schema.frame this-call.ends start start.holder.index
+              ≡ Some (record { frame = frame; authoritative = false }))
+            × H-Host.Resimulates host.old start frame (specs.to_resimulate self.old.options.rollback_scope entities.now) host.new
+                end
+        }
+    {
+        let limited_to = match self.options.rollback_scope {
+            RollbackScope::All => None,
+            RollbackScope::Affected => Some(entities),
+        };
+        if limited_to.is_none() {
+            self.show_past_surroundings(registry, frame);
         }
         self.apply_input_of(registry, frame);
         self.schema.set_frame(registry, FrameInfo { frame, authoritative: false });
-        host.resimulate(registry, frame, if corrects_all { None } else { Some(entities) });
+        host.resimulate(registry, frame, limited_to);
         self.play_emitted_cues(registry);
         self.stats.resimulated_frames = self.stats.resimulated_frames.wrapping_add(1);
         self.keep_corrected(registry, frame);
@@ -330,21 +405,52 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Puts the entities that aren't predicted where they were when this frame was predicted.
     #[partial]
-    fn show_surroundings(&mut self, registry: &mut Registry, frame: u32) {
-        for place in 0..self.entities.all.len() {
-            let Some(index) = self.entities.all.get(place) else {
+    fn show_past_surroundings(&mut self, registry: &mut Registry, frame: u32)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
+        let ahead = self.clock.predicted_frame().saturating_sub(self.clock.buffered_frame());
+        for place in 0..self.entities.all().len() {
+            let Some(index) = self.entities.all().get(place) else {
                 break;
             };
-            if self.entities.get(index).is_some_and(|replica| replica.mode() == Mode::Snap) {
-                self.show_whole(registry, index, StateOf::Received(frame));
+            match self.entities.get(index).map(|replica| replica.mode()) {
+                Some(Mode::Snap) => {
+                    self.show_whole(registry, index, StateOf::Received(frame));
+                }
+                Some(Mode::Buffered) => {
+                    self.show_buffered(registry, index, frame.saturating_sub(ahead));
+                }
+                Some(Mode::Predicted) | None => {}
             }
         }
-        let ahead = self.clock.predicted_frame().saturating_sub(self.clock.buffered_frame());
-        self.show_buffered_frame(registry, frame.saturating_sub(ahead));
+    }
+
+    /// Puts them back to where they are now.
+    #[partial]
+    fn show_present_surroundings(&mut self, registry: &mut Registry) {
+        for place in 0..self.entities.all().len() {
+            let Some(index) = self.entities.all().get(place) else {
+                break;
+            };
+            let Some(replica) = self.entities.get(index) else {
+                continue;
+            };
+            match (replica.mode(), self.buffered_frame) {
+                (Mode::Snap, _) => {
+                    self.show_whole(registry, index, StateOf::Received(replica.received.frame));
+                }
+                (Mode::Buffered, Some(frame)) => {
+                    self.show_buffered(registry, index, frame);
+                }
+                _ => {}
+            }
+        }
     }
 
     #[partial]
-    fn keep_corrected(&mut self, registry: &Registry, frame: u32) {
+    fn keep_corrected(&mut self, registry: &Registry, frame: u32)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         let version = self.next_version();
         for i in 0..self.prediction.corrected.len() {
             let Some(&index) = self.prediction.corrected.get(i) else {
@@ -356,7 +462,22 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Stores the state that the entity has in the registry as the prediction for this frame.
     #[partial]
-    fn keep_prediction(&mut self, registry: &Registry, index: u32, frame: u32, version: u64) {
+    fn keep_prediction(&mut self, registry: &Registry, index: u32, frame: u32, version: u64)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures names { self.new.entities.names ≡ self.old.entities.names }
+        ensures keeps {
+            (replica : _) (archetype : _) (entity : _) (ring : _) → (frame ≡ 0 → ⊥)
+            → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.shown_in self.old.entities registry.now index ≡ Some entity
+            → specs.predicted_of replica.following ≡ Some ring → ring.words.width ≡ archetype.words
+            → (now : _) × (state : _) × (specs.replica_at self.new.entities index ≡ Some now)
+              × (specs.predicted_at now.following frame ≡ Some state)
+              × specs.IsTakenFrom archetype state registry.now entity
+                  (λ at. C-Components.words_in self.old.schema.components this-call.ends registry.now at entity)
+        }
+    {
+        let shown = self.entities.local_alive(registry, index);
         let Some(replica) = self.entities.get_mut(index) else {
             return;
         };
@@ -366,33 +487,24 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let Following::Predicted(predicted) = &mut replica.following else {
             return;
         };
-        let entity = match replica.local.entity {
-            Some(entity) if registry.is_alive(entity) => entity,
-            _ => {
-                predicted.states.put_nothing(frame, version);
-                return;
-            }
+        let Some(entity) = shown else {
+            predicted.states.put_nothing(frame, version);
+            return;
         };
         let out = predicted.states.write(frame);
         *out.extra = version;
         if out.words.len() != archetype.words() {
             return;
         }
-        *out.tags = world::tags_of(registry, archetype, entity);
-        for i in 0..archetype.components().len() {
-            let Some(place) = place_of::<C>(archetype, i) else {
-                continue;
-            };
-            let words = &mut out.words[place.offset..place.offset + place.words];
-            if self.schema.components.quantize(place.index, registry, entity, words) {
-                *out.present |= 1 << i;
-            }
-        }
+        *out.tags = guarded::tags_of(registry, archetype, entity);
+        *out.present = quantize_components(registry, &self.schema.components, archetype, entity, out.words);
     }
 
     /// Shows the cues that the simulation emitted for predicted entities.
     #[partial]
-    fn play_emitted_cues(&mut self, registry: &mut Registry) {
+    fn play_emitted_cues(&mut self, registry: &mut Registry)
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         assert!(registry.owns_singleton(&self.schema.emitted));
         if registry.singleton(&self.schema.emitted).is_empty() {
             return;
@@ -401,7 +513,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         registry.write_singleton(&self.schema.emitted).drain_into::<Q>(&mut emitted);
         let last = self.prediction.last.unwrap_or(0) as f64;
         for cue in emitted.drain(..) {
-            let Some(index) = self.entities.find_local(cue.entity) else {
+            let Some(index) = self.entities.names().find_local(cue.entity) else {
                 continue;
             };
             let late = self.seconds_since(cue.frame, last);

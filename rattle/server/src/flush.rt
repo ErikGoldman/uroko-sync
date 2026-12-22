@@ -15,11 +15,11 @@ use wire::{BASELINE_RETENTION, Message, UpdateHeader, write_message, write_updat
 
 use crate::frames::{FrameId, FramePool};
 use crate::host::{Event, Host};
-use schema::Schema;
+use schema::{Schema, guarded};
 use crate::options::ServerOptions;
 use crate::packets::SentRecord;
 use crate::replication::{ClientReferences, Replication};
-use crate::world::{World, contains};
+use crate::world::World;
 
 /// How much longer an entity seems to have waited if another one refers to it.
 const REFERRED_TO_BOOST: f32 = f32::MAX / 2.0;
@@ -107,8 +107,8 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     fn collect_updates(&mut self, client: &mut Replication) {
         self.buffers.candidates.clear();
         // A slot is queued once, and there are fewer slots than this.
-        for i in 0..client.entities.queue.len().min(u32::MAX as usize) {
-            let Some(&slot) = client.entities.queue.get(i) else {
+        for i in 0..client.entities.queue.listed.len().min(u32::MAX as usize) {
+            let Some(&slot) = client.entities.queue.listed.get(i) else {
                 break;
             };
             if !client.entities.tracked(slot).has_unsent_change() {
@@ -181,7 +181,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         let mut heap = BinaryHeap::from(std::mem::take(&mut self.buffers.candidates));
         let mut refusals: usize = 0;
         while let Some(ranked) = heap.pop() {
-            let slot = *client.entities.queue.get(place_in(ranked)).expect("candidates are queued");
+            let slot = *client.entities.queue.listed.get(place_in(ranked)).expect("candidates are queued");
             let Some(data) = self.serialize(client, slot) else {
                 continue;
             };
@@ -237,7 +237,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// of the entity, or if it is gone since the last tick.
     #[partial]
     fn serialize(&mut self, client: &mut Replication, slot: u32) -> Option<FrameId> {
-        if !contains(self.registry, self.schema.replicated.id(), self.world.slots.get(slot).entity) {
+        if !guarded::has(self.registry, self.schema.replicated.id(), self.world.slots.get(slot).entity) {
             return None;
         }
         let baseline = client.entities.tracked(slot).baseline;
@@ -267,7 +267,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
                 write_full(out, components, archetype, current, mask, &mut references);
             }
         }
-        let cues = &client.entities.tracked(slot).cues;
+        let cues = &client.entities.tracked(slot).cues.as_slice();
         for i in 0..cues.len() {
             write_cue(out, self.frame, cues[i].frame, cues[i].kind as usize, &cues[i].value);
         }
@@ -302,10 +302,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         if self.buffers.records.is_empty() {
             return;
         }
-        let (packet_id, replaced) = client.packets.next_id();
-        if let Some(replaced) = replaced {
-            client.count_as_lost(replaced, self.frame, self.options);
-        }
+        let packet_id = client.packets.next_id();
         self.log_sent(client.client, packet_id);
         let buffers = &mut *self.buffers;
         assert!(buffers.sent.len() <= u16::MAX as usize, "a packet has room for fewer records");
@@ -321,16 +318,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         buffers.packet.write_buffer_bits(&buffers.records);
 
         let charged_bytes = self.options.charged_bytes(buffers.packet.byte_size());
-        client.packets.add(packet_id, self.frame, charged_bytes, &buffers.sent);
-        {
-            let mut budget = client.budget.borrow_mut();
+        if let Some(given_up) = client.packets.add(self.frame, charged_bytes, &buffers.sent) {
+            client.count_as_lost(given_up, self.frame, self.options);
+        }
+        client.budget.with(|budget| {
             budget.packet_sent(charged_bytes);
             budget.spend(charged_bytes);
-        }
+        });
         self.remaining = self.remaining.saturating_sub(charged_bytes);
-        while let Some(excess) = client.packets.take_excess() {
-            client.count_as_lost(excess, self.frame, self.options);
-        }
         self.host.send(client.peer, &buffers.packet);
         buffers.records.clear();
         buffers.sent.clear();

@@ -3,7 +3,7 @@ use codec::DecodeError;
 use component::{Archetype, Components, FrameData, Frames, FrameView, References};
 use wire::{bits_for, read_flag, read_number};
 
-ghost { from native.List use length };
+ghost { from native.List use get_elem?, length };
 
 const COUNT_BITS: usize = 16;
 
@@ -17,30 +17,30 @@ pub fn read_full<C: Components, R: References>(
     out: &mut FrameData,
 ) -> Result<u64, DecodeError>
     requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    ensures reads_back {
+        (as_mask : Bool) (slots tags : ℕ) (words : List ℕ) (rest : List Bool)
+        → slots < 2 ^ (length archetype.now.components + 1)
+        → specs.CarriesAll (C-Components.portable components.now) None (specs.no_components 0 archetype.now.words)
+            (length archetype.now.tags) archetype.now.components slots tags words
+        → specs.unread input.old
+          ≡ specs.full_bits
+              (λ index. C-Components.encoded components.now index (record { current = frame; baseline = 0 }))
+              (length archetype.now.tags) archetype.now.components as_mask slots tags words ++ rest
+        → (result ≡ Ok slots)
+          × specs.Received (specs.no_components tags archetype.now.words) out.new words (slots / 2)
+              (length archetype.now.components)
+          × (specs.unread input.new ≡ rest)
+    }
 {
     out.reset(archetype);
-    let mut reader = StateReader {
-        components,
-        archetype,
-        frames: Frames { current: frame, baseline: 0 },
-        references,
-        slots: 0,
-    };
+    let reader = StateReader { components, archetype, frames: Frames { current: frame, baseline: 0 }, references };
     if read_flag(input)? {
         let slots = input.read_unsigned_bits(archetype.slots())?;
-        for slot in 0..archetype.slots() {
-            if slots >> slot & 1 != 0 {
-                reader.read_slot(input, slot, None, out)?;
-            }
-        }
+        reader.read_masked(input, slots, None, out)?;
+        Ok(slots)
     } else {
-        let slot_bits = bits_for(archetype.slots() as u32 - 1);
-        for _ in 0..read_number(input, COUNT_BITS)? {
-            let slot = read_number(input, slot_bits)? as usize;
-            reader.read_slot(input, slot, None, out)?;
-        }
+        reader.read_listed(input, out)
     }
-    Ok(reader.slots)
 }
 
 /// Reads what changed since the baseline into `out`, which is otherwise the same as it. Returns which slots changed.
@@ -55,69 +55,208 @@ pub fn read_delta<C: Components, R: References>(
 ) -> Result<u64, DecodeError>
     requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
     requires fits { length baseline.words.now ≡ archetype.now.words }
+    ensures fits { length out.new.words ≡ archetype.now.words }
+    ensures keeps_unsent {
+        (slots : ℕ) → result ≡ Ok slots
+        → specs.KeptUnsent archetype.now.components (specs.data_of baseline) out.new (slots / 2) (length archetype.now.components)
+    }
+    ensures reads_back {
+        (slots tags : ℕ) (words : List ℕ) (rest : List Bool) → slots < 2 ^ (length archetype.now.components + 1)
+        → specs.CarriesAll (C-Components.portable components.now) (Some baseline) (specs.data_of baseline)
+            (length archetype.now.tags) archetype.now.components slots tags words
+        → specs.unread input.old
+          ≡ (specs.low_bits (length archetype.now.components + 1) slots
+              ++ specs.state_bits (λ index. C-Components.encoded components.now index frames) (Some baseline)
+                  0 (length archetype.now.tags) archetype.now.components slots tags words) ++ rest
+        → (result ≡ Ok slots) × (out.new ≡ record { tags = tags; present = baseline.present; words = words })
+          × (specs.unread input.new ≡ rest)
+    }
 {
     out.copy_from(baseline);
     let changed = input.read_unsigned_bits(archetype.slots())?;
-    let mut reader = StateReader { components, archetype, frames, references, slots: 0 };
-    for slot in 0..archetype.slots() {
-        if changed >> slot & 1 != 0 {
-            reader.read_slot(input, slot, Some(baseline), out)?;
-        }
-    }
+    let reader = StateReader { components, archetype, frames, references };
+    reader.read_masked(input, changed, Some(baseline), out)?;
     Ok(changed)
 }
 
-#[derive_where(Drop)]
+#[derive_where(Clone, Copy)]
 #[keyed_by(Components)]
 struct StateReader<'a, C: Components, R> {
     components: &'a C,
     archetype: &'a Archetype,
     frames: Frames,
     references: &'a R,
-    slots: u64,
     ghost sized: { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components },
 }
 
 impl<'a, C: Components, R: References> StateReader<'a, C, R> {
-    fn read_slot(
-        &mut self,
+    /// Reads the slots whose bits are set, one after another.
+    fn read_masked(
+        self,
         input: &mut BitBuffer,
-        slot: usize,
+        slots: u64,
         baseline: Option<FrameView<'_>>,
         out: &mut FrameData,
     ) -> Result<(), DecodeError>
-        requires fits { length out.old.words ≡ self.old.archetype.now.words }
-        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.old.archetype.now.words) baseline }
-        ensures fits { length out.new.words ≡ self.new.archetype.now.words }
-        ensures same_archetype { self.new.archetype ≡ self.old.archetype }
+        requires fits { length out.old.words ≡ self.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.archetype.now.words) baseline }
+        ensures fits { length out.new.words ≡ self.archetype.now.words }
+        ensures keeps_unsent {
+            result ≡ Ok tt
+            → specs.KeptUnsent self.archetype.now.components out.old out.new (slots / 2) (length self.archetype.now.components)
+        }
+        ensures reads_back {
+            (tags : ℕ) (words : List ℕ) (rest : List Bool)
+            → specs.CarriesAll (C-Components.portable self.components.now) baseline out.old (length self.archetype.now.tags)
+                self.archetype.now.components slots tags words
+            → specs.unread input.old
+              ≡ specs.state_bits (λ index. C-Components.encoded self.components.now index self.frames) baseline
+                  0 (length self.archetype.now.tags) self.archetype.now.components slots tags words ++ rest
+            → (result ≡ Ok tt)
+              × specs.Received (record out.old { tags = tags }) out.new words (slots / 2) (length self.archetype.now.components)
+              × (specs.unread input.new ≡ rest)
+        }
     {
-        if slot >= self.archetype.slots() {
+        if slots & 1 != 0 {
+            self.read_tags(input, out)?;
+        }
+        self.read_components(input, slots >> 1, baseline, out)
+    }
+
+    /// Reads slots that each come after their number, and returns which those were.
+    fn read_listed(self, input: &mut BitBuffer, out: &mut FrameData) -> Result<u64, DecodeError>
+        requires fits { length out.old.words ≡ self.archetype.now.words }
+        ensures fits { length out.new.words ≡ self.archetype.now.words }
+        ensures reads_back {
+            (slots tags : ℕ) (words : List ℕ) (rest : List Bool)
+            → slots < 2 ^ (length self.archetype.now.components + 1)
+            → specs.CarriesAll (C-Components.portable self.components.now) None out.old (length self.archetype.now.tags)
+                self.archetype.now.components slots tags words
+            → specs.unread input.old
+              ≡ specs.listed_bits (λ index. C-Components.encoded self.components.now index self.frames)
+                  (length self.archetype.now.tags) self.archetype.now.components slots tags words ++ rest
+            → (result ≡ Ok slots)
+              × specs.Received (record out.old { tags = tags }) out.new words (slots / 2) (length self.archetype.now.components)
+              × (specs.unread input.new ≡ rest)
+        }
+    {
+        let mut slots = 0;
+        for _ in 0..read_number(input, COUNT_BITS)? {
+            slots |= 1 << self.read_numbered(input, out)?;
+        }
+        Ok(slots)
+    }
+
+    /// Reads a slot's number and then its value, and returns which slot it was.
+    fn read_numbered(self, input: &mut BitBuffer, out: &mut FrameData) -> Result<usize, DecodeError>
+        requires fits { length out.old.words ≡ self.archetype.now.words }
+        ensures fits { length out.new.words ≡ self.archetype.now.words }
+        ensures is_slot { specs.IfOk (λ slot. slot ≤ length self.archetype.now.components) result }
+        ensures reads_tags {
+            (tags : ℕ) (rest : List Bool) → 0 < length self.archetype.now.tags → tags < 2 ^ length self.archetype.now.tags
+            → specs.unread input.old
+              ≡ (specs.low_bits (specs.bits_for (length self.archetype.now.components)) 0
+                  ++ specs.low_bits (length self.archetype.now.tags) tags) ++ rest
+            → (result ≡ Ok 0) × (out.new ≡ record { tags = tags; present = out.old.present; words = out.old.words })
+              × (specs.unread input.new ≡ rest)
+        }
+        ensures reads_component {
+            (i : ℕ) (place : _) (words : List ℕ) (rest : List Bool) → get_elem? self.archetype.now.components i ≡ Some place
+            → C-Components.portable self.components.now place.index words ≡ true → length words ≡ place.words
+            → specs.unread input.old
+              ≡ (specs.low_bits (specs.bits_for (length self.archetype.now.components)) (i + 1)
+                  ++ C-Components.encoded self.components.now place.index self.frames None words) ++ rest
+            → (result ≡ Ok (i + 1)) × (out.new ≡ specs.with_part out.old i place words) × (specs.unread input.new ≡ rest)
+        }
+    {
+        let slot = read_number(input, bits_for(self.archetype.slots() as u32 - 1))? as usize;
+        if slot == 0 {
+            self.read_tags(input, out)?;
+        } else if slot < self.archetype.slots() {
+            self.read_component(input, slot - 1, None, out)?;
+        } else {
             return Err(DecodeError::Invalid);
         }
-        if slot == 0 {
-            if self.archetype.tags().is_empty() {
-                return Err(DecodeError::Invalid);
-            }
-            out.tags = input.read_unsigned_bits(self.archetype.tags().len())?;
-        } else {
-            self.read_component(input, slot - 1, baseline, out)?;
+        Ok(slot)
+    }
+
+    /// Fails if the archetype has no tags.
+    fn read_tags(self, input: &mut BitBuffer, out: &mut FrameData) -> Result<(), DecodeError>
+        ensures others { (out.new.words ≡ out.old.words) × (out.new.present ≡ out.old.present) }
+        ensures reads_back {
+            (tags : ℕ) (rest : List Bool) → 0 < length self.archetype.now.tags → tags < 2 ^ length self.archetype.now.tags
+            → specs.unread input.old ≡ specs.low_bits (length self.archetype.now.tags) tags ++ rest
+            → (result ≡ Ok tt) × (out.new ≡ record { tags = tags; present = out.old.present; words = out.old.words })
+              × (specs.unread input.new ≡ rest)
         }
-        self.slots |= 1 << slot;
+    {
+        if self.archetype.tags().is_empty() {
+            return Err(DecodeError::Invalid);
+        }
+        out.tags = input.read_unsigned_bits(self.archetype.tags().len())?;
         Ok(())
     }
 
+    /// Reads the components whose bits are set in `sent`.
+    fn read_components(
+        self,
+        input: &mut BitBuffer,
+        sent: u64,
+        baseline: Option<FrameView<'_>>,
+        out: &mut FrameData,
+    ) -> Result<(), DecodeError>
+        requires fits { length out.old.words ≡ self.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.archetype.now.words) baseline }
+        ensures fits { length out.new.words ≡ self.archetype.now.words }
+        ensures keeps_unsent {
+            result ≡ Ok tt
+            → specs.KeptUnsent self.archetype.now.components out.old out.new sent (length self.archetype.now.components)
+        }
+        ensures reads_back {
+            (words : List ℕ) (rest : List Bool) → length words ≡ length out.old.words
+            → specs.Carries (C-Components.portable self.components.now) baseline out.old.words words sent self.archetype.now.components
+            → specs.unread input.old
+              ≡ specs.component_bits (λ index. C-Components.encoded self.components.now index self.frames) baseline 0 words sent 0
+                  self.archetype.now.components ++ rest
+            → (result ≡ Ok tt)
+              × specs.Received out.old out.new words sent (length self.archetype.now.components)
+              × (specs.unread input.new ≡ rest)
+        }
+    {
+        for i in 0..self.archetype.components().len() {
+            if sent >> i & 1 != 0 {
+                self.read_component(input, i, baseline, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if there is a baseline, and it lacks the component.
     fn read_component(
-        &mut self,
+        self,
         input: &mut BitBuffer,
         component: usize,
         baseline: Option<FrameView<'_>>,
         out: &mut FrameData,
     ) -> Result<(), DecodeError>
-        requires within { component < length self.old.archetype.now.components }
-        requires fits { length out.old.words ≡ self.old.archetype.now.words }
-        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.old.archetype.now.words) baseline }
-        ensures fits { length out.new.words ≡ self.new.archetype.now.words }
-        ensures same_archetype { self.new.archetype ≡ self.old.archetype }
+        requires within { component < length self.archetype.now.components }
+        requires fits { length out.old.words ≡ self.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.archetype.now.words) baseline }
+        ensures fits { length out.new.words ≡ self.archetype.now.words }
+        ensures others {
+            (k : ℕ) (place : _) → get_elem? self.archetype.now.components k ≡ Some place → (k ≡ component → ⊥)
+            → (specs.test_bit out.new.present k ≡ specs.test_bit out.old.present k)
+              × (specs.part out.new.words place ≡ specs.part out.old.words place)
+        }
+        ensures reads_back {
+            (place : _) (words : List ℕ) (rest : List Bool) → get_elem? self.archetype.now.components component ≡ Some place
+            → C-Components.portable self.components.now place.index words ≡ true
+            → specs.Serves (C-Components.portable self.components.now) baseline component place
+            → length words ≡ place.words
+            → specs.unread input.old
+              ≡ C-Components.encoded self.components.now place.index self.frames (specs.part_before baseline component place) words ++ rest
+            → (result ≡ Ok tt) × (out.new ≡ specs.with_part out.old component place words) × (specs.unread input.new ≡ rest)
+        }
     {
         let previous = match baseline {
             None => None,

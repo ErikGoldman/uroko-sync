@@ -1,4 +1,4 @@
-use crate::changes::ChangedSlots;
+use crate::slot_set::SlotSet;
 use crate::host::Destroyed;
 use crate::slots::Slots;
 
@@ -12,13 +12,13 @@ pub struct SubscriberId(u32);
 /// for a client until the client acknowledges.
 #[derive(Drop)]
 pub struct Changes {
-    pub destroyed: ChangedSlots,
-    pub changed: ChangedSlots,
+    pub destroyed: SlotSet,
+    pub changed: SlotSet,
 }
 
 impl Changes {
     pub fn new() -> Changes {
-        Changes { destroyed: ChangedSlots::new(), changed: ChangedSlots::new() }
+        Changes { destroyed: SlotSet::new(), changed: SlotSet::new() }
     }
 
     pub fn clear(&mut self) {

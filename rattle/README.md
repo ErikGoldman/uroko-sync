@@ -54,9 +54,15 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   Each cue codec says how its value is stored as words between the job that emits it and the frame that sends it, as
   C++ stores cues as bytes; there is no `emit_raw`.
 - Callbacks are methods of a `Host` that is passed in; warnings and log lines are events that it gets.
+- Packet ids have 12 bits by default and their width is an option of its own. In C++ it is that of
+  `max_pending_packet_acks_per_client`, 8 bits by default, so a C++ peer has to set that to 4095, or a Rattle one its
+  `Protocol` to 8 bits. The difftests run with both widths.
 - Quantizing: step counts of 2^64 and more are refused, a NaN step is 0, `DeltaInt` wraps.
 
 **Server**
+- Acknowledgements are taken for the last `max_pending_acks` packets, however many of them are acknowledged already.
+  C++ counts only the others, which differs if the number isn't one less than a power of two.
+- Options refuse an input capacity of more than 65536 frames.
 - Dirty marks are cleared only for the components that some archetype sends.
 - No empty update when a component changes that the entity's archetype doesn't send.
 - An ack, input or ping from a client that isn't ready is always reported as a bad packet.
@@ -89,6 +95,15 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Options refuse an MTU too small for one acknowledgement, a ring of more than 65536 frames, and clock buffers whose
   capacity isn't a power of two.
 - Being connected from the start isn't reported as an event.
+- An answer to a connection request that comes when the client is ready changes nothing. In C++ a late acceptance makes
+  it `Accepted` again, perhaps with another id, and a late rejection drops it.
+- Updates are refused (`PacketProblem::NotAccepted`) until the server has accepted the client. In C++ one makes the
+  client ready without an id.
+- Simulating again with `RollbackScope::All` puts snapped and buffered entities back to where they are now afterwards.
+  In C++ they stay a frame or more in the past until their next state, the frames count twice as due, and buffered
+  entities can be destroyed and cues played in the middle of it.
+
+- A displayed sample that is shown again keeps `has_next`, as it keeps the `alpha` that goes with it. C++ clears it.
 
 **Clock, bandwidth, link**
 - The clock's options are grouped; two counters that nothing wrote are gone; a range of frames is an `Option`;
@@ -127,6 +142,8 @@ In C++, which the port doesn't have:
 - `KTraceDirectoryWriter::flush` can wait for ever; opening a trace in append mode writes a second header mid-file.
 - The client keeps a stale baseline for an acknowledged input, leaves buffered entities in limbo after a mode switch,
   leaves components behind, and lets predictions and rollbacks outlive a mode or an entity (see "Client" above).
+- Late connection answers undo a ready connection, and a rollback leaves the entities around the predicted ones in the
+  past (see "Client" above). The port had both of these too.
 - Tracing allocates network ids, so turning it on changes what the server sends.
 - Replay playback throws when a full frame has an entity of another archetype in a reused slot; the streamer reads
   references at the default id width; an entity with nothing left writes an uncounted header; a component over 65535
@@ -148,6 +165,14 @@ old one, and the client's version of the id falls one behind the server's (`test
 `a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on`). Telling the two destroys apart needs
 the version on the wire.
 
+In both, made much rarer here: packet ids repeat, and an acknowledgement names a packet only by its id. In C++ the ids
+start again after as many packets as the server waits for, 255 by default, so an acknowledgement that comes later than
+that counts for a later packet. If the client never got that one, the server encodes against a state the client lacks,
+the client refuses every update of the entity, and nothing recovers it. The fuzzer found it. Ids now have 12 bits by
+default, whatever `ServerOptions::max_pending_acks` is, and an acknowledgement of a packet before the last
+`max_pending_acks` is ignored. It is still taken for another's if it comes 4095 packets late or more, which is 8.5
+seconds at 8 packets a tick and 60 ticks a second. A game that sends less can choose fewer bits with `Protocol::new`.
+
 ## Toolchain issues
 
 - **An `-O3` miscompile.** `(product as u32) < range` followed by `(product >> 32) as i32` of a `u64` product gives a
@@ -162,3 +187,8 @@ the version on the wire.
   the benchmarks measure is slower for it. A proved aligned copy is on Uroko's `registry-facts` branch.
 - A registry query that proves a component is ordinary (`IsOrdinary`), and a lemma that `IsKeyOf` implies
   `IsComponent`, would let the server and client drop some run-time `is_component` checks.
+- `storage` could export its `IndexMap`, a proved map from small numbers to places in a list. `component/src/index_map.rt`
+  is a copy of it.
+- `SparseSet` keeps its dirty marks beside the members, so finding what changed takes a pass over every member of every
+  watched component in each frame (`server/src/changes.rt`, `each_changed`), even if nothing did. A list of the dirty
+  members, or a bit per block of members, would make it proportional to the changes.

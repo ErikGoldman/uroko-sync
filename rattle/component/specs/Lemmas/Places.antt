@@ -1,0 +1,26 @@
+-- Frames that are close to each other have places of their own in a ring.
+
+from RattleGenerated.Prelude use inl, inr, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use add-mul, div-add-mod', mul-le-mul_right, one-mul
+from std.Path use ap
+
+-- Of two frames with the same place, the one in a later round is at least a round later.
+a_round_later : (one other capacity : ℕ) → one / capacity < other / capacity → other % capacity ≡ one % capacity
+    → one + capacity ≤ other
+a_round_later one other capacity earlier same =
+    omega only (same, div-add-mod' one capacity, div-add-mod' other capacity, one-mul capacity,
+      add-mul (one / capacity) 1 capacity,
+      mul-le-mul_right {m = one / capacity + 1} {n = other / capacity} capacity (omega only (earlier)))
+
+pub apart_when_near : (one other capacity : ℕ) → (other ≡ one → ⊥) → other < one + capacity → one < other + capacity
+    → other % capacity ≡ one % capacity → ⊥
+apart_when_near one other capacity not_it after before same =
+    let rounds : (one / capacity ≡ other / capacity) ⊎ ((one / capacity < other / capacity) ⊎ (other / capacity < one / capacity)) =
+          omega only in
+    elim rounds [
+      | inl equal ↦ not_it (omega only (same, ap (λ it. it * capacity) equal, div-add-mod' one capacity, div-add-mod' other capacity))
+      | inr unequal ↦ elim unequal [
+          | inl earlier ↦ absurd (omega only (after, a_round_later one other capacity earlier same))
+          | inr later ↦ absurd (omega only (before, a_round_later other one capacity later (grind only (same))))
+        ]
+    ]
