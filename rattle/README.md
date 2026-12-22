@@ -162,5 +162,14 @@ the version on the wire.
   `append_slice` and word loads in `packed::load`, proved, make both faster than C++. Until Uroko has them,
   `MODULE.bazel` applies them to the pinned commit as `patches/uroko-bit-buffer-word-access.patch`. Unaligned
   appends still store byte by byte; a word store would need a benchmark that writes at an odd bit offset first.
+- Facts about the registry that only its components can prove, which the replay proofs need. Until Uroko has them,
+  `MODULE.bazel` applies them as `patches/uroko-registry-facts.patch`:
+  - the registry invariant `distinct` (no component has an entity twice);
+  - `add_tag`'s `tagged`, `remove_by_id`'s `gone`, and `others_kept` on both: other entities keep their tags;
+  - `get`'s `present`: it finds a value exactly when the registry contains the entity;
+  - `destroy`'s `others_kept`: every other entity keeps what each component holds for it.
+
+  The last two come from `Component`'s `paired` ghost, which callers can't see. Storage's `Values` lemmas move from
+  its proofs to its spec lemmas so the registry can use them.
 - A registry query that proves a component is ordinary (`IsOrdinary`), and a lemma that `IsKeyOf` implies
   `IsComponent`, would let the server and client drop some run-time `is_component` checks.

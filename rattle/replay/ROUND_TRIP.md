@@ -85,14 +85,18 @@ Progress on completeness. It is a chain of five links:
 - **Proved: one component, recorded.** `Recorder::write_component_of`: if the entity's words for the component are
   `words`, and they are `portable`, it appends the place, the length of their encoding, and their encoding: exactly the
   bits that `apply_component` reads.
-  It also promises the entity has words for the component: it asserts what `quantize` returns, because Uroko's specs
-  don't say that `contains` (which decides what is present) agrees with `value_of` (which `words_in` reads). That is a
-  third Uroko suggestion: a component's members are exactly the indices that have a value.
+  It also promises the entity has words for the component: it asserts what `quantize` returns. The patched Uroko now
+  says why that holds: `Registry::get` ensures `present`, that it finds a value exactly when the registry `contains`
+  the entity (proved in `Component::get` from its `paired` ghost), and `Components::quantize` passes it on as
+  `present`. What is left to drop the assert: a contract for `present_components`, that bit `i` is set exactly when
+  the registry contains component `i`, so that `write_component_of` can require `contains` instead.
 - **Proved: writing one entity leaves the others.** `Components::apply` and `remove` ensure `other_entities`: an entity
   with another index keeps its words (proved automatically from Uroko's `with_value`/`without_value`). Uroko's
   `add_tag` and `remove_by_id` ensure `others_kept` (in the patch), and `set_tag` passes it on as `other_entities`.
-  Still to do: the same for `destroy`, which swap-removes rows; that needs the component's `paired` invariant, so it
-  has to be proved inside Uroko's `Component::remove_untyped`, where the invariant is visible, and passed up.
+  The patched Uroko's `destroy` ensures `others_kept`: every component other than the entity's own keeps what it holds
+  (`specs.item_in`) for every other index. `Component::remove_untyped` proves it of one row from its `paired` ghost,
+  and `destroy` carries it through its loop over the components. Still to do here: a lemma that turns `item_in` into
+  `words_in`, and the frame level that uses it.
 - **Proved: one entity's state, played.** `apply_state` ensures `reads_back`: given the state's archetype, a live
   replayed entity for its id, and entries that are readable, apart, and exactly the components whose bit in `present`
   is set (`specs.CoversPresent`), it returns `Ok` with the input just past the entries; each tag of the archetype is

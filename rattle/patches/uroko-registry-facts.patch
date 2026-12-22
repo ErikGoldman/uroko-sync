@@ -1,0 +1,1326 @@
+diff --git a/registry/proofs/Component.antt b/registry/proofs/Component.antt
+index 1376334..14146eb 100644
+--- a/registry/proofs/Component.antt
++++ b/registry/proofs/Component.antt
+@@ -10,7 +10,8 @@ from Rattle.storage.contracts use sparse_set-SparseSet-read-Hidden
+ from native.List use length-map
+ from Rattle.erased.specs.Raw use Contents, TakesSome
+ use Rattle.registry.crate.needs as needs
+-from Rattle.registry.specs.Components use IsPaired, changed_items, without_item, without_row
++from Rattle.registry.specs.Components use Component, IsPaired, changed_items, item_at, without_item, without_row
++from Rattle.storage.specs.Lemmas.Values use values_after_removal
+ from Rattle.storage.specs.Columns use Writes, column_of, now_of, value_at, value_in, with_entity_at
+ from Rattle.storage.specs.Lemmas.Lists use
+     at_place_of, gone, has_place, length-without_place, place_of_at, place_of_in, pushed_distinct, removed_distinct, swap_remove_is
+@@ -89,6 +90,27 @@ mod _ (entities : Set) (entity : Entity) (destroyed : Bool) (place : ℕ)
+         distinct = subst NoneTwice (sym members_are) (removed_distinct entities.members entity.index place placed paired.distinct);
+       }
+ 
++-- Taking a row out leaves every other index's item: the last row moves into the gap with its own item, since the
++-- lists are paired.
++pub others_kept : (component : Component) → IsPaired component.entities component.values
++    → (entity : Entity) (destroyed : Bool) (index : ℕ) → (index ≡ entity.index → ⊥)
++    → item_at (without_row component entity destroyed) index ≡ item_at component index
++others_kept component paired entity destroyed index apart =
++    go (place_of component.entities.members entity.index) refl component.values paired
++  where
++    go : (at : Option ℕ) → place_of component.entities.members entity.index ≡ at
++        → (values : Option Contents) → IsPaired component.entities values
++        → item_at (record component { entities = without_member component.entities entity destroyed;
++              values = changed_items (without_item at) values }) index
++          ≡ item_at (record component { values = values }) index
++    go None placed values _ = grind (placed)
++    go (Some place) placed None _ = grind (placed)
++    go (Some place) placed (Some values) paired =
++        let members = members_are component.entities entity destroyed place placed in
++        let after = values_after_removal component.entities.members values.items entity.index place
++              paired.lengths paired.distinct placed in
++        grind (members, after, apart)
++
+ taken_is : (old new : List Model) (place : ℕ) → place < length old
+     → TakesSome (record { old = old; new = new }) place → new ≡ without_place old place
+ taken_is old new place inside (gone, (_, is_new)) = is_new ∙ swap_remove_is old place gone inside
+@@ -254,3 +276,12 @@ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : r
+         (ap length known.values_mut.ensures.lends ∙ length-map items _ ∙ paired.lengths)
+         (subst (λ it. IsIn known.args.index it.entities.members) self.is known.requires.member)
+         none)
++
++pub component-impl-Component-3-remove_untyped-returns-clause-others {𝓁} :
++    needs.component-impl-Component-3-remove_untyped-returns-clause-others-goal {𝓁}
++component-impl-Component-3-remove_untyped-returns-clause-others known index apart =
++    let old = known.args.self.old in
++    let is_new = component-impl-Component-3-remove_untyped-returns-clause-unnamed-2 known in
++    let paired : IsPaired old.entities old.values =
++          subst (λ (it : Component). IsPaired it.entities it.values) (sym known.fields_of-self.is) known.invariant_of-self.paired in
++    ap (λ it. item_at it index) is_new ∙ others_kept old paired known.args.entity known.args.entity_destroyed index apart
+diff --git a/registry/proofs/Deltas.antt b/registry/proofs/Deltas.antt
+index 5b737a3..0bdd694 100644
+--- a/registry/proofs/Deltas.antt
++++ b/registry/proofs/Deltas.antt
+@@ -15,16 +15,16 @@ from Rattle.registry.crate.proofs.Folds use
+     at_taken, drop_cons, in_pushed, pushed_in, drop_short, in_taken, live_at, pruned_at_none, pruned_at_some, pruned_taken, removal_of,
+     removals_taken, rows_taken, tag_removal, tag_removals_taken, tag_rows_taken, taken_at, taken_one_more,
+     with_row_is, with_tag_row_is
+-from Rattle.registry.crate.proofs.Worlds use joined, kept_in, place_of_value, same_kind, still_in, value_at_place
++from Rattle.registry.crate.proofs.Worlds use joined, kept_in, place_of_value, same_kind, still_in, value_at_place, with_entity_distinct, without_distinct
+ from Rattle.registry.specs.Components use Component, IsSame, kind_of, typed, changed_items, with_tagged, without_item, without_row
+ from Rattle.std.contracts use rc-object-RcDyn-read-Hidden, string-String-read-Hidden
+ from Rattle.storage.contracts use entity-EntityStore-read-Hidden, sparse_set-SparseSet-read-Hidden
+ from Rattle.storage.specs.Columns use AreValuesOf, Values, value_at, with_value, without_value
+ from Rattle.storage.specs.Lemmas.Lists use has_place, is_in_if_placed, past_the_end
+-from Rattle.storage.specs.Lists use IsIn, is_some, place_of
++from Rattle.storage.specs.Lists use IsIn, NoneTwice, is_some, place_of
+ from Rattle.storage.specs.Handles use Entities, Store, entity_at, is_alive
+ from Rattle.storage.types use NO_INDEX, entity-Entity as Entity, sparse_set-Removal as Removal
+-from Rattle.registry.specs.Deltas use AllAlive, AllPruned, Survives, IsPrunedLive, pruned, pruned_at, pruned_by, pruned_if_some, with_rows, with_tag_rows, without_removals, without_tag_removals
++from Rattle.registry.specs.Deltas use AllAlive, AllPruned, Survives, IsPrunedLive, pruned, pruned_at, pruned_by, pruned_if_some, with_row, with_rows, with_tag_row, with_tag_rows, without_removals, without_tag_removals
+ from Rattle.registry.types use registry-restore-Row as Row
+ from native.List use drop, get_elem?, set, take
+ from std.Path use ap, subst, sym, ◌∙◌
+@@ -208,6 +208,70 @@ registry-delta-remove_tags-loop-next-preserved known =
+             subst (IsSame start) (sym way.component-is) same)
+     ]
+ 
++-- ---- A delta's rows and removals leave a component's members distinct
++
++mod _ {T : Type 0} where
++  abbrev Distinct : Values T → Type 0
++  Distinct column = NoneTwice column.entities.members
++
++  pub removals_distinct : (column : Values T) (removals : List Removal) → Distinct column
++      → Distinct (without_removals column removals)
++  removals_distinct column [] distinct = distinct
++  removals_distinct column (removal ∷ rest) distinct = removals_distinct (cond removal.entity_destroyed column (without_value column removal.entity false)) rest (step removal.entity_destroyed)
++    where
++      step : (destroyed : Bool) → Distinct (cond destroyed column (without_value column removal.entity false))
++      step true = distinct
++      step false = without_distinct column.entities removal.entity false distinct
++
++  row_distinct : (entities : Entities) (column : Values T) (index : ℕ) (value : T) → Distinct column
++      → Distinct (with_row entities column index value)
++  row_distinct entities column index value distinct = by_entity (entity_at entities index) refl
++    where
++      by_entity : (at : Option Entity) → entity_at entities index ≡ at → Distinct (with_row entities column index value)
++      by_entity None none =
++          let same : with_row entities column index value ≡ column = grind only (none) in
++          subst Distinct (sym same) distinct
++      by_entity (Some entity) some =
++          let same : with_row entities column index value ≡ with_value column entity value = grind only (some) in
++          subst Distinct (sym same) (with_entity_distinct column.entities entity distinct)
++
++  pub rows_distinct : (entities : Entities) (column : Values T) (rows : List Row) (values : List T) → Distinct column
++      → Distinct (with_rows entities column rows values)
++  rows_distinct _ _ [] _ distinct = distinct
++  rows_distinct _ _ (_ ∷ _) [] distinct = distinct
++  rows_distinct entities column (row ∷ rows) (value ∷ values) distinct =
++      rows_distinct entities (with_row entities column row.index value) rows values (row_distinct entities column row.index value distinct)
++
++abbrev TagsDistinct : Component → Type 0
++TagsDistinct component = NoneTwice component.entities.members
++
++pub tag_removals_distinct : (component : Component) (removals : List Removal) → TagsDistinct component
++    → TagsDistinct (without_tag_removals component removals)
++tag_removals_distinct component [] distinct = distinct
++tag_removals_distinct component (removal ∷ rest) distinct = tag_removals_distinct (cond removal.entity_destroyed component (without_row component removal.entity false)) rest (step removal.entity_destroyed)
++  where
++    step : (destroyed : Bool) → TagsDistinct (cond destroyed component (without_row component removal.entity false))
++    step true = distinct
++    step false = without_distinct component.entities removal.entity false distinct
++
++tag_row_distinct : (entities : Entities) (component : Component) (index : ℕ) → TagsDistinct component
++    → TagsDistinct (with_tag_row entities component index)
++tag_row_distinct entities component index distinct = by_entity (entity_at entities index) refl
++  where
++    by_entity : (at : Option Entity) → entity_at entities index ≡ at → TagsDistinct (with_tag_row entities component index)
++    by_entity None none =
++        let same : with_tag_row entities component index ≡ component = grind only (none) in
++        subst TagsDistinct (sym same) distinct
++    by_entity (Some entity) some =
++        let same : with_tag_row entities component index ≡ with_tagged component entity = grind only (some) in
++        subst TagsDistinct (sym same) (with_entity_distinct component.entities entity distinct)
++
++pub tag_rows_distinct : (entities : Entities) (component : Component) (rows : List Row) → TagsDistinct component
++    → TagsDistinct (with_tag_rows entities component rows)
++tag_rows_distinct _ _ [] distinct = distinct
++tag_rows_distinct entities component (row ∷ rows) distinct =
++    tag_rows_distinct entities (with_tag_row entities component row.index) rows (tag_row_distinct entities component row.index distinct)
++
+ pub registry-delta-remove_tags-returns-clause-removes {𝓁} : needs.registry-delta-remove_tags-returns-clause-removes-goal {𝓁}
+ registry-delta-remove_tags-returns-clause-removes known =
+     known.end-component ∙ known.loop-next.invariant.0
+@@ -247,6 +311,16 @@ registry-delta-insert_tags-returns-clause-inserts known =
+     ∙ ap (with_tag_rows known.args.entities.now.entities known.args.component.old)
+         (take_all known.args.rows.now known.loop-which.which (omega only (known.loop-which-test.is, known.len.ensures.value)))
+ 
++pub registry-delta-remove_tags-returns-clause-distinct {𝓁} : needs.registry-delta-remove_tags-returns-clause-distinct-goal {𝓁}
++registry-delta-remove_tags-returns-clause-distinct known =
++    subst TagsDistinct (sym (registry-delta-remove_tags-returns-clause-removes known))
++      (tag_removals_distinct known.args.component.old known.args.removals.now known.requires.distinct_before)
++
++pub registry-delta-insert_tags-returns-clause-distinct {𝓁} : needs.registry-delta-insert_tags-returns-clause-distinct-goal {𝓁}
++registry-delta-insert_tags-returns-clause-distinct known =
++    subst TagsDistinct (sym (registry-delta-insert_tags-returns-clause-inserts known))
++      (tag_rows_distinct known.args.entities.now.entities known.args.component.old known.args.rows.now known.requires.distinct_before)
++
+ -- ---- `remove_values` and `insert_values`
+ 
+ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : rc-object-RcDyn-read-Hidden {𝓁}⦄
+@@ -291,6 +365,12 @@ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : r
+       ∙ ap (without_removals (typed known.args.key.now known.this-call.ends known.args.component.old))
+           (take_all known.args.removals.now known.loop-next.next (omega only (known.loop-next-test.is, known.len.ensures.value)))
+ 
++  pub registry-delta-remove_values-returns-clause-distinct : needs.registry-delta-remove_values-returns-clause-distinct-goal {𝓁}
++  registry-delta-remove_values-returns-clause-distinct generics known =
++      let typed_of = typed known.args.key.now known.this-call.ends in
++      subst (λ (column : Values _). NoneTwice column.entities.members) (sym (registry-delta-remove_values-returns-clause-removes generics known))
++        (removals_distinct (typed_of known.args.component.old) known.args.removals.now known.requires.distinct_before)
++
+ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : rc-object-RcDyn-read-Hidden {𝓁}⦄
+     ⦃key_read : key-TypeKey-read-Hidden {𝓁}⦄ ⦃store_read : entity-EntityStore-read-Hidden {𝓁}⦄
+     ⦃set_read : sparse_set-SparseSet-read-Hidden {𝓁}⦄ where
+@@ -337,6 +417,13 @@ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : r
+             known.args.rows.now)
+           (take_all known.args.values which (omega only (done, known.requires.lengths)))
+ 
++  pub registry-delta-insert_values-returns-clause-distinct : needs.registry-delta-insert_values-returns-clause-distinct-goal {𝓁}
++  registry-delta-insert_values-returns-clause-distinct generics known =
++      let typed_of = typed known.args.key.now known.this-call.ends in
++      subst (λ (column : Values _). NoneTwice column.entities.members) (sym (registry-delta-insert_values-returns-clause-inserts generics known))
++        (rows_distinct known.args.entities.now.entities (typed_of known.args.component.old) known.args.rows.now known.args.values
++          known.requires.distinct_before)
++
+ -- ---- `prune`
+ 
+ pub registry-delta-prune-loop-which-preserved {𝓁} : needs.registry-delta-prune-loop-which-preserved-goal {𝓁}
+@@ -598,6 +685,33 @@ kinds_alike id was component same =
+         ∙ ap (λ it. Some (record { values = kind_of was.values; singleton = was.singleton; internal = it })) same.internal
+     go false = refl
+ 
++-- Pruning only takes members out, so they stay distinct.
++pruned_at_distinct : (old new : Entities) (component : Component) (index : ℕ) → NoneTwice component.entities.members
++    → NoneTwice (pruned_at old new component index).entities.members
++pruned_at_distinct old new component index distinct = by_entity (entity_at old index) refl
++  where
++    Distinct : Component → Type 0
++    Distinct it = NoneTwice it.entities.members
++
++    by_alive : (entity : Entity) (live : Bool) → Distinct (cond live component (without_row component entity true))
++    by_alive _ true = distinct
++    by_alive entity false = without_distinct component.entities entity true distinct
++
++    by_entity : (at : Option Entity) → entity_at old index ≡ at → Distinct (pruned_at old new component index)
++    by_entity None none =
++        let same : pruned_at old new component index ≡ component = grind only (none) in
++        subst Distinct (sym same) distinct
++    by_entity (Some entity) some =
++        let same : pruned_at old new component index ≡ cond (is_alive new entity) component (without_row component entity true) =
++              grind only (some) in
++        subst Distinct (sym same) (by_alive entity (is_alive new entity))
++
++pruned_by_distinct : (old new : Entities) (component : Component) (list : List ℕ) → NoneTwice component.entities.members
++    → NoneTwice (pruned_by old new component list).entities.members
++pruned_by_distinct old new component [] distinct = distinct
++pruned_by_distinct old new component (index ∷ rest) distinct =
++    pruned_by_distinct old new (pruned_at old new component index) rest (pruned_at_distinct old new component index distinct)
++
+ -- Pruning keeps each kind.
+ kind_pruned : (old new : ℕ → Option Component) (before after : Store)
+     → ((index : ℕ) → ChangedAt (IsPrunedLive before after) (old index) (new index))
+@@ -619,6 +733,10 @@ pub pruned_valid : (old : World) (column : Values Component) (store : Store) (ne
+     → ((index : ℕ) → ChangedAt (IsPrunedLive old.entities store) (old.components index) (new index))
+     → IsRegistry (record { entities = store; components = new; holder = old.holder; events = old.events; jobs = old.jobs })
+ pruned_valid old column store new list valid is_column are survive changed = record {
++  distinct = λ index component at.
++    let (was, old_at, (is, _)) = was_of _ old.components new index component changed at in
++    subst (λ it. NoneTwice it.entities.members) (sym is)
++      (pruned_by_distinct old.entities.entities store.entities was was.entities.members (valid.distinct index was old_at));
+   registered = λ index component at.
+     let (was, old_at, (is, _)) = was_of _ old.components new index component changed at in
+     let same_id : component.id ≡ was.id = ap (λ it. it.id) is ∙ (pruned_same old.entities.entities store.entities was was.entities.members).id in
+diff --git a/registry/proofs/Lib.antt b/registry/proofs/Lib.antt
+index 69dca56..c939c8e 100644
+--- a/registry/proofs/Lib.antt
++++ b/registry/proofs/Lib.antt
+@@ -15,5 +15,6 @@ pub mod Views
+ pub mod Lending
+ pub mod Rebuilds
+ pub mod Restore
++pub mod Tagging
+ pub from Component use *
+ pub from Registry use *
+diff --git a/registry/proofs/Registry.antt b/registry/proofs/Registry.antt
+index 1467972..e2df63e 100644
+--- a/registry/proofs/Registry.antt
++++ b/registry/proofs/Registry.antt
+@@ -15,16 +15,17 @@ from Rattle.registry.specs.Lemmas.Worlds use at_itself, found_at, is_live_of
+ from Rattle.registry.crate.proofs.Removals use removed_from
+ from Rattle.registry.crate.proofs.Events use append_assoc, append_nothing, removal_of, removals_taken, take_all
+ from Rattle.registry.crate.proofs.Worlds use
+-    changed_valid, destroyed_is, joined, others_kept, place_of_value, same_kind, still_in, value_at_place
+-from Rattle.registry.specs.Components use Component, IsSame, kind_of, without_row
++    Steps, changed_valid, destroyed_is, rows_kept, with_entity_distinct, without_distinct, joined, others_kept, place_of_value, same_kind, still_in, value_at_place
++from Rattle.registry.specs.Components use Component, IsSame, item_at, kind_of, without_row
+ from Rattle.registry.types use registry-events-ComponentEvent as ComponentEvent, registry-jobs-JobRecord as JobRecord
+ from Rattle.registry.specs.Worlds use
+-    Destroys, HasName, IsFreeName, KeyValue, IsRegistry, RemovedFrom, fired_if, removals_from, with_events, IsWithout, World, alive, component_at, destroyed, destroys, if_is, Kind, kind_at, kind_if_some, without_everything
++    Destroys, HasName, IsFreeName, item_if_some, item_in, row_gone, KeyValue, IsRegistry, RemovedFrom, fired_if, removals_from, with_events, IsWithout, World, alive, component_at, destroyed, destroys, if_is, Kind, kind_at, kind_if_some, without_everything
+ from Rattle.std.contracts use rc-object-RcDyn-read-Hidden, string-String-read-Hidden
+ from Rattle.storage.contracts use column-Column-read-Hidden, entity-EntityStore-read-Hidden, sparse_set-SparseSet-read-Hidden
+ from Rattle.storage.specs.Columns use AreValuesOf, now_of, with_entity_at
+ from Rattle.storage.specs.Handles use Store, empty_store, is_alive, next_index
+-from Rattle.storage.specs.Lists use IsIn, place_of, updated
++from Rattle.storage.specs.Lists use IsIn, NoneTwice, place_of, updated
++from Rattle.storage.specs.Lemmas.Lists use eqb_apart, no_place
+ from Rattle.storage.specs.Sets use Set, without_member
+ from Rattle.storage.types use NO_INDEX, entity-Entity as Entity
+ from RattleOwnership.References use MutValue
+@@ -60,7 +61,8 @@ registry-remove_from_all-loop-which-preserved known =
+                 (ap (get_elem? now) same ∙ known.element-components.is)).1 (omega only same) in
+           (λ _. subst (IsWithout known.args.entity was) is_after
+               (known.remove_untyped.ensures.unnamed-2 ∙ ap (λ it. without_row it known.args.entity true) before,
+-                known.remove_untyped.ensures.is_gone),
++                known.remove_untyped.ensures.is_gone,
++                λ index apart. known.remove_untyped.ensures.others index apart ∙ ap (λ it. item_at it index) before),
+             λ later. absurd (omega only (later, same, known.which.is)))
+       | inr apart ↦
+           let unchanged = sym (at_set_other now here place after apart) ∙ at_new in
+@@ -127,6 +129,32 @@ alive_of {live} {other} = go live
+     go true _ = refl
+     go false never = absurd (grind only never)
+ 
++-- The world that `destroy_entity` starts from.
++abbrev before_destroy {𝓁} : needs.registry-impl-Registry-destroy_entity-known-4 {𝓁} → World
++before_destroy known = record {
++  entities = known.fields_of-self.entities;
++  components = known.fields_of-self.components.value;
++  holder = known.fields_of-self.holder;
++  events = known.fields_of-self.events;
++  jobs = known.fields_of-self.jobs;
++}
++
++-- How `destroy_entity` takes the entity out of each component.
++destroy_steps {𝓁} : (known : needs.registry-impl-Registry-destroy_entity-known-4 {𝓁})
++    → Steps (before_destroy known) known.args.entity known.borrow-values_mut.new
++destroy_steps known = record {
++  old = known.fields_of-self.components;
++  between = known.borrow-remove.new;
++  before = known.values_mut.result.old;
++  after = known.borrow.new;
++  is_old = refl;
++  is_between = known.remove.ensures.unnamed-2;
++  are_before = known.values_mut.ensures.lends;
++  changed = known.remove_from_all.ensures.removes;
++  same = known.values_mut.ensures.entities;
++  are_after = subst (AreValuesOf known.borrow-values_mut.new) known.end-value known.values_mut.ensures.writes_back;
++}
++
+ -- The invariant and the contract both follow from this.
+ after_destroy {𝓁} : (known : needs.registry-impl-Registry-destroy_entity-known-4 {𝓁})
+     → let world : World = record {
+@@ -149,18 +177,7 @@ after_destroy known =
+     destroyed_is known.args.entity known.invariant_of-self.valid
+       (known.destroys.ensures.value ∙ ap (λ world. destroys world known.args.entity) known.fields_of-self.is)
+       known.if-not-destroys.is known.destroy.ensures.destroys
+-      (record {
+-        old = known.fields_of-self.components;
+-        between = known.borrow-remove.new;
+-        before = known.values_mut.result.old;
+-        after = known.borrow.new;
+-        is_old = refl;
+-        is_between = known.remove.ensures.unnamed-2;
+-        are_before = known.values_mut.ensures.lends;
+-        changed = known.remove_from_all.ensures.removes;
+-        same = known.values_mut.ensures.entities;
+-        are_after = subst (AreValuesOf known.borrow-values_mut.new) known.end-value known.values_mut.ensures.writes_back;
+-      })
++      (destroy_steps known)
+ 
+ -- `IsRegistry` is not about the events.
+ any_events : {entities : Store} {components : ℕ → Option Component} {holder : Entity} {events events' : List ComponentEvent}
+@@ -168,6 +185,7 @@ any_events : {entities : Store} {components : ℕ → Option Component} {holder
+     → IsRegistry (record { entities = entities; components = components; holder = holder; events = events; jobs = jobs })
+     → IsRegistry (record { entities = entities; components = components; holder = holder; events = events'; jobs = jobs })
+ any_events valid = record {
++  distinct = valid.distinct;
+   registered = valid.registered;
+   members_live = valid.members_live;
+   holder_alive = valid.holder_alive;
+@@ -227,6 +245,29 @@ mod _ {𝓁} (known : needs.registry-impl-Registry-destroy_entity-known-5 {𝓁}
+       (sym no ∙ ap (λ it. destroys it known.args.entity) known.fields_of-self.is ∙ destroys_it));
+   }
+ 
++  -- No other component loses a row but the entity's, and the entity's own component is at its index.
++  pub items_kept : (index other : ℕ) → (index ≡ known.args.entity.index → ⊥) → (other ≡ known.args.entity.index → ⊥)
++      → item_in known.args.self.new index other ≡ item_in known.args.self.old index other
++  items_kept index other apart other_apart =
++      ap (λ it. item_in it index other) after_all
++      ∙ ap (λ is. item_if_some (cond is None (row_gone entity (world.components index))) other)
++          (eqb_apart index entity.index apart)
++      ∙ go (world.components index) refl
++      ∙ ap (λ it. item_in it index other) (sym known.fields_of-self.is)
++    where
++      entity : Entity
++      entity = known.args.entity
++
++      go : (at : Option Component) → world.components index ≡ at → item_if_some (row_gone entity at) other ≡ item_if_some at other
++      go None _ = refl
++      go (Some component) found =
++          rows_kept entity known.borrow-values_mut.new (destroy_steps known.at-invariant_of-self) index component apart found
++            other other_apart
++
++pub registry-impl-Registry-destroy_entity-returns-clause-others_kept {𝓁} :
++    needs.registry-impl-Registry-destroy_entity-returns-clause-others_kept-goal {𝓁}
++registry-impl-Registry-destroy_entity-returns-clause-others_kept known = items_kept known
++
+ pub registry-impl-Registry-destroy_entity-returns-then-not-destroys-clause-destroys {𝓁} :
+     needs.registry-impl-Registry-destroy_entity-returns-then-not-destroys-clause-destroys-goal {𝓁}
+ registry-impl-Registry-destroy_entity-returns-then-not-destroys-clause-destroys known =
+@@ -349,12 +390,26 @@ still_valid : {entities : Store} {holder : Entity} {events : List ComponentEvent
+     → IsSame component.old component.new
+     → ((n : ℕ) → IsIn n component.new.entities.members
+         → IsIn n component.old.entities.members ⊎ ((entities.entities n).is_live ≡ true))
++    → (NoneTwice component.old.entities.members → NoneTwice component.new.entities.members)
+     → IsRegistry (record { entities = entities; components = new; holder = holder; events = events; jobs = jobs })
+-still_valid {entities} {holder} {events} {jobs} {old} {new} {id} {component} valid found kind is_new same members =
++still_valid {entities} {holder} {events} {jobs} {old} {new} {id} {component} valid found kind is_new same members keeps_distinct =
++    let world : World = record { entities = entities; components = old; holder = holder; events = events; jobs = jobs } in
++    let (at, _) = found_at world id component.old found in
++    let distinct_new = keeps_distinct (valid.distinct id.index component.old at) in
+     let ordinary : component.old.singleton ≡ false = grind only (sym (ap kind_if_some found) ∙ kind) in
+     subst (λ all. IsRegistry (record { entities = entities; components = all; holder = holder; events = events; jobs = jobs })) (sym is_new)
+       (changed_valid (record { entities = entities; components = old; holder = holder; events = events; jobs = jobs }) id component.old component.new
+-        valid found same members λ single. absurd (grind only (sym single ∙ same.singleton ∙ ordinary)))
++        valid found same members (λ single. absurd (grind only (sym single ∙ same.singleton ∙ ordinary))) distinct_new)
++
++-- What a method does to the set of a component's entities leaves them distinct.
++distinct_adding : {entity : Entity} {old new : Set} → new ≡ with_entity_at old entity (place_of old.members entity.index)
++    → NoneTwice old.members → NoneTwice new.members
++distinct_adding {entity} {old} is_new distinct = subst (λ set. NoneTwice set.members) (sym is_new) (with_entity_distinct old entity distinct)
++
++distinct_removing : {entity : Entity} {destroyed : Bool} {old new : Set} → new ≡ without_member old entity destroyed
++    → NoneTwice old.members → NoneTwice new.members
++distinct_removing {entity} {destroyed} {old} is_new distinct =
++    subst (λ set. NoneTwice set.members) (sym is_new) (without_distinct old entity destroyed distinct)
+ 
+ mod _ {entities : Store} {entity : Entity} {is_alive? : Bool} {old new : Set}
+     (is_was : is_alive? ≡ is_alive entities.entities entity) (live : is_alive? ≡ true) where
+@@ -388,7 +443,8 @@ registry-impl-Registry-4-add_tag-invariant_of-self known =
+             watched = ap (λ it. it.watched) is_new;
+             internal = ap (λ it. it.internal) is_new;
+           })
+-          (after_adding {entities = known.fields_of-self.entities} known.is_alive.ensures.value known.if-not-is_alive.is (ap (λ it. it.entities) is_new));
++          (after_adding {entities = known.fields_of-self.entities} known.is_alive.ensures.value known.if-not-is_alive.is (ap (λ it. it.entities) is_new))
++          (distinct_adding (ap (λ it. it.entities) is_new));
+     }
+ 
+ pub registry-impl-Registry-4-remove_by_id-invariant_of-self {𝓁} :
+@@ -408,7 +464,8 @@ registry-impl-Registry-4-remove_by_id-invariant_of-self known =
+             watched = ap (λ it. it.watched) is_new;
+             internal = ap (λ it. it.internal) is_new;
+           })
+-          (after_removing {entities = known.fields_of-self.entities} (ap (λ it. it.entities) is_new));
++          (after_removing {entities = known.fields_of-self.entities} (ap (λ it. it.entities) is_new))
++          (distinct_removing (ap (λ it. it.entities) is_new));
+     }
+ 
+ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : rc-object-RcDyn-read-Hidden {𝓁}⦄ ⦃key_read : key-TypeKey-read-Hidden {𝓁}⦄
+@@ -420,7 +477,8 @@ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : r
+           (on_fields known.fields_of-self.is (ap (λ key. key.id) known.fields_of-key.is) known.requires)
+         known.component_mut-component.ensures.writes_back known.insert-replaced.ensures.same
+         (after_adding {entities = known.fields_of-self.entities} known.is_alive.ensures.value known.if-not-is_alive.is
+-          (ap (λ it. it.entities) known.insert-replaced.ensures.inserts));
++          (ap (λ it. it.entities) known.insert-replaced.ensures.inserts))
++        (distinct_adding (ap (λ it. it.entities) known.insert-replaced.ensures.inserts));
+   }
+ 
+   pub registry-jobs-impl-Registry-put_job-invariant_of-self : needs.registry-jobs-impl-Registry-put_job-invariant_of-self-goal {𝓁}
+@@ -433,7 +491,8 @@ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : r
+           (on_fields {world = world} {world' = world} refl (ap (λ key. key.id) known.fields_of-self-jobs.is) known.invariant_of-self.valid.jobs_kind)
+         known.component_mut.ensures.writes_back known.insert.ensures.same
+         (after_adding {entities = known.fields_of-self.entities} refl alive_now
+-          (ap (λ it. it.entities) known.insert.ensures.inserts));
++          (ap (λ it. it.entities) known.insert.ensures.inserts))
++        (distinct_adding (ap (λ it. it.entities) known.insert.ensures.inserts));
+     }
+ 
+   pub registry-impl-Registry-3-remove-invariant_of-self : needs.registry-impl-Registry-3-remove-invariant_of-self-goal {𝓁}
+@@ -442,7 +501,8 @@ mod _ {𝓁} ⦃string_read : string-String-read-Hidden {𝓁}⦄ ⦃rc_read : r
+           (on_fields known.fields_of-self.is (ap (λ key. key.id) known.fields_of-key.is) known.requires)
+         known.component_mut-component.ensures.writes_back known.remove-removed.ensures.same
+         (after_removing {entities = known.fields_of-self.entities}
+-          (ap (λ it. it.entities) known.remove-removed.ensures.removes));
++          (ap (λ it. it.entities) known.remove-removed.ensures.removes))
++        (distinct_removing (ap (λ it. it.entities) known.remove-removed.ensures.removes));
+   }
+ 
+ -- ---- Singletons
+@@ -506,3 +566,10 @@ registry-impl-Registry-new-create-id-allowed known full =
+           (record { version = known.create-holder.result.version; is_live = true }) 1).is_live) at_zero
+       ∙ ap (λ it. (it.entities 1).is_live) started in
+     absurd (grind only (one_live, one_dead))
++
++pub registry-impl-Registry-4-remove_by_id-returns-clause-gone {𝓁} :
++    needs.registry-impl-Registry-4-remove_by_id-returns-clause-gone-goal {𝓁}
++registry-impl-Registry-4-remove_by_id-returns-clause-gone known =
++    let gone = known.remove_untyped-had_it.ensures.is_gone in
++    let absent = no_place _ known.args.entity.index gone in
++    grind (absent, known.end-self, known.component_mut-component.ensures.writes_back, known.fields_of-self.is)
+diff --git a/registry/proofs/Restore.antt b/registry/proofs/Restore.antt
+index 3ca090f..28b2d05 100644
+--- a/registry/proofs/Restore.antt
++++ b/registry/proofs/Restore.antt
+@@ -20,7 +20,7 @@ from Rattle.storage.specs.Sets use Set, with_restored
+ from Rattle.storage.specs.Columns use AreValuesOf, Values, value_at
+ from Rattle.storage.specs.Handles use Store, entity_at, is_alive
+ from Rattle.storage.specs.Lemmas.Lists use past_the_end
+-from Rattle.storage.specs.Lists use IsIn, place_of
++from Rattle.storage.specs.Lists use IsIn, NoneTwice, place_of
+ from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+ from std.Path use ap, subst, sym, ◌∙◌
+ 
+@@ -204,11 +204,23 @@ kind_cleared old new cleared world world' is is' id =
+         by_test false _ _ _ _ _ = refl
+ 
+ 
++-- A cleared component is kept whole or left with no entities, so its members stay distinct.
++cleared_distinct : (old new : Component) → IsCleared old new → NoneTwice old.entities.members
++    → NoneTwice new.entities.members
++cleared_distinct old new (if_kept, if_not) distinct = go (keeps old) refl
++  where
++    go : (kept : Bool) → keeps old ≡ kept → NoneTwice new.entities.members
++    go true is = subst (λ it. NoneTwice it.entities.members) (sym (if_kept is)) distinct
++    go false is = subst (λ set. NoneTwice set.members) (sym (if_not is).1) (record {})
++
+ pub restored_valid : (old : World) (column : Values Component) (store : Store) (new : ℕ → Option Component)
+     (list : List Component) → IsRegistry old → old.components ≡ column.value → AreValuesOf column list
+     → Survive old.entities store old.holder list → AllCleared old.components new
+     → IsRegistry (record { entities = store; components = new; holder = old.holder; events = old.events; jobs = old.jobs })
+ restored_valid old column store new list valid is_column are survive cleared = record {
++  distinct = λ index component at.
++    let (was, old_at, kept) = old_of old.components new index component cleared at in
++    cleared_distinct was component kept (valid.distinct index was old_at);
+   registered = λ index component at.
+     let (was, old_at, kept) = old_of old.components new index component cleared at in
+     let (same_id, _, _, _) = kept_parts was component kept in
+diff --git a/registry/proofs/Tagging.antt b/registry/proofs/Tagging.antt
+new file mode 100644
+index 0000000..7bc667f
+--- /dev/null
++++ b/registry/proofs/Tagging.antt
+@@ -0,0 +1,101 @@
++-- `add_tag`'s `tagged`: afterwards a live entity has the tag; and for both `add_tag` and `remove_by_id`, `others_kept`:
++-- whether another entity has the component doesn't change. (`remove_by_id`'s `gone` is in Registry.antt.)
++
++from RattleGenerated.Prelude use ThisTarget
++mod Tagging ⦃this_target : ThisTarget⦄ where
++
++use Rattle.registry.crate.needs as needs
++
++
++from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, refl, true, ℕ, ◌++◌, ◌≡◌, [], ◌∷◌
++from Rattle.storage.specs.Columns use with_entity_at
++from Rattle.storage.specs.Lemmas.Lists use has_place, is_in_if_placed
++from Rattle.storage.specs.Lists use IsIn, is_some, place_of
++from Rattle.storage.specs.Sets use Set, without_member
++from Rattle.registry.crate.proofs.Worlds use joined, kept_in, still_in
++from Rattle.storage.types use entity-Entity as Entity
++from std.Path use ap, sym, ◌∙◌
++
++-- What is pushed is in the list.
++pushed_in : (list : List ℕ) (n : ℕ) → IsIn n (list ++ [ n ])
++pushed_in [] n = inl refl
++pushed_in (_ ∷ rest) n = inr (pushed_in rest n)
++
++-- Something other than nothing is something.
++some_if_not_none : (it : Option ℕ) → (it ≡ None → ⊥) → is_some it ≡ true
++some_if_not_none None never = absurd (never refl)
++some_if_not_none (Some _) _ = refl
++
++-- Tagging an entity leaves its index among the set's members.
++pub tagged_in : (set : Set) (entity : Entity)
++    → is_some (place_of (with_entity_at set entity (place_of set.members entity.index)).members entity.index) ≡ true
++tagged_in set entity = go (place_of set.members entity.index) refl
++  where
++    go : (at : Option ℕ) → place_of set.members entity.index ≡ at
++        → is_some (place_of (with_entity_at set entity at).members entity.index) ≡ true
++    go None _ = some_if_not_none (place_of (set.members ++ [ entity.index ]) entity.index)
++        (has_place (set.members ++ [ entity.index ]) entity.index (pushed_in set.members entity.index))
++    go (Some _) placed = ap is_some placed
++
++-- What was in the list is in it with one more at the end.
++in_pushed : (list : List ℕ) (n m : ℕ) → IsIn n list → IsIn n (list ++ [ m ])
++in_pushed [] _ _ never = absurd never
++in_pushed (_ ∷ rest) n m (inl here) = inl here
++in_pushed (_ ∷ rest) n m (inr later) = inr (in_pushed rest n m later)
++
++-- Two booleans that are true together are the same.
++same_when_true : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
++same_when_true true true _ _ = refl
++same_when_true true false there _ = sym (there refl)
++same_when_true false true _ back = back refl
++same_when_true false false _ _ = refl
++
++placed : (list : List ℕ) (n : ℕ) → IsIn n list → is_some (place_of list n) ≡ true
++placed list n is_in = some_if_not_none (place_of list n) (has_place list n is_in)
++
++-- Tagging one entity leaves whether another index is a member.
++pub other_tagged : (set : Set) (entity : Entity) (other : ℕ) → (other ≡ entity.index → ⊥)
++    → is_some (place_of (with_entity_at set entity (place_of set.members entity.index)).members other)
++      ≡ is_some (place_of set.members other)
++other_tagged set entity other apart =
++    same_when_true _ _
++      (λ in_new. elim (joined set entity other (is_in_if_placed _ other in_new)) [
++         | inl was ↦ placed set.members other was
++         | inr same ↦ absurd (apart same)
++       ])
++      (λ in_old. placed _ other (go (place_of set.members entity.index) (is_in_if_placed set.members other in_old)))
++  where
++    go : (at : Option ℕ) → IsIn other set.members → IsIn other (with_entity_at set entity at).members
++    go None was = in_pushed set.members other entity.index was
++    go (Some _) was = was
++
++-- Taking one entity out leaves whether another index is a member.
++pub other_removed : (set : Set) (entity : Entity) (destroyed : Bool) (other : ℕ) → (other ≡ entity.index → ⊥)
++    → is_some (place_of (without_member set entity destroyed).members other) ≡ is_some (place_of set.members other)
++other_removed set entity destroyed other apart =
++    same_when_true _ _
++      (λ in_new. placed set.members other (still_in set entity destroyed other (is_in_if_placed _ other in_new)))
++      (λ in_old. placed _ other (kept_in set entity destroyed other (is_in_if_placed set.members other in_old) apart))
++
++pub registry-impl-Registry-4-add_tag-returns-clause-others_kept {𝓁} :
++    needs.registry-impl-Registry-4-add_tag-returns-clause-others_kept-goal {𝓁}
++registry-impl-Registry-4-add_tag-returns-clause-others_kept known other apart =
++    let is_new = known.insert_tag.ensures.value in
++    let same = other_tagged known.component_mut-component.result.old.entities known.args.entity other.index apart in
++    grind (same, is_new, known.end-self, known.component_mut-component.ensures.writes_back,
++      known.component_mut-component.ensures.lends, known.fields_of-self.is)
++
++pub registry-impl-Registry-4-remove_by_id-returns-clause-others_kept {𝓁} :
++    needs.registry-impl-Registry-4-remove_by_id-returns-clause-others_kept-goal {𝓁}
++registry-impl-Registry-4-remove_by_id-returns-clause-others_kept known other apart =
++    let is_new = known.remove_untyped-had_it.ensures.unnamed-2 in
++    let same = other_removed known.component_mut-component.result.old.entities known.args.entity false other.index apart in
++    grind (same, is_new, known.end-self, known.component_mut-component.ensures.writes_back,
++      known.component_mut-component.ensures.lends, known.fields_of-self.is)
++
++pub registry-impl-Registry-4-add_tag-returns-clause-tagged {𝓁} : needs.registry-impl-Registry-4-add_tag-returns-clause-tagged-goal {𝓁}
++registry-impl-Registry-4-add_tag-returns-clause-tagged known was_alive =
++    let is_new = known.insert_tag.ensures.value in
++    let placed = tagged_in known.component_mut-component.result.old.entities known.args.entity in
++    grind (placed, is_new, was_alive, known.end-self, known.component_mut-component.ensures.writes_back,
++      known.component_mut-component.ensures.lends, known.fields_of-self.is)
+diff --git a/registry/proofs/Worlds.antt b/registry/proofs/Worlds.antt
+index f42330f..6757e87 100644
+--- a/registry/proofs/Worlds.antt
++++ b/registry/proofs/Worlds.antt
+@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
+ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_not
+ from Rattle.erased.specs.Raw use Contents
+ from Rattle.registry.specs.Lemmas.Worlds use at_itself, found_at, is_itself, is_live_of, one_alive, same_entity
+-from Rattle.registry.specs.Components use Component, IsSame, changed_items, kind_of, without_item, without_row
++from Rattle.registry.specs.Components use Component, IsSame, changed_items, item_at, kind_of, without_item, without_row
+ from Rattle.registry.specs.Worlds use
+     AreChanged, IsRegistry, IsWithout, World, alive, component_at, destroys, if_is, is_entity, kind_at, kind_if_some, row_gone,
+     with_component, without_everything
+@@ -15,8 +15,8 @@ from Rattle.storage.specs.Columns use AreValuesOf, Values, value_at, value_in, w
+ from Rattle.storage.specs.Handles use Entities, Index, Store, is_alive, next_version, without_entity, without_live
+ from Rattle.storage.specs.Lemmas.Lists use
+     at_place_of, at_without, eqb_apart, eqb_itself, is_in_at, last_of, past_the_end, place_of_at, place_of_in,
+-    updated_at, updated_other, updated_same, without_at_other, without_at_place
+-from Rattle.storage.specs.Lists use IsIn, place_of, updated, without_place
++    pushed_distinct, removed_distinct, updated_at, updated_other, updated_same, without_at_other, without_at_place
++from Rattle.storage.specs.Lists use IsIn, NoneTwice, place_of, updated, without_place
+ from Rattle.storage.specs.Sets use Set, without_member, without_place_in
+ from Rattle.storage.types use entity-Entity as Entity
+ from RattleOwnership.Model use Model
+@@ -86,8 +86,13 @@ pub changed_valid : (world : World) (id : Entity) (old new : Component)
+     → ((n : ℕ) → IsIn n new.entities.members
+         → IsIn n old.entities.members ⊎ ((world.entities.entities n).is_live ≡ true))
+     → (new.singleton ≡ true → IsIn world.holder.index new.entities.members)
++    → NoneTwice new.entities.members
+     → IsRegistry (with_component world id new)
+-changed_valid world id old new valid found same members held = record {
++changed_valid world id old new valid found same members held distinct_new = record {
++      distinct = λ index component at. elim (was index component at) [
++        | inl (_, is) ↦ subst (λ it. NoneTwice it.entities.members) is distinct_new
++        | inr before ↦ valid.distinct index component before
++      ];
+       jobs_kind = kind_with_same world id world.jobs.id old new found same ∙ valid.jobs_kind;
+       jobs_only = λ index component at internal. elim (was index component at) [
+         | inl (here, is) ↦
+@@ -151,6 +156,26 @@ among_pushed (_ ∷ rest) last n (inr later) = elim (among_pushed rest last n la
+   | inr is ↦ inr is
+ ]
+ 
++-- Taking a member out leaves the others distinct.
++pub without_distinct : (set : Set) (entity : Entity) (destroyed : Bool) → NoneTwice set.members
++    → NoneTwice (without_member set entity destroyed).members
++without_distinct set entity destroyed distinct = go (place_of set.members entity.index) refl
++  where
++    go : (at : Option ℕ) → place_of set.members entity.index ≡ at
++        → NoneTwice (without_place_in set at entity.index (record { entity = entity; entity_destroyed = destroyed })).members
++    go None _ = distinct
++    go (Some place) placed = removed_distinct set.members entity.index place placed distinct
++
++-- Adding an entity, or marking one that is there, leaves the members distinct.
++pub with_entity_distinct : (set : Set) (entity : Entity) → NoneTwice set.members
++    → NoneTwice (with_entity_at set entity (place_of set.members entity.index)).members
++with_entity_distinct set entity distinct = go (place_of set.members entity.index) refl
++  where
++    go : (at : Option ℕ) → place_of set.members entity.index ≡ at
++        → NoneTwice (with_entity_at set entity at).members
++    go None absent = pushed_distinct set.members entity.index absent distinct
++    go (Some _) _ = distinct
++
+ -- Adding an entity adds at most that.
+ pub joined : (set : Set) (entity : Entity) (member : ℕ)
+     → IsIn member (with_entity_at set entity (place_of set.members entity.index)).members
+@@ -306,6 +331,10 @@ mod _ {world : World} (entity : Entity) where
+           → ¬ IsIn entity.index component.entities.members)
+       → IsRegistry (without_everything world entity)
+   without_valid valid live not_holder jobs_kept is_gone = record {
++        distinct = λ index component at.
++          let (before, was, _, is) = kept index component at in
++          subst (λ it. NoneTwice it.entities.members) is
++            (without_distinct before.entities entity true (valid.distinct index before was));
+         jobs_kind = jobs_kept ∙ valid.jobs_kind;
+         jobs_only = λ index component at internal.
+           let (before, was, _, is) = kept index component at in
+@@ -380,6 +409,20 @@ mod _ {world : World} (entity : Entity) where
+             (omega only (at_bound steps.after place at, steps.changed.lengths)) in
+       (steps.changed.each place was component at_before at).1
+ 
++  -- Every component that the world had, other than the entity's own, loses only the entity's row.
++  pub rows_kept : (new : Values Component) → Steps world entity new → (index : ℕ) (component : Component)
++      → (index ≡ entity.index → ⊥) → world.components index ≡ Some component
++      → (other : ℕ) → (other ≡ entity.index → ⊥) → item_at (without_row component entity true) other ≡ item_at component other
++  rows_kept new steps index component apart found other other_apart =
++      let old_at : steps.old.value index ≡ Some component = ap (λ all. all index) (sym steps.is_old) ∙ found in
++      let between_at : steps.between.value index ≡ Some component =
++            ap (λ it. it.value index) steps.is_between ∙ ap (λ is. cond is None (steps.old.value index)) (eqb_apart index entity.index apart)
++            ∙ old_at in
++      let (place, at) = place_of_value steps.between steps.before steps.are_before index component between_at in
++      let (is, at_after) = has_some steps.after place (omega only (at_bound steps.before place at, steps.changed.lengths)) in
++      let (is_without, _, kept) = steps.changed.each place component is at at_after in
++      ap (λ it. item_at it other) (sym is_without) ∙ kept other other_apart
++
+   pub destroyed_is : IsRegistry world → {does : Bool} → does ≡ destroys world entity → does ≡ true
+       → {entities : Store} → entities ≡ without_entity world.entities entity
+       → {new : Values Component} → Steps world entity new
+diff --git a/registry/specs/Components.antt b/registry/specs/Components.antt
+index 3130388..eb659c5 100644
+--- a/registry/specs/Components.antt
++++ b/registry/specs/Components.antt
+@@ -2,7 +2,7 @@
+ 
+ from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ℕ, ◌≡◌
+ from Rattle.erased.specs.Raw use Contents, Reading, seen_by
+-from Rattle.storage.specs.Columns use ArePaired, Values, column_of, with_entity_at
++from Rattle.storage.specs.Columns use ArePaired, Values, column_of, value_in, with_entity_at
+ from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of, without_place
+ from Rattle.storage.specs.Sets use Set, without_member
+ from Rattle.storage.types use entity-Entity as Entity
+@@ -71,6 +71,16 @@ abbrev pub changed_items : (List Model → List Model) → Option Contents → O
+ changed_items _ None = None
+ changed_items f (Some values) = Some (record { component = values.component; items = f values.items })
+ 
++-- A component's values, whatever their type; none for a tag.
++abbrev pub items_of : Option Contents → List Model
++items_of None = []
++items_of (Some values) = values.items
++
++-- What a component holds for an index, whatever its values' type. For those that see only the model, it is what
++-- `paired` lets them say of a component's values without a key.
++abbrev pub item_at : Component → ℕ → Option Model
++item_at component index = value_in component.entities.members (items_of component.values) index
++
+ abbrev pub without_row : Component → Entity → (entity_destroyed : Bool) → Component
+ without_row component entity entity_destroyed = record component {
+   entities = without_member component.entities entity entity_destroyed;
+diff --git a/registry/specs/Worlds.antt b/registry/specs/Worlds.antt
+index d6b3c77..caa39bd 100644
+--- a/registry/specs/Worlds.antt
++++ b/registry/specs/Worlds.antt
+@@ -3,10 +3,11 @@
+ from RattleGenerated.Prelude use
+     Bool, List, None, Option, Some, [], cond, eqb, false, length, not, true, ℕ, ◌++◌, ◌<◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌
+ from Rattle.erased.specs.Raw use Contents, Reading
+-from Rattle.registry.specs.Components use Component, IsSame, has, kind_of, typed, without_row
++from RattleOwnership.Model use Model
++from Rattle.registry.specs.Components use Component, IsSame, has, item_at, kind_of, typed, without_row
+ from Rattle.storage.specs.Columns use Values, no_values
+ from Rattle.storage.specs.Handles use Creates, Entities, Store, empty_store, entity_at, is_alive, without_live
+-from Rattle.storage.specs.Lists use IsIn, is_some, place_of, updated
++from Rattle.storage.specs.Lists use IsIn, NoneTwice, is_some, place_of, updated
+ from Rattle.storage.specs.Sets use Set, empty_set, has_record, is_dirty, with_changes_at
+ from Rattle.storage.types use NO_INDEX, entity-Entity as Entity, sparse_set-Removal as Removal
+ from Rattle.registry.types use
+@@ -117,6 +118,9 @@ pub record IsRegistry (world : World) : Type 0 where
+       → component.internal ≡ true → component.id ≡ world.jobs.id
+   -- The registry's own key of it is one.
+   pub jobs_kind : kind_at world world.jobs.id ≡ Some (record { values = Some world.jobs.reading.component; singleton = false; internal = true })
++  -- No component has an entity twice: what `component.rt`'s `paired` says of each, for those that see only the world.
++  pub distinct : (index : ℕ) (component : Component) → world.components index ≡ Some component
++      → NoneTwice component.entities.members
+   pub names_differ : (index index' : ℕ) (component component' : Component)
+       → world.components index ≡ Some component → world.components index' ≡ Some component'
+       → component.name ≢ [] → component.name ≡ component'.name → index ≡ index'
+@@ -290,6 +294,14 @@ abbrev pub destroys : World → Entity → Bool
+ destroys world entity = alive world entity && not (is_entity entity world.holder) && not (is_of_jobs world entity)
+ 
+ -- If the entity is a component's own, that is unregistered.
++-- What the component at `index` holds for the entity at `other`, whatever its values' type.
++abbrev pub item_if_some : Option Component → ℕ → Option Model
++item_if_some None _ = None
++item_if_some (Some component) other = item_at component other
++
++abbrev pub item_in : World → (index other : ℕ) → Option Model
++item_in world index other = item_if_some (world.components index) other
++
+ abbrev pub destroyed : World → Entity → World
+ destroyed world entity = cond (destroys world entity) (without_everything world entity) world
+ 
+@@ -335,6 +347,7 @@ pub record AreChanged (Holds : (old new : Component) → Type 0) (old new : List
+ 
+ abbrev pub IsWithout : Entity → (old new : Component) → Type 0
+ IsWithout entity old new = (new ≡ without_row old entity true) × ¬ IsIn entity.index new.entities.members
++    × ((index : ℕ) → (index ≡ entity.index → ⊥) → item_at new index ≡ item_at old index)
+ 
+ -- ---- Restoring a snapshot
+ 
+diff --git a/registry/src/component.rt b/registry/src/component.rt
+index 384504d..4c25194 100644
+--- a/registry/src/component.rt
++++ b/registry/src/component.rt
+@@ -3,6 +3,7 @@ use std::marker::Model;
+ use erased::{ErasedColumn, TypeKey};
+ use storage::{Changing, Entity, SparseSet, rows};
+ 
++ghost { from Rattle.storage.specs.Lists use is_some };
+ ghost { from Rattle.storage.types use NO_INDEX };
+ 
+ /// One component: which entities have it and, unless it is a tag, the value of each.
+@@ -149,6 +150,7 @@ impl Component {
+     pub(crate) fn get<'a, T>(&'a self, key: &TypeKey<T>, index: u32) -> Option<&'a T>
+         requires { specs.kind_of self.now.values ≡ Some key.now.component }
+         ensures { specs.now_of result ≡ (specs.typed key.now this-call.ends self.now).value index }
++        ensures present { is_some (specs.now_of result) ≡ specs.has self.now index }
+     {
+         match &self.values {
+             Some(values) => rows::get(&self.entities, values.values(key), index),
+@@ -282,6 +284,7 @@ impl Component {
+         ensures was_in { result ≡ specs.has self.old entity.index }
+         ensures { self.new ≡ specs.without_row self.old entity entity_destroyed }
+         ensures is_gone { ¬ specs.IsIn entity.index self.new.entities.members }
++        ensures others { (index : ℕ) → (index ≡ entity.index → ⊥) → specs.item_at self.new index ≡ specs.item_at self.old index }
+         panics_only_if { ⊤ }
+     {
+         let Some(position) = self.entities.swap_remove(entity, entity_destroyed) else {
+diff --git a/registry/src/registry.rt b/registry/src/registry.rt
+index a2b9501..589e63e 100644
+--- a/registry/src/registry.rt
++++ b/registry/src/registry.rt
+@@ -6,6 +6,7 @@ use storage::{Column, Entity, EntityStore, SparseSet};
+ 
+ use crate::{Key, SingletonKey};
+ 
++ghost { from Rattle.storage.specs.Lists use is_some };
+ ghost { from Rattle.storage.types use NO_INDEX };
+ use crate::component::Component;
+ 
+@@ -118,6 +119,10 @@ impl Registry {
+         requires not_component { specs.kind_at self.old entity ≡ None }
+         ensures was_alive { result ≡ specs.destroys self.old entity }
+         ensures destroys { specs.Destroys self entity }
++        ensures others_kept {
++            (index other : ℕ) → (index ≡ entity.index → ⊥) → (other ≡ entity.index → ⊥)
++            → specs.item_in self.new index other ≡ specs.item_in self.old index other
++        }
+         ensures keys { specs.KeysKept self.old self.new }
+         ensures users { (other : specs.Entity) → other ≢ entity → specs.IsUser self.old other → specs.IsUser self.new other }
+         panics_only_if { ⊤ }
+@@ -144,6 +149,10 @@ impl Registry {
+     fn destroy_entity(&mut self, entity: Entity) -> bool
+         ensures was_alive { result ≡ specs.destroys self.old entity }
+         ensures destroys { specs.Destroys self entity }
++        ensures others_kept {
++            (index other : ℕ) → (index ≡ entity.index → ⊥) → (other ≡ entity.index → ⊥)
++            → specs.item_in self.new index other ≡ specs.item_in self.old index other
++        }
+         ensures keys {
+             (id : specs.Entity) → id ≢ entity → specs.kind_at self.new id ≡ specs.kind_at self.old id
+         }
+@@ -459,6 +468,7 @@ impl Registry {
+     pub fn get<'a, T>(&'a self, key: &Key<T>, entity: Entity) -> Option<&'a T>
+         requires { specs.IsKeyOf self.now key.now }
+         ensures { specs.now_of result ≡ specs.value_of key.now this-call.ends self.now entity }
++        ensures present { is_some (specs.now_of result) ≡ specs.contains self.now key.now.id entity }
+     {
+         if !self.entities.is_alive(entity) {
+             return None;
+@@ -554,6 +564,10 @@ impl Registry {
+         requires { specs.IsTag self.old tag }
+         ensures keys { specs.Kept self.old self.new }
+         ensures is_alive { result ≡ specs.alive self.old entity }
++        ensures tagged { specs.alive self.old entity ≡ true → specs.contains self.new tag entity ≡ true }
++        ensures others_kept {
++            (other : specs.Entity) → (other.index ≡ entity.index → ⊥) → specs.contains self.new tag other ≡ specs.contains self.old tag other
++        }
+         ensures when_dead { specs.alive self.old entity ≡ false → self.new ≡ self.old }
+         ensures when_alive {
+             specs.alive self.old entity ≡ true →
+@@ -576,6 +590,10 @@ impl Registry {
+         requires { specs.IsOrdinary self.old id }
+         ensures keys { specs.Kept self.old self.new }
+         ensures had_it { result ≡ specs.contains self.old id entity }
++        ensures gone { specs.contains self.new id entity ≡ false }
++        ensures others_kept {
++            (other : specs.Entity) → (other.index ≡ entity.index → ⊥) → specs.contains self.new id other ≡ specs.contains self.old id other
++        }
+         ensures when_dead { specs.alive self.old entity ≡ false → self.new ≡ self.old }
+         ensures when_alive {
+             specs.alive self.old entity ≡ true →
+diff --git a/registry/src/registry/delta.rt b/registry/src/registry/delta.rt
+index bdcd77c..ace0c6f 100644
+--- a/registry/src/registry/delta.rt
++++ b/registry/src/registry/delta.rt
+@@ -179,6 +179,8 @@ fn prune(component: &mut Component, old: &EntityStore, new: &EntityStore)
+ 
+ fn remove_values<T: Drop>(component: &mut Component, key: &TypeKey<T>, removals: &[Removal])
+     requires { specs.kind_of component.old.values ≡ Some key.now.component }
++    requires distinct_before { specs.NoneTwice component.old.entities.members }
++    ensures distinct { specs.NoneTwice component.new.entities.members }
+     ensures same { specs.IsSame component.old component.new }
+     ensures removes {
+         specs.typed key.now this-call.ends component.new
+@@ -202,6 +204,8 @@ fn insert_values<T: Drop>(component: &mut Component, key: &TypeKey<T>, entities:
+     requires kind { specs.kind_of component.old.values ≡ Some key.now.component }
+     requires lengths { length values ≡ length rows.now }
+     requires alive { specs.AllAlive entities.now.entities rows.now }
++    requires distinct_before { specs.NoneTwice component.old.entities.members }
++    ensures distinct { specs.NoneTwice component.new.entities.members }
+     ensures same { specs.IsSame component.old component.new }
+     ensures inserts {
+         specs.typed key.now this-call.ends component.new
+@@ -226,6 +230,8 @@ fn insert_values<T: Drop>(component: &mut Component, key: &TypeKey<T>, entities:
+ fn remove_tags(component: &mut Component, removals: &[Removal])
+     requires tag { component.old.values ≡ None }
+     ensures tag { component.new.values ≡ None }
++    requires distinct_before { specs.NoneTwice component.old.entities.members }
++    ensures distinct { specs.NoneTwice component.new.entities.members }
+     ensures same { specs.IsSame component.old component.new }
+     ensures removes { component.new ≡ specs.without_tag_removals component.old removals.now }
+     ensures members {
+@@ -246,6 +252,8 @@ fn remove_tags(component: &mut Component, removals: &[Removal])
+ fn insert_tags(component: &mut Component, entities: &EntityStore, rows: &[Row])
+     requires tag { component.old.values ≡ None }
+     requires alive { specs.AllAlive entities.now.entities rows.now }
++    requires distinct_before { specs.NoneTwice component.old.entities.members }
++    ensures distinct { specs.NoneTwice component.new.entities.members }
+     ensures same { specs.IsSame component.old component.new }
+     ensures inserts { component.new ≡ specs.with_tag_rows entities.now.entities component.old rows.now }
+     ensures members {
+diff --git a/storage/lemmas/Values.antt b/storage/lemmas/Values.antt
+new file mode 100644
+index 0000000..eebf00e
+--- /dev/null
++++ b/storage/lemmas/Values.antt
+@@ -0,0 +1,166 @@
++-- The map from index to value, as a column's lists change.
++
++mod Values where
++
++from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
++from Rattle.core.specs.Lemmas.Unsafe.Elements use
++    at_bound, at_end, at_front, at_set_other, at_set_same, has_some, same_or_not
++from Rattle.storage.specs.Lemmas.Lists use
++    among_swapped, at_place_of, at_pushed, at_swapped, at_without, goes_to, gone, is_in_at, is_updated, last_of,
++    no_place, place_of_at, place_of_in, swapped_is, pushed_distinct, removed_distinct, swapped_distinct,
++    without_at_other, without_at_place
++from Rattle.storage.specs.Columns use value_at, value_in
++from Rattle.storage.specs.Lists use IsIn, NoneTwice, place_of, swapped, updated, without_place
++from native.List use get_elem?, set
++from std.Path use ap, fun_ext, subst, sym, ◌∙◌
++
++mod _ {T : Type 0} where
++  pub value_of_placed : (members : List ℕ) (values : List T) (n place : ℕ)
++      → place_of members n ≡ Some place → value_in members values n ≡ get_elem? values place
++  value_of_placed members values n place placed = ap (value_at values) placed
++
++  value_of_member : (members : List ℕ) (values : List T) (n place : ℕ)
++      → NoneTwice members → get_elem? members place ≡ Some n → value_in members values n ≡ get_elem? values place
++  value_of_member members values n place distinct found =
++      value_of_placed members values n place (place_of_at members n place distinct found)
++
++  pub value_of_none : (members : List ℕ) (values : List T) (n : ℕ)
++      → place_of members n ≡ None → value_in members values n ≡ None
++  value_of_none members values n never = ap (value_at values) never
++
++  pub values_after_push : (members : List ℕ) (values : List T) (n : ℕ) (value : T)
++      → length values ≡ length members → NoneTwice members → place_of members n ≡ None
++      → value_in (members ++ [ n ]) (values ++ [ value ]) ≡ updated (value_in members values) n (Some value)
++  values_after_push members values n value paired distinct is_new =
++      is_updated (value_in members values) (value_in (members ++ [ n ]) (values ++ [ value ])) n (Some value)
++        (value_of_member (members ++ [ n ]) (values ++ [ value ]) n (length members) now_distinct (at_end members n)
++          ∙ ap (get_elem? (values ++ [ value ])) (sym paired) ∙ at_end values value)
++        (λ other apart. go other apart (place_of members other) refl)
++    where
++      now_distinct : NoneTwice (members ++ [ n ])
++      now_distinct = pushed_distinct members n is_new distinct
++
++      go : (other : ℕ) → other ≢ n → (was : Option ℕ) → place_of members other ≡ was
++          → value_in (members ++ [ n ]) (values ++ [ value ]) other ≡ value_in members values other
++      go other apart (Some place) was =
++          let found = at_place_of members other place was in
++          let inside = at_bound members place found in
++          value_of_member (members ++ [ n ]) (values ++ [ value ]) other place now_distinct
++            (at_front members [ n ] place inside ∙ found)
++          ∙ at_front values [ value ] place (omega only (inside, paired))
++          ∙ sym (value_of_placed members values other place was)
++      go other apart None was =
++          value_of_none (members ++ [ n ]) (values ++ [ value ]) other
++            (no_place (members ++ [ n ]) other λ is_in.
++              let (place, at) = place_of_in (members ++ [ n ]) other is_in in
++              elim (at_pushed members n place other at) [
++                | inl (_, same) ↦ apart same
++                | inr before ↦ absurd (grind only (sym was ∙ place_of_at members other place distinct before))
++              ])
++          ∙ sym (value_of_none members values other was)
++
++  pub values_after_set : (members : List ℕ) (values : List T) (n place : ℕ) (value : T)
++      → length values ≡ length members → NoneTwice members → place_of members n ≡ Some place
++      → value_in members (set values place value) ≡ updated (value_in members values) n (Some value)
++  values_after_set members values n place value paired distinct placed =
++      let at_n = at_place_of members n place placed in
++      is_updated (value_in members values) (value_in members (set values place value)) n (Some value)
++        (value_of_placed members (set values place value) n place placed
++          ∙ at_set_same values place value (omega only (at_bound members place at_n, paired)))
++        (λ other apart. go other apart (place_of members other) refl)
++    where
++      go : (other : ℕ) → other ≢ n → (was : Option ℕ) → place_of members other ≡ was
++          → value_in members (set values place value) other ≡ value_in members values other
++      go other apart None was =
++          value_of_none members (set values place value) other was ∙ sym (value_of_none members values other was)
++      go other apart (Some p) was =
++          let elsewhere : p ≢ place = λ same.
++                apart (grind only (at_place_of members other p was, same, at_place_of members n place placed)) in
++          value_of_placed members (set values place value) other p was
++          ∙ at_set_other values place p value elsewhere
++          ∙ sym (value_of_placed members values other p was)
++
++  pub values_after_removal : (members : List ℕ) (values : List T) (n place : ℕ)
++      → length values ≡ length members → NoneTwice members → place_of members n ≡ Some place
++      → value_in (without_place members place) (without_place values place) ≡ updated (value_in members values) n None
++  values_after_removal members values n place paired distinct placed =
++      is_updated (value_in members values) (value_in (without_place members place) (without_place values place)) n None
++        (value_of_none (without_place members place) (without_place values place) n
++          (no_place (without_place members place) n (gone members n place distinct at_n)))
++        (λ other apart. go other apart (place_of members other) refl)
++    where
++      at_n : get_elem? members place ≡ Some n
++      at_n = at_place_of members n place placed
++
++      inside : place < length members
++      inside = at_bound members place at_n
++
++      now_distinct : NoneTwice (without_place members place)
++      now_distinct = removed_distinct members n place placed distinct
++
++      go : (other : ℕ) → other ≢ n → (was : Option ℕ) → place_of members other ≡ was
++          → value_in (without_place members place) (without_place values place) other ≡ value_in members values other
++      go other apart None was =
++          value_of_none (without_place members place) (without_place values place) other
++            (no_place (without_place members place) other λ is_in.
++              let (p, at) = place_of_in (without_place members place) other is_in in
++              let (last, at_last) = last_of members place inside in
++              elim (at_without members place last p inside at_last at).1 [
++                | inl (_, same) ↦
++                    absurd (grind only (sym was
++                        ∙ place_of_at members other (length members - 1) distinct (at_last ∙ ap Some (sym same))))
++                | inr (_, before) ↦ absurd (grind only (sym was ∙ place_of_at members other p distinct before))
++              ])
++          ∙ sym (value_of_none members values other was)
++      go other apart (Some p) was =
++          let at = at_place_of members other p was in
++          let p_inside = at_bound members p at in
++          let elsewhere : p ≢ place = λ same. apart (grind only (at, same, at_n)) in
++          let (value, at_value) = has_some values p (omega only (p_inside, paired)) in
++          elim (same_or_not p (length members - 1)) [
++            | inl is_last ↦
++                let below : place < length members - 1 = omega only (elsewhere, is_last, inside) in
++                let same_end : p ≡ length values - 1 = omega only (is_last, paired) in
++                value_of_member (without_place members place) (without_place values place) other place now_distinct
++                  (without_at_place members place other below (ap (get_elem? members) (sym is_last) ∙ at))
++                ∙ without_at_place values place value (omega only (below, paired))
++                    (ap (get_elem? values) (sym same_end) ∙ at_value)
++                ∙ sym at_value ∙ sym (value_of_placed members values other p was)
++            | inr before ↦
++                value_of_member (without_place members place) (without_place values place) other p now_distinct
++                  (without_at_other members place p inside (omega only (before, p_inside)) elsewhere at)
++                ∙ without_at_other values place p (omega only (inside, paired)) (omega only (before, p_inside, paired))
++                    elsewhere at_value
++                ∙ sym at_value ∙ sym (value_of_placed members values other p was)
++          ]
++
++  pub values_after_swap : (members : List ℕ) (values : List T) (left right : ℕ)
++      → length values ≡ length members → NoneTwice members → left < length members → right < length members
++      → value_in (swapped members left right) (swapped values left right) ≡ value_in members values
++  values_after_swap members values left right paired distinct in_left in_right =
++      fun_ext λ n. go n (place_of members n) refl (place_of (swapped members left right) n) refl
++    where
++      now_distinct : NoneTwice (swapped members left right)
++      now_distinct = swapped_distinct members left right in_left in_right distinct
++
++      go : (n : ℕ) (was : Option ℕ) → place_of members n ≡ was
++          → (is : Option ℕ) → place_of (swapped members left right) n ≡ is
++          → value_in (swapped members left right) (swapped values left right) n ≡ value_in members values n
++      go n (Some place) was _ _ =
++          let at = at_place_of members n place was in
++          let (value, at_value) = has_some values place (omega only (at_bound members place at, paired)) in
++          value_of_member (swapped members left right) (swapped values left right) n (goes_to left right place) now_distinct
++            (at_swapped members left right place in_left in_right at)
++          ∙ at_swapped values left right place (omega only (in_left, paired)) (omega only (in_right, paired)) at_value
++          ∙ sym at_value ∙ sym (value_of_placed members values n place was)
++      go n None was None is =
++          value_of_none (swapped members left right) (swapped values left right) n is
++          ∙ sym (value_of_none members values n was)
++      go n None was (Some place) is =
++          let (x, at_left) = has_some members left in_left in
++          let (y, at_right) = has_some members right in_right in
++          let is_in = is_in_at (swapped members left right) place (at_place_of (swapped members left right) n place is) in
++          let was_in = among_swapped members left right x y n at_left at_right
++                (subst (IsIn n) (swapped_is members left right x y at_left at_right) is_in) in
++          let (p, at) = place_of_in members n was_in in
++          absurd (grind only (sym was ∙ place_of_at members n p distinct at))
+diff --git a/storage/proofs/Column.antt b/storage/proofs/Column.antt
+index 7bf65c1..cd65c12 100644
+--- a/storage/proofs/Column.antt
++++ b/storage/proofs/Column.antt
+@@ -6,7 +6,7 @@ mod Column ⦃this_target : ThisTarget⦄ where
+ from RattleGenerated.Prelude use List, Some, inl, inr, length, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌
+ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_drop, at_take
+ from Rattle.storage.crate.proofs.Pairs use set_swapped, split_written
+-from Rattle.storage.crate.proofs.Values use value_of_placed, values_after_set
++from Rattle.storage.specs.Lemmas.Values use value_of_placed, values_after_set
+ from Rattle.storage.specs.Columns use value_in
+ from Rattle.storage.specs.Lemmas.Lists use at_place_of
+ from Rattle.storage.specs.Lists use place_of, updated
+diff --git a/storage/proofs/Lib.antt b/storage/proofs/Lib.antt
+index f29f827..7fc67e3 100644
+--- a/storage/proofs/Lib.antt
++++ b/storage/proofs/Lib.antt
+@@ -3,7 +3,6 @@ mod proofs ⦃this_target : ThisTarget⦄ where
+ 
+ pub mod Removals
+ pub mod Slots
+-pub mod Values
+ pub mod Pairs
+ pub mod Walks
+ pub mod Store
+diff --git a/storage/proofs/Rows.antt b/storage/proofs/Rows.antt
+index 9359f04..f005abb 100644
+--- a/storage/proofs/Rows.antt
++++ b/storage/proofs/Rows.antt
+@@ -7,7 +7,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+ from Rattle.storage.specs.Lemmas.Lists use
+     at_place_of, length-swapped, length-without_place, place_of_at, place_of_in, pushed_distinct, removed_distinct,
+     swap_remove_is, swapped_distinct, swapped_is
+-from Rattle.storage.crate.proofs.Values use
++from Rattle.storage.specs.Lemmas.Values use
+     value_of_placed, values_after_push, values_after_removal, values_after_set, values_after_swap
+ use Rattle.storage.crate.needs as needs
+ from Rattle.storage.specs.Columns use
+diff --git a/storage/proofs/Values.antt b/storage/proofs/Values.antt
+deleted file mode 100644
+index eebf00e..0000000
+--- a/storage/proofs/Values.antt
++++ /dev/null
+@@ -1,166 +0,0 @@
+--- The map from index to value, as a column's lists change.
+-
+-mod Values where
+-
+-from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
+-from Rattle.core.specs.Lemmas.Unsafe.Elements use
+-    at_bound, at_end, at_front, at_set_other, at_set_same, has_some, same_or_not
+-from Rattle.storage.specs.Lemmas.Lists use
+-    among_swapped, at_place_of, at_pushed, at_swapped, at_without, goes_to, gone, is_in_at, is_updated, last_of,
+-    no_place, place_of_at, place_of_in, swapped_is, pushed_distinct, removed_distinct, swapped_distinct,
+-    without_at_other, without_at_place
+-from Rattle.storage.specs.Columns use value_at, value_in
+-from Rattle.storage.specs.Lists use IsIn, NoneTwice, place_of, swapped, updated, without_place
+-from native.List use get_elem?, set
+-from std.Path use ap, fun_ext, subst, sym, ◌∙◌
+-
+-mod _ {T : Type 0} where
+-  pub value_of_placed : (members : List ℕ) (values : List T) (n place : ℕ)
+-      → place_of members n ≡ Some place → value_in members values n ≡ get_elem? values place
+-  value_of_placed members values n place placed = ap (value_at values) placed
+-
+-  value_of_member : (members : List ℕ) (values : List T) (n place : ℕ)
+-      → NoneTwice members → get_elem? members place ≡ Some n → value_in members values n ≡ get_elem? values place
+-  value_of_member members values n place distinct found =
+-      value_of_placed members values n place (place_of_at members n place distinct found)
+-
+-  pub value_of_none : (members : List ℕ) (values : List T) (n : ℕ)
+-      → place_of members n ≡ None → value_in members values n ≡ None
+-  value_of_none members values n never = ap (value_at values) never
+-
+-  pub values_after_push : (members : List ℕ) (values : List T) (n : ℕ) (value : T)
+-      → length values ≡ length members → NoneTwice members → place_of members n ≡ None
+-      → value_in (members ++ [ n ]) (values ++ [ value ]) ≡ updated (value_in members values) n (Some value)
+-  values_after_push members values n value paired distinct is_new =
+-      is_updated (value_in members values) (value_in (members ++ [ n ]) (values ++ [ value ])) n (Some value)
+-        (value_of_member (members ++ [ n ]) (values ++ [ value ]) n (length members) now_distinct (at_end members n)
+-          ∙ ap (get_elem? (values ++ [ value ])) (sym paired) ∙ at_end values value)
+-        (λ other apart. go other apart (place_of members other) refl)
+-    where
+-      now_distinct : NoneTwice (members ++ [ n ])
+-      now_distinct = pushed_distinct members n is_new distinct
+-
+-      go : (other : ℕ) → other ≢ n → (was : Option ℕ) → place_of members other ≡ was
+-          → value_in (members ++ [ n ]) (values ++ [ value ]) other ≡ value_in members values other
+-      go other apart (Some place) was =
+-          let found = at_place_of members other place was in
+-          let inside = at_bound members place found in
+-          value_of_member (members ++ [ n ]) (values ++ [ value ]) other place now_distinct
+-            (at_front members [ n ] place inside ∙ found)
+-          ∙ at_front values [ value ] place (omega only (inside, paired))
+-          ∙ sym (value_of_placed members values other place was)
+-      go other apart None was =
+-          value_of_none (members ++ [ n ]) (values ++ [ value ]) other
+-            (no_place (members ++ [ n ]) other λ is_in.
+-              let (place, at) = place_of_in (members ++ [ n ]) other is_in in
+-              elim (at_pushed members n place other at) [
+-                | inl (_, same) ↦ apart same
+-                | inr before ↦ absurd (grind only (sym was ∙ place_of_at members other place distinct before))
+-              ])
+-          ∙ sym (value_of_none members values other was)
+-
+-  pub values_after_set : (members : List ℕ) (values : List T) (n place : ℕ) (value : T)
+-      → length values ≡ length members → NoneTwice members → place_of members n ≡ Some place
+-      → value_in members (set values place value) ≡ updated (value_in members values) n (Some value)
+-  values_after_set members values n place value paired distinct placed =
+-      let at_n = at_place_of members n place placed in
+-      is_updated (value_in members values) (value_in members (set values place value)) n (Some value)
+-        (value_of_placed members (set values place value) n place placed
+-          ∙ at_set_same values place value (omega only (at_bound members place at_n, paired)))
+-        (λ other apart. go other apart (place_of members other) refl)
+-    where
+-      go : (other : ℕ) → other ≢ n → (was : Option ℕ) → place_of members other ≡ was
+-          → value_in members (set values place value) other ≡ value_in members values other
+-      go other apart None was =
+-          value_of_none members (set values place value) other was ∙ sym (value_of_none members values other was)
+-      go other apart (Some p) was =
+-          let elsewhere : p ≢ place = λ same.
+-                apart (grind only (at_place_of members other p was, same, at_place_of members n place placed)) in
+-          value_of_placed members (set values place value) other p was
+-          ∙ at_set_other values place p value elsewhere
+-          ∙ sym (value_of_placed members values other p was)
+-
+-  pub values_after_removal : (members : List ℕ) (values : List T) (n place : ℕ)
+-      → length values ≡ length members → NoneTwice members → place_of members n ≡ Some place
+-      → value_in (without_place members place) (without_place values place) ≡ updated (value_in members values) n None
+-  values_after_removal members values n place paired distinct placed =
+-      is_updated (value_in members values) (value_in (without_place members place) (without_place values place)) n None
+-        (value_of_none (without_place members place) (without_place values place) n
+-          (no_place (without_place members place) n (gone members n place distinct at_n)))
+-        (λ other apart. go other apart (place_of members other) refl)
+-    where
+-      at_n : get_elem? members place ≡ Some n
+-      at_n = at_place_of members n place placed
+-
+-      inside : place < length members
+-      inside = at_bound members place at_n
+-
+-      now_distinct : NoneTwice (without_place members place)
+-      now_distinct = removed_distinct members n place placed distinct
+-
+-      go : (other : ℕ) → other ≢ n → (was : Option ℕ) → place_of members other ≡ was
+-          → value_in (without_place members place) (without_place values place) other ≡ value_in members values other
+-      go other apart None was =
+-          value_of_none (without_place members place) (without_place values place) other
+-            (no_place (without_place members place) other λ is_in.
+-              let (p, at) = place_of_in (without_place members place) other is_in in
+-              let (last, at_last) = last_of members place inside in
+-              elim (at_without members place last p inside at_last at).1 [
+-                | inl (_, same) ↦
+-                    absurd (grind only (sym was
+-                        ∙ place_of_at members other (length members - 1) distinct (at_last ∙ ap Some (sym same))))
+-                | inr (_, before) ↦ absurd (grind only (sym was ∙ place_of_at members other p distinct before))
+-              ])
+-          ∙ sym (value_of_none members values other was)
+-      go other apart (Some p) was =
+-          let at = at_place_of members other p was in
+-          let p_inside = at_bound members p at in
+-          let elsewhere : p ≢ place = λ same. apart (grind only (at, same, at_n)) in
+-          let (value, at_value) = has_some values p (omega only (p_inside, paired)) in
+-          elim (same_or_not p (length members - 1)) [
+-            | inl is_last ↦
+-                let below : place < length members - 1 = omega only (elsewhere, is_last, inside) in
+-                let same_end : p ≡ length values - 1 = omega only (is_last, paired) in
+-                value_of_member (without_place members place) (without_place values place) other place now_distinct
+-                  (without_at_place members place other below (ap (get_elem? members) (sym is_last) ∙ at))
+-                ∙ without_at_place values place value (omega only (below, paired))
+-                    (ap (get_elem? values) (sym same_end) ∙ at_value)
+-                ∙ sym at_value ∙ sym (value_of_placed members values other p was)
+-            | inr before ↦
+-                value_of_member (without_place members place) (without_place values place) other p now_distinct
+-                  (without_at_other members place p inside (omega only (before, p_inside)) elsewhere at)
+-                ∙ without_at_other values place p (omega only (inside, paired)) (omega only (before, p_inside, paired))
+-                    elsewhere at_value
+-                ∙ sym at_value ∙ sym (value_of_placed members values other p was)
+-          ]
+-
+-  pub values_after_swap : (members : List ℕ) (values : List T) (left right : ℕ)
+-      → length values ≡ length members → NoneTwice members → left < length members → right < length members
+-      → value_in (swapped members left right) (swapped values left right) ≡ value_in members values
+-  values_after_swap members values left right paired distinct in_left in_right =
+-      fun_ext λ n. go n (place_of members n) refl (place_of (swapped members left right) n) refl
+-    where
+-      now_distinct : NoneTwice (swapped members left right)
+-      now_distinct = swapped_distinct members left right in_left in_right distinct
+-
+-      go : (n : ℕ) (was : Option ℕ) → place_of members n ≡ was
+-          → (is : Option ℕ) → place_of (swapped members left right) n ≡ is
+-          → value_in (swapped members left right) (swapped values left right) n ≡ value_in members values n
+-      go n (Some place) was _ _ =
+-          let at = at_place_of members n place was in
+-          let (value, at_value) = has_some values place (omega only (at_bound members place at, paired)) in
+-          value_of_member (swapped members left right) (swapped values left right) n (goes_to left right place) now_distinct
+-            (at_swapped members left right place in_left in_right at)
+-          ∙ at_swapped values left right place (omega only (in_left, paired)) (omega only (in_right, paired)) at_value
+-          ∙ sym at_value ∙ sym (value_of_placed members values n place was)
+-      go n None was None is =
+-          value_of_none (swapped members left right) (swapped values left right) n is
+-          ∙ sym (value_of_none members values n was)
+-      go n None was (Some place) is =
+-          let (x, at_left) = has_some members left in_left in
+-          let (y, at_right) = has_some members right in_right in
+-          let is_in = is_in_at (swapped members left right) place (at_place_of (swapped members left right) n place is) in
+-          let was_in = among_swapped members left right x y n at_left at_right
+-                (subst (IsIn n) (swapped_is members left right x y at_left at_right) is_in) in
+-          let (p, at) = place_of_in members n was_in in
+-          absurd (grind only (sym was ∙ place_of_at members n p distinct at))
+diff --git a/storage/specs/Lemmas.antt b/storage/specs/Lemmas.antt
+index de4b433..9e52241 100644
+--- a/storage/specs/Lemmas.antt
++++ b/storage/specs/Lemmas.antt
+@@ -1,4 +1,5 @@
+ pub mod Histories
+ pub mod Lists
+ pub mod Reuse
++pub mod Values
+ pub mod Versions
+diff --git a/storage/src/rows.rt b/storage/src/rows.rt
+index 10a6257..631ded1 100644
+--- a/storage/src/rows.rt
++++ b/storage/src/rows.rt
+@@ -8,6 +8,7 @@ use crate::{Entity, SparseSet};
+ pub fn get<'a, T>(entities: &SparseSet, values: &'a [T], index: u32) -> Option<&'a T>
+     requires { specs.ArePaired entities.now values.now }
+     ensures { specs.now_of result ≡ specs.value_in entities.now.members values.now index }
++    ensures present { specs.is_some (specs.now_of result) ≡ specs.is_some (specs.place_of entities.now.members index) }
+ {
+     match entities.position(index) {
+         Some(position) => Some(&values[position]),

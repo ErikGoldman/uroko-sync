@@ -11,11 +11,12 @@ git_override(
     # Proved word loads and aligned copies in Uroko's BitBuffer, which this library's speed relies on. Drop the patch
     # once Uroko has them, and pin that commit instead.
     patch_strip = 1,
-    # The registry's `distinct` invariant (no component has an entity twice) and the tag facts built on it. Drop with
-    # the patch above.
+    # Facts about the registry that callers need and only its components can prove: no component has an entity twice,
+    # a member has a value exactly when `get` finds one, tagging or destroying one entity leaves the others, and the
+    # storage lemmas that those use. Drop with the patch above.
     patches = [
         "//patches:uroko-bit-buffer-word-access.patch",
-        "//patches:uroko-registry-distinct.patch",
+        "//patches:uroko-registry-facts.patch",
     ],
     remote = "https://github.com/ErikGoldman/Uroko.git",
     strip_prefix = "rattle",
