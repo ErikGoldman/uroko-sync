@@ -1,0 +1,70 @@
+-- Playing back a frame: something stands for each entity, and then each gets its state.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Played ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from RattleGenerated.Prelude use Bool, List, None, drop, length, refl, ℕ, ◌++◌, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.component.specs use Each
+from Rattle.replay.specs use HasStandIn, HasState, told_bits
+from Rattle.replay.types use replayed-Replayed as Replayed
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.wire.specs use low_bits, unread
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub replayed-impl-ReplayedEntities-read_state-returns-clause-plays :
+      needs.replayed-impl-ReplayedEntities-read_state-returns-clause-plays-goal {𝓁}
+  replayed-impl-ReplayedEntities-read_state-returns-clause-plays generics known tolds rest _ (at_start, bits, few, can, gone_first, apart) stands (ids_apart, tags_outside) =
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = known.args.frame.now.frame; baseline = 0 }) None in
+      let copied : known.clone-input.result ≡ known.args.frame.now.payload = known.clone-input.ensures.value in
+      let initial : unread known.clone-input.result ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest =
+            ap unread copied ∙ ap (λ it. drop it known.args.frame.now.payload.bits) at_start ∙ bits in
+      let (matched, there) = known.match_entities.ensures.reads_back encoded (generics.C-Components.portable codecs) tolds rest can
+            gone_first few stands initial in
+      let again : unread known.borrow-reset_read.new ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest =
+            ap unread known.reset_read.ensures.value ∙ known.match_entities.ensures.keeps_bits ∙ ap (λ it. it.bits) copied ∙ bits in
+      let (applied, left, all) = known.apply_states.ensures.reads_back tolds rest can there apart few
+            (known.match_entities.ensures.stands stands) ids_apart tags_outside again in
+      ((known.borrow-apply_states.new, refl, left),
+        subst (λ (entities : List Replayed). Each (HasStandIn entities) tolds) (sym known.apply_states.ensures.places) there,
+        subst (λ (entities : List Replayed).
+            Each (HasState (generics.C-Components.words_in codecs known.this-call.ends known.args.registry.new)
+              (generics.C-Components.requantized codecs) known.args.registry.new known.args.schema.now.archetypes entities) tolds)
+          (sym known.apply_states.ensures.places) all)
+
+  pub replayed-impl-ReplayedEntities-read_state-returns-in_err-apply_states-clause-plays :
+      needs.replayed-impl-ReplayedEntities-read_state-returns-in_err-apply_states-clause-plays-goal {𝓁}
+  replayed-impl-ReplayedEntities-read_state-returns-in_err-apply_states-clause-plays generics known tolds rest _ (at_start, bits, few, can, gone_first, apart) stands (ids_apart, tags_outside) =
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = known.args.frame.now.frame; baseline = 0 }) None in
+      let copied : known.clone-input.result ≡ known.args.frame.now.payload = known.clone-input.ensures.value in
+      let initial : unread known.clone-input.result ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest =
+            ap unread copied ∙ ap (λ it. drop it known.args.frame.now.payload.bits) at_start ∙ bits in
+      let (matched, there) = known.match_entities.ensures.reads_back encoded (generics.C-Components.portable codecs) tolds rest can
+            gone_first few stands initial in
+      let again : unread known.borrow-reset_read.new ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest =
+            ap unread known.reset_read.ensures.value ∙ known.match_entities.ensures.keeps_bits ∙ ap (λ it. it.bits) copied ∙ bits in
+      let (applied, left, all) = known.apply_states.ensures.reads_back tolds rest can there apart few
+            (known.match_entities.ensures.stands stands) ids_apart tags_outside again in
+      absurd (cc (sym known.in_err-apply_states.is ∙ applied))
+
+  pub replayed-impl-ReplayedEntities-read_state-returns-in_err-match_entities-clause-plays :
+      needs.replayed-impl-ReplayedEntities-read_state-returns-in_err-match_entities-clause-plays-goal {𝓁}
+  replayed-impl-ReplayedEntities-read_state-returns-in_err-match_entities-clause-plays generics known tolds rest _ (at_start, bits, few, can, gone_first, apart) stands (ids_apart, tags_outside) =
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = known.args.frame.now.frame; baseline = 0 }) None in
+      let copied : known.clone-input.result ≡ known.args.frame.now.payload = known.clone-input.ensures.value in
+      let initial : unread known.clone-input.result ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest =
+            ap unread copied ∙ ap (λ it. drop it known.args.frame.now.payload.bits) at_start ∙ bits in
+      let (matched, there) = known.match_entities.ensures.reads_back encoded (generics.C-Components.portable codecs) tolds rest can
+            gone_first few stands initial in
+      absurd (cc (sym known.in_err-match_entities.is ∙ matched))

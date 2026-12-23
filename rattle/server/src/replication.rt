@@ -1,13 +1,13 @@
 use bandwidth::{BandwidthOptions, SharedBudget};
 use bit_buffer::BitBuffer;
-use component::{ClientId, EntityReference, NetworkId, References};
+use component::{ClientId, EntityReference, References};
 use storage::Entity;
 use wire::NetworkIdWidth;
 
 use crate::destroys::Destroys;
 use crate::frames::FramePool;
 use crate::host::PeerId;
-use crate::network_ids::NetworkIds;
+use crate::names::Names;
 use crate::options::ServerOptions;
 use crate::packets::{SentPacket, SentPackets};
 use crate::slot_set::SlotSet;
@@ -16,6 +16,7 @@ use crate::tracked::Tracked;
 use crate::world::World;
 
 ghost { from Rattle.component.specs use no_reference };
+ghost { from native.List use get_elem? };
 
 /// What the server remembers of one client in order to send it only what it doesn't have.
 #[derive(Drop)]
@@ -30,19 +31,18 @@ pub(crate) struct Replication {
     pub shares_budget: bool,
     /// How often this client was flushed.
     pub flushes: u64,
+    ghost all_queued: { specs.AllQueued entities },
 }
 
 /// One client's records of the replicated entities, by slot.
 #[derive(Drop)]
 pub(crate) struct Entities {
     pub tracked: Vec<Tracked>,
-    pub ids: NetworkIds,
+    pub names: Names,
     /// The slots that have an unsent change, and those that were sent since the last flush began.
     pub queue: SlotSet,
     /// The slots that have cues, and maybe some that had.
-    with_cues: Vec<u32>,
-    /// The slots that got a wire id since this was last reported.
-    pub newly_named: Vec<u32>,
+    with_cues: SlotSet,
 }
 
 impl Replication {
@@ -56,10 +56,9 @@ impl Replication {
             peer,
             entities: Entities {
                 tracked: Vec::new(),
-                ids: NetworkIds::new(),
+                names: Names::new(),
                 queue: SlotSet::new(),
-                with_cues: Vec::new(),
-                newly_named: Vec::new(),
+                with_cues: SlotSet::new(),
             },
             destroys: Destroys::new(),
             packets: SentPackets::new(options.protocol.max_packet_id(), options.max_pending_acks),
@@ -81,17 +80,19 @@ impl Replication {
         let Some(tracked) = self.entities.tracked.get_mut(slot as usize) else {
             return;
         };
-        let wire_id = tracked.wire_id;
         tracked.clear(frames);
-        if let Some(id) = wire_id {
-            self.destroys.add(entity, id, frame);
+        if let Some(id) = self.entities.names.forget(slot) {
+            self.destroys.add(entity, id);
         }
     }
 
     pub fn clear(&mut self, frames: &mut FramePool) {
-        for tracked in self.entities.tracked.iter_mut() {
-            tracked.clear(frames);
+        for slot in 0..self.entities.tracked.len() {
+            if let Some(tracked) = self.entities.tracked.get_mut(slot) {
+                tracked.clear(frames);
+            }
         }
+        self.entities.names.forget_all();
     }
 
     /// The client has got this packet. False if the packet isn't waited for, or if anything in it isn't.
@@ -109,8 +110,8 @@ impl Replication {
         let mut all_awaited = true;
         for i in 0..packet.records.len() {
             let record = packet.records[i];
-            let awaited = if record.destroys {
-                self.destroys.acknowledge(record.entity, packet.frame, &mut self.entities.ids)
+            let awaited = if let Some(id) = record.destroys {
+                self.destroys.acknowledge(id, &mut self.entities.names.ids)
             } else {
                 match slots.of_entity(record.entity) {
                     Some(slot) => self.entities.acknowledge(slot, packet.frame, frames),
@@ -144,8 +145,8 @@ impl Replication {
     fn says_something_awaited(&self, packet: &SentPacket, slots: &Slots) -> bool {
         for i in 0..packet.records.len() {
             let record = packet.records[i];
-            let awaited = if record.destroys {
-                self.destroys.awaits(record.entity, packet.frame)
+            let awaited = if let Some(id) = record.destroys {
+                self.destroys.awaits(id)
             } else {
                 match slots.of_entity(record.entity) {
                     Some(slot) => self.entities.awaits(slot, packet.frame),
@@ -159,7 +160,9 @@ impl Replication {
         false
     }
 
-    pub fn count_as_lost(&mut self, packet: SentPacket, frame: u32, options: &ServerOptions) {
+    pub fn count_as_lost(&mut self, packet: SentPacket, frame: u32, options: &ServerOptions)
+        ensures entities { self.new.entities ≡ self.old.entities }
+    {
         if let Some(bandwidth) = &options.bandwidth {
             self.budget.with(|budget| budget.packet_lost(bandwidth, frame, packet.charged_bytes));
         }
@@ -169,24 +172,40 @@ impl Replication {
 
 /// A slot that has no record, which a caller that grows the records with the slots never names, is ignored.
 impl Entities {
-    pub fn grow(&mut self, slots: usize) {
+    pub fn grow(&mut self, slots: usize)
+        ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+    {
         for _ in self.tracked.len()..slots {
             self.tracked.push(Tracked::new());
         }
+        self.names.grow(slots);
     }
 
     /// The record of a slot. Panics if there is none.
     #[partial]
-    pub fn tracked(&self, slot: u32) -> &Tracked {
+    pub fn tracked(&self, slot: u32) -> &Tracked
+        ensures { get_elem? self.now.tracked slot ≡ Some result.now }
+    {
         self.tracked.get(slot as usize).expect("each slot has a record")
     }
 
     #[partial]
-    pub fn tracked_mut(&mut self, slot: u32) -> &mut Tracked {
+    pub fn tracked_mut(&mut self, slot: u32) -> &mut Tracked
+        ensures lends {
+            (get_elem? self.old.tracked slot ≡ Some result.old) × (get_elem? self.new.tracked slot ≡ Some result.new)
+        }
+        ensures others {
+            (other : ℕ) → (other ≡ slot → ⊥) → get_elem? self.new.tracked other ≡ get_elem? self.old.tracked other
+        }
+        ensures queue { self.new.queue ≡ self.old.queue }
+        ensures names { self.new.names ≡ self.old.names }
+    {
         self.tracked.get_mut(slot as usize).expect("each slot has a record")
     }
 
-    pub fn mark_dirty(&mut self, slot: u32, frame: u32, frames: &FramePool) {
+    pub fn mark_dirty(&mut self, slot: u32, frame: u32, frames: &FramePool)
+        ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+    {
         let Some(tracked) = self.tracked.get_mut(slot as usize) else {
             return;
         };
@@ -194,7 +213,23 @@ impl Entities {
         self.queue.add(slot);
     }
 
-    fn acknowledge(&mut self, slot: u32, frame: u32, frames: &mut FramePool) -> bool {
+    fn acknowledge(&mut self, slot: u32, frame: u32, frames: &mut FramePool) -> bool
+        ensures hears {
+            (tracked : _) → get_elem? self.old.tracked slot ≡ Some tracked
+            → (now : _) × (get_elem? self.new.tracked slot ≡ Some now)
+              × (specs.WaitsForNoMore tracked now ⊎ specs.BasedOnHeard tracked now frame) × specs.Settles tracked now frame
+        }
+        ensures others {
+            (other : ℕ) → (other ≡ slot → ⊥) → get_elem? self.new.tracked other ≡ get_elem? self.old.tracked other
+        }
+        ensures fewer {
+            (tracked : _) → get_elem? self.old.tracked slot ≡ Some tracked
+            → (now : _) × (get_elem? self.new.tracked slot ≡ Some now) × (now.component_mask ≡ tracked.component_mask)
+              × ((id : _) → specs.IsUsable now id → specs.IsUsable tracked id)
+        }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+        ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+    {
         match self.tracked.get_mut(slot as usize) {
             Some(tracked) => tracked.acknowledge(frame, frames),
             None => false,
@@ -208,49 +243,35 @@ impl Entities {
         }
     }
 
-    pub fn unlist_sent(&mut self) {
+    pub fn unlist_sent(&mut self)
+        ensures tracked { self.new.tracked ≡ self.old.tracked }
+        ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+    {
         let tracked = &self.tracked;
-        self.queue.retain(|slot| tracked.get(slot as usize).is_some_and(|entry| entry.queued));
+        self.queue.retain(|slot| is_queued(tracked, slot));
     }
 
-    pub fn add_cue(&mut self, slot: u32, frame: u32, expires: u32, kind: u16, value: &BitBuffer) {
+    pub fn add_cue(&mut self, slot: u32, frame: u32, expires: u32, kind: u16, value: &BitBuffer)
+        ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+    {
         let Some(tracked) = self.tracked.get_mut(slot as usize) else {
             return;
         };
-        if tracked.cues.is_empty() {
-            self.with_cues.push(slot);
-        }
         tracked.cues.add(frame, expires, kind, value);
+        self.with_cues.add(slot);
     }
 
-    pub fn expire_cues(&mut self, frame: u32) {
-        let tracked = &mut self.tracked;
-        self.with_cues.retain(|&slot| match tracked.get_mut(slot as usize) {
-            Some(entry) => {
-                entry.cues.expire(frame);
-                !entry.cues.is_empty()
+    pub fn expire_cues(&mut self, frame: u32)
+        ensures unsent { (at : ℕ) → specs.StaysUnsent at self.old.tracked self.new.tracked }
+        ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+    {
+        for i in 0..self.with_cues.listed.len() {
+            if let Some(tracked) = self.tracked.get_mut(self.with_cues.listed[i] as usize) {
+                tracked.cues.expire(frame);
             }
-            None => false,
-        });
-    }
-
-    pub fn network_id_of(&self, slot: u32, client: ClientId) -> NetworkId {
-        match self.tracked.get(slot as usize) {
-            Some(Tracked { wire_id: Some(id), .. }) => NetworkId::new(client, id.number, id.version),
-            _ => NetworkId::NONE,
         }
-    }
-
-    /// The entity's wire id, which it gets now if it has none. None if there are no more numbers.
-    pub fn wire_id_for(&mut self, slot: u32) -> Option<u32> {
-        let tracked = self.tracked.get_mut(slot as usize)?;
-        if let Some(id) = tracked.wire_id {
-            return Some(id.number);
-        }
-        let id = self.ids.allocate()?;
-        tracked.wire_id = Some(id);
-        self.newly_named.push(slot);
-        Some(id.number)
+        let tracked = &self.tracked;
+        self.with_cues.retain(|slot| tracked.get(slot as usize).is_some_and(|entry| !entry.cues.is_empty()));
     }
 }
 
@@ -258,7 +279,7 @@ impl Entities {
 #[derive(Drop)]
 pub(crate) struct ClientReferences<'a> {
     pub slots: &'a Slots,
-    pub entities: &'a mut Entities,
+    pub names: &'a mut Names,
     pub width: NetworkIdWidth,
     pub source: u32,
 }
@@ -276,16 +297,23 @@ impl<'a> References for ClientReferences<'a> {
             return 0;
         };
         if slot != self.source {
-            if let Some(tracked) = self.entities.tracked.get_mut(slot as usize) {
-                tracked.referred_to = true;
-            }
+            self.names.note_reference(slot);
         }
         // An entity that gets no number is sent as a reference to none.
-        self.entities.wire_id_for(slot).unwrap_or(0)
+        self.names.wire_id_for(slot).unwrap_or(0)
     }
 
     /// Only for writing.
     fn resolve(&self, _: u32) -> EntityReference {
         EntityReference::default()
+    }
+}
+
+fn is_queued(tracked: &Vec<Tracked>, slot: u32) -> bool
+    ensures { (entry : _) → get_elem? tracked.now slot ≡ Some entry → result ≡ entry.queued }
+{
+    match tracked.get(slot as usize) {
+        Some(entry) => entry.queued,
+        None => false,
     }
 }

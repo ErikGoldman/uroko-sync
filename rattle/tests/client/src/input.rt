@@ -1,4 +1,6 @@
+use bit_buffer::BitBuffer;
 use client::{ClientOptions, Connection, Event};
+use clock::{ClockConfig, OffsetConfig};
 use wire::MAX_INPUT_COUNT;
 
 use crate::fixtures::{Match, Pos, ROCK, SECONDS_PER_FRAME, WALKER, input_packets, with_input_ack};
@@ -171,4 +173,39 @@ fn when_not_even_the_newest_input_fits_nothing_is_sent_and_every_frame_counts_as
     assert!(*frames >= 1);
     assert_eq!(after.cut_input_packets, before.cut_input_packets + 1);
     assert_eq!(after.cut_inputs, before.cut_inputs + *frames as u64);
+}
+
+/// When its lead gets too short, a client that predicts records inputs ahead and sends them. If it may not simulate all of
+/// those frames in one tick, some come due after their inputs were sent. What the player has done since is for later ones.
+#[test]
+fn the_server_only_ever_applies_what_the_player_did() {
+    let mut game = Match::connecting(1, |options| {
+        options.clock = ClockConfig {
+            prediction_lead: OffsetConfig { capacity: 32, ..ClockConfig::default().prediction_lead },
+            warmup_samples: 3,
+            max_fixed_steps_per_tick: 2,
+            ..ClockConfig::default()
+        };
+    });
+    game.until_ready();
+    let walker = game.spawn_owned(WALKER, 1, 0);
+    game.frames(5);
+    game.set_mode_on(1, walker, client::Mode::Predicted).unwrap();
+    let mut done = vec![0];
+    let mut on_the_way: Vec<Vec<BitBuffer>> = Vec::new();
+    for step in 1..200 {
+        let walk = if step % 2 == 0 { 1000 + 7 * step } else { -1000 - 7 * step };
+        done.push(walk);
+        game.player(1).set_walk(walk);
+        game.server_frame();
+        on_the_way.push(std::mem::take(&mut game.player(1).inbox));
+        let delay = if step < 60 { 1 } else { 9 };
+        while on_the_way.len() > delay {
+            let arrived = on_the_way.remove(0);
+            game.player(1).inbox.extend(arrived);
+        }
+        game.client_frame(1);
+        let applied = game.world.walk(walker).unwrap();
+        assert!(done.contains(&applied), "step {step}: {applied}");
+    }
 }

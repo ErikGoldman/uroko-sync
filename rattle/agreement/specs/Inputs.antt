@@ -1,0 +1,112 @@
+-- The inputs of one client, between its `Inputs` and the server's. `made` is what the player did in each frame: the input
+-- that `Inputs::record` kept for it, which never changes. Each step's premises are what the contracts of the functions
+-- that it names say.
+
+from RattleGenerated.Prelude use Bool, false, inl, inr, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.client.specs use KeepsWhatWasMade
+from Rattle.client.types use inputs-Inputs as ClientInputs
+from Rattle.server.specs use AppliesWhatWasMade, HasWhatWasMade
+from Rattle.server.types use inputs-Inputs as ServerInputs
+from Rattle.schema.specs use input_of
+from std.List use List
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a packet says before its inputs.
+pub record Packet : Type 0 where
+  pub acknowledged : ℕ
+  pub first_is_full : Bool
+  pub first : ℕ
+  pub count : ℕ
+
+abbrev pub IsPacket : Packet → Type 0
+IsPacket it =
+    (it.first_is_full ≡ false → it.first ≡ it.acknowledged + 1) × it.acknowledged < 2 ^ 32 × it.first < 2 ^ 32
+    × it.count < 2 ^ 5 × it.first + it.count ≤ 2 ^ 32
+
+mod _ {C D : Type 0} (made : ℕ → List ℕ) where
+  pub data Plays : ClientInputs C → (sent : Packet → Type 0) → ServerInputs D → Type 1 where
+    begins : (client : ClientInputs C) (sent : Packet → Type 0) (server : ServerInputs D) → KeepsWhatWasMade made client
+        → HasWhatWasMade made server → AppliesWhatWasMade made server → client.acknowledged ≤ server.acknowledged
+        → ((packet : Packet) → sent packet → ⊥) → Plays client sent server
+    -- `Inputs::record`, and whatever leaves the inputs that were recorded alone.
+    records : (old new : ClientInputs C) (sent : Packet → Type 0) (server : ServerInputs D) → Plays old sent server
+        → (KeepsWhatWasMade made old → KeepsWhatWasMade made new) → new.acknowledged ≡ old.acknowledged → Plays new sent server
+    -- The client's `Inputs::acknowledge`, of a frame that an update named, which the server had the inputs through then.
+    hears : (old new : ClientInputs C) (frame : ℕ) (sent : Packet → Type 0) (server : ServerInputs D) → Plays old sent server
+        → frame ≤ server.acknowledged → (KeepsWhatWasMade made old → KeepsWhatWasMade made new)
+        → (new.acknowledged ≡ old.acknowledged) ⊎ (new.acknowledged ≡ frame) → Plays new sent server
+    -- `Inputs::write_packet`.
+    sends : (client : ClientInputs C) (sent after : Packet → Type 0) (server : ServerInputs D) → Plays client sent server
+        → ((packet : Packet) → after packet → sent packet ⊎ (IsPacket packet × (packet.acknowledged ≡ client.acknowledged)))
+        → Plays client after server
+    -- The server's `Inputs::read`, of any packet that was ever sent.
+    reads : (client : ClientInputs C) (sent : Packet → Type 0) (old new : ServerInputs D) (packet : Packet) → Plays client sent old
+        → sent packet
+        → (packet.acknowledged ≤ old.acknowledged → IsPacket packet → HasWhatWasMade made old → HasWhatWasMade made new)
+        → old.acknowledged ≤ new.acknowledged
+        → (new.applied ≡ old.applied) × (new.applied_frame ≡ old.applied_frame) × (new.has_applied ≡ old.has_applied)
+        → Plays client sent new
+    -- `Inputs::select`.
+    selects : (client : ClientInputs C) (sent : Packet → Type 0) (old new : ServerInputs D) → Plays client sent old
+        → (new.kept ≡ old.kept) × (new.latest ≡ old.latest) × (new.has_latest ≡ old.has_latest) × (new.acknowledged ≡ old.acknowledged)
+        → (HasWhatWasMade made old → AppliesWhatWasMade made old → AppliesWhatWasMade made new) → Plays client sent new
+
+  record IsFair (client : ClientInputs C) (sent : Packet → Type 0) (server : ServerInputs D) : Type 0 where
+    kept : KeepsWhatWasMade made client
+    has : HasWhatWasMade made server
+    applies : AppliesWhatWasMade made server
+    behind : client.acknowledged ≤ server.acknowledged
+    packets : (packet : Packet) → sent packet → IsPacket packet × packet.acknowledged ≤ server.acknowledged
+
+  is_fair : (client : ClientInputs C) (sent : Packet → Type 0) (server : ServerInputs D) → Plays client sent server
+      → IsFair client sent server
+  is_fair _ _ _ (begins client sent server kept has applies behind none) = record {
+    kept = kept; has = has; applies = applies; behind = behind; packets = λ packet was. absurd (none packet was);
+  }
+  is_fair _ _ _ (records old new sent server plays keeps same) =
+      let before = is_fair old sent server plays in
+      record {
+        kept = keeps before.kept; has = before.has; applies = before.applies;
+        behind = omega only (before.behind, same); packets = before.packets;
+      }
+  is_fair _ _ _ (hears old new frame sent server plays told keeps moves) =
+      let before = is_fair old sent server plays in
+      record {
+        kept = keeps before.kept; has = before.has; applies = before.applies;
+        behind = elim moves [ | inl same ↦ omega only (before.behind, same) | inr is ↦ omega only (told, is) ];
+        packets = before.packets;
+      }
+  is_fair _ _ _ (sends client sent after server plays adds) =
+      let before = is_fair client sent server plays in
+      record {
+        kept = before.kept; has = before.has; applies = before.applies; behind = before.behind;
+        packets = λ packet was. elim (adds packet was) [
+          | inl earlier ↦ before.packets packet earlier
+          | inr (is, now) ↦ (is, omega only (before.behind, now))
+          ];
+      }
+  is_fair _ _ _ (reads client sent old new packet plays was follows grows (same_applied, same_frame, same_has)) =
+      let before = is_fair client sent old plays in
+      let (is, known) = before.packets packet was in
+      record {
+        kept = before.kept; has = follows known is before.has;
+        applies = λ has. same_applied ∙ before.applies (sym same_has ∙ has) ∙ ap made (sym same_frame);
+        behind = omega only (before.behind, grows);
+        packets = λ other sent_too. let (other_is, other_known) = before.packets other sent_too in (other_is, omega only (other_known, grows));
+      }
+  is_fair _ _ _ (selects client sent old new plays (same_kept, same_latest, same_has, same_acknowledged) applies) =
+      let before = is_fair client sent old plays in
+      record {
+        kept = before.kept;
+        has = (λ frame input found. before.has.0 frame input (ap (λ it. input_of it frame) (sym same_kept) ∙ found),
+          λ has. same_latest ∙ before.has.1 (sym same_has ∙ has) ∙ ap made (sym same_acknowledged));
+        applies = applies before.has before.applies;
+        behind = omega only (before.behind, same_acknowledged);
+        packets = λ packet was. let (is, known) = before.packets packet was in (is, omega only (known, same_acknowledged));
+      }
+
+  -- Whatever was lost, repeated, late or out of order in either direction, the input that the server applies is what the
+  -- player did in the frame that it was meant for.
+  pub the_server_applies_what_the_player_did : (client : ClientInputs C) (sent : Packet → Type 0) (server : ServerInputs D)
+      → Plays client sent server → AppliesWhatWasMade made server
+  the_server_applies_what_the_player_did client sent server plays = (is_fair client sent server plays).applies

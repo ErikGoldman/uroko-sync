@@ -1,0 +1,206 @@
+-- A flush leaves no unsent change out, unless the host holds the entity back.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Offers ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+use std.List.Perm
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, [], inl, inr, refl, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.crate.proofs.Unsent use at_frame, one_stays, stays_and_stays
+from Rattle.server.crate.proofs.Queued use one_queued
+from Rattle.server.specs use EachQueued, AllBefore, IsHeldBack, IsUnsent, OffersUpTo, is_referred_to, RankedByWaits, Waited, place_in, places_in, wait_compared
+from Rattle.server.types use names-Names as ClientNames, send_queue-SendQueue as SendQueue, tracked-Tracked as Tracked
+from Rattle.std.contracts use
+    collections-binary_heap-BinaryHeap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    string-String-read-Hidden
+from Rattle.storage.specs.Lists use IsIn, NoneTwice
+from RattleLanguage.Target use address_space
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.List use Mem, Perm, eq-or-mem_of_mem-cons, mem-map
+from std.Logic use ∥∥₁_elim
+from std.Path use ap, subst, sym, ◌∙◌
+
+is_in : (list : List ℕ) (place slot : ℕ) → get_elem? list place ≡ Some slot → IsIn slot list
+is_in [] _ _ found = absurd (grind only found)
+is_in (first ∷ _) zero slot found = inl (some_same (sym found))
+is_in (_ ∷ rest) (suc place) slot found = inr (is_in rest place slot found)
+
+-- A list that has nothing twice has a slot at one place.
+one_place : (list : List ℕ) (place other slot : ℕ) → NoneTwice list → get_elem? list place ≡ Some slot → get_elem? list other ≡ Some slot
+    → place ≡ other
+one_place [] _ _ _ _ found _ = absurd (grind only found)
+one_place (_ ∷ _) zero zero _ _ _ _ = refl
+one_place (first ∷ rest) zero (suc other) slot (new, _) found again =
+    absurd (new (subst (λ it. IsIn it rest) (sym (some_same found)) (is_in rest other slot again)))
+one_place (first ∷ rest) (suc place) zero slot (new, _) found again =
+    absurd (new (subst (λ it. IsIn it rest) (sym (some_same again)) (is_in rest place slot found)))
+one_place (_ ∷ rest) (suc place) (suc other) slot (_, once) found again = ap suc (one_place rest place other slot once found again)
+
+-- The entity at the next place was added, and nothing else changed.
+one_more_offered : (listed : List ℕ) (old new : List Tracked) (before after : List ℕ) (i slot : ℕ) → NoneTwice listed
+    → get_elem? listed i ≡ Some slot → OffersUpTo listed old before i
+    → ((other : ℕ) → (other ≡ slot → ⊥) → get_elem? new other ≡ get_elem? old other)
+    → Mem i after → ((place : ℕ) → Mem place before → Mem place after) → OffersUpTo listed new after (i + 1)
+one_more_offered listed old new before after i slot once at_i offers others added kept place other tracked below found there unsent =
+    elim (same_or_not place i) [
+      | inl last ↦ inl (subst (λ it. Mem it after) (sym last) added)
+      | inr earlier ↦
+          let apart : other ≡ slot → ⊥ =
+                λ same. earlier (one_place listed place i slot once (found ∙ ap Some same) at_i) in
+          elim (offers place other tracked (omega only (below, earlier)) found (sym (others other apart) ∙ there) unsent) [
+            | inl was ↦ inl (kept place was)
+            | inr held ↦ inr held
+            ]
+      ]
+
+-- The entity at the next place isn't ranked yet, so it may change.
+still_ranked : (names : ClientNames) (listed : List ℕ) (old new : List Tracked) (queue : SendQueue) (i slot : ℕ) → NoneTwice listed
+    → get_elem? listed i ≡ Some slot → AllBefore (places_in queue) i
+    → ((other : ℕ) → (other ≡ slot → ⊥) → get_elem? new other ≡ get_elem? old other)
+    → RankedByWaits names listed old queue → RankedByWaits names listed new queue
+still_ranked names listed old new queue i slot once at_i before others ranked rank there =
+    let (other, tracked, found, record_is, waited) = ranked rank there in
+    let earlier = before (place_in rank) (mem-map.1 ∣ (rank, there, refl) ∣₁) in
+    let apart : other ≡ slot → ⊥ =
+          λ same. omega only (earlier, one_place listed (place_in rank) i slot once (found ∙ ap Some same) at_i) in
+    (other, tracked, found, others other apart ∙ record_is, waited)
+
+one_more_ranked : (names : ClientNames) (listed : List ℕ) (records : List Tracked) (before after : SendQueue) (added i slot : ℕ) (tracked : Tracked)
+    → Perm after.ranked (added ∷ before.ranked) → place_in added ≡ i → get_elem? listed i ≡ Some slot
+    → get_elem? records slot ≡ Some tracked → Waited added (wait_compared tracked.waited (is_referred_to names slot))
+    → RankedByWaits names listed records before → RankedByWaits names listed records after
+one_more_ranked names listed records before after added i slot tracked adds at at_i found waited ranked rank there =
+    elim (same_or_not rank added) [
+      | inl new ↦ subst
+          (λ it. (slot : ℕ) × (tracked : Tracked) × (get_elem? listed (place_in it) ≡ Some slot)
+            × (get_elem? records slot ≡ Some tracked) × Waited it (wait_compared tracked.waited (is_referred_to names slot)))
+          (sym new) (slot, tracked, ap (get_elem? listed) at ∙ at_i, found, waited)
+      | inr old ↦ ranked rank (∥∥₁_elim (eq-or-mem_of_mem-cons ((Perm.mem_iff adds).0 there)) hlevel λ which. elim which [
+          | inl new ↦ absurd (old new)
+          | inr was ↦ was
+          ])
+      ]
+
+pub flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-2-goal {𝓁}
+flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-2 generics known =
+    let i = known.loop-i.i in
+    let slot = known.in-Some.field-0.now in
+    let listed = known.args.client.old.entities.queue.listed in
+    let names = known.args.client.old.entities.names in
+    let after = known.borrow-priority_of.new.entities in
+    let decided = known.priority_of-priority.ensures in
+    let (before, same_queue, offers, same_frame, stays, same_names, ranked, _) = known.loop-i.invariant in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.min.range)) in
+    let there : get_elem? known.deref.result.now i ≡ Some slot = grind (known.get-slot.ensures.value, known.in-Some.is) in
+    let at_i : get_elem? listed i ≡ Some slot =
+          ap (λ it. get_elem? it.listed i) (sym same_queue) ∙ ap (λ it. get_elem? it i) (sym known.deref.ensures.value) ∙ there in
+    let same_ranks = sym decided.same_run.0 in
+    let held_back : (tracked : Tracked) → get_elem? after.tracked slot ≡ Some tracked → IsHeldBack tracked =
+          λ tracked found.
+            let (now, now_is, priority_is, _) = decided.decided _ known.tracked.ensures.value in
+            (known.priority_of-priority.result,
+              ap (λ it. it.priority) (some_same (sym found ∙ now_is)) ∙ priority_is, known.if-not-priority-gt0.is) in
+    let offered : OffersUpTo listed after.tracked (places_in known.loop-i.self.buffers.old.candidates) (i + 1) =
+          λ place other tracked below found record_is unsent. elim (same_or_not place i) [
+            | inl last ↦ inr (held_back tracked (ap (get_elem? after.tracked) (some_same (sym at_i ∙ ap (get_elem? listed) (sym last) ∙ found)) ∙ record_is))
+            | inr earlier ↦
+                let apart : other ≡ slot → ⊥ =
+                      λ same. earlier (one_place listed place i slot known.ranges.client-entities-queue-invariant.once (found ∙ ap Some same) at_i) in
+                offers place other tracked (omega only (below, earlier)) found (sym (decided.others other apart) ∙ record_is) unsent
+            ] in
+    (subst (AllBefore (places_in known.borrow-priority_of-2.new.buffers.old.candidates)) (sym next)
+        (subst (λ it. AllBefore (places_in it) (i + 1)) same_ranks (λ place held. omega only (before place held))),
+      decided.queue ∙ same_queue,
+      subst (λ it. OffersUpTo listed after.tracked (places_in it) ((i + 1) % address_space known.target)) same_ranks
+        (subst (OffersUpTo listed after.tracked (places_in known.loop-i.self.buffers.old.candidates)) (sym next) offered),
+      decided.same_run.1 ∙ same_frame,
+      stays_and_stays stays (at_frame same_frame decided.unsent),
+      decided.names ∙ same_names,
+      subst (RankedByWaits names listed after.tracked) same_ranks
+        (still_ranked names listed known.loop-i.client.entities.tracked after.tracked known.loop-i.self.buffers.old.candidates i slot
+          known.ranges.client-entities-queue-invariant.once at_i before decided.others ranked),
+      known.ranges-returned-client.client-invariant.all_queued)
+
+pub flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-init {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-init-goal {𝓁}
+flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-init generics known =
+    let nothing = known.clear.ensures.value in
+    (nothing, refl, λ place slot tracked below. absurd (omega only below), refl, (λ slot tracked found unsent within. (tracked, found, unsent, within)), refl,
+      λ rank there. absurd (omega only (nothing (place_in rank) (mem-map.1 ∣ (rank, there, refl) ∣₁))),
+      known.ranges.client-invariant.all_queued)
+
+pub flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3-goal {𝓁}
+flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3 generics known =
+    let i = known.loop-i.i in
+    let slot = known.in-Some.field-0.now in
+    let listed = known.args.client.old.entities.queue.listed in
+    let names = known.args.client.old.entities.names in
+    let decided = known.borrow-priority_of.new.entities in
+    let after = known.borrow-tracked_mut.new in
+    let before_places = places_in known.loop-i.self.buffers.old.candidates in
+    let after_places = places_in known.borrow-add.new in
+    let (before, same_queue, offers, same_frame, stays, same_names, ranked, _) = known.loop-i.invariant in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.min.range)) in
+    let there : get_elem? known.deref.result.now i ≡ Some slot = grind (known.get-slot.ensures.value, known.in-Some.is) in
+    let at_i : get_elem? listed i ≡ Some slot =
+          ap (λ it. get_elem? it.listed i) (sym same_queue) ∙ ap (λ it. get_elem? it i) (sym known.deref.ensures.value) ∙ there in
+    let same_places = ap places_in known.priority_of-priority.ensures.same_run.0 in
+    let others : (other : ℕ) → (other ≡ slot → ⊥)
+            → get_elem? after.tracked other ≡ get_elem? known.loop-i.client.entities.tracked other =
+          λ other apart. known.tracked_mut-tracked.ensures.others other apart ∙ known.priority_of-priority.ensures.others other apart in
+    let offered : OffersUpTo listed after.tracked after_places (i + 1) =
+          one_more_offered listed known.loop-i.client.entities.tracked after.tracked before_places after_places i slot
+            known.ranges.client-entities-queue-invariant.once at_i offers others known.add.ensures.added
+            (λ place was. known.add.ensures.kept place (subst (Mem place) (sym same_places) was)) in
+    let added = known.add.ensures.ranks in
+    let all_names = known.tracked_mut-tracked.ensures.names ∙ known.priority_of-priority.ensures.names ∙ same_names in
+    (subst (AllBefore after_places) (sym next) known.add.ensures.before,
+      known.tracked_mut-tracked.ensures.queue ∙ known.priority_of-priority.ensures.queue ∙ same_queue,
+      subst (OffersUpTo listed after.tracked after_places) (sym next) offered,
+      known.priority_of-priority.ensures.same_run.1 ∙ same_frame,
+      stays_and_stays stays
+        (stays_and_stays (at_frame same_frame known.priority_of-priority.ensures.unsent)
+          (one_stays slot known.tracked_mut-tracked.result.old known.tracked_mut-tracked.result.new known.tracked_mut-tracked.ensures.lends.0 known.tracked_mut-tracked.ensures.lends.1
+            known.tracked_mut-tracked.ensures.others (λ unsent within. grind (known.end-tracked, unsent, within)))),
+      all_names,
+      one_more_ranked names listed after.tracked known.borrow-priority_of-2.new.buffers.old.candidates known.borrow-add.new added.0 i slot
+        known.tracked_mut-tracked.result.new added.1 added.3 at_i known.tracked_mut-tracked.ensures.lends.1
+        (subst (Waited added.0)
+          (known.wait_compared.ensures.value
+            ∙ ap (λ it. wait_compared it.waited known.is_referred_to-is_referred_to.result) (sym known.end-tracked)
+            ∙ ap (wait_compared known.tracked_mut-tracked.result.new.waited)
+                (known.is_referred_to-is_referred_to.ensures.value
+                  ∙ ap (λ it. is_referred_to it slot) (known.priority_of-priority.ensures.names ∙ same_names)))
+          added.2)
+        (subst (RankedByWaits names listed after.tracked) (sym known.priority_of-priority.ensures.same_run.0)
+          (still_ranked names listed known.loop-i.client.entities.tracked after.tracked known.loop-i.self.buffers.old.candidates i slot
+            known.ranges.client-entities-queue-invariant.once at_i before others ranked)),
+      subst (EachQueued after.tracked) (ap (λ it. it.listed) (sym known.tracked_mut-tracked.ensures.queue))
+        (one_queued slot known.tracked_mut-tracked.result.old known.tracked_mut-tracked.result.new
+          known.tracked_mut-tracked.ensures.lends.0 known.tracked_mut-tracked.ensures.lends.1 known.tracked_mut-tracked.ensures.others
+          (λ queued. grind (known.end-tracked, queued)) known.ranges-returned-client.client-invariant.all_queued))

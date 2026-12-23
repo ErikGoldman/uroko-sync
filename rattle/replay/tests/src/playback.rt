@@ -228,3 +228,63 @@ fn a_playback_needs_a_full_frame_that_is_early_enough() {
     let begun = Playback::begin(&recording, 4, PlaybackOptions::default(), &mut shown.registry, &mut playback_server);
     assert_eq!(begun.err(), Some(BeginError::NotRecorded));
 }
+
+/// Records frames 1 to `last`, in which the entity is at its frame's number. Every fourth is a full one.
+#[unconfined]
+fn record_walk(last: u32) -> (Vec<RecordedFrame>, Entity) {
+    let (mut game, mut server) = Game::with_server();
+    let mut source = game::Recording::new(&mut server, 4, 1);
+    let entity = game.spawn(server.schema(), game.actor, 0.0, 0.0);
+    for frame in 1..=last {
+        game.move_to(entity, frame as f32, 0.0);
+        tick(&mut game, &mut server, &mut source);
+    }
+    (source.frames, entity)
+}
+
+/// Plays the first three of 20 frames, and goes on when a recording that keeps only `kept` has all of them.
+#[unconfined]
+fn frames_shown_after_a_pause(kept: usize) -> Vec<(u32, f32)> {
+    let (frames, _) = record_walk(20);
+    let mut recording = Recording::new(kept);
+    let mut frames = frames.into_iter();
+    for frame in frames.by_ref().take(3) {
+        recording.push(frame);
+    }
+    let (mut shown, mut server) = Game::with_server();
+    server.add_local_client().unwrap();
+    let mut host = Showing::new(b"", 1);
+    let options = PlaybackOptions { preroll_frames: 2, tail_frames: 17 };
+    let mut playback = Playback::begin(&recording, 3, options, &mut shown.registry, &mut server).unwrap();
+    for _ in 0..3 {
+        assert!(playback.tick(&recording, &mut shown.registry, &mut server, &mut host).unwrap());
+    }
+    for frame in frames {
+        recording.push(frame);
+    }
+    let mut seen = Vec::new();
+    while playback.tick(&recording, &mut shown.registry, &mut server, &mut host).unwrap() {
+        seen.push((server.frame(), shown.position(playback.entities().entity(1).unwrap()).x));
+    }
+    seen
+}
+
+#[test]
+#[unconfined]
+fn a_playback_goes_on_after_a_pause_if_nothing_is_missing() {
+    let all: Vec<(u32, f32)> = (4..=20).map(|frame| (frame, frame as f32)).collect();
+    assert_eq!(frames_shown_after_a_pause(17), all);
+}
+
+#[test]
+#[unconfined]
+fn a_playback_that_was_paused_for_too_long_goes_on_from_the_next_full_frame() {
+    let from_full: Vec<(u32, f32)> = (17..=20).map(|frame| (frame, frame as f32)).collect();
+    assert_eq!(frames_shown_after_a_pause(6), from_full);
+}
+
+#[test]
+#[unconfined]
+fn a_playback_is_over_if_no_full_frame_is_left_to_go_on_from() {
+    assert_eq!(frames_shown_after_a_pause(3), []);
+}

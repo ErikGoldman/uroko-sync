@@ -1,0 +1,170 @@
+-- An input packet has what the player did in each of its frames.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Inputs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, not, refl, true, ℕ,
+    ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.specs use CanSend, HasRun, KeepsWhatWasMade, frames_of, input_of, input_packet, inputs_bits,
+    previous, starts_full
+from Rattle.client.types use inputs-Inputs as Inputs
+from Rattle.component.types use codec-Frames as Frames
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.wire.specs use acks, low_bits, message
+from Rattle.wire.types use Input
+from native.List use length, length-take, take
+from Rattle.client.crate.proofs.Buffered use some_same
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc, append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ (encoded : Frames → Option (List ℕ) → List ℕ → List Bool) (made : ℕ → List ℕ) where
+  abbrev one : (relative : Bool) (frame : ℕ) → List Bool
+  one relative frame = encoded (frames_of relative frame) (previous made relative frame) (made frame)
+
+  one_later : (first count : ℕ)
+      → inputs_bits encoded made true first count ++ one true (first + count) ≡ inputs_bits encoded made true first (suc count)
+  one_later first zero = ap (one true) {x = first + 0} omega ∙ sym (append-nil (one true first))
+  one_later first (suc count) =
+      append_assoc (one true first) (inputs_bits encoded made true (first + 1) count) (one true (first + suc count))
+      ∙ ap (λ it. one true first ++ (inputs_bits encoded made true (first + 1) count ++ one true it)) {y = first + 1 + count} omega
+      ∙ ap (λ it. one true first ++ it) (one_later (first + 1) count)
+
+  -- One more input at the end of a run, of which only the first may be in full.
+  one_at_the_end : (full : Bool) (first count : ℕ)
+      → inputs_bits encoded made (not full) first count ++ one (not (eqb count 0 && full)) (first + count)
+        ≡ inputs_bits encoded made (not full) first (suc count)
+  one_at_the_end full first zero = ap (one (not full)) {x = first + 0} omega ∙ sym (append-nil (one (not full) first))
+  one_at_the_end full first (suc count) =
+      let not_first : (eqb (suc count) 0 && full) ≡ false = grind in
+      ap (λ it. inputs_bits encoded made (not full) first (suc count) ++ one (not it) (first + suc count)) not_first ∙
+      append_assoc (one (not full) first) (inputs_bits encoded made true (first + 1) count) (one true (first + suc count))
+      ∙ ap (λ it. one (not full) first ++ (inputs_bits encoded made true (first + 1) count ++ one true it)) {y = first + 1 + count} omega
+      ∙ ap (λ it. one (not full) first ++ it) (one_later (first + 1) count)
+
+same_if_first : (i : ℕ) (one other : Bool) → (i ≡ 0 → one ≡ other) → (eqb i 0 && one) ≡ (eqb i 0 && other)
+same_if_first zero _ _ same = same refl
+same_if_first (suc n) one other _ = grind
+
+regroup : (a b c d e f : List Bool) → (((((a ++ b) ++ c) ++ d) ++ e) ++ f) ≡ a ++ (b ++ (c ++ (d ++ (e ++ f))))
+regroup a b c d e f =
+    append_assoc (((a ++ b) ++ c) ++ d) e f ∙ append_assoc ((a ++ b) ++ c) d (e ++ f) ∙ append_assoc (a ++ b) c (d ++ (e ++ f))
+    ∙ append_assoc a b (c ++ (d ++ (e ++ f)))
+
+-- An input that needn't be in full comes right after the acknowledged one.
+starts_after : {C : Type 0} (inputs : Inputs C) (first : ℕ) → starts_full inputs first ≡ false → first ≡ inputs.acknowledged + 1
+starts_after inputs first relative = grind (relative)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub inputs-impl-Inputs-C-serialize_from-loop-i-preserved : needs.inputs-impl-Inputs-C-serialize_from-loop-i-preserved-goal {𝓁}
+  inputs-impl-Inputs-C-serialize_from-loop-i-preserved generics known =
+      let old = known.args.self.old in
+      let first = known.args.first in
+      let i = known.loop-i.i in
+      let codecs = known.args.components.now in
+      let now = known.loop-i.self in
+      let new = known.borrow-serialize.new in
+      let encoded = generics.C-Components.encoded codecs old.component in
+      let (_, now_is, so_far) = known.loop-i.invariant in
+      let next : suc i ≡ (i + 1) % 2 ^ 32 = sym (mod-eq_of_lt (omega (known.loop-i-test.is, known.ranges.count)) ∙ omega) in
+      let new_is : new ≡ record old { payload = new.payload } =
+            known.serialize.ensures.same ∙ ap (λ it. record it { payload = new.payload }) now_is in
+      (known.ranges-returned-self.self-invariant, new_is,
+        λ made can keeps not_all some fits has.
+          let frame_is : known.wrapping_add.result ≡ first + i =
+                known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (fits, known.loop-i-test.is)) in
+          let full = starts_full old first in
+          let run_from : (at : ℕ) → first ≤ at → at < first + known.args.count → HasRun now at 1 =
+                λ at after before frame from until. subst (λ it. (input : List ℕ) × (input_of it.kept frame ≡ Some input)) (sym now_is)
+                  (has frame (omega (from, after)) (omega (until, before))) in
+          let written = known.serialize.ensures.writes made
+                (subst (λ it. CanSend (generics.C-Components.portable codecs it.component) it.size made) (sym now_is) can)
+                (subst (KeepsWhatWasMade made) (sym now_is) keeps) (subst (λ it. it.acknowledged < 2 ^ 32 - 1) (sym now_is) not_all)
+                (omega (frame_is, some))
+                (run_from known.wrapping_add.result (omega (frame_is)) (omega (frame_is, known.loop-i-test.is)))
+                (λ later. run_from (known.wrapping_add.result - 1) (grind (frame_is, later)) (omega (frame_is, known.loop-i-test.is))) in
+          let flag_is : (eqb i 0 && starts_full now known.wrapping_add.result) ≡ (eqb i 0 && full) =
+                same_if_first i _ full (λ is_0. ap (λ it. starts_full it known.wrapping_add.result) now_is
+                  ∙ ap (starts_full old) (omega (frame_is, is_0))) in
+          ap (λ it. it.bits) written
+          ∙ ap (λ it. it ++ one (generics.C-Components.encoded codecs now.component) made
+              (not (eqb i 0 && starts_full now known.wrapping_add.result)) known.wrapping_add.result) (so_far made can keeps not_all some fits has)
+          ∙ ap (λ it. inputs_bits encoded made (not full) first i ++ one (generics.C-Components.encoded codecs it.component) made
+              (not (eqb i 0 && starts_full now known.wrapping_add.result)) known.wrapping_add.result) now_is
+          ∙ ap (λ it. inputs_bits encoded made (not full) first i ++ one encoded made (not it) known.wrapping_add.result) flag_is
+          ∙ ap (λ it. inputs_bits encoded made (not full) first i ++ one encoded made (not (eqb i 0 && full)) it) frame_is
+          ∙ one_at_the_end encoded made full first i ∙ ap (inputs_bits encoded made (not full) first) next)
+
+  pub inputs-impl-Inputs-C-write_packet-returns-clause-sends : needs.inputs-impl-Inputs-C-write_packet-returns-clause-sends-goal {𝓁}
+  inputs-impl-Inputs-C-write_packet-returns-clause-sends generics known made written can keeps not_all not_last is =
+      let old = known.args.self.old in
+      let counted = known.borrow-count_acks.new in
+      let sent = known.borrow-serialize_newest.new in
+      let codecs = known.args.components.now in
+      let first = known.serialize_newest-first.result.0 in
+      let count = known.serialize_newest-first.result.1 in
+      let full = known.must_be_full-first_is_full.result in
+      let wanted = known.in_ok-wanted.field-0 in
+      let before = known.borrow-write_acks.new.bits in
+      let count_is : count ≡ written.inputs = ap (λ it. it.inputs) (some_same is) in
+      let counted_is = known.count_acks-sent_acks.ensures.same in
+      let sent_is : sent ≡ record old { payload = sent.payload } =
+            known.serialize_newest-first.ensures.same ∙ ap (λ it. record it { payload = sent.payload }) counted_is in
+      let (some, in_order, at_last, few, run) = known.unsent-wanted.ensures.value wanted not_last known.in_ok-wanted.is in
+      let (first_some, fits, first_small, count_small, payload_is) = known.serialize_newest-first.ensures.writes made
+            (subst (λ it. CanSend (generics.C-Components.portable codecs it.component) it.size made) (sym counted_is) can)
+            (subst (KeepsWhatWasMade made) (sym counted_is) keeps) (subst (λ it. it.acknowledged < 2 ^ 32 - 1) (sym counted_is) not_all)
+            (omega (at_last, not_last)) some in_order few
+            (subst (λ it. HasRun it wanted.first (wanted.last - wanted.first + 1)) (sym counted_is) run) in
+      let full_is : full ≡ starts_full old first =
+            known.must_be_full-first_is_full.ensures.value (subst (λ it. it.acknowledged < 2 ^ 32 - 1) (sym sent_is) not_all)
+            ∙ ap (λ it. starts_full it first) sent_is in
+      let encoded = generics.C-Components.encoded codecs old.component in
+      let inputs_are : sent.payload.bits ≡ inputs_bits encoded made (not full) first count =
+            payload_is
+            ∙ ap (λ it. inputs_bits (generics.C-Components.encoded codecs it.component) made (not (starts_full it first)) first count) counted_is
+            ∙ ap (λ it. inputs_bits encoded made (not it) first count) (sym full_is) in
+      let head : known.borrow-write_flag.new.bits ≡ (before ++ low_bits 32 old.acknowledged) ++ (full ∷ []) =
+            ap (λ it. it.bits) known.write_flag.ensures.value
+            ∙ ap (λ it. it.bits ++ (full ∷ [])) known.write_number.ensures.value
+            ∙ ap (λ it. (before ++ low_bits 32 it.acknowledged) ++ (full ∷ [])) sent_is in
+      let front = ((before ++ low_bits 32 old.acknowledged) ++ (full ∷ [])) ++ cond full (low_bits 32 first) [] in
+      let named : known.if-first_is_full.out.bits
+              ≡ ((before ++ low_bits 32 old.acknowledged) ++ (full ∷ [])) ++ cond full (low_bits 32 first) [] =
+            elim known.if-first_is_full.branch [
+              | inl way ↦
+                  ap (λ it. it.bits) (way.out-is ∙ way.write_number-then-first_is_full.ensures.value)
+                  ∙ ap (λ it. it ++ low_bits 32 first) head
+                  ∙ ap (λ it. ((before ++ low_bits 32 old.acknowledged) ++ (full ∷ [])) ++ cond it (low_bits 32 first) [])
+                      (sym way.if-first_is_full.is)
+              | inr way ↦
+                  ap (λ it. it.bits) way.out-is ∙ head ∙ sym (append-nil _)
+                  ∙ ap (λ it. ((before ++ low_bits 32 old.acknowledged) ++ (full ∷ [])) ++ cond it (low_bits 32 first) [])
+                      (sym way.if-first_is_full.is)
+              ] in
+      let all_bits : known.args.out.new.bits ≡ before ++ input_packet encoded made old.acknowledged full first count =
+            ap (λ it. it.bits) known.write_buffer_bits.ensures.value
+            ∙ ap (λ it. it.bits ++ sent.payload.bits) known.write_number-2.ensures.value
+            ∙ ap (λ it. (it ++ low_bits 5 count) ++ sent.payload.bits) named
+            ∙ ap (λ it. (front ++ low_bits 5 count) ++ it) inputs_are
+            ∙ regroup before (low_bits 32 old.acknowledged) (full ∷ []) (cond full (low_bits 32 first) []) (low_bits 5 count) _ in
+      let sent_acks = known.count_acks-sent_acks.result in
+      let few_acks = known.count_acks-sent_acks.ensures.few in
+      let acks_is : known.index.result.now ≡ take written.acks known.args.acks.now =
+            known.index.ensures.value ∙ ap (λ n. take n known.args.acks.now) (ap (λ it. it.acks) (some_same is)) in
+      let before_is : before ≡ message Input ++ acks known.args.protocol.packet_id_bits (take written.acks known.args.acks.now) =
+            ap (λ it. it.bits) (known.write_acks.ensures.value
+              (subst (λ it. length it < 32) (sym acks_is) (omega (length-take written.acks known.args.acks.now, few_acks, ap (λ it. it.acks) (some_same is)))))
+            ∙ ap (λ it. it.bits ++ acks known.packet_id_bits-id_bits.result known.index.result.now) known.write_message.ensures.value
+            ∙ ap (λ it. (it.bits ++ message Input) ++ acks known.packet_id_bits-id_bits.result known.index.result.now) known.clear.ensures.value
+            ∙ ap (λ n. message Input ++ acks n known.index.result.now) known.packet_id_bits-id_bits.ensures.value.0
+            ∙ ap (λ it. message Input ++ acks known.args.protocol.packet_id_bits it) acks_is in
+      (first, full, all_bits ∙ ap (λ n. before ++ input_packet encoded made old.acknowledged full first n) count_is
+          ∙ ap (λ it. it ++ input_packet encoded made old.acknowledged full first written.inputs) before_is,
+        λ not_full. starts_after old first (sym full_is ∙ not_full), first_small, subst (λ n. n < 2 ^ 5) count_is count_small,
+        subst (λ n. first + n ≤ 2 ^ 32) count_is fits)

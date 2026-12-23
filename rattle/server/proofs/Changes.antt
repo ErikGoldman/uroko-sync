@@ -25,9 +25,11 @@ from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.storage.contracts use sparse_set-SparseSet-read-Hidden
 from Rattle.storage.specs.Lists use NoneTwice, is_some, one_further, place_of
-from Rattle.server.crate.proofs.Lists use below_or_at, found_inside, get_or_set, get_set_elsewhere, get_set_here, kept_by_append,
+from Rattle.server.crate.proofs.Lists use below_or_at, found_inside, get_or_set, get_set_elsewhere, get_set_here,
+    kept_by_append,
     pushed_at_end, same_or_not
-from Rattle.server.crate.proofs.SlotSet use get_or-pushed_default, is_some-one_further, none_if_not_some, placed_after_push
+from Rattle.server.crate.proofs.SlotSet use get_or-pushed_default, is_some-one_further, listed_after_add,
+    none_if_not_some, placed_after_push
 from Rattle.server.specs use IsWatched, sends_place
 from Rattle.server.types use changes-Watched as Watched
 from Rattle.storage.types use entity-Entity as Entity
@@ -36,16 +38,6 @@ from std.List use map
 from Rattle.storage.specs.Lemmas.Lists use eqb_itself, no_place, pushed_distinct
 from native.List use elements, get_or, get_or-eq_default, lengths
 from std.Path use subst, sym, ◌∙◌
-
--- What `SlotSet::add` leaves: the slot, and all that was there.
-added_to : (old : List ℕ) (slot k : ℕ) (was : Bool) → is_some (place_of old slot) ≡ was
-    → (is_some (place_of old k) || eqb k slot) ≡ true → is_some (place_of (cond was old (old ++ [ slot ])) k) ≡ true
-added_to old slot k true was either = grind (was, either)
-added_to old slot k false was either = grind (placed_after_push old slot (none_if_not_some _ was) k, either)
-
-pub listed_after_add : (old : List ℕ) (slot k : ℕ) → (is_some (place_of old k) || eqb k slot) ≡ true
-    → is_some (place_of (cond (is_some (place_of old slot)) old (old ++ [ slot ])) k) ≡ true
-listed_after_add old slot k either = added_to old slot k _ refl either
 
 pub get_elem?_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ)
     → get_elem? (map f xs) i ≡ mapped_some f (get_elem? xs i)

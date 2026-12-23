@@ -4,11 +4,11 @@ use std::num::casts::FloatCast;
 use bit_buffer::BitBuffer;
 use codec::DecodeError;
 use component::{ClientId, Components, NO_CLIENT};
-use cue::Cues;
+use cue::PlayCues;
 use trace::Tracer;
-use wire::{CLIENT_ID_BITS, 
-    ACK_COUNT_BITS, Message, Moment, Pong, SUBFRAMES, read_message, read_number, read_text, write_flag, write_message,
-    write_number, write_pong, write_text,
+use wire::{
+    CLIENT_ID_BITS, Message, Moment, Pong, SUBFRAMES, read_acks, read_message, read_number, read_text, write_flag,
+    write_message, write_number, write_pong, write_text,
 };
 
 use crate::clients::{Client, Identity};
@@ -21,7 +21,7 @@ impl From<DecodeError> for PacketProblem {
     }
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Keeps a packet for the next tick.
     pub fn receive(&mut self, peer: PeerId, packet: BitBuffer) {
         self.received.push((peer, packet));
@@ -205,21 +205,22 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         let subframes: MaybeNan<f64> = SUBFRAMES.cast();
         let last: MaybeNan<f64> = (SUBFRAMES - 1).cast();
         let subframe = (passed * subframes).floor().min(last);
-        Moment { frame: self.frame, subframe: subframe.cast() }
+        Moment { frame: self.timeline.frame(), subframe: subframe.cast() }
     }
 
     fn process_acks(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem> {
         let Some(Client { replication: Some(replication), .. }) = self.clients.get_mut(place) else {
             return Err(PacketProblem::NotReady);
         };
+        let read = read_acks(packet, self.options.protocol.packet_id_bits(), &mut self.acks);
         let mut all_awaited = true;
-        for _ in 0..read_number(packet, ACK_COUNT_BITS)? {
-            let id = read_number(packet, self.options.protocol.packet_id_bits())?;
+        for &id in &self.acks {
             let awaited =
-                replication.acknowledge(id, self.frame, &self.options, &self.world.slots, &mut self.world.frames);
+                replication.acknowledge(id, self.timeline.frame(), &self.options, &self.world.slots, &mut self.world.frames);
             all_awaited = all_awaited && awaited;
         }
-        replication.drop_superseded_packets(self.frame, &self.options, &self.world.slots);
+        read?;
+        replication.drop_superseded_packets(self.timeline.frame(), &self.options, &self.world.slots);
         Ok(all_awaited)
     }
 

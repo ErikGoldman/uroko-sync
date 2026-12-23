@@ -4,7 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod Apply ⦃this_target : ThisTarget⦄ where
 
 use Rattle.client.crate.needs as needs
-from RattleGenerated.Prelude use List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌,
+    ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
 from Prim.Native.Nat use suc, zero
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.client.specs use KeepsOthers, KeptOutside, applied_words, data_of
@@ -13,7 +14,7 @@ from Rattle.component.specs.Lemmas.Kept use kept_same, kept_then, others_kept
 from Rattle.component.specs.Lemmas.Slots use shifted_down
 from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
-from Rattle.registry.specs use World, alive
+from Rattle.registry.specs use UsersKept, World, alive
 from Rattle.storage.types use entity-Entity as Entity
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 from Rattle.std.contracts use string-String-read-Hidden
@@ -23,7 +24,7 @@ from native.Nat use mod-eq_of_lt
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- A place below the length has something.
-at_some : {A : Type 0} (list : List A) (k : ℕ) → k < length list → is_some (get_elem? list k) ≡ true
+pub at_some : {A : Type 0} (list : List A) (k : ℕ) → k < length list → is_some (get_elem? list k) ≡ true
 at_some [] k below = absurd (omega only below)
 at_some (first ∷ _) zero _ = refl
 at_some (_ ∷ rest) (suc k) below = at_some rest k (omega only below)
@@ -110,15 +111,15 @@ apply-apply_components-loop-i-preserved-2 g known =
     let changed : (after : World) → known.if-present-ne0.registry ≡ after
             → (alive mid entity ≡ true → words after here.index ≡ goal i here (words mid here.index))
             → ((at : ℕ) → (at ≡ here.id.index → ⊥) → after.components at ≡ mid.components at)
-            → after.entities ≡ mid.entities
+            → after.entities ≡ mid.entities → UsersKept mid after
             → ((other : Entity) → (other.index ≡ entity.index → ⊥)
                 → all_words after here.index other ≡ all_words mid here.index other) → Done =
-          λ after is at_it storage same_entities beside.
+          λ after is at_it storage same_entities users beside.
             let elsewhere = others_kept (g.C-Components.ids codecs) (g.C-Components.words_in codecs)
                   (g.C-Components.words_in_local codecs) components known.ranges.archetype-invariant.apart
                   (λ p one at. (are p one at).0) i here found_here ends mid after storage same_entities in
             finish after is at_it (elsewhere entity)
-              (λ at outside. storage at (λ same. outside i here found_here same), same_entities)
+              (λ at outside. storage at (λ same. outside i here found_here same), same_entities, users)
               (λ k place found other apart. elim (same_or_not k i) [
                 | inl same ↦ grind (beside other apart, found, same, found_here)
                 | inr differs ↦ elsewhere other k place found differs
@@ -130,7 +131,8 @@ apply-apply_components-loop-i-preserved-2 g known =
               (λ live.
                 grind (given.apply.ensures.applies (given.apply.ensures.when_alive ∙ live), given.index.ensures.value,
                   present, way.if-present-ne0.is, wanted, given.if-components-ne0.is))
-              (given.apply.ensures.others here.id own_id) given.apply.ensures.entities given.apply.ensures.other_entities
+              (given.apply.ensures.others here.id own_id) given.apply.ensures.entities given.apply.ensures.value.1
+              given.apply.ensures.other_entities
         | inr kept ↦
             unchanged (way.registry-is ∙ kept.registry-is)
               (grind (present, way.if-present-ne0.is, wanted, kept.if-components-ne0.is))
@@ -139,7 +141,8 @@ apply-apply_components-loop-i-preserved-2 g known =
         | inl gone ↦
             changed gone.borrow-remove.new (way.registry-is ∙ gone.registry-is)
               (λ _. grind (gone.remove.ensures.removes, present, way.if-present-ne0.is, had, gone.if-applied-ne0.is))
-              (gone.remove.ensures.others here.id own_id) gone.remove.ensures.entities gone.remove.ensures.other_entities
+              (gone.remove.ensures.others here.id own_id) gone.remove.ensures.entities gone.remove.ensures.value.1
+              gone.remove.ensures.other_entities
         | inr kept ↦
             unchanged (way.registry-is ∙ kept.registry-is)
               (grind (present, way.if-present-ne0.is, had, kept.if-applied-ne0.is))

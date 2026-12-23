@@ -1,0 +1,132 @@
+-- The entries of the components whose bits are set: there is one for each, in order, and no other.
+
+mod Recorded where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.component.specs use test_bit
+from Rattle.record.specs use sent_count
+from Rattle.replay.specs use Entry, PlacesApart, entries_from, words_or_none
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+bool_cases : (it : Bool) → (it ≡ true) ⊎ (it ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+-- What an entry is, when the first of the components has the place `place`.
+abbrev pub IsOf : (words_in : ℕ → Option (List ℕ)) (present place : ℕ) → List ArchetypeComponent → Entry → Type 0
+IsOf words_in present place components entry =
+    (at : ℕ) × (entry.0 ≡ place + at) × (get_elem? components at ≡ Some entry.1) × (test_bit present entry.0 ≡ true)
+    × (entry.2 ≡ words_or_none (words_in entry.1.index))
+
+abbrev pub Words : Type 0
+Words = ℕ → Option (List ℕ)
+
+pub listed : (words_in : Words) (present place : ℕ) (component : ArchetypeComponent) (rest : List ArchetypeComponent)
+    → test_bit present place ≡ true
+    → entries_from words_in present place (component ∷ rest)
+      ≡ (place, component, words_or_none (words_in component.index)) ∷ entries_from words_in present (place + 1) rest
+listed words_in present place component rest set = grind (set)
+
+pub unlisted : (words_in : Words) (present place : ℕ) (component : ArchetypeComponent) (rest : List ArchetypeComponent)
+    → test_bit present place ≡ false
+    → entries_from words_in present place (component ∷ rest) ≡ entries_from words_in present (place + 1) rest
+unlisted words_in present place component rest clear = grind (clear)
+
+further : (words_in : Words) (present place : ℕ) (component : ArchetypeComponent) (rest : List ArchetypeComponent)
+    (entry : Entry) → IsOf words_in present (place + 1) rest entry → IsOf words_in present place (component ∷ rest) entry
+further _ _ place _ _ _ (at, is_place, found, set, words) = (suc at, omega only is_place, found, set, words)
+
+first_or_later : (words_in : Words) (present place : ℕ) (component : ArchetypeComponent) (rest : List ArchetypeComponent)
+    (later : List Entry) → test_bit present place ≡ true
+    → ((k : ℕ) (entry : Entry) → get_elem? later k ≡ Some entry → IsOf words_in present (place + 1) rest entry)
+    → (k : ℕ) (entry : Entry) → get_elem? ((place, component, words_or_none (words_in component.index)) ∷ later) k ≡ Some entry
+    → IsOf words_in present place (component ∷ rest) entry
+first_or_later words_in present place component rest later set _ zero entry found =
+    let same : (place, component, words_or_none (words_in component.index)) ≡ entry = grind only found in
+    subst (IsOf words_in present place (component ∷ rest)) same (zero, omega, refl, set, refl)
+first_or_later words_in present place component rest later _ is_of (suc k) entry found =
+    further words_in present place component rest entry (is_of k entry found)
+
+pub each_is_of : (words_in : Words) (present place : ℕ) (components : List ArchetypeComponent) (k : ℕ) (entry : Entry)
+    → get_elem? (entries_from words_in present place components) k ≡ Some entry
+    → IsOf words_in present place components entry
+each_is_of _ _ _ [] _ _ found = absurd (grind only found)
+each_is_of words_in present place (component ∷ rest) k entry found = elim (bool_cases (test_bit present place)) [
+  | inl set ↦
+      first_or_later words_in present place component rest (entries_from words_in present (place + 1) rest) set
+        (each_is_of words_in present (place + 1) rest) k entry
+        (ap (λ it. get_elem? it k) (sym (listed words_in present place component rest set)) ∙ found)
+  | inr clear ↦
+      further words_in present place component rest entry (each_is_of words_in present (place + 1) rest k entry
+        (ap (λ it. get_elem? it k) (sym (unlisted words_in present place component rest clear)) ∙ found))
+  ]
+
+apart_after : (place : ℕ) (first : Entry) (later : List Entry) → first.0 ≡ place
+    → ((k : ℕ) (entry : Entry) → get_elem? later k ≡ Some entry → place < entry.0) → PlacesApart later
+    → PlacesApart (first ∷ later)
+apart_after _ _ _ _ _ _ zero zero _ _ _ _ _ = refl
+apart_after _ first _ is beyond _ zero (suc j) one other at_one at_other same =
+    absurd (omega (beyond j other at_other, is, same, ap (λ (it : Entry). it.0) {x = first} {y = one} (grind only at_one)))
+apart_after _ first _ is beyond _ (suc i) zero one other at_one at_other same =
+    absurd (omega (beyond i one at_one, is, same, ap (λ (it : Entry). it.0) {x = first} {y = other} (grind only at_other)))
+apart_after _ _ _ _ _ apart (suc i) (suc j) one other at_one at_other same = ap suc (apart i j one other at_one at_other same)
+
+pub places_apart : (words_in : Words) (present place : ℕ) (components : List ArchetypeComponent)
+    → PlacesApart (entries_from words_in present place components)
+places_apart _ _ _ [] = λ _ _ _ _ found _ _. absurd (grind only found)
+places_apart words_in present place (component ∷ rest) = elim (bool_cases (test_bit present place)) [
+  | inl set ↦ subst PlacesApart (sym (listed words_in present place component rest set))
+      (apart_after place (place, component, words_or_none (words_in component.index))
+        (entries_from words_in present (place + 1) rest) refl
+        (λ k entry found.
+          let (at, is_place, _, _, _) = each_is_of words_in present (place + 1) rest k entry found in omega only is_place)
+        (places_apart words_in present (place + 1) rest))
+  | inr clear ↦ subst PlacesApart (sym (unlisted words_in present place component rest clear))
+      (places_apart words_in present (place + 1) rest)
+  ]
+
+abbrev pub HasPlace : List Entry → (place : ℕ) → Type 0
+HasPlace entries place = (k : ℕ) × (entry : Entry) × (get_elem? entries k ≡ Some entry) × (entry.0 ≡ place)
+
+in_longer : (first : Entry) (later : List Entry) (place : ℕ) → HasPlace later place → HasPlace (first ∷ later) place
+in_longer _ _ _ (k, entry, found, is_place) = (suc k, entry, found, is_place)
+
+pub each_is_there : (words_in : Words) (present place : ℕ) (components : List ArchetypeComponent) (at : ℕ)
+    (component : ArchetypeComponent) → get_elem? components at ≡ Some component → test_bit present (place + at) ≡ true
+    → HasPlace (entries_from words_in present place components) (place + at)
+each_is_there _ _ _ [] _ _ found _ = absurd (grind only found)
+each_is_there words_in present place (first ∷ rest) zero _ _ set =
+    let here : test_bit present place ≡ true = ap (test_bit present) {x = place} {y = place + 0} omega ∙ set in
+    subst (λ it. HasPlace it (place + 0)) (sym (listed words_in present place first rest here))
+      (zero, (place, first, words_or_none (words_in first.index)), refl, omega)
+each_is_there words_in present place (first ∷ rest) (suc at) component found set =
+    let next : place + 1 + at ≡ place + suc at = omega in
+    let later = subst (HasPlace (entries_from words_in present (place + 1) rest)) next
+          (each_is_there words_in present (place + 1) rest at component found (ap (test_bit present) next ∙ set)) in
+    elim (bool_cases (test_bit present place)) [
+      | inl here ↦ subst (λ it. HasPlace it (place + suc at)) (sym (listed words_in present place first rest here))
+          (in_longer (place, first, words_or_none (words_in first.index)) (entries_from words_in present (place + 1) rest)
+            (place + suc at) later)
+      | inr clear ↦
+          subst (λ it. HasPlace it (place + suc at)) (sym (unlisted words_in present place first rest clear)) later
+      ]
+
+pub as_many_as_bits : (words_in : Words) (present place : ℕ) (components : List ArchetypeComponent)
+    → length (entries_from words_in present place components) ≡ sent_count present place components
+as_many_as_bits _ _ _ [] = refl
+as_many_as_bits words_in present place (component ∷ rest) =
+    grind (as_many_as_bits words_in present (place + 1) rest, bool_cases (test_bit present place))
+
+pub no_more_entries : (words_in : Words) (present place : ℕ) (components : List ArchetypeComponent)
+    → length (entries_from words_in present place components) ≤ length components
+no_more_entries words_in present place [] = omega
+no_more_entries words_in present place (component ∷ rest) = elim (bool_cases (test_bit present place)) [
+  | inl set ↦
+      omega (ap length (listed words_in present place component rest set), no_more_entries words_in present (place + 1) rest)
+  | inr clear ↦
+      omega (ap length (unlisted words_in present place component rest clear), no_more_entries words_in present (place + 1) rest)
+  ]

@@ -6,7 +6,7 @@ use component::{Capacity, Components, Frames, NoReferences};
 use schema::{Input, InputRing};
 use wire::{INPUT_COUNT_BITS, read_flag, read_number};
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, replicate };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct InputStats {
@@ -87,7 +87,23 @@ impl<C: Components> Inputs<C> {
     }
 
     /// Reads the inputs that end a packet. They may repeat some that are known, and build on one that isn't.
-    pub fn read(&mut self, input: &mut BitBuffer, components: &C) -> Result<(), DecodeError> {
+    pub fn read(&mut self, input: &mut BitBuffer, components: &C) -> Result<(), DecodeError>
+        ensures grows { self.old.acknowledged ≤ self.new.acknowledged }
+        ensures applied {
+            (self.new.applied ≡ self.old.applied) × (self.new.applied_frame ≡ self.old.applied_frame)
+            × (self.new.has_applied ≡ self.old.has_applied)
+        }
+        ensures follows {
+            (made : _) (acknowledged first count : ℕ) (first_is_full : _) (rest : _)
+            → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → acknowledged ≤ self.old.acknowledged → (first_is_full ≡ false → first ≡ acknowledged + 1)
+            → acknowledged < 2 ^ 32 → first < 2 ^ 32 → count < 2 ^ 5 → first + count ≤ 2 ^ 32
+            → specs.unread input.old
+              ≡ specs.input_packet (C-Components.encoded components.now self.old.component) made acknowledged first_is_full
+                  first count ++ rest
+            → specs.HasWhatWasMade made self.old → specs.HasWhatWasMade made self.new
+        }
+    {
         let baseline = read_number(input, 32)?;
         let first_is_full = read_flag(input)?;
         let first = if first_is_full {
@@ -103,7 +119,32 @@ impl<C: Components> Inputs<C> {
         if first == 0 {
             return Ok(());
         }
-        let mut has_previous = !first_is_full;
+        self.read_run(input, components, first, count, !first_is_full)
+    }
+
+    /// Reads the inputs of frames in a row. The first is relative to the one in `decoded`, or in full.
+    fn read_run(
+        &mut self,
+        input: &mut BitBuffer,
+        components: &C,
+        first: u32,
+        count: u32,
+        is_relative: bool,
+    ) -> Result<(), DecodeError>
+        ensures grows { self.old.acknowledged ≤ self.new.acknowledged }
+        ensures applied {
+            (self.new.applied ≡ self.old.applied) × (self.new.applied_frame ≡ self.old.applied_frame)
+            × (self.new.has_applied ≡ self.old.has_applied)
+        }
+        ensures follows {
+            (made : _) (rest : _) → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → (first ≡ 0 → ⊥) → first + count ≤ 2 ^ 32 → (is_relative ≡ true → self.old.decoded ≡ made (first - 1))
+            → specs.unread input.old
+              ≡ specs.inputs_bits (C-Components.encoded components.now self.old.component) made is_relative first count ++ rest
+            → specs.HasWhatWasMade made self.old → specs.HasWhatWasMade made self.new
+        }
+    {
+        let mut has_previous = is_relative;
         for i in 0..count {
             let frame = first.wrapping_add(i);
             self.read_one(input, components, frame, has_previous)?;
@@ -113,7 +154,13 @@ impl<C: Components> Inputs<C> {
     }
 
     /// Puts the input that the packet builds on into `decoded`. False if it isn't known any more.
-    fn load_baseline(&mut self, frame: u32) -> bool {
+    fn load_baseline(&mut self, frame: u32) -> bool
+        ensures same { self.new ≡ record self.old { decoded = self.new.decoded } }
+        ensures loads {
+            (made : _) → made 0 ≡ replicate self.old.size 0 → specs.HasWhatWasMade made self.old
+            → result ≡ true → self.new.decoded ≡ made frame
+        }
+    {
         if frame == 0 {
             self.decoded.fill(0);
             return true;
@@ -135,7 +182,24 @@ impl<C: Components> Inputs<C> {
         components: &C,
         frame: u32,
         has_previous: bool,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), DecodeError>
+        ensures same { (self.new.component ≡ self.old.component) × (self.new.size ≡ self.old.size) }
+        ensures grows { self.old.acknowledged ≤ self.new.acknowledged }
+        ensures applied {
+            (self.new.applied ≡ self.old.applied) × (self.new.applied_frame ≡ self.old.applied_frame)
+            × (self.new.has_applied ≡ self.old.has_applied)
+        }
+        ensures follows {
+            (made : _) (rest : _) → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → (frame ≡ 0 → ⊥) → (has_previous ≡ true → self.old.decoded ≡ made (frame - 1))
+            → specs.unread input.old
+              ≡ C-Components.encoded components.now self.old.component (specs.frames_of has_previous frame)
+                  (specs.previous made has_previous frame) (made frame) ++ rest
+            → specs.HasWhatWasMade made self.old
+            → specs.HasWhatWasMade made self.new
+              × (result ≡ Ok tt → (self.new.decoded ≡ made frame) × (specs.unread input.new ≡ rest))
+        }
+    {
         let before = input.remaining_bits();
         std::mem::swap(&mut self.previous, &mut self.decoded);
         let baseline = if has_previous { Some(self.previous.as_slice()) } else { None };
@@ -163,7 +227,16 @@ impl<C: Components> Inputs<C> {
 
     /// Chooses the input to simulate this frame with: the newest one that has come and wasn't used, or else the last
     /// one again. False if none has come yet.
-    pub fn select(&mut self, frame: u32) -> bool {
+    pub fn select(&mut self, frame: u32) -> bool
+        ensures same {
+            (self.new.kept ≡ self.old.kept) × (self.new.latest ≡ self.old.latest) × (self.new.has_latest ≡ self.old.has_latest)
+            × (self.new.acknowledged ≡ self.old.acknowledged)
+        }
+        ensures applies {
+            (made : _) → specs.HasWhatWasMade made self.old → specs.AppliesWhatWasMade made self.old
+            → specs.AppliesWhatWasMade made self.new
+        }
+    {
         let newest = self.newest_unused(frame);
         if newest != frame {
             self.stats.starved = self.stats.starved.saturating_add(1);
@@ -184,7 +257,9 @@ impl<C: Components> Inputs<C> {
 
     /// The newest frame up to this one that has an input and is after the one applied last, or 0. Only frames that the
     /// ring still holds are looked at.
-    fn newest_unused(&self, frame: u32) -> u32 {
+    fn newest_unused(&self, frame: u32) -> u32
+        ensures { (result ≡ 0 → ⊥) → (input : _) × (specs.input_of self.now.kept result ≡ Some input) }
+    {
         for back in 0..self.kept.capacity().frames() as u32 {
             if back >= frame {
                 break;

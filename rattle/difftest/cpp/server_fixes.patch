@@ -1,0 +1,27 @@
+--- a/src/server/client_update_scheduler.cpp	2026-12-22 19:44:21.947621537 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-22 19:44:22.038626054 -0500
+@@ -322,16 +322,20 @@
+             replication.invalidate_entity_baseline(replication_server, entity_state);
+         }
+         entity_state.reference_priority_boost_pending = false;
++        for (auto sent = entity_state.pending.begin(); sent != entity_state.pending.end();) {
++            if ((replication_server.frame() - sent->frame) % protocol::baseline_retention_count == 0U) {
++                replication_server.release_server_quantized_frame(sent->quantized_frame);
++                sent = entity_state.pending.erase(sent);
++            } else {
++                ++sent;
++            }
++        }
+         entity_state.pending.push_back(ClientEntityState::PendingQuantizedFrame{
+             serialized_.quantized_frame,
+             replication_server.frame(),
+             entity_state.baseline_epoch});
+         // The pending entry now owns the reference retained by the guard.
+         frame_reference.transfer_to_pending();
+-        while (entity_state.pending.size() > server_detail::max_pending_quantized_frames_per_entity) {
+-            replication_server.release_server_quantized_frame(entity_state.pending.front().quantized_frame);
+-            entity_state.pending.erase(entity_state.pending.begin());
+-        }
+     }
+ 
+     if (!records_.empty()) {

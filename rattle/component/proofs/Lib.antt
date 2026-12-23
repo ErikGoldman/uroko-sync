@@ -24,11 +24,12 @@ pub from Archetypes use
     archetype-impl-Archetype-is_predictable-returns-then-not-rolls_back
 pub from Capacity use capacity-impl-Capacity-place_of-returns
 pub from IndexMap use
-    index_map-impl-IndexMap-clear-returns, index_map-impl-IndexMap-clear_all-returns, index_map-impl-IndexMap-get-returns,
+    index_map-impl-IndexMap-clear-returns, index_map-impl-IndexMap-clear_all-returns,
+    index_map-impl-IndexMap-get-returns,
     index_map-impl-IndexMap-set-returns
 pub from Samples use
     samples-impl-Samples-S-add-invariant_of-self, samples-impl-Samples-S-add-returns-clause-others,
-    samples-impl-Samples-S-add-returns-clause-there
+    samples-impl-Samples-S-add-returns-clause-there, samples-impl-Samples-S-add_words-returns-clause-lends
 pub from Components use
     components-impl-Components-for-Entry-C-Rest-quantize-returns,
     components-impl-Components-for-Entry-C-Rest-deserialize-returns,

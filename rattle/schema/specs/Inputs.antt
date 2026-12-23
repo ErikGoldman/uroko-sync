@@ -1,0 +1,29 @@
+-- The inputs that a client sends. `made` is the player's input of each frame, and `encoded` how the input's codec writes one
+-- after another.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, not, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌<◌
+from Prim.Native.Nat use suc, zero
+from Rattle.component.types use codec-Frames as Frames
+from Rattle.bit_buffer.specs use low_bits
+
+-- What an input is written after: the one of the frame before, or nothing.
+abbrev pub previous : (made : ℕ → List ℕ) → (relative : Bool) → (frame : ℕ) → Option (List ℕ)
+previous made relative frame = cond relative (Some (made (frame - 1))) None
+
+abbrev pub frames_of : (relative : Bool) → (frame : ℕ) → Frames
+frames_of relative frame = record { current = frame; baseline = cond relative (frame - 1) 0 }
+
+abbrev pub inputs_bits : (encoded : Frames → Option (List ℕ) → List ℕ → List Bool) → (made : ℕ → List ℕ) → (relative : Bool)
+    → (first count : ℕ) → List Bool
+inputs_bits _ _ _ _ zero = []
+inputs_bits encoded made relative first (suc count) =
+    encoded (frames_of relative first) (previous made relative first) (made first)
+    ++ inputs_bits encoded made true (first + 1) count
+
+-- What ends an input packet: the frame that the server is known to have, and the inputs of frames in a row. The first is
+-- written after the input of that frame, or in full.
+abbrev pub input_packet : (encoded : Frames → Option (List ℕ) → List ℕ → List Bool) → (made : ℕ → List ℕ)
+    → (acknowledged : ℕ) → (first_is_full : Bool) → (first count : ℕ) → List Bool
+input_packet encoded made acknowledged first_is_full first count =
+    low_bits 32 acknowledged ++ ((first_is_full ∷ []) ++ (cond first_is_full (low_bits 32 first) []
+      ++ (low_bits 5 count ++ inputs_bits encoded made (not first_is_full) first count)))

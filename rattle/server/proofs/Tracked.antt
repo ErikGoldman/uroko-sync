@@ -1,0 +1,242 @@
+-- Which of the frames that a client was sent can still be a baseline.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tracked ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], bit_and, false, inl, inr, length, ltb, not, refl,
+    true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.specs use BasedOnHeard, Holds, IsUsable, WaitsForNoMore, test_bit
+from Rattle.server.types use frames-FrameId as FrameId, tracked-SentFrame as SentFrame
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_other, at_set_same, at_take,
+    same_or_not
+from RattleLanguage.Target use address_space
+from native.Bits use test_bit-bit_and, test_bit-bit_not, test_bit-mod-two-pow, zero-test_bit
+from native.List use get_elem?, length-append, length-set, length-take, set, take
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+one_more : (old : List SentFrame) (sent it : SentFrame) (place : ℕ) → get_elem? (old ++ [ sent ]) place ≡ Some it
+    → (get_elem? old place ≡ Some it) ⊎ (it ≡ sent)
+one_more old sent it place found = elim (same_or_not place (length old)) [
+  | inl last ↦ inr (some_same (sym found ∙ ap (get_elem? (old ++ [ sent ])) last ∙ at_end old sent))
+  | inr earlier ↦
+      let below : place < length old =
+            omega only (at_bound (old ++ [ sent ]) place found, length-append old [ sent ], earlier) in
+      inl (sym (at_front old [ sent ] place below) ∙ found)
+  ]
+
+-- `new & !old` is 0 if there is nothing in `new` that isn't in `old`.
+no_more : (new old i : ℕ) → new < 2 ^ 64 → old < 2 ^ 64 → bit_and new (2 ^ 64 - 1 - old) ≡ 0 → test_bit new i ≡ true → test_bit old i ≡ true
+no_more new old i small old_small none has =
+    let short : test_bit new i ≡ (ltb i 64 && test_bit new i) =
+          ap (λ it. test_bit it i) (sym (mod-eq_of_lt small)) ∙ test_bit-mod-two-pow 64 new i in
+    grind only (has, short, ap (λ it. test_bit it i) none, zero-test_bit i, test_bit-bit_and new (2 ^ 64 - 1 - old) i,
+      subst (λ it. test_bit (2 ^ 64 - 1 - it) i ≡ (ltb i 64 && not (test_bit old i))) (mod-eq_of_lt old_small) (test_bit-bit_not 64 old i))
+
+pub tracked-impl-Tracked-record_sent-returns-clause-usable {𝓁} :
+    needs.tracked-impl-Tracked-record_sent-returns-clause-usable-goal {𝓁}
+tracked-impl-Tracked-record_sent-returns-clause-usable known other usable = elim usable [
+  | inl is ↦ inl (inl (sym (ap (λ it. it.baseline) known.end-self ∙ known.retain_sent.ensures.others.0) ∙ is))
+  | inr (place, sent, found, can, is) ↦
+      let there = sym (ap (λ it. get_elem? it.sent place) known.end-self ∙ ap (λ it. get_elem? it place) known.push.ensures.value) ∙ found in
+      elim (one_more known.borrow-retain_sent-2.new.sent _ sent place there) [
+        | inl kept ↦
+            let ((before, old), _) = known.retain_sent.ensures.kept place sent kept in
+            inl (inr (before, sent, old, can, is))
+        | inr new ↦ inr (sym is ∙ ap (λ it. it.«data») new)
+        ]
+  ]
+
+pub tracked-impl-Tracked-record_sent-returns-clause-displaced {𝓁} :
+    needs.tracked-impl-Tracked-record_sent-returns-clause-displaced-goal {𝓁}
+tracked-impl-Tracked-record_sent-returns-clause-displaced known place sent found =
+    let there = sym (ap (λ it. get_elem? it.sent place) known.end-self ∙ ap (λ it. get_elem? it place) known.push.ensures.value) ∙ found in
+    elim (one_more known.borrow-retain_sent-2.new.sent _ sent place there) [
+      | inl kept ↦
+          let (old, passed) = known.retain_sent.ensures.kept place sent kept in
+          let it = passed.lower in
+          inr (old, λ shared. absurd (grind (it.self-returns,
+            it.place_of.ensures.value ∙ shared ∙ sym known.place_of-place.ensures.value)))
+      | inr new ↦ inl new
+      ]
+
+pub tracked-impl-Tracked-record_sent-returns-clause-awaits {𝓁} :
+    needs.tracked-impl-Tracked-record_sent-returns-clause-awaits-goal {𝓁}
+tracked-impl-Tracked-record_sent-returns-clause-awaits known =
+    let kept = known.borrow-retain_sent-2.new.sent in
+    let made : SentFrame = record { «data» = known.args.id; frame = known.args.frame; can_be_baseline = true } in
+    let all : known.args.self.new.sent ≡ kept ++ [ made ] = ap (λ it. it.sent) known.end-self ∙ known.push.ensures.value in
+    (((made, (length kept, ap (λ it. get_elem? it (length kept)) all ∙ at_end kept made), refl),
+      λ sent (place, found) at. elim (one_more kept made sent place (sym (ap (λ it. get_elem? it place) all) ∙ found)) [
+        | inl still ↦
+            let (_, passed) = known.retain_sent.ensures.kept place sent still in
+            let it = passed.lower in
+            absurd (grind (it.self-returns,
+              it.place_of.ensures.value ∙ ap (λ n. n % 64) at ∙ sym known.place_of-place.ensures.value))
+        | inr new ↦ ap (λ it. it.can_be_baseline) new
+        ]),
+      grind (known.end-self, known.retain_sent.ensures.others))
+
+pub tracked-impl-Tracked-decide-returns-clause-usable {𝓁} : needs.tracked-impl-Tracked-decide-returns-clause-usable-goal {𝓁}
+tracked-impl-Tracked-decide-returns-clause-usable known id usable = elim known.if-has_new_components.branch [
+  | inl way ↦ absurd (way.give_up_baseline.ensures.none id usable)
+  | inr way ↦
+      (elim usable [
+        | inl is ↦ inl (sym (ap (λ it. it.baseline) way.end-self) ∙ is)
+        | inr (place, sent, found, can, is) ↦
+            inr (place, sent, sym (ap (λ it. get_elem? it.sent place) way.end-self) ∙ found, can, is)
+        ],
+        λ i has. no_more known.args.components known.args.self.old.component_mask i known.ranges.components known.ranges.self-component_mask
+          (grind (known.has_new_components.is, way.if-has_new_components.is)) has)
+  ]
+
+pub tracked-impl-Tracked-give_up_baseline-loop-i-preserved {𝓁} :
+    needs.tracked-impl-Tracked-give_up_baseline-loop-i-preserved-goal {𝓁}
+tracked-impl-Tracked-give_up_baseline-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let (none, same_mask, same_length, so_far) = known.loop-i.invariant in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (known.loop-i-test.is, known.len.range)) in
+    let now : SentFrame = record { «data» = known.element-value.value.«data»; frame = known.element-value.value.frame; can_be_baseline = false } in
+    let there : get_elem? known.loop-i.self-sent i ≡ Some known.element-value.value =
+          ap (λ it. get_elem? it i) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+    let written : known.borrow-deref_mut.new ≡ set known.loop-i.self-sent i now =
+          sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ it. set it i now) known.deref_mut.ensures.before in
+    (none, same_mask,
+      ap length written ∙ length-set known.loop-i.self-sent i now ∙ same_length,
+      λ place sent below found. elim (same_or_not place i) [
+        | inl same ↦
+            let is : now ≡ sent =
+                  some_same (sym (at_set_same known.loop-i.self-sent i now
+                      (at_bound known.loop-i.self-sent i there))
+                    ∙ ap (λ it. get_elem? it i) (sym written) ∙ ap (get_elem? known.borrow-deref_mut.new) (sym same) ∙ found) in
+            sym (ap (λ it. it.can_be_baseline) is)
+        | inr apart ↦
+            so_far place sent (omega only (below, next, apart))
+              (sym (ap (λ it. get_elem? it place) written ∙ at_set_other known.loop-i.self-sent i place
+                now apart) ∙ found)
+        ])
+
+pub tracked-impl-Tracked-give_up_baseline-returns-clause-none {𝓁} :
+    needs.tracked-impl-Tracked-give_up_baseline-returns-clause-none-goal {𝓁}
+tracked-impl-Tracked-give_up_baseline-returns-clause-none known id usable =
+    let (none, _, same_length, all) = known.loop-i.invariant in
+    elim usable [
+      | inl is ↦ absurd (grind (is, known.end-self, none))
+      | inr (place, sent, found, can, is) ↦
+          let there : get_elem? known.loop-i.self-sent place ≡ Some sent =
+                sym (ap (λ it. get_elem? it.sent place) known.end-self) ∙ found in
+          let below : place < known.loop-i.i =
+                omega (at_bound known.loop-i.self-sent place there, same_length, known.len.ensures.value, known.loop-i-test.is) in
+          absurd (grind (all place sent below there, can))
+      ]
+
+pub tracked-impl-Tracked-acknowledge-returns-clause-usable {𝓁} :
+    needs.tracked-impl-Tracked-acknowledge-returns-clause-usable-goal {𝓁}
+tracked-impl-Tracked-acknowledge-returns-clause-usable known id usable =
+    let old = known.args.self.old in
+    let mid = known.if-can_be_baseline.self in
+    let sent_same : mid.sent ≡ old.sent = elim known.if-can_be_baseline.branch [
+          | inl way ↦ ap (λ it. it.sent) way.self-is ∙ way.release_baseline.ensures.none.1
+          | inr way ↦ ap (λ it. it.sent) way.self-is
+          ] in
+    elim usable [
+      | inl is ↦
+          let baseline_is : mid.baseline ≡ Some id = sym (ap (λ it. it.baseline) known.end-self ∙ known.retain_sent.ensures.others.0) ∙ is in
+          elim known.if-can_be_baseline.branch [
+            | inl way ↦
+                inr (known.in-Some.field-0, known.element-value.value, ap (λ it. get_elem? it known.in-Some.field-0) (sym known.deref-acknowledged.ensures.value) ∙ known.element-value.is, way.if-can_be_baseline.is,
+                  some_same (sym (ap (λ it. it.baseline) way.self-is) ∙ baseline_is))
+            | inr way ↦ inl (sym (ap (λ it. it.baseline) way.self-is) ∙ baseline_is)
+            ]
+      | inr (place, sent, found, can, is) ↦
+          let ((before, was), _) = known.retain_sent.ensures.kept place sent
+                (sym (ap (λ it. get_elem? it.sent place) known.end-self) ∙ found) in
+          inr (before, sent, ap (λ it. get_elem? it before) (sym sent_same) ∙ was, can, is)
+      ]
+
+-- What the client heard of is the baseline if it can be one, and what is still waited for is later.
+heard_or_not {𝓁} : (known : needs.tracked-impl-Tracked-acknowledge-known-12 {𝓁})
+    → let old = known.args.self.old in let new = known.args.self.new in
+      ((known.element-value.value.can_be_baseline ≡ true) × BasedOnHeard old new known.args.frame)
+      ⊎ ((known.element-value.value.can_be_baseline ≡ false) × WaitsForNoMore old new)
+heard_or_not known =
+    let old = known.args.self.old in
+    let mid = known.if-can_be_baseline.self in
+    let mid_sent : mid.sent ≡ old.sent = elim known.if-can_be_baseline.branch [
+          | inl way ↦ ap (λ it. it.sent) way.self-is ∙ way.release_baseline.ensures.none.1
+          | inr way ↦ ap (λ it. it.sent) way.self-is
+          ] in
+    let baseline_is : known.args.self.new.baseline ≡ mid.baseline =
+          ap (λ it. it.baseline) known.end-self ∙ known.retain_sent.ensures.others.0 in
+    let kept : (place : ℕ) (sent : SentFrame) → get_elem? known.args.self.new.sent place ≡ Some sent
+            → Holds old.sent sent × known.args.frame < sent.frame =
+          λ place sent found.
+            let ((before, was), passed) = known.retain_sent.ensures.kept place sent
+                  (sym (ap (λ it. get_elem? it.sent place) known.end-self) ∙ found) in
+            ((before, ap (λ it. get_elem? it before) (sym mid_sent) ∙ was), grind (passed.lower.self-returns)) in
+    elim known.if-can_be_baseline.branch [
+      | inl way ↦
+          let at = known.in-Some.field-0 in
+          let heard = known.element-value.value in
+          let found : get_elem? old.sent at ≡ Some heard =
+                ap (λ it. get_elem? it at) (sym known.deref-acknowledged.ensures.value) ∙ known.element-value.is in
+          let (there, there_at, there_frame) = known.place_of-place.ensures.there at known.in-Some.is in
+          inl (way.if-can_be_baseline.is, (heard, (at, found), ap (λ it. it.frame) (some_same (sym found ∙ there_at)) ∙ there_frame, way.if-can_be_baseline.is,
+            baseline_is ∙ ap (λ it. it.baseline) way.self-is, kept))
+      | inr way ↦
+          inr (way.if-can_be_baseline.is, (baseline_is ∙ ap (λ it. it.baseline) way.self-is, λ place sent found. (kept place sent found).0))
+      ]
+
+pub tracked-impl-Tracked-acknowledge-returns-clause-baseline {𝓁} :
+    needs.tracked-impl-Tracked-acknowledge-returns-clause-baseline-goal {𝓁}
+tracked-impl-Tracked-acknowledge-returns-clause-baseline known = elim (heard_or_not known) [
+  | inl (_, based) ↦ inr based
+  | inr (_, waits) ↦ inl waits
+  ]
+
+pub tracked-impl-Tracked-retain_sent-returns-clause-kept {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.tracked-impl-Tracked-retain_sent-returns-clause-kept-goal {𝓁}
+tracked-impl-Tracked-retain_sent-returns-clause-kept generics known place sent found =
+    let kept = known.move_kept_to_front-kept in
+    let after = known.borrow-deref_mut.new in
+    let there = sym (ap (λ it. get_elem? it.sent place) known.end-self
+            ∙ ap (λ it. get_elem? it place) known.truncate.ensures.keeps) ∙ found in
+    let inside : place < kept.result = omega only (at_bound (take kept.result after) place there, length-take kept.result after) in
+    let ((at, _, was), passed) = kept.ensures.drops place sent inside
+          (ap (λ it. get_elem? it place) known.deref_mut.ensures.after ∙ sym (at_take after kept.result place inside) ∙ there) in
+    ((at, ap (λ it. get_elem? it at) (sym known.deref_mut.ensures.before) ∙ was), passed)
+
+pub tracked-impl-Tracked-place_of-returns-clause-none {𝓁} : needs.tracked-impl-Tracked-place_of-returns-clause-none-goal {𝓁}
+tracked-impl-Tracked-place_of-returns-clause-none known _ sent (place, found) at =
+    known.loop-i.invariant place sent
+      (omega (at_bound known.args.self.now.sent place found, known.len.ensures.value, known.loop-i-test.is)) found at
+
+pub tracked-impl-Tracked-acknowledge-returns-else-place_of-clause-settles {𝓁} :
+    needs.tracked-impl-Tracked-acknowledge-returns-else-place_of-clause-settles-goal {𝓁}
+tracked-impl-Tracked-acknowledge-returns-else-place_of-clause-settles known ((sent, there, at), _) =
+    absurd (known.place_of-place.ensures.none known.in-None.is sent there at)
+
+pub tracked-impl-Tracked-acknowledge-returns-clause-settles {𝓁} :
+    needs.tracked-impl-Tracked-acknowledge-returns-clause-settles-goal {𝓁}
+tracked-impl-Tracked-acknowledge-returns-clause-settles known (_, all_can) =
+    let at = known.in-Some.field-0 in
+    let (there, there_at, there_frame) = known.place_of-place.ensures.there at known.in-Some.is in
+    let is : there ≡ known.element-value.value =
+          some_same (sym there_at ∙ ap (λ it. get_elem? it at) (sym known.deref-acknowledged.ensures.value) ∙ known.element-value.is) in
+    let can = ap (λ it. it.can_be_baseline) (sym is) ∙ all_can there (at, there_at) there_frame in
+    elim (heard_or_not known) [
+      | inr (cannot, _) ↦ absurd (grind only (cannot, can))
+      | inl (_, based) ↦ (based, λ within unsent. elim known.if-can_be_baseline.branch [
+          | inl way ↦
+              let queued : known.args.self.new.queued ≡ way.if-dirty_frame-frame.self-queued =
+                    ap (λ it. it.queued) known.end-self ∙ known.retain_sent.ensures.others.2 ∙ ap (λ it. it.queued) way.self-is in
+              elim way.if-dirty_frame-frame.branch [
+                | inl done ↦ absurd (grind only (queued, done.self-queued-is, unsent.0))
+                | inr more ↦ absurd (omega only (more.if-dirty_frame-frame.is, way.release_baseline.ensures.dirty.2, within))
+                ]
+          | inr way ↦ absurd (grind only (way.if-can_be_baseline.is, can))
+          ])
+      ]

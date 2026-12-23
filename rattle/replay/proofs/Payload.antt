@@ -1,0 +1,166 @@
+-- A frame's payload: its records, then the cues that wait, and that there are no more.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Payload ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.proofs.Entries use drop_at, inside
+from Rattle.replay.crate.proofs.Recorded use append_none, none_left
+from Rattle.replay.specs use AllPortable, AreRecords, CueIsShort, SaysCue, cue_bits, cues_bits
+from Rattle.component.specs use Each, f32_small
+from Rattle.replay.specs.Lemmas.Mirrored use each_with
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_end, at_front
+from Rattle.replay.types use recorder-PendingCue as PendingCue
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.storage.specs.Lists use is_some, place_of
+from Rattle.wire.specs use append
+from Rattle.wire.specs.Lemmas.Stream use append_twice
+from native.List use get_elem?, length-append
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub recorder-write_cues-loop-i-preserved {𝓁} : needs.recorder-write_cues-loop-i-preserved-goal {𝓁}
+recorder-write_cues-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let cues = known.args.cues.now in
+    let frame = known.args.recorded_frame in
+    let cue = known.element-cues.value in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.len.range)) ∙ omega in
+    ap (λ n. append known.borrow-write_cue.new (cues_bits frame (drop n cues))) next
+    ∙ ap (λ it. append it (cues_bits frame (drop (suc i) cues))) known.write_cue.ensures.value
+    ∙ append_twice known.loop-i.out (true ∷ cue_bits frame cue.head ++ cue.value.bits) (cues_bits frame (drop (suc i) cues))
+    ∙ ap (λ it. append known.loop-i.out (cues_bits frame it)) (sym (drop_at cues i cue known.element-cues.is))
+    ∙ known.loop-i.invariant
+
+pub recorder-write_cues-returns {𝓁} : needs.recorder-write_cues-returns-goal {𝓁}
+recorder-write_cues-returns known =
+    let cues = known.args.cues.now in
+    let frame = known.args.recorded_frame in
+    let ends : [] ≡ drop known.loop-i.i cues =
+          sym (none_left cues known.loop-i.i (omega (known.loop-i-test.is, known.len.ensures.value))) in
+    known.write_no_more_cues.ensures.value
+    ∙ ap (λ it. append it (false ∷ []))
+        (sym (append_none known.loop-i.out) ∙ ap (λ it. append known.loop-i.out (cues_bits frame it)) ends ∙ known.loop-i.invariant)
+    ∙ append_twice known.args.out.old (cues_bits frame cues) (false ∷ [])
+
+abbrev IsShort : PendingCue → Type 0
+IsShort cue = CueIsShort cue.head cue.value
+
+each_pushed : (cues : List PendingCue) (cue : PendingCue) → Each IsShort cues → IsShort cue → Each IsShort (cues ++ (cue ∷ []))
+each_pushed [] cue _ short = each_with cue [] short (λ _ _ at_k. absurd (grind only at_k))
+each_pushed (first ∷ rest) cue all short =
+    each_with first (rest ++ (cue ∷ [])) (all 0 first refl) (each_pushed rest cue (λ k it at_k. all (suc k) it at_k) short)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub recorder-impl-Recorder-T-note_cues-loop-i-init : needs.recorder-impl-Recorder-T-note_cues-loop-i-init-goal {𝓁}
+  recorder-impl-Recorder-T-note_cues-loop-i-init generics known =
+      (known.ranges.self-invariant.short, ([], sym (append-nil known.args.self.old.cues), refl, λ _ _ below _. absurd (omega only below)))
+
+  pub recorder-impl-Recorder-T-note_cues-loop-i-preserved : needs.recorder-impl-Recorder-T-note_cues-loop-i-preserved-goal {𝓁}
+  recorder-impl-Recorder-T-note_cues-loop-i-preserved generics known =
+      let i = known.loop-i.i in
+      let (short, (noted, are, count, so_far)) = known.loop-i.invariant in
+      let emitted = known.element-simulated-cues.value in
+      let cues = known.args.simulated.now.schema.now.cues in
+      let next : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (known.loop-i-test.is, known.len.range)) in
+      let cue : PendingCue = record {
+            head = record {
+              owner = known.id_of_entity.result;
+              frame = emitted.frame;
+              kind = known.cue_kind-kind.result;
+              relevance_seconds = emitted.relevance_seconds;
+              only_to_owner = emitted.only_to_owner;
+              value_bits = known.bit_size.result;
+            };
+            value = known.borrow-serialize-2.new;
+          } in
+      let kept = known.loop-i.self-cues in
+      let at_cue : get_elem? known.borrow-push.new (length kept) ≡ Some cue =
+            ap (λ it. get_elem? it (length kept)) known.push.ensures.value ∙ at_end kept cue in
+      let (owner_fits, (frame_fits, (_, ((seconds_fit, _), _)))) =
+            known.ranges-returned-self-cues.self-cues-facts.1 (length kept) cue at_cue in
+      let cue_short : IsShort cue =
+            ((owner_fits, frame_fits, known.cue_kind-kind.range, seconds_fit, f32_small emitted.relevance_seconds seconds_fit,
+              omega (known.bit_size.ensures.value, known.assert!if-bit_size-le512.is)), known.bit_size.ensures.value) in
+      (subst (Each IsShort) (sym known.push.ensures.value) (each_pushed kept cue short cue_short), (noted ++ (cue ∷ []),
+        known.push.ensures.value ∙ ap (λ it. it ++ (cue ∷ [])) are ∙ append_assoc known.args.self.old.cues noted (cue ∷ []),
+        length-append noted (cue ∷ []) ∙ omega (count, next),
+        λ k one below found.
+          let cases : (k < i) ⊎ (k ≡ i) = omega only (below, next) in
+          elim cases [
+            | inl before ↦
+                let (was, there, says) = so_far k one before found in
+                (was, at_front noted (cue ∷ []) k (omega only (before, count)) ∙ there, says)
+            | inr here ↦
+                let same : emitted ≡ one = grind only (known.element-simulated-cues.is, found, here) in
+                (cue, ap (get_elem? (noted ++ (cue ∷ []))) (here ∙ sym count) ∙ at_end noted cue,
+                  subst (λ it. SaysCue (generics.Q-Cues.encoded cues) (generics.Q-Cues.portable cues) generics.Q-Cues.kind_of
+                      known.args.simulated.now.slots.now it cue) same
+                    (known.id_of_entity.ensures.value, refl, known.cue_kind-kind.ensures.value, refl, refl,
+                      λ portable. ap (λ it. it.bits)
+                        (known.serialize.ensures.encodes portable
+                          ∙ ap (λ it. append it (generics.Q-Cues.encoded cues emitted.value)) known.new-value.ensures.value)))
+            ]))
+
+  pub recorder-impl-Recorder-T-note_cues-returns-clause-noted : needs.recorder-impl-Recorder-T-note_cues-returns-clause-noted-goal {𝓁}
+  recorder-impl-Recorder-T-note_cues-returns-clause-noted generics known =
+      let (short, (noted, are, count, so_far)) = known.loop-i.invariant in
+      (noted, ap (λ it. it.cues) known.end-self ∙ are,
+        (omega (count, known.loop-i.is-between, known.loop-i-test.is, known.len.ensures.value),
+          λ k one found.
+            so_far k one (omega (inside known.args.simulated.now.cues.now k one found, known.loop-i-test.is, known.len.ensures.value)) found))
+
+  pub recorder-impl-Recorder-T-record-returns-clause-payload : needs.recorder-impl-Recorder-T-record-returns-clause-payload-goal {𝓁}
+  recorder-impl-Recorder-T-record-returns-clause-payload generics known =
+      let (noted, are, counted) = known.note_cues.ensures.noted in
+      let before = known.if-eq-2.self in
+      let was = known.args.simulated.old in
+      let cues_are : known.borrow-write_records.new.cues ≡ known.args.self.old.cues ++ noted =
+            known.write_records-payload.ensures.keeps_cues
+            ∙ (elim known.if-eq-2.branch [
+                | inl way ↦ ap (λ it. it.cues) way.self-is ∙ way.change_every_slot.ensures.value.0
+                | inr way ↦ ap (λ it. it.cues) way.self-is
+              ])
+            ∙ are in
+      let cues_there : known.deref.result.now ≡ known.args.self.old.cues ++ noted = known.deref.ensures.value ∙ cues_are in
+      let written = known.write_records-payload.result in
+      let all_is : known.borrow-write_cues.new.bits
+            ≡ written.bits ++ (cues_bits was.frame (known.args.self.old.cues ++ noted) ++ (false ∷ [])) =
+            ap (λ it. it.bits) (known.write_cues.ensures.value
+              ∙ ap (λ it. append written (cues_bits was.frame it ++ (false ∷ []))) cues_there) in
+      (before.changes.destroyed.listed, before.changes.changed.listed, known.write_records-payload.result.bits, noted,
+        all_is ∙ sym (append_assoc written.bits (cues_bits was.frame (known.args.self.old.cues ++ noted)) (false ∷ [])),
+        subst (Each IsShort) are known.ranges-returned-self.self-invariant.short,
+        ap (λ it. it.cues) known.end-self ∙ known.clear-2.ensures.empties, known.ranges-self.value-changes-changed-invariant.once, counted,
+        λ full. elim known.if-eq-2.branch [
+          | inl way ↦
+              let (_, none_gone, every) = way.change_every_slot.ensures.value in
+              (ap (λ it. it.changes.destroyed.listed) way.self-is ∙ none_gone,
+                λ slot below. ap (λ it. is_some (place_of it.changes.changed.listed slot)) way.self-is
+                  ∙ every slot (omega (below, way.slot_count.ensures.value,
+                      ap (λ it. length it.slots.now.slots) known.take_changes.ensures.others)))
+          | inr way ↦ absurd (grind (way.if-eq-2.is, known.eq-2.ensures.value, full))
+          ],
+        let starts : known.borrow-write_cues.new.cursor ≡ known.write_records-payload.result.cursor =
+              ap (λ it. it.cursor) known.write_cues.ensures.value in
+        let writes = subst (λ it. AllPortable (generics.C-Components.portable it.schema.now.components)
+              (generics.C-Components.words_in it.schema.now.components known.this-call.ends it.registry.now) it.slots.now.slots
+              it.schema.now.archetypes
+            → (known.write_records-payload.result.cursor ≡ 0) × AreRecords (λ index. generics.C-Components.encoded it.schema.now.components index
+                  (record { current = it.frame; baseline = 0 }) None)
+                (generics.C-Components.portable it.schema.now.components)
+                (generics.C-Components.words_in it.schema.now.components known.this-call.ends it.registry.now) it.registry.now
+                it.slots.now.slots it.schema.now.archetypes before.changes.destroyed.listed before.changes.changed.listed
+                known.write_records-payload.result.bits)
+          known.take_changes.ensures.others known.write_records-payload.ensures.writes in
+        λ all_portable. let (at_start, are) = writes all_portable in (starts ∙ at_start, are))

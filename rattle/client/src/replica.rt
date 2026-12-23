@@ -2,7 +2,7 @@ use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
 use component::{Capacity, Archetype, ArchetypeId, Components, FrameData, FrameView, Interpolation, changed_components};
-use cue::{Cues, Played};
+use cue::{Cues, PlayCues, Played};
 use record::ReceivedCue;
 use registry::Registry;
 use schema::guarded;
@@ -13,10 +13,12 @@ use crate::errors::Errors;
 use crate::float::plain_single;
 use crate::layout::place_of;
 use crate::options::Mode;
+use crate::predicted::Predicted;
 use crate::ring::{Kept, Ring};
 
 ghost { from Rattle.registry.specs use alive };
-ghost { from native.List use length };
+ghost { from native.List use get_elem?, length };
+ghost { from Rattle.client.types use Played, Refused };
 
 /// An entity of the server's, as the client knows it.
 #[derive(Drop)]
@@ -30,18 +32,24 @@ pub(crate) struct Replica<V: Drop> {
     pub played: Vec<PlayedCue<V>>,
 }
 
-/// What came from the server.
+/// What came from the server. Only its own functions change it, by the steps that `agreement` proves its theorem for.
 #[derive(Drop)]
 pub(crate) struct Received {
     /// The last frame that anything came of. 0 before the first state is in.
-    pub frame: u32,
+    frame: u32,
     /// Whether the entity still exists there.
-    pub exists: bool,
+    exists: bool,
     states: Ring<()>,
     /// The state that the last update was relative to, which the server may go on to use after `states` has lost it.
     referred: u32,
     saved_frame: u32,
     saved: FrameData,
+    /// As the server counts on, so that it knows which state the client loses when it gets another one.
+    ghost mirrored: { states.capacity.frames ≡ 64 },
+    /// If the state of the saved frame is in `states` too, it is the same.
+    ghost saved_once: {
+        (kept : _) → specs.kept_in states saved_frame ≡ Some kept → specs.existing_of (Some kept) ≡ Some saved
+    },
 }
 
 /// What it takes to show the entity in one of the modes.
@@ -60,24 +68,6 @@ pub(crate) struct Buffered<V: Drop> {
     pub applied_frame: u32,
     /// Cues of frames that weren't shown yet.
     pub cues: Vec<ReceivedCue<V>>,
-}
-
-#[derive(Drop)]
-pub(crate) struct Predicted {
-    /// What was predicted for each frame, and which version of that it is, since frames are predicted again.
-    pub states: Ring<u64>,
-    /// What was displayed of each frame.
-    pub displayed: Ring<Displayed>,
-    /// Go back to this frame before the next one is predicted. 0 if there is nothing to correct.
-    pub rollback: u32,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Displayed {
-    /// The version of the predicted state that this was made from.
-    pub version: u64,
-    /// It is not quite the predicted state, but leads there from what was displayed before.
-    pub is_adjusted: bool,
 }
 
 #[derive(Drop)]
@@ -121,8 +111,10 @@ pub(crate) enum CueOutcome {
     Played(usize),
     /// It was played before, when it was only predicted.
     Confirmed(usize),
-    /// It can't be played, or there was nothing new.
-    Nothing,
+    /// It was played before, and that isn't news.
+    Known,
+    /// There is no entity to play it on, or its codec didn't.
+    Refused,
 }
 
 fn find_state<'a, V: Drop>(
@@ -135,13 +127,18 @@ fn find_state<'a, V: Drop>(
     match (state, following) {
         (StateOf::Received(frame), _) => received.state_at(frame),
         (StateOf::Buffered(frame), Following::Buffered(buffered)) => existing(buffered.states.get(frame)),
-        (StateOf::Predicted(frame), Following::Predicted(predicted)) => existing(predicted.states.get(frame)),
+        (StateOf::Predicted(frame), Following::Predicted(predicted)) => existing(predicted.predicted(frame)),
         _ => None,
     }
 }
 
 impl<V: Drop> Replica<V> {
-    pub fn new(archetype_id: ArchetypeId, archetype: &Archetype, following: Following<V>) -> Replica<V> {
+    pub fn new(archetype_id: ArchetypeId, archetype: &Archetype, following: Following<V>) -> Replica<V>
+        ensures fresh {
+            (result.archetype ≡ archetype_id) × (result.received.states.words.width ≡ archetype.now.words)
+            × ((frame : ℕ) → specs.received_at result.received frame ≡ None)
+        }
+    {
         Replica {
             archetype: archetype_id,
             applied: 0,
@@ -225,7 +222,7 @@ impl<V: Drop> Replica<V> {
     }
 
     /// Shows a cue, unless it was shown already.
-    pub fn play_cue<Q: Cues<Value = V>>(
+    pub fn play_cue<Q: PlayCues<Value = V>>(
         &mut self,
         registry: &mut Registry,
         cues: &Q,
@@ -234,33 +231,66 @@ impl<V: Drop> Replica<V> {
         late_seconds: f32,
         is_confirmed: bool,
         resimulation: u64,
-    ) -> CueOutcome {
-        for i in 0..self.played.len() {
-            let Some(played) = self.played.get_mut(i) else {
-                break;
-            };
-            if played.frame == cue.frame && cues.same(&played.value, &cue.value) {
-                let is_news = is_confirmed && !played.is_confirmed;
-                played.is_confirmed = played.is_confirmed || is_confirmed;
-                played.seen_in = resimulation;
-                return if is_news { CueOutcome::Confirmed(i) } else { CueOutcome::Nothing };
-            }
+    ) -> CueOutcome
+        ensures received { (self.new.received ≡ self.old.received) × (self.new.archetype ≡ self.old.archetype) }
+        ensures following { self.new.following ≡ self.old.following }
+        ensures once {
+            (place : ℕ) → result ≡ Played place
+            → specs.IsNews (Q-Cues.differ cues.now) self.old.played cue.frame cue.value (length self.old.played)
+              × (self.new.played ≡ self.old.played ++ [ record { frame = cue.frame; value = cue.value; is_confirmed = is_confirmed; seen_in = resimulation } ])
+        }
+        ensures heard {
+            (result ≡ Refused → ⊥)
+            → (place : ℕ) × (it : _) × (get_elem? self.new.played place ≡ Some it) × (it.frame ≡ cue.frame)
+              × (is_confirmed ≡ true → it.is_confirmed ≡ true)
+        }
+        ensures again { ((place : ℕ) → result ≡ Played place → ⊥) → length self.new.played ≡ length self.old.played }
+        ensures handles {
+            specs.IsHandled (Q-PlayCues.Plays cues.now) entity cue.frame cue.value (specs.frames_played self.old.played) registry.old
+              (specs.frames_played self.new.played) registry.new
+        }
+    {
+        if let Some(place) = self.place_of_cue(cues, cue.frame, &cue.value) {
+            let played = &mut self.played[place];
+            let is_news = is_confirmed && !played.is_confirmed;
+            played.is_confirmed = played.is_confirmed || is_confirmed;
+            played.seen_in = resimulation;
+            return if is_news { CueOutcome::Confirmed(place) } else { CueOutcome::Known };
         }
         let Some(entity) = entity else {
-            return CueOutcome::Nothing;
+            return CueOutcome::Refused;
         };
         let played = Played { frame: cue.frame, late_seconds };
         if !registry.is_alive(entity) || !cues.play(registry, entity, &cue.value, played) {
-            return CueOutcome::Nothing;
+            return CueOutcome::Refused;
         }
         let ReceivedCue { frame, value } = cue;
         self.played.push(PlayedCue { frame, value, is_confirmed, seen_in: resimulation });
         CueOutcome::Played(self.played.len() - 1)
     }
 
+    /// Where the cue is, if it was played already.
+    fn place_of_cue<Q: Cues<Value = V>>(&self, cues: &Q, frame: u32, value: &V) -> Option<usize>
+        ensures within { (place : ℕ) → result ≡ Some place → place < length self.now.played }
+        ensures there {
+            (place : ℕ) → result ≡ Some place → (it : _) × (get_elem? self.now.played place ≡ Some it) × (it.frame ≡ frame)
+        }
+        ensures none {
+            result ≡ None → specs.IsNews (Q-Cues.differ cues.now) self.now.played frame value.now (length self.now.played)
+        }
+    {
+        for i in 0..self.played.len() {
+            let played = &self.played[i];
+            if played.frame == frame && cues.same(&played.value, value) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// Takes back the predicted cues of these frames that didn't come up again in this resimulation, or that the server
     /// hasn't confirmed if none is given. Each is given to `taken_back`.
-    pub fn roll_back_cues<Q: Cues<Value = V>, F: FnMut(&PlayedCue<V>) + Unconditional + Drop>(
+    pub fn roll_back_cues<Q: PlayCues<Value = V>, F: FnMut(&PlayedCue<V>) + Unconditional + Drop>(
         &mut self,
         registry: &mut Registry,
         cues: &Q,
@@ -269,7 +299,9 @@ impl<V: Drop> Replica<V> {
         last: u32,
         resimulation: Option<u64>,
         mut taken_back: F,
-    ) {
+    )
+        ensures received { (self.new.received ≡ self.old.received) × (self.new.archetype ≡ self.old.archetype) }
+    {
         self.played.retain(|played| {
             let is_wrong = !played.is_confirmed
                 && first <= played.frame
@@ -312,7 +344,7 @@ impl<V: Drop> Replica<V> {
         let Following::Predicted(predicted) = &self.following else {
             return None;
         };
-        let kept = predicted.states.get(frame)?;
+        let kept = predicted.predicted(frame)?;
         if !kept.exists || kept.state.tags != state.tags || kept.state.present != state.present {
             return Some(Contradiction::Presence);
         }
@@ -350,6 +382,11 @@ impl<V: Drop> Replica<V> {
         state: Option<FrameView<'_>>,
     )
         requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        ensures received { (self.new.received ≡ self.old.received) × (self.new.archetype ≡ self.old.archetype) }
+        ensures waiting {
+            (specs.cues_of self.new.following ≡ specs.cues_of self.old.following)
+            × (specs.is_buffered self.new.following ≡ specs.is_buffered self.old.following)
+        }
         ensures there {
             (old : _) → specs.buffered_of self.old.following ≡ Some old → (frame ≡ 0 → ⊥)
             → (new : _) × (specs.buffered_of self.new.following ≡ Some new) × specs.SameShape old new
@@ -431,6 +468,7 @@ impl<V: Drop> Buffered<V> {
     )
         requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
         ensures shape { specs.SameShape self.old.states self.new.states }
+        ensures cues { self.new.cues ≡ self.old.cues }
         ensures there {
             (frame ≡ 0 → ⊥) → length from.words.now ≡ self.old.states.words.width
             → specs.is_some (specs.kept_in self.new.states frame) ≡ true
@@ -480,18 +518,19 @@ impl<V: Drop> Buffered<V> {
     }
 }
 
-impl Predicted {
-    pub fn new(capacity: Capacity, archetype: &Archetype) -> Predicted
-    {
-        Predicted {
-            states: Ring::new(capacity, archetype.words()),
-            displayed: Ring::new(capacity, archetype.words()),
-            rollback: 0,
-        }
-    }
-}
-
 impl Received {
+    pub fn frame(&self) -> u32
+        ensures { result ≡ self.now.frame }
+    {
+        self.frame
+    }
+
+    pub fn exists(&self) -> bool
+        ensures { result ≡ self.now.exists }
+    {
+        self.exists
+    }
+
     /// The last state that came, unless the entity is gone.
     pub fn latest(&self) -> Option<FrameView<'_>>
         ensures { specs.data_in result ≡ specs.received_at self.now self.now.frame }
@@ -512,7 +551,7 @@ impl Received {
     /// Keeps this state until an update refers to another one.
     pub fn refer_to(&mut self, frame: u32)
         ensures {
-            (self.new.frame ≡ self.old.frame)
+            (self.new.frame ≡ self.old.frame) × (self.new.states ≡ self.old.states) × (self.new.referred ≡ frame)
             × ((other : ℕ) → specs.received_at self.new other ≡ specs.received_at self.old other)
         }
     {
@@ -524,8 +563,15 @@ impl Received {
             (frame ≡ 0 → ⊥) → length state.words.now ≡ self.old.states.words.width
             → specs.received_at self.new frame ≡ Some (specs.data_of state)
         }
+        ensures takes_in {
+            (frame ≡ 0 → ⊥) → length state.words.now ≡ self.old.states.words.width
+            → specs.TakesInOver self.old.referred self.old self.new frame (specs.data_of state)
+        }
         ensures latest { (self.new.frame ≡ frame) × (self.new.exists ≡ true) }
+        ensures others { specs.KeepsOrForgets self.old self.new frame }
+        ensures width { self.new.states.words.width ≡ self.old.states.words.width }
         ensures referred { (self.new.referred ≡ self.old.referred) × specs.KeepsReferred self.old self.new frame }
+        ensures history { specs.KeepsUnshared self.old self.new frame }
     {
         self.make_room_for(frame);
         self.states.put(frame, state, ());
@@ -537,7 +583,10 @@ impl Received {
     pub fn put_nothing(&mut self, frame: u32)
         ensures gone { (frame ≡ 0 → ⊥) → specs.received_at self.new frame ≡ None }
         ensures latest { (self.new.frame ≡ frame) × (self.new.exists ≡ false) }
+        ensures others { specs.KeepsOrForgets self.old self.new frame }
+        ensures width { self.new.states.words.width ≡ self.old.states.words.width }
         ensures referred { (self.new.referred ≡ self.old.referred) × specs.KeepsReferred self.old self.new frame }
+        ensures history { specs.KeepsUnshared self.old self.new frame }
     {
         self.make_room_for(frame);
         self.states.put_nothing(frame, ());
@@ -545,23 +594,33 @@ impl Received {
         self.exists = false;
     }
 
-    /// Saves the state that the server may still refer to, if this frame takes its place.
+    /// Saves the state that the server may still refer to, if this frame takes its place. What was saved of this frame
+    /// itself is of no use any more.
     fn make_room_for(&mut self, frame: u32)
         ensures same {
             (self.new.states ≡ self.old.states) × (self.new.referred ≡ self.old.referred)
         }
+        ensures not_saved { self.new.saved_frame ≡ frame → frame ≡ 0 }
+        ensures received {
+            (other : ℕ) → (other ≡ frame → ⊥)
+            → (specs.received_at self.new other ≡ specs.received_at self.old other) ⊎ (specs.received_at self.new other ≡ None)
+        }
         ensures saves {
             (state : _) → specs.received_at self.old self.old.referred ≡ Some state
+            → (frame ≡ self.old.referred → ⊥)
             → (specs.kept_in self.old.states self.old.referred ≡ None)
               ⊎ (self.old.referred % self.old.states.capacity.frames ≡ frame % self.old.states.capacity.frames)
             → (self.new.saved_frame ≡ self.old.referred) × (self.new.saved ≡ state)
         }
     {
-        if self.referred == 0 || self.states.frame_in_place_of(frame) != self.referred {
+        if self.saved_frame == frame {
+            self.saved_frame = 0;
+        }
+        if self.referred == 0 || self.referred == frame || self.states.frame_in_place_of(frame) != self.referred {
             return;
         }
-        if let Some(kept) = self.states.get(self.referred) {
-            self.saved.copy_from(kept.state);
+        if let Some(state) = existing(self.states.get(self.referred)) {
+            self.saved.copy_from(state);
             self.saved_frame = self.referred;
         }
     }

@@ -1,0 +1,74 @@
+-- A cue stays pending until it is taken back on purpose.
+
+from RattleGenerated.Prelude use ThisTarget
+mod PendingCues ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌,
+    ◌⊎◌, ◌∷◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_take, take_written
+from Rattle.server.types use pending_cues-PendingCue as PendingCue
+from Rattle.wire.specs use append
+from native.List use get_elem?, length-take, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+take_front : {A : Type 0} (front back : List A) (n : ℕ) → n ≤ length front → take n (front ++ back) ≡ take n front
+take_front front back zero _ = refl
+take_front [] back (suc n) fits = absurd (omega (fits))
+take_front (one ∷ front) back (suc n) fits = ap (λ it. one ∷ it) (take_front front back n (omega (fits)))
+
+in_front : {A : Type 0} (list : List A) (n at : ℕ) {x : A} → get_elem? (take n list) at ≡ Some x → at < n
+in_front list n at found = omega only (at_bound (take n list) at found, length-take n list)
+
+pub pending_cues-impl-PendingCues-add-returns {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.pending_cues-impl-PendingCues-add-returns-goal {𝓁}
+pending_cues-impl-PendingCues-add-returns known =
+    let old = known.args.self.old in
+    let mid = known.if-pending-len.self-all in
+    let front : take old.pending mid ≡ take old.pending old.all = elim known.if-pending-len.branch [
+          | inl way ↦
+              ap (take old.pending) (way.self-all-is ∙ way.push.ensures.value)
+              ∙ take_front old.all _ old.pending known.ranges.self-invariant.within
+          | inr way ↦ ap (take old.pending) way.self-all-is
+          ] in
+    let written : known.borrow-deref_mut.new ≡ set mid old.pending known.borrow-cue.new =
+          sym known.deref_mut-cue.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it old.pending known.borrow-cue.new) known.deref_mut-cue.ensures.before in
+    let there : get_elem? mid old.pending ≡ Some known.element-value.value =
+          ap (λ it. get_elem? it old.pending) (sym known.deref_mut-cue.ensures.before) ∙ known.element-value.is in
+    let cue_is = known.end-cue ∙ ap (λ it. record {
+            frame = known.args.frame; expires = known.args.expires; kind = known.args.kind; value = it
+          }) (known.write_buffer_bits.ensures.value ∙ ap (λ it. append it known.args.value.now.bits) known.clear.ensures.value) in
+    ap (λ it. take it.pending it.all) known.end-self
+    ∙ ap (λ n. take n known.borrow-deref_mut.new) {x = old.pending + 1} {y = suc old.pending} omega
+    ∙ ap (take (suc old.pending)) written ∙ take_written mid old.pending known.borrow-cue.new (at_bound mid old.pending there)
+    ∙ ap (λ it. it ++ [ known.borrow-cue.new ]) front ∙ ap (λ it. take old.pending old.all ++ [ it ]) cue_is
+
+pub pending_cues-impl-PendingCues-retain-returns-clause-keeps {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.pending_cues-impl-PendingCues-retain-returns-clause-keeps-goal {𝓁}
+pending_cues-impl-PendingCues-retain-returns-clause-keeps generics known cue (at, found) =
+    let old = known.args.self.old in
+    let below : at < old.pending = in_front old.all old.pending at found in
+    let kept = known.move_kept_to_front-pending in
+    let was = ap (λ it. get_elem? it at) known.deref_mut.ensures.before ∙ sym (at_take old.all old.pending at below) ∙ found in
+    elim (kept.ensures.keeps at cue below was) [
+      | inl (place, inside, there) ↦
+          inl (place, ap (λ it. get_elem? (take it.pending it.all) place) known.end-self
+            ∙ at_take known.borrow-deref_mut.new kept.result place inside
+            ∙ ap (λ it. get_elem? it place) (sym known.deref_mut.ensures.after) ∙ there)
+      | inr refused ↦ inr refused
+      ]
+
+pub pending_cues-impl-PendingCues-retain-returns-clause-drops {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.pending_cues-impl-PendingCues-retain-returns-clause-drops-goal {𝓁}
+pending_cues-impl-PendingCues-retain-returns-clause-drops generics known cue (place, found) =
+    let old = known.args.self.old in
+    let kept = known.move_kept_to_front-pending in
+    let there = sym (ap (λ it. get_elem? (take it.pending it.all) place) known.end-self) ∙ found in
+    let inside : place < kept.result = in_front known.borrow-deref_mut.new kept.result place there in
+    let ((at, below, was), said) = kept.ensures.drops place cue inside
+          (ap (λ it. get_elem? it place) known.deref_mut.ensures.after
+            ∙ sym (at_take known.borrow-deref_mut.new kept.result place inside) ∙ there) in
+    ((at, at_take old.all old.pending at below ∙ ap (λ it. get_elem? it at) (sym known.deref_mut.ensures.before) ∙ was), said)

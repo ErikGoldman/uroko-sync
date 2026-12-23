@@ -8,12 +8,15 @@ from RattleGenerated.Prelude use inl, inr, refl, ℕ, ◌<◌, ◌≡◌, ◌⊎
 from Rattle.server.crate.needs use
     subscribers-impl-Changes-note-loop-i-preserved-goal, subscribers-impl-Changes-note-loop-i-2-init-goal,
     subscribers-impl-Changes-note-loop-i-2-preserved-goal, subscribers-impl-Changes-note-returns-clause-changed-goal,
-    subscribers-impl-Subscribers-note-loop-place-preserved-goal, subscribers-impl-Subscribers-note-returns-clause-noted-goal
-from Rattle.server.crate.proofs.Changes use listed_after_add
+    subscribers-impl-Subscribers-note-loop-place-preserved-goal,
+    subscribers-impl-Subscribers-note-returns-clause-noted-goal,
+    subscribers-impl-Subscribers-take-returns-goal
+from Rattle.server.crate.proofs.Records use lent_at
+from Rattle.server.crate.proofs.SlotSet use listed_after_add
 from Rattle.server.crate.proofs.Lists use below_or_at, found_inside, get_set_elsewhere, get_set_here, length_set
 from RattleGenerated.Prelude use List, None, Option, Some, [], length, ◌∷◌, ◌≤◌, ◌+◌, ◌%◌
 from native.List use get_elem?, set
-from std.Path use ap, subst, ◌∙◌
+from std.Path use ap, subst, sym, ◌∙◌
 from RattleLanguage.Target use address_space
 from Rattle.server.specs use Notes
 from Rattle.core.specs.Lemmas.Auto use with_elements
@@ -135,3 +138,17 @@ subscribers-impl-Subscribers-note-returns-clause-noted known = λ id old found.
     let (new, there, noted) =
       known.loop-place.invariant.2 id old (omega (inside, known.loop-place-test.is, known.len.ensures.value)) found in
     (new, grind (there, known.end-self), noted)
+
+pub subscribers-impl-Subscribers-take-returns {𝓁} : subscribers-impl-Subscribers-take-returns-goal {𝓁}
+subscribers-impl-Subscribers-take-returns known = λ old found.
+    let id = known.args.id.field-0 in
+    let (was, now) = lent_at known.deref_mut.result id known.get_mut-changes.result known.in-Some.field-0
+          known.get_mut-changes.ensures.value known.in-Some.is in
+    let there : get_elem? known.args.self.old.all id ≡ Some known.in-Some.field-0.old =
+          ap (λ it. get_elem? it id) (sym known.deref_mut.ensures.before) ∙ was in
+    let same : known.in-Some-get_mut.field-0 ≡ old = grind (there, found, known.in-Some-get_mut.is) in
+    (known.swap.ensures.unnamed-2 ∙ same,
+      (known.borrow-changes.new,
+      ap (λ it. get_elem? it.all id) known.end-self ∙ ap (λ it. get_elem? it id) (sym known.deref_mut.ensures.after)
+        ∙ now ∙ ap Some known.end-value-field-0,
+      known.clear.ensures.value.0, known.clear.ensures.value.1))

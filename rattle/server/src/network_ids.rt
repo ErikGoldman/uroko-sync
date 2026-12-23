@@ -1,5 +1,7 @@
 use component::NetworkId;
 
+ghost { from native.List use length };
+
 /// What an entity is called on the wire, and how often that number was used before.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct WireId {
@@ -10,17 +12,10 @@ pub(crate) struct WireId {
 const MAX_NUMBERS: usize = NetworkId::MAX_WIRE_ID as usize;
 
 #[derive(Clone, Copy)]
-enum Entry {
-    /// Names an entity, or one whose destruction the client hasn't acknowledged yet.
-    Used,
-    /// The next free number, or 0.
-    Free(u32),
-}
-
-#[derive(Clone, Copy)]
 struct Number {
     version: u32,
-    entry: Entry,
+    /// Whether it names an entity, or one whose destruction the client hasn't acknowledged yet.
+    is_in_use: bool,
 }
 
 /// One client's names for entities. A number isn't used again until the client knows that its entity is gone.
@@ -28,47 +23,69 @@ struct Number {
 pub(crate) struct NetworkIds {
     /// The first one, whose number is 1, is at 0.
     numbers: Vec<Number>,
-    first_free: u32,
+    /// The places of those that aren't in use. The one that was freed last is used first.
+    free: Vec<u32>,
+    ghost unused: { specs.AreUnusedNumbers numbers free },
+    ghost once: { specs.HasOnce free },
+    ghost few: { length numbers < 2 ^ 32 - 1 },
 }
 
 impl NetworkIds {
-    pub fn new() -> NetworkIds {
-        NetworkIds { numbers: Vec::new(), first_free: 0 }
+    pub fn new() -> NetworkIds
+        ensures { (number : ℕ) → specs.is_in_use result number ≡ false }
+    {
+        NetworkIds { numbers: Vec::new(), free: Vec::new() }
     }
 
     /// None if more entities are replicated to the client than there are numbers.
-    pub fn allocate(&mut self) -> Option<WireId> {
-        if let Some(reused) = self.reuse() {
-            return Some(reused);
+    pub fn allocate(&mut self) -> Option<WireId>
+        ensures fresh {
+            (id : _) → result ≡ Some id
+            → 0 < id.number × (specs.is_in_use self.old id.number ≡ false) × (specs.is_in_use self.new id.number ≡ true)
+        }
+        ensures others {
+            (id : _) (other : ℕ) → result ≡ Some id → (other ≡ id.number → ⊥)
+            → specs.is_in_use self.new other ≡ specs.is_in_use self.old other
+        }
+    {
+        if let Some(place) = self.free.pop() {
+            let reused = &mut self.numbers[place as usize];
+            reused.is_in_use = true;
+            return Some(WireId { number: place + 1, version: reused.version });
         }
         let count = self.numbers.len();
         if count >= MAX_NUMBERS {
             return None;
         }
-        self.numbers.push(Number { version: 1, entry: Entry::Used });
+        self.numbers.push(Number { version: 1, is_in_use: true });
         Some(WireId { number: count as u32 + 1, version: 1 })
     }
 
-    fn reuse(&mut self) -> Option<WireId> {
-        let number = self.first_free;
-        let taken = self.numbers.get_mut((number as usize).checked_sub(1)?)?;
-        if let Entry::Free(next) = taken.entry {
-            self.first_free = next;
+    fn is_in_use(&self, number: u32) -> bool
+        ensures { result ≡ specs.is_in_use self.now number }
+        ensures within { result ≡ true → 0 < number × (number - 1 < length self.now.numbers) }
+    {
+        if number == 0 {
+            return false;
         }
-        taken.entry = Entry::Used;
-        Some(WireId { number, version: taken.version })
+        match self.numbers.get(number as usize - 1) {
+            Some(named) => named.is_in_use,
+            None => false,
+        }
     }
 
-    /// Does nothing for a number that was never given out.
-    pub fn free(&mut self, number: u32) {
-        let Some(index) = (number as usize).checked_sub(1) else {
+    /// Does nothing for a number that isn't in use.
+    pub fn free(&mut self, number: u32)
+        ensures freed { specs.is_in_use self.new number ≡ false }
+        ensures others { (other : ℕ) → (other ≡ number → ⊥) → specs.is_in_use self.new other ≡ specs.is_in_use self.old other }
+    {
+        if !self.is_in_use(number) {
             return;
-        };
-        let Some(freed) = self.numbers.get_mut(index) else {
-            return;
-        };
+        }
+        let place = number - 1;
+        let freed = &mut self.numbers[place as usize];
         freed.version = if freed.version == u32::MAX { 1 } else { freed.version + 1 };
-        freed.entry = Entry::Free(self.first_free);
-        self.first_free = number;
+        freed.is_in_use = false;
+        self.free.push(place);
     }
 }

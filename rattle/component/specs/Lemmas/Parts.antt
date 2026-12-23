@@ -13,7 +13,7 @@ mod _ {A : Type 0} where
   take_front [] ys (suc n) fits = absurd (omega (fits))
   take_front (x ∷ xs) ys (suc n) fits = ap (λ it. x ∷ it) (take_front xs ys n (omega (fits)))
 
-  in_front : (xs ys : List A) (start end : ℕ) → end ≤ length xs → between (xs ++ ys) start end ≡ between xs start end
+  pub in_front : (xs ys : List A) (start end : ℕ) → end ≤ length xs → between (xs ++ ys) start end ≡ between xs start end
   in_front xs ys start end fits = ap (drop start) (take_front xs ys end fits)
 
   pub in_back : (xs ys : List A) (start end : ℕ) → length xs ≤ start
@@ -23,7 +23,7 @@ mod _ {A : Type 0} where
   in_back (x ∷ xs) ys (suc start) zero past = grind (drop-nil (start - length xs))
   in_back (x ∷ xs) ys (suc start) (suc end) past = grind (in_back xs ys start end (omega (past)))
 
-  whole_part : (part back : List A) (n : ℕ) → n ≡ length part → take n (part ++ back) ≡ part
+  pub whole_part : (part back : List A) (n : ℕ) → n ≡ length part → take n (part ++ back) ≡ part
   whole_part [] back zero _ = refl
   whole_part [] back (suc n) same = absurd (omega (same))
   whole_part (x ∷ part) back zero same = absurd (omega (same))

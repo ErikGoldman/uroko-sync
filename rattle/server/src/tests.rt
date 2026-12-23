@@ -27,7 +27,7 @@ fn the_newest_input_is_selected_and_the_last_one_is_reused_when_none_comes() {
 }
 
 fn records(count: usize) -> Vec<SentRecord> {
-    vec![SentRecord { entity: Entity::default(), destroys: false }; count]
+    vec![SentRecord { entity: Entity::default(), destroys: None }; count]
 }
 
 /// Sends a packet in this frame, and returns its id and the frame of the packet that isn't waited for any more.

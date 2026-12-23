@@ -5,15 +5,17 @@ mod SlotSet ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌≤◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌≤◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌⊎◌
 from Rattle.core.specs.Lemmas.Auto use with_elements
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
 from Rattle.server.crate.needs use
     slot_set-impl-SlotSet-add-invariant_of-self-goal, slot_set-impl-SlotSet-add-loop-self-preserved-goal,
-    slot_set-impl-SlotSet-add-returns-goal, slot_set-impl-SlotSet-clear-in_bounds-value-goal,
+    slot_set-impl-SlotSet-add-returns-goal, slot_set-impl-SlotSet-add-returns-clause-stays-goal,
+    slot_set-impl-SlotSet-add-returns-clause-there-goal, slot_set-impl-SlotSet-clear-in_bounds-value-goal,
     slot_set-impl-SlotSet-clear-loop-slot-preserved-goal, slot_set-impl-SlotSet-contains-returns-goal,
     slot_set-impl-SlotSet-retain-in_bounds-value-goal, slot_set-impl-SlotSet-retain-invariant_of-self-goal,
-    slot_set-impl-SlotSet-retain-loop-slot-preserved-goal
+    slot_set-impl-SlotSet-retain-loop-slot-preserved-goal, slot_set-impl-SlotSet-retain-returns-goal
 from Rattle.storage.specs.Lemmas.Lists use eqb_itself, no_place, pushed_distinct
 from Rattle.storage.specs.Lists use IsIn, NoneTwice, is_some, one_further, place_of
 from native.List use elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, lengths
@@ -51,6 +53,16 @@ placed_after_push (first ∷ rest) n new k =
     let (apart, rest_new) = unplaced_rest first n rest new in
     grind (is_some-one_further, placed_after_push rest n rest_new k, apart)
 
+-- What `SlotSet::add` leaves: the slot, and all that was there.
+added_to : (old : List ℕ) (slot k : ℕ) (was : Bool) → is_some (place_of old slot) ≡ was
+    → (is_some (place_of old k) || eqb k slot) ≡ true → is_some (place_of (cond was old (old ++ [ slot ])) k) ≡ true
+added_to old slot k true was either = grind (was, either)
+added_to old slot k false was either = grind (placed_after_push old slot (none_if_not_some _ was) k, either)
+
+pub listed_after_add : (old : List ℕ) (slot k : ℕ) → (is_some (place_of old k) || eqb k slot) ≡ true
+    → is_some (place_of (cond (is_some (place_of old slot)) old (old ++ [ slot ])) k) ≡ true
+listed_after_add old slot k either = added_to old slot k _ refl either
+
 pub slot_set-impl-SlotSet-contains-returns {𝓁} : slot_set-impl-SlotSet-contains-returns-goal {𝓁}
 slot_set-impl-SlotSet-contains-returns known =
     grind (with_elements, known.ranges.self-invariant.marks known.args.slot)
@@ -80,6 +92,15 @@ slot_set-impl-SlotSet-add-returns known =
       | inl way ↦ grind (listed, way.if-not-deref.is, way.push-then-not-deref.ensures.value, way.self-listed-is)
       | inr way ↦ grind (listed, way.if-not-deref.is, way.self-listed-is)
     ]
+
+pub slot_set-impl-SlotSet-add-returns-clause-there {𝓁} : slot_set-impl-SlotSet-add-returns-clause-there-goal {𝓁}
+slot_set-impl-SlotSet-add-returns-clause-there known =
+    let slot = known.args.slot in
+    grind (listed_after_add known.args.self.old.listed slot slot (grind (eqb_itself slot)), slot_set-impl-SlotSet-add-returns known)
+
+pub slot_set-impl-SlotSet-add-returns-clause-stays {𝓁} : slot_set-impl-SlotSet-add-returns-clause-stays-goal {𝓁}
+slot_set-impl-SlotSet-add-returns-clause-stays known = λ other was.
+    grind (listed_after_add known.args.self.old.listed known.args.slot other (grind (was)), slot_set-impl-SlotSet-add-returns known)
 
 pub slot_set-impl-SlotSet-add-invariant_of-self {𝓁} : slot_set-impl-SlotSet-add-invariant_of-self-goal {𝓁}
 slot_set-impl-SlotSet-add-invariant_of-self known =
@@ -185,6 +206,10 @@ nothing_after : (list : List ℕ) → list ++ [] ≡ list
 nothing_after [] = refl
 nothing_after (first ∷ rest) = ap (λ list. first ∷ list) (nothing_after rest)
 
+still_there : (kept rest : List ℕ) (slot k : ℕ) → is_some (place_of (kept ++ (slot ∷ rest)) k) ≡ true → (k ≡ slot → ⊥)
+    → is_some (place_of (kept ++ rest) k) ≡ true
+still_there kept rest slot k there apart = grind (placed_with kept rest slot k, there, apart)
+
 pub slot_set-impl-SlotSet-retain-loop-slot-preserved {𝓁} : slot_set-impl-SlotSet-retain-loop-slot-preserved-goal {𝓁}
 slot_set-impl-SlotSet-retain-loop-slot-preserved generics known =
     let slot = known.in-Some.field-0.now in
@@ -194,18 +219,32 @@ slot_set-impl-SlotSet-retain-loop-slot-preserved generics known =
           grind (known.next.ensures.value, known.in-Some.is) in
     let once : NoneTwice (kept ++ (slot ∷ rest)) =
           subst (λ list. NoneTwice (kept ++ list)) first known.loop-slot.invariant.0 in
+    let listed_before = λ (k : ℕ) (listed : is_some (place_of known.args.self.old.listed k) ≡ true).
+          subst (λ list. (is_some (place_of (kept ++ list) k) ≡ true) ⊎ generics.F-Fn.post known.args.keep k false) first
+            (known.loop-slot.invariant.2 k listed) in
     elim known.if-keep.branch [
       | inl way ↦
           let same : known.if-keep.self-listed ++ rest ≡ kept ++ (slot ∷ rest) =
                 ap (λ list. list ++ rest) (way.self-listed-is ∙ way.push.ensures.value) ∙ moved_over kept rest slot in
           (subst NoneTwice (sym same) once,
-           λ k. grind (same, first, known.loop-slot.invariant.1 k, way.self-is_listed-is))
+           λ k. grind (same, first, known.loop-slot.invariant.1 k, way.self-is_listed-is),
+           λ k listed. subst (λ list. (is_some (place_of list k) ≡ true) ⊎ generics.F-Fn.post known.args.keep k false) (sym same)
+             (listed_before k listed))
       | inr way ↦
           let gone = no_place (kept ++ rest) slot (not_left kept rest slot once) in
           (subst (λ list. NoneTwice (list ++ rest)) (sym way.self-listed-is) (distinct_without kept rest slot once),
            λ k. grind (elements, lengths, first, known.loop-slot.invariant.1 k, placed_with kept rest slot k, gone,
              way.self-listed-is, way.self-is_listed-is, way.deref_mut.ensures.before, way.deref_mut.ensures.after,
-             way.end-value, eqb_itself slot))
+             way.end-value, eqb_itself slot),
+           λ k listed. elim (listed_before k listed) [
+             | inr refused ↦ inr refused
+             | inl there ↦ elim (same_or_not k slot) [
+                 | inl is ↦ inr (subst (λ it. generics.F-Fn.post known.args.keep it false) (sym is)
+                     (subst (generics.F-Fn.post known.args.keep slot) way.if-keep.is known.keep.ensures.value))
+                 | inr apart ↦ inl (subst (λ list. is_some (place_of (list ++ rest) k) ≡ true) (sym way.self-listed-is)
+                     (still_there kept rest slot k there apart))
+                 ]
+             ])
       ]
 
 pub slot_set-impl-SlotSet-retain-invariant_of-self {𝓁} : slot_set-impl-SlotSet-retain-invariant_of-self-goal {𝓁}
@@ -217,3 +256,11 @@ slot_set-impl-SlotSet-retain-invariant_of-self generics known =
       once = subst NoneTwice all known.loop-slot.invariant.0;
       marks = λ k. grind (all, known.loop-slot.invariant.1 k);
     }
+
+pub slot_set-impl-SlotSet-retain-returns {𝓁} : slot_set-impl-SlotSet-retain-returns-goal {𝓁}
+slot_set-impl-SlotSet-retain-returns generics known slot listed =
+    let kept = known.loop-slot.self-listed in
+    let ended : known.loop-slot.slot-iterator ≡ [] = grind (known.next.ensures.value, known.in-None.is) in
+    let all : kept ++ known.loop-slot.slot-iterator ≡ kept = ap (λ list. kept ++ list) ended ∙ nothing_after kept in
+    subst (λ list. (is_some (place_of list slot) ≡ true) ⊎ generics.F-Fn.post known.args.keep slot false)
+      (all ∙ ap (λ it. it.listed) (sym known.end-self)) (known.loop-slot.invariant.2 slot listed)

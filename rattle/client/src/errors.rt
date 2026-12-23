@@ -35,6 +35,7 @@ impl Errors {
         requires within { specs.IsWithin archetype.now place.now }
         requires few { component < 64 }
         ensures { (error : _) → result ≡ Some error → length error.now ≡ place.now.traits.error_words }
+        ensures none { specs.test_bit self.now.present component ≡ false → result ≡ None }
     {
         if self.present >> component & 1 == 0 {
             return None;

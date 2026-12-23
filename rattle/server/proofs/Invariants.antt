@@ -1,36 +1,66 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use Some, false, length, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.contracts use inputs-Inputs-invariant-as-written
-from Rattle.server.crate.given use slot_set-impl-SlotSet-add-given, slot_set-impl-SlotSet-clear-given,
+from Rattle.server.crate.given use replication-impl-Entities-grow-given, replication-impl-Replication-new-given,
+    replication-impl-Replication-clear-given, replication-impl-Replication-acknowledge-given,
+    replication-impl-Replication-drop_superseded_packets-given, clients-impl-Clients-C-mark_dirty-given,
+    replication-impl-Entities-expire_cues-given, flush-write_cues-given, clients-impl-Clients-C-place_with-given,
+    flush-impl-Flush-a-C-Q-H-T-collect_updates-given, flush-impl-Flush-a-C-Q-H-T-write_updates-given,
+    flush-impl-Flush-a-C-Q-H-T-write_destroys-given, tracked-impl-Tracked-clear-given, tracked-impl-Tracked-place_of-given,
+    tracked-impl-Tracked-give_up_baseline-given,
+    tracked-impl-Tracked-retain_sent-given, slot_set-impl-SlotSet-add-given, slot_set-impl-SlotSet-clear-given,
     slot_set-impl-SlotSet-retain-given, display-impl-Snapshot-add-given, component-samples-Samples-is_parametric-goal,
     subscribers-impl-Subscribers-add-given, changes-impl-CountChange-for-OwnerChange-count-given,
     changes-each_changed-given, changes-impl-Watch-count_changes-given, changes-impl-Watched-send_in-given,
     changes-impl-Watch-new-given, changes-impl-Arrivals-collect-given, slots-impl-Slots-add-given,
     server-impl-Server-C-Q-T-take_arrivals-given,
-    packets-impl-SentPackets-forget_oldest_taken-given, pending_cues-impl-PendingCues-retain-given,
-    subscribers-impl-Changes-note-given, subscribers-impl-Subscribers-note-given, inputs-impl-Inputs-C-read-given, world-impl-World-quantize-given
+    packets-impl-SentPackets-forget_oldest_taken-given, keep-move_kept_to_front-given,
+    subscribers-impl-Changes-note-given, subscribers-impl-Subscribers-note-given, inputs-impl-Inputs-C-read_run-given,
+    world-impl-World-quantize-given
 from Rattle.component.contracts use index_map-IndexMap-read-Hidden
-from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+from Rattle.std.contracts use string-String-read-Hidden, collections-binary_heap-BinaryHeap-read-Hidden,
+    collections-vec_deque-VecDeque-read-Hidden,
     collections-hash_map-map-HashMap-read-Hidden
-from native.List use get_elem?, get_or, length-map
+from native.List use drop, get_elem?, get_or, length-map
 from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of
-from Rattle.server.specs use Announced, ArrivedUpTo, Released, Distinct, Entity, Holds, marked_indices, slot_of_index, ComponentsWatched, TagsWatched, WatchesUpTo, Counted, CountsDirty, IsListed, Keeps, Notes, SameShape, archetypes_of, sends
+from Rattle.server.specs use AllQueued, EachQueued, StaysUnsent, TookFirst, AreSendable, IsPeerAt, CanSend, RankedByWaits,
+    HasWhatWasMade, inputs_bits, unread, AllBefore, OffersUpTo, places_in, append, KeepsOrDrops, Announced,
+    ArrivedUpTo, Released, Distinct, Entity, Holds, marked_indices, slot_of_index, ComponentsWatched, TagsWatched,
+    WatchesUpTo, Counted, CountsDirty, IsListed, Keeps, Notes, SameShape, archetypes_of, sends
 from Rattle.storage.specs.Sets use is_dirty_at, latest_in
 from Rattle.registry.specs use value_of
-from RattleGenerated.Prelude use ◌||◌
+from RattleGenerated.Prelude use ◌||◌, ◌⊎◌
 from Rattle.storage.contracts use sparse_set-SparseSet-read-Hidden
 
-abbrev pub inputs-impl-Inputs-C-read {𝓁} :
+abbrev pub inputs-impl-Inputs-C-read_run {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → (generics : _) → inputs-impl-Inputs-C-read-given {𝓁, _} generics
-inputs-impl-Inputs-C-read generics = record {
-  loop-i = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
-    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+    → (generics : _) → inputs-impl-Inputs-C-read_run-given {𝓁, _} generics
+inputs-impl-Inputs-C-read_run generics = record {
+  loop-i = λ now.
+    let old = now.args.self.old in
+    let codecs = now.components.now in
+    inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+      (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old
+    × (now.self.old.component ≡ old.component) × (now.self.old.size ≡ old.size)
+    × (old.acknowledged ≤ now.self.old.acknowledged)
+    × ((now.self.old.applied ≡ old.applied) × (now.self.old.applied_frame ≡ old.applied_frame) × (now.self.old.has_applied ≡ old.has_applied))
+    × ((made : ℕ → List ℕ) (rest : List Bool)
+      → CanSend (generics.C-Components.portable codecs old.component) old.size made
+      → (now.first ≡ 0 → ⊥) → now.first + now.count ≤ 2 ^ 32
+      → (now.args.is_relative ≡ true → old.decoded ≡ made (now.first - 1))
+      → unread now.args.input.old
+        ≡ inputs_bits (generics.C-Components.encoded codecs old.component) made now.args.is_relative now.first now.count ++ rest
+      → HasWhatWasMade made old
+      → HasWhatWasMade made now.self.old
+        × (now.has_previous ≡ true → now.self.old.decoded ≡ made (now.first + now.i - 1))
+        × (unread now.input.old
+          ≡ inputs_bits (generics.C-Components.encoded codecs old.component) made now.has_previous (now.first + now.i) (now.count - now.i)
+            ++ rest));
 }
 
 abbrev pub world-impl-World-quantize {𝓁} :
@@ -59,7 +89,9 @@ slot_set-impl-SlotSet-clear = record {
 abbrev pub slot_set-impl-SlotSet-retain {𝓁} : (generics : _) → slot_set-impl-SlotSet-retain-given {𝓁, _} generics
 slot_set-impl-SlotSet-retain generics = record {
   loop-slot = λ now. NoneTwice (now.self.old.listed ++ now.slot-iterator)
-    × ((k : ℕ) → get_or now.self.old.is_listed k false ≡ is_some (place_of (now.self.old.listed ++ now.slot-iterator) k));
+    × ((k : ℕ) → get_or now.self.old.is_listed k false ≡ is_some (place_of (now.self.old.listed ++ now.slot-iterator) k))
+    × ((k : ℕ) → is_some (place_of now.args.self.old.listed k) ≡ true
+      → (is_some (place_of (now.self.old.listed ++ now.slot-iterator) k) ≡ true) ⊎ generics.F-Fn.post now.keep k false);
 }
 
 abbrev pub subscribers-impl-Subscribers-add {𝓁} : subscribers-impl-Subscribers-add-given {𝓁, _}
@@ -198,7 +230,7 @@ slots-impl-Slots-add = record {
 -- Every entity that was replicated when `take_arrivals` began still is, in the same slot, or is announced.
 abbrev pub server-impl-Server-C-Q-T-take_arrivals {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -220,13 +252,22 @@ server-impl-Server-C-Q-T-take_arrivals generics = record {
 
 abbrev pub packets-impl-SentPackets-forget_oldest_taken {𝓁} : packets-impl-SentPackets-forget_oldest_taken-given {𝓁, _}
 packets-impl-SentPackets-forget_oldest_taken = record {
-  loop-self = λ now. length now.self.old.window ≤ length now.args.self.old.window;
+  loop-self = λ now. ((gone : ℕ) × (now.self.old.window ≡ drop gone now.args.self.old.window))
+    × (now.self.old.next_id ≡ now.args.self.old.next_id) × (now.self.old.max_id ≡ now.args.self.old.max_id)
+    × (now.self.old.max_pending ≡ now.args.self.old.max_pending);
 }
 
-abbrev pub pending_cues-impl-PendingCues-retain {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    → (generics : _) → pending_cues-impl-PendingCues-retain-given {𝓁, _} generics
-pending_cues-impl-PendingCues-retain generics = record {
-  loop-i = λ now. (now.kept ≤ now.i) × (length now.self.old.all ≡ length now.args.self.old.all);
+abbrev pub keep-move_kept_to_front {𝓁} : (generics : _) → keep-move_kept_to_front-given {𝓁, _} generics
+keep-move_kept_to_front generics = record {
+  loop-i = λ now.
+    (now.kept ≤ now.i) × (length now.all.old ≡ length now.args.all.old)
+    × ((at : ℕ) → now.i ≤ at → get_elem? now.all.old at ≡ get_elem? now.args.all.old at)
+    × ((at : ℕ) (one : _) → at < now.i → get_elem? now.args.all.old at ≡ Some one
+      → ((place : ℕ) × place < now.kept × (get_elem? now.all.old place ≡ Some one))
+        ⊎ generics.F-Fn.post now.keep (record { now = one }) false)
+    × ((place : ℕ) (one : _) → place < now.kept → get_elem? now.all.old place ≡ Some one
+      → ((at : ℕ) × at < now.i × (get_elem? now.args.all.old at ≡ Some one))
+        × generics.F-Fn.post now.keep (record { now = one }) true);
 }
 
 pub component-samples-Samples-is_parametric {𝓁} :
@@ -241,4 +282,136 @@ abbrev pub display-impl-Snapshot-add {𝓁} :
     → (generics : _) → display-impl-Snapshot-add-given {𝓁, _} generics
 display-impl-Snapshot-add generics = record {
   loop-i = λ now. length now.words.old ≡ now.archetype.now.words;
+}
+
+abbrev pub tracked-impl-Tracked-clear {𝓁} : tracked-impl-Tracked-clear-given {𝓁, _}
+tracked-impl-Tracked-clear = record {
+  loop-i = λ now. (now.self.old.baseline ≡ None) × KeepsOrDrops now.args.frames.old now.frames.old;
+}
+
+abbrev pub tracked-impl-Tracked-give_up_baseline {𝓁} : tracked-impl-Tracked-give_up_baseline-given {𝓁, _}
+tracked-impl-Tracked-give_up_baseline = record {
+  loop-i = λ now.
+    (now.self.old.baseline ≡ None) × (now.self.old.component_mask ≡ now.args.self.old.component_mask)
+    × (length now.self.old.sent ≡ length now.self-initial.old.sent)
+    × ((place : ℕ) (sent : _) → place < now.i → get_elem? now.self.old.sent place ≡ Some sent → sent.can_be_baseline ≡ false);
+}
+
+abbrev pub tracked-impl-Tracked-retain_sent {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → (generics : _) → tracked-impl-Tracked-retain_sent-given {𝓁, _} generics
+tracked-impl-Tracked-retain_sent generics = record {
+  loop-i = λ now. KeepsOrDrops now.args.frames.old now.frames.old;
+}
+
+abbrev pub flush-write_cues {𝓁} : flush-write_cues-given {𝓁, _}
+flush-write_cues = record {
+  loop-i = λ now. (bits : List Bool) × (now.out.old ≡ append now.args.out.old bits);
+}
+
+abbrev pub flush-impl-Flush-a-C-Q-H-T-collect_updates {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → flush-impl-Flush-a-C-Q-H-T-collect_updates-given {𝓁, _} generics
+flush-impl-Flush-a-C-Q-H-T-collect_updates generics = record {
+  loop-i = λ now.
+    AllBefore (places_in now.self.old.buffers.old.candidates) now.i
+    × (now.client.old.entities.queue ≡ now.args.client.old.entities.queue)
+    × OffersUpTo now.args.client.old.entities.queue.listed now.client.old.entities.tracked
+        (places_in now.self.old.buffers.old.candidates) now.i
+    × (now.self.old.frame ≡ now.args.self.old.frame)
+    × StaysUnsent now.args.self.old.frame now.args.client.old.entities.tracked now.client.old.entities.tracked
+    × (now.client.old.entities.names ≡ now.args.client.old.entities.names)
+    × RankedByWaits now.args.client.old.entities.names now.args.client.old.entities.queue.listed now.client.old.entities.tracked now.self.old.buffers.old.candidates
+    × AllQueued now.client.old.entities;
+}
+
+abbrev pub flush-impl-Flush-a-C-Q-H-T-write_updates {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → flush-impl-Flush-a-C-Q-H-T-write_updates-given {𝓁, _} generics
+flush-impl-Flush-a-C-Q-H-T-write_updates generics = record {
+  loop-self = λ now.
+    (now.client.old.entities.queue ≡ now.args.client.old.entities.queue)
+    × AreSendable now.self.old.options.now now.self.old.remaining now.self.old.buffers.old.records
+    × (now.self.old.options ≡ now.args.self.old.options)
+    × TookFirst now.args.self.old.buffers.old.candidates now.self.old.buffers.old.candidates
+    × (now.self.old.frame ≡ now.args.self.old.frame)
+    × StaysUnsent now.args.self.old.frame now.args.client.old.entities.tracked now.client.old.entities.tracked;
+}
+
+abbrev pub clients-impl-Clients-C-place_with {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → clients-impl-Clients-C-place_with-given {𝓁, _} generics
+clients-impl-Clients-C-place_with generics = record {
+  loop-i = λ now. (place : ℕ) → place < now.i → IsPeerAt now.self.now.identities place now.peer → ⊥;
+}
+
+abbrev pub flush-impl-Flush-a-C-Q-H-T-write_destroys {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → flush-impl-Flush-a-C-Q-H-T-write_destroys-given {𝓁, _} generics
+flush-impl-Flush-a-C-Q-H-T-write_destroys generics = record {
+  loop-i = λ now.
+    AreSendable now.self.old.options.now now.self.old.remaining now.self.old.buffers.old.records
+    × (now.self.old.options ≡ now.args.self.old.options)
+    × (now.self.old.frame ≡ now.args.self.old.frame)
+    × (now.client.old.entities.tracked ≡ now.args.client.old.entities.tracked)
+    × AllQueued now.client.old.entities;
+}
+
+abbrev pub replication-impl-Entities-expire_cues {𝓁} : replication-impl-Entities-expire_cues-given {𝓁, _}
+replication-impl-Entities-expire_cues = record {
+  loop-i = λ now. ((at : ℕ) → StaysUnsent at now.args.self.old.tracked now.self.old.tracked)
+    × (AllQueued now.args.self.old → AllQueued now.self.old);
+}
+
+abbrev pub replication-impl-Entities-grow {𝓁} : replication-impl-Entities-grow-given {𝓁, _}
+replication-impl-Entities-grow = record {
+  loop-self = λ now. AllQueued now.args.self.old → AllQueued now.self.old;
+}
+
+abbrev pub replication-impl-Replication-new {𝓁} : replication-impl-Replication-new-given {𝓁, _}
+replication-impl-Replication-new = record {
+  loop-slot = λ now. AllQueued now.replication.entities;
+}
+
+abbrev pub replication-impl-Replication-clear {𝓁} : replication-impl-Replication-clear-given {𝓁, _}
+replication-impl-Replication-clear = record {
+  loop-slot = λ now. EachQueued now.self.old.entities.tracked now.args.self.old.entities.queue.listed;
+}
+
+abbrev pub replication-impl-Replication-acknowledge {𝓁} : replication-impl-Replication-acknowledge-given {𝓁, _}
+replication-impl-Replication-acknowledge = record {
+  loop-i = λ now. AllQueued now.self.old.entities;
+}
+
+abbrev pub replication-impl-Replication-drop_superseded_packets {𝓁} : replication-impl-Replication-drop_superseded_packets-given {𝓁, _}
+replication-impl-Replication-drop_superseded_packets = record {
+  loop-place = λ now. AllQueued now.self.old.entities;
+}
+
+abbrev pub clients-impl-Clients-C-mark_dirty {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → clients-impl-Clients-C-mark_dirty-given {𝓁, _} generics
+clients-impl-Clients-C-mark_dirty generics = record {
+  loop-client = λ _. ⊤;
+  loop-j = λ now. AllQueued now.replication.old.entities;
+}
+
+abbrev pub tracked-impl-Tracked-place_of {𝓁} : tracked-impl-Tracked-place_of-given {𝓁, _}
+tracked-impl-Tracked-place_of = record {
+  loop-i = λ now. (place : ℕ) (sent : _) → place < now.i → get_elem? now.self.now.sent place ≡ Some sent → sent.frame ≡ now.frame → ⊥;
 }

@@ -3,13 +3,31 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Apply
 pub mod Buffered
+pub mod Display
+pub mod Displayed
 pub mod Entities
 pub mod Errors
+pub mod Inputs
 pub mod Layout
 pub mod Members
+pub mod Moments
 pub mod Names
 pub mod Predicted
+pub mod Received
+pub mod Handled
+pub from Handled use
+    replica-impl-Replica-V-play_cue-returns-clause-handles,
+    replica-impl-Replica-V-play_cue-returns-in-Some-clause-handles,
+    update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-init,
+    update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-preserved,
+    update-impl-Client-C-Q-T-play_decoded_cues-returns-clause-plays
+pub mod Joined
+pub from Joined use
+    prediction-joined_by-loop-i-preserved, prediction-joined_by-returns,
+    prediction-impl-Client-C-Q-T-pick_corrected-loop-place-preserved,
+    prediction-impl-Client-C-Q-T-set_back-loop-i-preserved
 pub mod Ring
+pub mod Sampling
 pub mod Shown
 pub mod Taken
 
@@ -29,12 +47,14 @@ pub from Entities use
     entities-impl-Entities-V-get-returns-then-index-len,
     entities-impl-Entities-V-get_mut-invariant_of-self,
     entities-impl-Entities-V-get_mut-returns-then-index-len-clause-there,
-    entities-impl-Entities-V-get_mut-returns-clause-borrows,
+    entities-impl-Entities-V-get_mut-returns-clause-borrows, entities-impl-Entities-V-get_mut-returns-clause-others,
+    entities-impl-Entities-V-get_mut-returns-clause-nothing, entities-impl-Entities-V-add-returns-clause-added,
     entities-impl-Entities-V-show-returns-clause-shows,
     entities-impl-Entities-V-add-invariant_of-self,
     entities-impl-Entities-V-add-invariant_of-self-2,
     entities-impl-Entities-V-forget-invariant_of-self,
-    entities-impl-Entities-V-forget-returns
+    entities-impl-Entities-V-forget-returns-clause-nameless, entities-impl-Entities-V-forget-returns-clause-received,
+    entities-impl-Entities-V-add-returns-clause-keeps
 pub from Errors use errors-impl-Errors-get-overflow_add-result
 pub from Layout use
     inputs-impl-Inputs-C-component-returns-clause-within,
@@ -65,6 +85,24 @@ pub from Names use
     names-impl-Names-set_local-returns-clause-there, names-impl-Names-set_local-returns-clause-local,
     names-impl-Names-retire_wire-invariant_of-self
 
+pub from Display use
+    display-impl-Client-C-Q-T-sample_all-loop-place-preserved-2,
+    display-impl-Client-C-Q-T-sample_all-returns-clause-shows,
+    display-impl-Client-C-Q-T-update_display-returns-clause-shows, display-impl-Display-a-value-returns-then-present-ne0
+pub from Displayed use
+    predicted-impl-Predicted-write-invariant_of-self
+pub from Received use
+    update-impl-Client-C-Q-T-read_whole_state-returns-clause-reads,
+    update-impl-Client-C-Q-T-read_changes-returns-clause-reads,
+    update-impl-Client-C-Q-T-take_whole-returns-clause-known,
+    update-impl-Client-C-Q-T-take_whole-returns-clause-stores_new
+pub from Sampling use
+    sampling-sample_registry-loop-i-init, sampling-sample_registry-loop-i-preserved,
+    sampling-sample_registry-loop-i-preserved-2,
+    sampling-sample_registry-loop-i-preserved-3,
+    sampling-impl-Between-sample-loop-i-preserved, sampling-impl-Between-sample-loop-i-preserved-2,
+    errors-impl-Errors-get-returns-clause-none
+pub from Moments use display-moment_at-returns
 pub from Shown use
     client-impl-Client-C-Q-T-show-returns-else-sized_archetype-clause-shows,
     client-impl-Client-C-Q-T-show-returns-else-sized_archetype-clause-applied,
@@ -72,7 +110,7 @@ pub from Shown use
     client-impl-Client-C-Q-T-show-returns-clause-applied,
     update-impl-Client-C-Q-T-show_buffered-returns-clause-shows,
     update-impl-Client-C-Q-T-show_received-returns-clause-shows,
-    update-impl-Client-C-Q-T-process_record-take_state-in-DeltaFrom-requires-clause-covers
+    update-impl-Client-C-Q-T-take_changes-take_state-requires-clause-covers
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Taken use apply-quantize_components-loop-i-init, apply-quantize_components-loop-i-preserved-2
@@ -83,3 +121,22 @@ pub from Predicted use
     prediction-impl-Client-C-Q-T-resimulate_frame-returns-clause-runs,
     prediction-impl-Client-C-Q-T-resimulate_frames-returns-clause-runs,
     prediction-impl-Client-C-Q-T-keep_prediction-returns-clause-keeps
+pub mod Due
+pub from Due use
+    update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-keeps_later,
+    update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-plays,
+    update-impl-Client-C-Q-T-play_cues_through-returns-clause-none_left,
+    update-impl-Client-C-Q-T-play_cues_through-loop-self-preserved,
+    update-impl-Client-C-Q-T-play_due_cues-loop-cue-init, update-impl-Client-C-Q-T-play_due_cues-loop-cue-preserved,
+    update-impl-Client-C-Q-T-play_due_cues-returns-clause-plays,
+    update-impl-Client-C-Q-T-play_due_cues-returns-clause-waits
+pub mod Waiting
+pub from Waiting use
+    update-first_due-returns-clause-none, update-first_due-returns-then-frame-frame-clause-due,
+    update-first_due-returns-then-frame-frame-clause-first,
+    update-impl-Client-C-Q-T-take_due_cue-returns-clause-takes,
+    replica-impl-Replica-V-place_of_cue-returns-then-same-clause-there,
+    replica-impl-Replica-V-play_cue-returns-clause-heard,
+    replica-impl-Replica-V-play_cue-returns-in-Some-clause-heard
+pub from Inputs use
+    inputs-impl-Inputs-C-serialize_from-loop-i-preserved, inputs-impl-Inputs-C-write_packet-returns-clause-sends

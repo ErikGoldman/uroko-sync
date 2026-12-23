@@ -39,7 +39,12 @@ impl World {
         slot: u32,
         frame: u32,
         baseline: Option<FrameId>,
-    ) -> Option<FrameId> {
+    ) -> Option<FrameId>
+        ensures of_frame {
+            (id : _) → result ≡ Some id → (it : _) × (specs.frame_in self.new.frames id ≡ Some it) × (it.frame ≡ frame)
+        }
+        ensures frames { specs.KeepsNamed self.old.frames self.new.frames }
+    {
         self.forget_older(slot, frame);
         let entry = self.slots.get(slot);
         let (seen_alike, id) = (entry.seen_alike, entry.archetype);
@@ -66,15 +71,21 @@ impl World {
     }
 
     #[partial]
-    fn forget_older(&mut self, slot: u32, frame: u32) {
+    fn forget_older(&mut self, slot: u32, frame: u32)
+        ensures { self.new.frames ≡ self.old.frames }
+    {
         self.slots.forget_frames_before(slot, frame);
     }
 
     #[partial]
-    fn latest_in_use(&self, slot: u32, frame: u32) -> Option<FrameId> {
+    fn latest_in_use(&self, slot: u32, frame: u32) -> Option<FrameId>
+        ensures {
+            (id : _) → result ≡ Some id → (it : _) × (specs.frame_in self.now.frames id ≡ Some it) × (it.frame ≡ frame)
+        }
+    {
         let latest = &self.slots.get(slot).latest;
         for i in 0..latest.len() {
-            if self.frames.is_of(latest[i], slot, frame) {
+            if self.frames.is_of(latest[i], frame) {
                 return Some(latest[i]);
             }
         }
@@ -82,10 +93,14 @@ impl World {
     }
 
     #[partial]
-    fn latest_like_scratch(&self, slot: u32, frame: u32) -> Option<FrameId> {
+    fn latest_like_scratch(&self, slot: u32, frame: u32) -> Option<FrameId>
+        ensures {
+            (id : _) → result ≡ Some id → (it : _) × (specs.frame_in self.now.frames id ≡ Some it) × (it.frame ≡ frame)
+        }
+    {
         let latest = &self.slots.get(slot).latest;
         for i in 0..latest.len() {
-            if self.frames.is_of(latest[i], slot, frame) && self.is_like_scratch(latest[i]) {
+            if self.frames.is_of(latest[i], frame) && self.is_like_scratch(latest[i]) {
                 return Some(latest[i]);
             }
         }
@@ -115,6 +130,7 @@ impl World {
         baseline: Option<FrameId>,
     )
         requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        ensures frames { self.new.frames ≡ self.old.frames }
     {
         let entry = self.slots.get(slot);
         let entity = entry.entity;

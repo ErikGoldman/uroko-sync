@@ -1,0 +1,30 @@
+ghost { from native.List use get_elem? };
+
+/// Moves the elements that pass, of the first `count`, to the front in order. Returns how many there are.
+pub(crate) fn move_kept_to_front<T, F: Fn(&T) -> bool + std::marker::Unconditional + Drop>(
+    all: &mut [T],
+    count: usize,
+    keep: F,
+) -> usize
+    requires within { count ≤ length all.old }
+    ensures fewer { (result ≤ count) × (length all.new ≡ length all.old) }
+    ensures keeps {
+        (at : ℕ) (one : _) → at < count → get_elem? all.old at ≡ Some one
+        → ((place : ℕ) × place < result × (get_elem? all.new place ≡ Some one)) ⊎ F-Fn.post keep (record { now = one }) false
+    }
+    ensures drops {
+        (place : ℕ) (one : _) → place < result → get_elem? all.new place ≡ Some one
+        → ((at : ℕ) × at < count × (get_elem? all.old at ≡ Some one)) × F-Fn.post keep (record { now = one }) true
+    }
+{
+    let mut kept = 0;
+    for i in 0..count {
+        if keep(&all[i]) {
+            if kept != i {
+                all.swap(kept, i);
+            }
+            kept += 1;
+        }
+    }
+    kept
+}

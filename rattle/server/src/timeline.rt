@@ -1,0 +1,111 @@
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+/// The server's frame, and the time that has passed since it. The frame changes only by going on to the next one, or to
+/// one that a caller who has frames of its own asks for. It never goes back.
+///
+/// Each frame is published once at most. A client's acknowledgement names only the frame, so if a frame had two states,
+/// that of the first would count for the second, and the client would never be sent what changed between them.
+#[derive(Drop)]
+pub(crate) struct Timeline {
+    frame: u32,
+    /// The last frame whose state was noted for the clients, or 0.
+    published: u32,
+    /// In seconds.
+    unspent: MaybeNan<f64>,
+}
+
+/// The whole frames that are due.
+#[derive(Clone, Copy)]
+pub(crate) struct Due {
+    pub frames: u32,
+    /// Those over the limit, whose time is lost.
+    pub dropped: u64,
+}
+
+impl Timeline {
+    /// Before the first frame.
+    pub fn new() -> Timeline
+        ensures { (result.frame ≡ 0) × (result.published ≡ 0) }
+    {
+        Timeline { frame: 0, published: 0, unspent: MaybeNan::new(0.0) }
+    }
+
+    /// The last frame that was simulated. 0 before the first.
+    pub fn frame(&self) -> u32
+        ensures { result ≡ self.now.frame }
+    {
+        self.frame
+    }
+
+    /// The frame that clients are sent. It is behind `frame` from when that moves on until it is published.
+    pub fn published(&self) -> u32
+        ensures { result ≡ self.now.published }
+    {
+        self.published
+    }
+
+    /// Panics if this frame was published before.
+    #[partial]
+    pub fn publish(&mut self)
+        ensures later { self.old.published < self.new.published }
+        ensures current { (self.new.published ≡ self.old.frame) × (self.new.frame ≡ self.old.frame) }
+    {
+        assert!(self.published < self.frame, "a frame is published once");
+        self.published = self.frame;
+    }
+
+    /// Panics after the last frame that there is a number for, which takes two years at 60 frames a second.
+    #[partial]
+    pub fn next_frame(&self) -> u32
+        ensures { result ≡ self.now.frame + 1 }
+    {
+        self.frame.checked_add(1).expect("there are numbers left for frames")
+    }
+
+    pub fn unspent(&self) -> MaybeNan<f64> {
+        self.unspent
+    }
+
+    pub fn let_pass(&mut self, seconds: f64)
+        ensures { (self.new.frame ≡ self.old.frame) × (self.new.published ≡ self.old.published) }
+    {
+        self.unspent += MaybeNan::new(seconds);
+    }
+
+    /// Takes the whole frames out of the time that has passed, `limit` at most, or as many as there are if it is 0.
+    pub fn take_due(&mut self, seconds_per_frame: f64, limit: u32) -> Due
+        ensures same { (self.new.frame ≡ self.old.frame) × (self.new.published ≡ self.old.published) }
+        ensures limited { (limit ≡ 0 → ⊥) → result.frames ≤ limit }
+    {
+        let per_frame = MaybeNan::new(seconds_per_frame);
+        let due = (self.unspent / per_frame).floor();
+        if !(due >= MaybeNan::new(1.0)) {
+            return Due { frames: 0, dropped: 0 };
+        }
+        self.unspent = (self.unspent - due * per_frame).max(MaybeNan::new(0.0));
+        let limit = if limit == 0 { u32::MAX } else { limit };
+        let most: MaybeNan<f64> = limit.cast();
+        if due <= most {
+            let frames: u32 = due.cast();
+            return Due { frames: frames.min(limit), dropped: 0 };
+        }
+        Due { frames: limit, dropped: (due - most).cast() }
+    }
+
+    #[partial]
+    pub fn advance(&mut self)
+        ensures { (self.new.frame ≡ self.old.frame + 1) × (self.new.published ≡ self.old.published) }
+    {
+        self.frame = self.next_frame();
+    }
+
+    /// Goes on to this frame, or stays at it, with none of the next one's time spent.
+    pub fn skip_to(&mut self, frame: u32)
+        requires forward { self.old.frame ≤ frame }
+        ensures { (self.new.frame ≡ frame) × (self.new.published ≡ self.old.published) }
+    {
+        self.frame = frame;
+        self.unspent = MaybeNan::new(0.0);
+    }
+}

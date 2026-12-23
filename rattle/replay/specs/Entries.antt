@@ -3,11 +3,19 @@
 
 mod Entries where
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, length, true, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌, ◌^◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, length, true, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌,
+    ◌^◌, ◌+◌, ◌%◌, ◌⊎◌, false
+from Prim.Native.Nat use suc
 from native.List use get_elem?
+from Rattle.server.specs use occupant
+from Rattle.server.types use slots-Slot as Slot
 from Rattle.wire.specs use low_bits
-from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
-from Rattle.registry.specs use World
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeId as ArchetypeId,
+    archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ReplicateTag as ReplicateTag
+from Rattle.replay.types use format-StateHead as StateHead
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.registry.specs use World, contains
 from Rattle.component.specs use test_bit
 
 abbrev pub Entry : Type 0
@@ -54,3 +62,96 @@ CoversPresent components present entries =
 abbrev pub words_at : List Entry → (place : ℕ) → Option (List ℕ)
 words_at [] _ = None
 words_at (entry ∷ rest) place = cond (eqb entry.0 place) (Some entry.2) (words_at rest place)
+
+-- ---- What the recorder writes
+
+-- The words of each component that the entity has are ones that can be read back.
+abbrev pub ArePortable : (portable : ℕ → List ℕ → Bool) (words_in : ℕ → Option (List ℕ)) → List ArchetypeComponent → Type 0
+ArePortable portable words_in components =
+    (place : ℕ) (component : ArchetypeComponent) (words : List ℕ) → get_elem? components place ≡ Some component
+    → words_in component.index ≡ Some words → portable component.index words ≡ true
+
+abbrev pub words_or_none : Option (List ℕ) → List ℕ
+words_or_none None = []
+words_or_none (Some words) = words
+
+-- An entry for each component whose bit in `present` is set, where the first component's place is `place`.
+abbrev pub entries_from : (words_in : ℕ → Option (List ℕ)) (present place : ℕ) → List ArchetypeComponent → List Entry
+entries_from _ _ _ [] = []
+entries_from words_in present place (component ∷ rest) =
+    cond (test_bit present place)
+      ((place, component, words_or_none (words_in component.index)) ∷ entries_from words_in present (place + 1) rest)
+      (entries_from words_in present (place + 1) rest)
+
+-- The head and the entries say what tags and components the entity has, and playback can read them.
+abbrev pub SaysWhatIs : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Option (List ℕ)) (has : Entity → Bool) → Archetype → StateHead → List Entry → Type 0
+SaysWhatIs encoded portable words_in has archetype head entries =
+    (length entries ≡ head.components) × Readable encoded portable archetype.components entries × PlacesApart entries
+    × CoversPresent archetype.components head.present entries
+    × ((k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry → words_in entry.1.index ≡ Some entry.2)
+    × ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags place ≡ Some tag
+        → test_bit head.tags place ≡ has tag.tag)
+    × ((place : ℕ) (component : ArchetypeComponent) → get_elem? archetype.components place ≡ Some component
+        → test_bit head.present place ≡ has component.id)
+
+abbrev pub state_bits : StateHead → List Bool
+state_bits it =
+    low_bits 32 it.id ++ (low_bits 32 it.archetype ++ (low_bits 64 it.tags ++ (low_bits 64 it.present
+      ++ low_bits 16 it.components)))
+
+-- Its numbers take no more bits than they are written with.
+abbrev pub HeadFits : StateHead → Type 0
+HeadFits it = (it.archetype < 2 ^ 32) × (it.tags < 2 ^ 64) × (it.present < 2 ^ 64) × (it.components < 2 ^ 16)
+
+-- The bits of the record of an entity in this slot.
+abbrev pub IsRecordOf : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) → World → (slot : ℕ) → Entity → ArchetypeId → Archetype → List Bool → Type 0
+IsRecordOf encoded portable words_in world slot entity id archetype bits =
+    (head : StateHead) × (entries : List Entry) × (head.id ≡ (slot + 1) % 2 ^ 32) × (head.archetype ≡ id.field-0)
+    × HeadFits head × (bits ≡ false ∷ state_bits head ++ entries_bits encoded entries)
+    × SaysWhatIs encoded portable (λ index. words_in index entity) (λ it. contains world it entity) archetype head entries
+
+abbrev pub HasEntity : List Slot → List Archetype → (slot : ℕ) → Entity → ArchetypeId → Archetype → Type 0
+HasEntity slots archetypes slot entity id archetype =
+    (occupant slots slot ≡ Some (entity, id)) × (get_elem? archetypes id.field-0 ≡ Some archetype)
+
+abbrev pub HasNone : List Slot → List Archetype → (slot : ℕ) → Type 0
+HasNone slots archetypes slot =
+    (entity : Entity) (id : ArchetypeId) (archetype : Archetype) → HasEntity slots archetypes slot entity id archetype → ⊥
+
+abbrev pub gone_bits : List ℕ → List Bool
+gone_bits [] = []
+gone_bits (slot ∷ rest) = (true ∷ low_bits 32 ((slot + 1) % 2 ^ 32)) ++ gone_bits rest
+
+-- `count` records, one for each of the slots that has an entity, in order.
+abbrev pub AreRecordsOf : (IsOf : (slot : ℕ) → List Bool → Type 0) (IsEmpty : (slot : ℕ) → Type 0) → List ℕ
+    → List Bool → (count : ℕ) → Type 0
+AreRecordsOf _ _ [] bits count = (bits ≡ []) × (count ≡ 0)
+AreRecordsOf IsOf IsEmpty (slot ∷ rest) bits count =
+    (IsEmpty slot × AreRecordsOf IsOf IsEmpty rest bits count)
+    ⊎ ((first later : List Bool) × (others : ℕ) × (bits ≡ first ++ later) × (count ≡ suc others) × IsOf slot first
+        × AreRecordsOf IsOf IsEmpty rest later others)
+
+abbrev pub IsRecordOfSlot : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) → World → List Slot → List Archetype → (slot : ℕ) → List Bool → Type 0
+IsRecordOfSlot encoded portable words_in world slots archetypes slot bits =
+    (entity : Entity) × (id : ArchetypeId) × (archetype : Archetype) × HasEntity slots archetypes slot entity id archetype
+    × IsRecordOf encoded portable words_in world slot entity id archetype bits
+
+-- The words of every entity that is in a slot can be read back.
+abbrev pub AllPortable : (portable : ℕ → List ℕ → Bool) (words_in : ℕ → Entity → Option (List ℕ)) → List Slot
+    → List Archetype → Type 0
+AllPortable portable words_in slots archetypes =
+    (slot : ℕ) (entity : Entity) (id : ArchetypeId) (archetype : Archetype)
+    → HasEntity slots archetypes slot entity id archetype
+    → ArePortable portable (λ index. words_in index entity) archetype.components
+
+-- How many records a frame has, and then the records: first of what is gone, and then of what has changed.
+abbrev pub AreRecords : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) → World → List Slot → List Archetype → (gone changed : List ℕ) → List Bool → Type 0
+AreRecords encoded portable words_in world slots archetypes gone changed bits =
+    (states : List Bool) × (count : ℕ) × (length gone + count < 2 ^ 16)
+    × (bits ≡ low_bits 16 (length gone + count) ++ gone_bits gone ++ states)
+    × AreRecordsOf (IsRecordOfSlot encoded portable words_in world slots archetypes) (HasNone slots archetypes) changed
+        states count

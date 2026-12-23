@@ -1,0 +1,115 @@
+-- A flush comes to each place of the queue at most once.
+
+from RattleGenerated.Prelude use ThisTarget
+mod SendQueue ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, refl, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.specs use AllBefore, ComesBefore, place_in, places_in
+from Rattle.core.specs.Traits.Cmp use Greater, nat_cmp
+use Rattle.std.specs.Collections.BinaryHeap as binary_heap
+from Rattle.std.contracts use collections-binary_heap-BinaryHeap-read-Hidden
+use std.List.Perm
+from std.List use Mem, Nodup, Nodup-cons, Pairwise, Perm, eq-or-mem_of_mem-cons, map, mem-cons_of_mem, mem-cons_self,
+    not-mem-nil
+from native.Bridge use le_prop
+from std.Logic use ∥∥₁_elim
+from std.Path use ap, subst, sym, ◌∙◌
+
+none_twice : Nodup (map place_in [])
+unfolding Nodup
+none_twice = Pairwise.nil
+
+-- What `Takes` and `push` say of the ranks, of their places.
+same_places : {one other : List ℕ} → Perm one other → Perm (map place_in one) (map place_in other)
+same_places = Perm.map place_in
+
+pub send_queue-impl-SendQueue-new-invariant_of-result {𝓁} :
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    → needs.send_queue-impl-SendQueue-new-invariant_of-result-goal {𝓁}
+send_queue-impl-SendQueue-new-invariant_of-result known =
+    record { once = subst (λ it. Nodup (map place_in it)) (sym known.new.ensures.value) none_twice }
+
+pub send_queue-impl-SendQueue-clear-invariant_of-self {𝓁} :
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    → needs.send_queue-impl-SendQueue-clear-invariant_of-self-goal {𝓁}
+send_queue-impl-SendQueue-clear-invariant_of-self known =
+    record { once = subst (λ it. Nodup (map place_in it)) (sym known.clear.ensures.value) none_twice }
+
+not_greater : (one other : ℕ) → (nat_cmp one other ≡ Greater → ⊥) → one ≤ other
+not_greater one other not = grind (not)
+
+-- Ranks are in the order that they stand for.
+pub lower_after : (first other : ℕ) → other ≤ first → ComesBefore first other
+lower_after first other lower = (omega (lower), λ same. omega (lower, same))
+
+mod _ {𝓁} ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ where
+  pub send_queue-impl-SendQueue-add-invariant_of-self : needs.send_queue-impl-SendQueue-add-invariant_of-self-goal {𝓁}
+  send_queue-impl-SendQueue-add-invariant_of-self known = record {
+    once = Perm.nodup (Perm.symm (same_places known.push.ensures.value))
+        (Nodup-cons.1
+          ((λ there. absurd (omega (known.requires.after _ there, known.rank.ensures.place))), known.ranges.self-invariant.once));
+  }
+
+  pub send_queue-impl-SendQueue-add-returns-clause-before : needs.send_queue-impl-SendQueue-add-returns-clause-before-goal {𝓁}
+  send_queue-impl-SendQueue-add-returns-clause-before known place there =
+      ∥∥₁_elim (eq-or-mem_of_mem-cons
+          ((Perm.mem_iff (same_places known.push.ensures.value)).0 (subst (Mem place) (ap places_in known.end-self) there)))
+        le_prop λ found. elim found [
+          | inl same ↦ omega (same, known.rank.ensures.place)
+          | inr before ↦ omega (known.requires.after place before)
+          ]
+
+  -- The places before are the one that was taken and those that are left.
+  taken : (known : needs.send_queue-impl-SendQueue-pop-known-3 {𝓁})
+      → Perm (place_in known.in_ok-pop.field-0 ∷ map place_in known.borrow-pop.new) (map place_in known.args.self.old.ranked)
+  taken known = same_places
+      (subst (λ it. binary_heap.Takes known.args.self.old.ranked it known.borrow-pop.new) known.in_ok-pop.is known.pop.ensures.contents)
+
+  left_once : (known : needs.send_queue-impl-SendQueue-pop-known-3 {𝓁})
+      → (Mem (place_in known.in_ok-pop.field-0) (map place_in known.borrow-pop.new) → ⊥) × Nodup (map place_in known.borrow-pop.new)
+  left_once known = Nodup-cons.0 (Perm.nodup (Perm.symm (taken known)) known.ranges.self-invariant.once)
+
+  pub send_queue-impl-SendQueue-pop-invariant_of-self-2 : needs.send_queue-impl-SendQueue-pop-invariant_of-self-2-goal {𝓁}
+  send_queue-impl-SendQueue-pop-invariant_of-self-2 known = record { once = (left_once known.before).1 }
+
+  pub send_queue-impl-SendQueue-pop-returns-clause-once : needs.send_queue-impl-SendQueue-pop-returns-clause-once-goal {𝓁}
+  send_queue-impl-SendQueue-pop-returns-clause-once known place is =
+      let same : place_in known.in_ok-pop.field-0 ≡ place = sym known.place_in.ensures.value ∙ some_same is in
+      let new_is = ap places_in known.end-self in
+      (subst (λ it. Mem it (places_in known.args.self.old)) same ((Perm.mem_iff (taken known.before)).0 mem-cons_self),
+        λ there. (left_once known.before).0
+          (subst (λ it. Mem it (map place_in known.borrow-pop.new)) (sym same) (subst (Mem place) new_is there)))
+
+  pub send_queue-impl-SendQueue-pop-returns-clause-fewer : needs.send_queue-impl-SendQueue-pop-returns-clause-fewer-goal {𝓁}
+  send_queue-impl-SendQueue-pop-returns-clause-fewer known place there =
+      (Perm.mem_iff (taken known.before)).0 (mem-cons_of_mem _ (subst (Mem place) (ap places_in known.end-self) there))
+
+  pub send_queue-impl-SendQueue-clear-returns : needs.send_queue-impl-SendQueue-clear-returns-goal {𝓁}
+  send_queue-impl-SendQueue-clear-returns known _ there =
+      absurd (not-mem-nil (subst (Mem _) (ap places_in known.end-self ∙ ap (map place_in) known.clear.ensures.value) there))
+
+  pub send_queue-impl-SendQueue-add-returns-clause-added : needs.send_queue-impl-SendQueue-add-returns-clause-added-goal {𝓁}
+  send_queue-impl-SendQueue-add-returns-clause-added known =
+      subst (Mem known.args.place) (sym (ap places_in known.end-self))
+        ((Perm.mem_iff (same_places known.push.ensures.value)).1
+          (subst (λ it. Mem known.args.place (it ∷ map place_in known.args.self.old.ranked)) (sym known.rank.ensures.place) mem-cons_self))
+
+  pub send_queue-impl-SendQueue-add-returns-clause-kept : needs.send_queue-impl-SendQueue-add-returns-clause-kept-goal {𝓁}
+  send_queue-impl-SendQueue-add-returns-clause-kept known other there =
+      subst (Mem other) (sym (ap places_in known.end-self))
+        ((Perm.mem_iff (same_places known.push.ensures.value)).1 (mem-cons_of_mem _ there))
+
+  pub send_queue-impl-SendQueue-add-returns-clause-ranks : needs.send_queue-impl-SendQueue-add-returns-clause-ranks-goal {𝓁}
+  send_queue-impl-SendQueue-add-returns-clause-ranks known =
+      (known.rank.result, subst (λ it. Perm it.ranked (known.rank.result ∷ known.args.self.old.ranked)) (sym known.end-self) known.push.ensures.value,
+        known.rank.ensures.waited, known.rank.ensures.place)
+
+  pub send_queue-impl-SendQueue-pop-returns-clause-longest : needs.send_queue-impl-SendQueue-pop-returns-clause-longest-goal {𝓁}
+  send_queue-impl-SendQueue-pop-returns-clause-longest known place is =
+      let first = known.in_ok-pop.field-0 in
+      (first, sym known.place_in.ensures.value ∙ some_same is,
+        subst (λ it. Perm (first ∷ it.ranked) known.args.self.old.ranked) (sym known.end-self)
+          (subst (λ it. binary_heap.Takes known.args.self.old.ranked it known.borrow-pop.new) known.in_ok-pop.is known.pop.ensures.contents),
+        λ other there. lower_after first other (not_greater other first (known.pop.ensures.greatest first other known.in_ok-pop.is there)))

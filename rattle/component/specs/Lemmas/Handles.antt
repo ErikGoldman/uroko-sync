@@ -1,0 +1,17 @@
+-- Two entities are the same one or not.
+
+from RattleGenerated.Prelude use inl, inr, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.storage.types use entity-Entity as Entity
+from std.Path use ap
+
+pub same_entity_or_not : (one other : Entity) → (one ≡ other) ⊎ (one ≡ other → ⊥)
+same_entity_or_not one other =
+    elim (same_or_not one.index other.index) [
+      | inl same_index ↦
+          elim (same_or_not one.version other.version) [
+            | inl same_version ↦ inl (grind (same_index, same_version))
+            | inr apart ↦ inr (λ same. apart (ap (λ it. it.version) same))
+            ]
+      | inr apart ↦ inr (λ same. apart (ap (λ it. it.index) same))
+      ]

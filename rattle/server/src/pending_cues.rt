@@ -1,5 +1,10 @@
 use bit_buffer::BitBuffer;
 
+use crate::keep::move_kept_to_front;
+
+ghost { from Rattle.wire.specs use append };
+ghost { from Rattle.bit_buffer.specs use empty };
+
 /// A cue that is sent with every update of its entity until the client acknowledges one, or it expires.
 #[derive(Drop)]
 pub(crate) struct PendingCue {
@@ -31,7 +36,12 @@ impl PendingCues {
         &self.all[..self.pending]
     }
 
-    pub fn add(&mut self, frame: u32, expires: u32, kind: u16, value: &BitBuffer) {
+    pub fn add(&mut self, frame: u32, expires: u32, kind: u16, value: &BitBuffer)
+        ensures {
+            specs.pending_in self.new
+            ≡ specs.pending_in self.old ++ [ record { frame = frame; expires = expires; kind = kind; value = append empty value.now.bits } ]
+        }
+    {
         if self.pending == self.all.len() {
             self.all.push(PendingCue { frame, expires, kind, value: BitBuffer::new() });
         }
@@ -45,11 +55,17 @@ impl PendingCues {
     }
 
     /// The client has all that was emitted up to this frame.
-    pub fn acknowledge(&mut self, frame: u32) {
+    pub fn acknowledge(&mut self, frame: u32)
+        ensures keeps { (cue : _) → specs.Holds (specs.pending_in self.old) cue → frame < cue.frame → specs.Holds (specs.pending_in self.new) cue }
+        ensures drops { (cue : _) → specs.Holds (specs.pending_in self.new) cue → specs.Holds (specs.pending_in self.old) cue × frame < cue.frame }
+    {
         self.retain(|cue| cue.frame > frame);
     }
 
-    pub fn expire(&mut self, frame: u32) {
+    pub fn expire(&mut self, frame: u32)
+        ensures keeps { (cue : _) → specs.Holds (specs.pending_in self.old) cue → frame ≤ cue.expires → specs.Holds (specs.pending_in self.new) cue }
+        ensures drops { (cue : _) → specs.Holds (specs.pending_in self.new) cue → specs.Holds (specs.pending_in self.old) cue × frame ≤ cue.expires }
+    {
         self.retain(|cue| frame <= cue.expires);
     }
 
@@ -57,16 +73,16 @@ impl PendingCues {
         self.pending = 0;
     }
 
-    fn retain<F: Fn(&PendingCue) -> bool + std::marker::Unconditional + Drop>(&mut self, keep: F) {
-        let mut kept = 0;
-        for i in 0..self.pending {
-            if keep(&self.all[i]) {
-                if kept != i {
-                    self.all.swap(kept, i);
-                }
-                kept += 1;
-            }
+    fn retain<F: Fn(&PendingCue) -> bool + std::marker::Unconditional + Drop>(&mut self, keep: F)
+        ensures keeps {
+            (cue : _) → specs.Holds (specs.pending_in self.old) cue
+            → specs.Holds (specs.pending_in self.new) cue ⊎ F-Fn.post keep (record { now = cue }) false
         }
-        self.pending = kept;
+        ensures drops {
+            (cue : _) → specs.Holds (specs.pending_in self.new) cue
+            → specs.Holds (specs.pending_in self.old) cue × F-Fn.post keep (record { now = cue }) true
+        }
+    {
+        self.pending = move_kept_to_front(&mut self.all, self.pending, keep);
     }
 }

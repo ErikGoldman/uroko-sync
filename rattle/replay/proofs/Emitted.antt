@@ -1,0 +1,235 @@
+-- Playing back a frame's cues: each is emitted, in order, by what stands for its owner.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Emitted ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, Err, None, Ok, Option, Result, Some, [], false, inl, inr, length, refl,
+    true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.proofs.Entries use inside
+from Rattle.replay.crate.proofs.Replayed use gets_none, gets_some
+from Rattle.replay.specs use AreEmitted, IsEmitted, Said, cue_bits, queue_in, said_bits
+from Rattle.cue.specs use Emits, counted
+from Rattle.cue.types use queue-CueQueue as CueQueue
+from Rattle.registry.specs use Changes, IsUser, KeyValue, World, Writes, component_at, typed, values_if_some
+from Rattle.registry.specs.Lemmas.Worlds use found_new
+from Rattle.storage.specs.Lemmas.Places use updated_same
+from Rattle.storage.types use entity-Entity as Entity
+from native.List use get_elem?
+from RattleOwnership.Ends use Ends
+from RattleOwnership.References use MutValue
+from Rattle.replay.types use format-CueHead as CueHead, replayed-Replayed as Replayed
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.wire.specs use append, unread
+from Rattle.wire.specs.Lemmas.Stream use read_unread_within
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub replayed-impl-ReplayedEntities-read_cue-returns-clause-reads_back {𝓁} : needs.replayed-impl-ReplayedEntities-read_cue-returns-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-read_cue-returns-clause-reads_back known cue bits rest fits size is =
+    let split : unread known.args.input.old ≡ true ∷ cue_bits known.args.frame cue ++ (bits ++ rest) =
+          is ∙ append_assoc (true ∷ cue_bits known.args.frame cue) bits rest in
+    let (head_ok, left) = known.read_cue_head.ensures.reads_back cue (bits ++ rest) fits split in
+    let found : known.in_ok-read_cue_head.field-0 ≡ Some known.in-Some.field-0 = known.in-Some.is in
+    let same : known.in-Some.field-0 ≡ cue = cc (sym known.in_ok-read_cue_head.is ∙ head_ok, found) in
+    let count : length bits ≡ known.in-Some.field-0.value_bits = sym size ∙ ap (λ (it : CueHead). it.value_bits) (sym same) in
+    let within = known.read_cue_head.ensures.within known.in-Some.field-0 (known.in_ok-read_cue_head.is ∙ ap Ok found) in
+    let (_, read_ok, read, left_after) =
+      read_unread_within (λ _ got. known.borrow-read_buffer_bits.new ≡ append known.borrow-clear.new got) bits rest
+        known.in-Some.field-0.value_bits known.borrow-read_cue_head.new known.args.input.new
+        known.read_buffer_bits.result left count within known.read_buffer_bits.ensures.value in
+    (ap (λ it. Ok (Some it)) same, ap (λ it. it.value) known.end-self ∙ read
+        ∙ ap (λ it. append it bits) known.clear.ensures.value, left_after)
+
+pub replayed-impl-ReplayedEntities-read_cue-returns-else-read_cue_head-clause-reads_back {𝓁} : needs.replayed-impl-ReplayedEntities-read_cue-returns-else-read_cue_head-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-read_cue-returns-else-read_cue_head-clause-reads_back known cue bits rest fits size is =
+    let split : unread known.args.input.old ≡ true ∷ cue_bits known.args.frame cue ++ (bits ++ rest) =
+          is ∙ append_assoc (true ∷ cue_bits known.args.frame cue) bits rest in
+    let (head_ok, left) = known.read_cue_head.ensures.reads_back cue (bits ++ rest) fits split in
+    absurd (cc (sym known.in_ok-read_cue_head.is ∙ head_ok, known.in-None.is))
+
+pub replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_buffer_bits-clause-reads_back {𝓁} : needs.replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_buffer_bits-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_buffer_bits-clause-reads_back known cue bits rest fits size is =
+    let split : unread known.args.input.old ≡ true ∷ cue_bits known.args.frame cue ++ (bits ++ rest) =
+          is ∙ append_assoc (true ∷ cue_bits known.args.frame cue) bits rest in
+    let (head_ok, left) = known.read_cue_head.ensures.reads_back cue (bits ++ rest) fits split in
+    let found : known.in_ok-read_cue_head.field-0 ≡ Some known.in-Some.field-0 = known.in-Some.is in
+    let same : known.in-Some.field-0 ≡ cue = cc (sym known.in_ok-read_cue_head.is ∙ head_ok, found) in
+    let count : length bits ≡ known.in-Some.field-0.value_bits = sym size ∙ ap (λ (it : CueHead). it.value_bits) (sym same) in
+    let within = known.read_cue_head.ensures.within known.in-Some.field-0 (known.in_ok-read_cue_head.is ∙ ap Ok found) in
+    let (_, read_ok, read, left_after) =
+      read_unread_within (λ _ got. known.borrow-read_buffer_bits.new ≡ append known.borrow-clear.new got) bits rest
+        known.in-Some.field-0.value_bits known.borrow-read_cue_head.new known.args.input.new
+        known.read_buffer_bits.result left count within known.read_buffer_bits.ensures.value in
+    absurd (cc (sym known.in_err-read_buffer_bits.is ∙ read_ok))
+
+pub replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_cue_head-clause-reads_back {𝓁} : needs.replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_cue_head-clause-reads_back-goal {𝓁}
+replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_cue_head-clause-reads_back known cue bits rest fits size is =
+    let split : unread known.args.input.old ≡ true ∷ cue_bits known.args.frame cue ++ (bits ++ rest) =
+          is ∙ append_assoc (true ∷ cue_bits known.args.frame cue) bits rest in
+    let (head_ok, left) = known.read_cue_head.ensures.reads_back cue (bits ++ rest) fits split in
+    absurd (cc (sym known.in_err-read_cue_head.is ∙ head_ok))
+
+pub replayed-impl-ReplayedEntities-entity-returns-clause-missing {𝓁} : needs.replayed-impl-ReplayedEntities-entity-returns-clause-missing-goal {𝓁}
+replayed-impl-ReplayedEntities-entity-returns-clause-missing known = λ none one found.
+    let inside_list = inside known.deref.result.now known.args.id one (grind (found, known.deref.ensures.value)) in
+    elim known.after-match-get.branch [
+      | inl way ↦ absurd (cc (sym way.value-is ∙ none))
+      | inr way ↦ elim way.not-in-Some.branch [
+          | inl nothing ↦ absurd (gets_none nothing.in-None.is known.get.ensures.value (grind (inside_list)))
+          | inr equal ↦
+              let (_, picked) = gets_some equal.in-Some.is known.get.ensures.value in
+              let same : equal.in-Some.field-0.now ≡ one = grind (picked, found, known.deref.ensures.value) in
+              grind (equal.eq.ensures.value, equal.if-not-eq.is, equal.default.ensures.value, same)
+        ]
+    ]
+
+-- The queue before and after it is lent.
+written_at : (key : KeyValue CueQueue) (ends : Ends) (old new : World) (queue : MutValue CueQueue)
+    → Changes (record { old = old; new = new }) key.id
+        (λ before after. Writes (typed key.reading ends before) old.holder.index (Some queue) (typed key.reading ends after))
+    → (queue_in key ends old ≡ Some queue.old) × (queue_in key ends new ≡ Some queue.new)
+written_at key ends old new queue changes =
+    let (was, now) = changes.holds in
+    let there : component_at new key.id ≡ Some changes.new = found_new changes in
+    let same_holder : new.holder.index ≡ old.holder.index = ap (λ (it : World). it.holder.index) changes.world_is in
+    (ap (λ it. (values_if_some key ends it).value old.holder.index) changes.found ∙ was,
+      ap (λ it. (values_if_some key ends it).value new.holder.index) there
+      ∙ ap (λ it. (typed key.reading ends changes.new).value it) same_holder
+      ∙ ap (λ it. it.value old.holder.index) now
+      ∙ updated_same (typed key.reading ends changes.old).value old.holder.index (Some queue.new))
+
+-- Either no cue is left, and what is next says so, or the next one is.
+next_cue : {Value : Type 0} (frame : ℕ) (later : List (Said Value)) (rest : List Bool)
+    → ((later ≡ []) × (said_bits frame later ++ (false ∷ rest) ≡ false ∷ rest))
+      ⊎ ((said : Said Value) × (more : List (Said Value)) × (later ≡ said ∷ more)
+        × (said_bits frame later ++ (false ∷ rest)
+          ≡ (true ∷ cue_bits frame said.0.head ++ said.0.value.bits) ++ (said_bits frame more ++ (false ∷ rest))))
+next_cue frame [] rest = inl (refl, refl)
+next_cue frame (said ∷ more) rest =
+    inr (said, more, refl,
+      append_assoc (true ∷ cue_bits frame said.0.head ++ said.0.value.bits) (said_bits frame more) (false ∷ rest))
+
+middle_one : {A : Type 0} (before : List A) (one : A) (after : List A)
+    → get_elem? (before ++ (one ∷ after)) (length before) ≡ Some one
+middle_one [] one after = refl
+middle_one (_ ∷ rest) one after = middle_one rest one after
+
+is_ok : {Problem : Type 0} (result : Result ⊤ Problem) → (elim result [ | Ok _ ↦ false | Err _ ↦ true ]) ≡ false → result ≡ Ok tt
+is_ok (Ok _) _ = refl
+is_ok (Err _) not = absurd (cc not)
+
+-- One more is emitted after the others.
+emitted_after : {Value : Type 0} (kind_of : Value → ℕ) (stored : Value → List ℕ) (entities : List Replayed)
+    (played : List (Said Value)) (said : Said Value) (before between after : CueQueue)
+    → AreEmitted kind_of stored entities played before between → IsEmitted kind_of stored entities said between after
+    → AreEmitted kind_of stored entities (played ++ (said ∷ [])) before after
+emitted_after kind_of stored entities [] said before between after nothing is =
+    (after, subst (λ (it : CueQueue). IsEmitted kind_of stored entities said it after) nothing is, refl)
+emitted_after kind_of stored entities (first ∷ rest) said before between after (next, first_is, are) is =
+    (next, first_is, emitted_after kind_of stored entities rest said next between after are is)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub replayed-impl-ReplayedEntities-emit_cue-returns-clause-emits : needs.replayed-impl-ReplayedEntities-emit_cue-returns-clause-emits-goal {𝓁}
+  replayed-impl-ReplayedEntities-emit_cue-returns-clause-emits generics known _ value kind_is portable value_is =
+      let codecs = known.args.schema.now.cues in
+      let given = known.args.self.old.value in
+      let (read, _) = known.deserialize-value.ensures.reads_back value [] (kind_is, portable)
+            (ap unread value_is ∙ sym (append-nil (generics.Q-Cues.encoded codecs value))) in
+      let same : known.in_ok-value.field-0 ≡ value = cc (sym known.in_ok-value.is ∙ read) in
+      let changes = known.write_singleton-queue.ensures.writes in
+      let key = known.deref-emitted.result.now in
+      let same_key : known.args.schema.now.emitted ≡ key = sym known.deref-emitted.ensures.value in
+      let queue = known.write_singleton-queue.result in
+      let (at_old, at_new) = written_at key known.this-call.ends known.args.registry.old known.args.registry.new queue changes in
+      (queue.old, queue.new,
+        ap (λ (it : KeyValue CueQueue). queue_in it known.this-call.ends known.args.registry.old) same_key ∙ at_old,
+        ap (λ (it : KeyValue CueQueue). queue_in it known.this-call.ends known.args.registry.new) same_key ∙ at_new,
+        subst (λ (it : generics.Q-Value.Value). Emits queue.old queue.new known.args.owner known.args.cue.frame
+            known.args.cue.relevance_seconds known.args.cue.only_to_owner (counted (generics.Q-Cues.kind_of it))
+            (generics.Q-Cues.stored it)) same (known.emit.ensures.emits (is_ok known.emit.result (sym known.is_err.ensures.value ∙ known.if-is_err.is))))
+
+  pub replayed-impl-ReplayedEntities-emit_cues-loop-self-preserved : needs.replayed-impl-ReplayedEntities-emit_cues-loop-self-preserved-goal {𝓁}
+  replayed-impl-ReplayedEntities-emit_cues-loop-self-preserved generics known =
+      let ((users, same_entities), so_far) = known.loop-self.invariant in
+      let key = known.args.schema.now.emitted in
+      let entities = known.args.self.old.entities in
+      let is_some : known.read_cue.result ≡ Ok (Some known.in-Some.field-0) = cc (known.in_ok-read_cue.is, known.in-Some.is) in
+      let read_places = known.read_cue.ensures.places ∙ same_entities in
+      (elim known.after-match-entity.branch [
+          | inl way ↦
+              (λ entity is_user. subst (λ it. IsUser it entity) (sym way.registry-is)
+                  (way.emit_cue.ensures.users entity (users entity is_user)),
+                ap (λ it. it.entities) way.self-is ∙ way.emit_cue.ensures.places ∙ read_places)
+          | inr way ↦
+              (λ entity is_user. subst (λ it. IsUser it entity) (sym way.registry-is) (users entity is_user),
+                ap (λ it. it.entities) way.self-is ∙ read_places)
+          ],
+        λ saids rest before can initial at_before.
+          let (played, later, between, all, left, at_between, are) = so_far saids rest before can initial at_before in
+          elim (next_cue known.args.frame later rest) [
+            | inl (_, no_more) ↦
+                absurd (cc (sym (known.read_cue.ensures.reads_none rest (left ∙ no_more)).0 ∙ is_some))
+            | inr (said, more, there, next_is) ↦
+                let whole : saids ≡ played ++ (said ∷ more) = all ∙ ap (λ it. played ++ it) there in
+                let (fits, size, value_bits, portable, kind_is) = can (length played) said
+                      (ap (λ it. get_elem? it (length played)) whole ∙ middle_one played said more) in
+                let (read, value_is, left_now) =
+                      known.read_cue.ensures.reads_back said.0.head said.0.value.bits _ fits size (left ∙ next_is) in
+                let same : known.in-Some.field-0 ≡ said.0.head = cc (sym is_some ∙ read) in
+                let owner_at : known.in-Some.field-0.owner ≡ said.0.head.owner = ap (λ (it : CueHead). it.owner) same in
+                let whole_now : saids ≡ (played ++ (said ∷ [])) ++ more = whole ∙ sym (append_assoc played (said ∷ []) more) in
+                elim known.after-match-entity.branch [
+                  | inl way ↦
+                      let (one, at_one, is_owner, some) = known.entity.ensures.stands way.in-Some-entity.field-0 way.in-Some-entity.is in
+                      let (was, now, at_was, at_now, emits) = way.emit_cue.ensures.emits way.in_ok-emit_cue.is said.1
+                            (kind_is ∙ sym (ap (λ (it : CueHead). it.kind) same)) portable
+                            (value_is ∙ ap (λ it. record { bits = it; cursor = 0 }) value_bits) in
+                      let same_queue : was ≡ between = cc (sym at_was ∙ at_between) in
+                      let is_emitted : IsEmitted generics.Q-Cues.kind_of generics.Q-Cues.stored entities said between now =
+                            inl (one,
+                              ap (get_elem? entities) (sym owner_at) ∙ ap (λ it. get_elem? it known.in-Some.field-0.owner) (sym read_places)
+                                ∙ at_one, some,
+                              subst (λ (it : CueHead). Emits between now one.entity it.frame it.relevance_seconds it.only_to_owner
+                                  (counted (generics.Q-Cues.kind_of said.1)) (generics.Q-Cues.stored said.1)) same
+                                (subst (λ (it : Entity). Emits between now it known.in-Some.field-0.frame known.in-Some.field-0.relevance_seconds
+                                    known.in-Some.field-0.only_to_owner (counted (generics.Q-Cues.kind_of said.1))
+                                    (generics.Q-Cues.stored said.1)) (sym is_owner)
+                                  (subst (λ (it : CueQueue). Emits it now way.in-Some-entity.field-0 known.in-Some.field-0.frame
+                                      known.in-Some.field-0.relevance_seconds known.in-Some.field-0.only_to_owner
+                                      (counted (generics.Q-Cues.kind_of said.1)) (generics.Q-Cues.stored said.1)) same_queue emits))) in
+                      (played ++ (said ∷ []), more, now, whole_now, left_now,
+                        ap (queue_in key known.this-call.ends) way.registry-is ∙ at_now,
+                        emitted_after generics.Q-Cues.kind_of generics.Q-Cues.stored entities played said before between now are is_emitted)
+                  | inr way ↦
+                      let is_left_out : IsEmitted generics.Q-Cues.kind_of generics.Q-Cues.stored entities said between between =
+                            inr (λ one at_one. known.entity.ensures.missing way.in-None-entity.is one
+                                (ap (λ it. get_elem? it known.in-Some.field-0.owner) read_places ∙ ap (get_elem? entities) owner_at ∙ at_one),
+                              refl) in
+                      (played ++ (said ∷ []), more, between, whole_now, left_now,
+                        ap (queue_in key known.this-call.ends) way.registry-is ∙ at_between,
+                        emitted_after generics.Q-Cues.kind_of generics.Q-Cues.stored entities played said before between between are is_left_out)
+                  ]
+            ])
+
+  pub replayed-impl-ReplayedEntities-emit_cues-returns-clause-emits : needs.replayed-impl-ReplayedEntities-emit_cues-returns-clause-emits-goal {𝓁}
+  replayed-impl-ReplayedEntities-emit_cues-returns-clause-emits generics known = λ _ saids rest before can initial at_before.
+      let (played, later, between, all, left, at_between, are) = known.loop-self.invariant.1 saids rest before can initial at_before in
+      let none_more : known.read_cue.result ≡ Ok None = cc (known.in_ok-read_cue.is, known.in-None.is) in
+      elim (next_cue known.args.frame later rest) [
+        | inl (nothing, _) ↦
+            (between, ap (queue_in known.args.schema.now.emitted known.this-call.ends) known.end-registry ∙ at_between,
+              subst (λ (it : List (Said generics.Q-Value.Value)). AreEmitted generics.Q-Cues.kind_of generics.Q-Cues.stored
+                  known.args.self.old.entities it before between)
+                (sym (all ∙ ap (λ it. played ++ it) nothing ∙ append-nil played)) are)
+        | inr (said, more, there, next_is) ↦
+            let (fits, size, _, _, _) = can (length played) said
+                  (ap (λ it. get_elem? it (length played)) (all ∙ ap (λ it. played ++ it) there) ∙ middle_one played said more) in
+            let (read, _, _) = known.read_cue.ensures.reads_back said.0.head said.0.value.bits _ fits size (left ∙ next_is) in
+            absurd (cc (sym none_more ∙ read))
+        ]

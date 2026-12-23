@@ -2,6 +2,8 @@ use storage::NO_INDEX;
 
 use crate::IndexMap;
 
+ghost { from Rattle.core.specs.Sequences.Slice use between };
+
 /// What is shown of each entity at one moment, and in one buffer the words of all of them.
 #[derive(Drop)]
 pub struct Samples<S> {
@@ -23,6 +25,7 @@ impl<S> Samples<S> {
     where
         S: Drop,
         ensures { (index : ℕ) → specs.sample_at self.new.all self.new.places index ≡ None }
+        ensures empty { self.new.all ≡ [] }
     {
         self.places.clear_all();
         self.all.clear();
@@ -46,6 +49,8 @@ impl<S> Samples<S> {
     pub fn add_words(&mut self, count: usize) -> (usize, &mut [u32])
         requires { count < 2 ^ 32 }
         ensures { length result.1.old ≡ count }
+        ensures lends { (result.0 ≡ length self.old.words) × (self.new.words ≡ self.old.words ++ result.1.new) }
+        ensures all { self.new.all ≡ self.old.all }
         ensures samples { (index : ℕ) → specs.sample_at self.new.all self.new.places index ≡ specs.sample_at self.old.all self.old.places index }
     {
         let offset = self.words.len();
@@ -56,6 +61,7 @@ impl<S> Samples<S> {
     /// None if there aren't so many words there.
     pub fn words(&self, offset: usize, count: usize) -> Option<&[u32]>
         ensures { (words : _) → result ≡ Some words → length words.now ≡ count }
+        ensures at { (words : _) → result ≡ Some words → words.now ≡ between self.now.words offset (offset + count) }
     {
         self.words.get(offset..offset.checked_add(count)?)
     }
@@ -63,6 +69,8 @@ impl<S> Samples<S> {
     /// Adds the sample of the entity with this index. It isn't found again if there are 2^32 - 1 before it.
     pub fn add(&mut self, index: u32, sample: S)
         ensures there { length self.old.all < specs.no_position → specs.sample_at self.new.all self.new.places index ≡ Some sample }
+        ensures all { self.new.all ≡ self.old.all ++ [ sample ] }
+        ensures words { self.new.words ≡ self.old.words }
         ensures others {
             (other : ℕ) → (other ≡ index → ⊥) → specs.sample_at self.new.all self.new.places other ≡ specs.sample_at self.old.all self.old.places other
         }

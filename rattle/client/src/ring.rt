@@ -128,6 +128,7 @@ impl<M: Copy + Default> Ring<M> {
         }
         ensures kept { (frame ≡ 0 → ⊥) → specs.kept_in self.new frame ≡ Some (specs.written_as true result) }
         ensures others { specs.KeepsNear self.old self.new frame }
+        ensures displaced { specs.DisplacesOne self.old self.new frame }
     {
         let place = self.capacity.place_of(frame);
         self.entries[place] = Entry { frame, exists: true, tags: 0, present: 0, extra: M::default() };
@@ -142,13 +143,14 @@ impl<M: Copy + Default> Ring<M> {
         ensures lent {
             (state : _) → specs.kept_in self.old frame ≡ Some state
             → (result.tags.old ≡ state.tags) × (result.present.old ≡ state.present) × (result.words.old ≡ state.words)
+              × (result.extra.old ≡ state.extra)
         }
         ensures kept {
             (state : _) → specs.kept_in self.old frame ≡ Some state
             → specs.kept_in self.new frame ≡ Some (specs.written_as state.exists result)
         }
         ensures rest {
-            (state : _) (other : _) → specs.kept_in self.old frame ≡ Some state → (other ≡ frame → ⊥)
+            (other : _) → specs.occupant self.old frame ≡ Some frame → (other ≡ frame → ⊥)
             → specs.kept_in self.new other ≡ specs.kept_in self.old other
         }
         ensures others { specs.KeepsNear self.old self.new frame }

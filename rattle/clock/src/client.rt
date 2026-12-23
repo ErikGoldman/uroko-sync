@@ -134,8 +134,12 @@ impl ClientClock {
         self.buffered.subframe(self.config.fixed_dt_seconds)
     }
 
-    pub fn predicted_subframe(&self) -> MaybeNan<f64> {
-        self.predicted.subframe(self.config.fixed_dt_seconds)
+    /// How far the clock is from the predicted frame to the next. After many frames at once, what rounding leaves can be
+    /// a little more than a whole one, which counts as one.
+    pub fn predicted_subframe(&self) -> MaybeNan<f32>
+        ensures { specs.IsWithin specs.zero specs.one result }
+    {
+        clamped(self.predicted.subframe(self.config.fixed_dt_seconds).cast(), 0.0, 1.0)
     }
 
     pub fn continuous_buffered_frame(&self) -> MaybeNan<f64> {
@@ -147,13 +151,16 @@ impl ClientClock {
     }
 
     /// The buffered frame to show, with its fraction.
-    pub fn display_target_frame(&self) -> MaybeNan<f64> {
+    pub fn display_target_frame(&self) -> MaybeNan<f64>
+        ensures { result ≡ self.now.display_target_frame }
+    {
         self.display_target_frame
     }
 
     /// The local time that has passed since this was last called, or since the clock last jumped.
     pub fn take_undisplayed_seconds(&mut self) -> MaybeNan<f64>
         ensures { specs.KeepsFrames self.old self.new }
+        ensures target { self.new.display_target_frame ≡ self.old.display_target_frame }
     {
         let seconds = self.undisplayed_seconds;
         self.undisplayed_seconds = 0.0;

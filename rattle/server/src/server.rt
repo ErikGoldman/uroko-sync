@@ -1,6 +1,6 @@
 use bit_buffer::BitBuffer;
 use component::{Capacity, ClientId, Components, NO_CLIENT, NetworkId};
-use cue::{Cues, Emitted};
+use cue::{Cues, Emitted, PlayCues};
 use registry::Registry;
 use schema::{FrameInfo, Schema, guarded};
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ use crate::options::ServerOptions;
 use crate::replication::Replication;
 use crate::slot_set::SlotSet;
 use crate::subscribers::{SubscriberId, Subscribers};
+use crate::timeline::Timeline;
 use crate::world::{World, entity_at};
 
 ghost { from native.List use get_elem? };
@@ -42,19 +43,19 @@ pub struct ServerStats {
 /// Sends a registry's replicated entities to clients, as they change.
 #[derive(Drop)]
 #[keyed_by(Components, Cues)]
-pub struct Server<C: Components, Q: Cues, T: Tracer = NoTrace> {
+pub struct Server<C: Components, Q: PlayCues, T: Tracer = NoTrace> {
     pub(crate) schema: Schema<C, Q>,
     pub(crate) options: ServerOptions,
     input_capacity: Capacity,
     pub(crate) world: World,
     pub(crate) clients: Clients<C>,
-    pub(crate) frame: u32,
-    /// The time that has passed since the last frame, in seconds.
-    pub(crate) accumulated: MaybeNan<f64>,
+    pub(crate) timeline: Timeline,
     pub(crate) stats: ServerStats,
     /// How many bad packets each peer has sent.
     pub(crate) bad_packets_by_peer: HashMap<PeerId, u32>,
     pub(crate) received: Vec<(PeerId, BitBuffer)>,
+    /// The packets that the packet in hand acknowledges.
+    pub(crate) acks: Vec<u32>,
     watch: Watch,
     arrivals: Arrivals,
     has_looked: bool,
@@ -68,7 +69,7 @@ pub struct Server<C: Components, Q: Cues, T: Tracer = NoTrace> {
     pub(crate) tracer: T,
 }
 
-impl<C: Components, Q: Cues> Server<C, Q> {
+impl<C: Components, Q: PlayCues> Server<C, Q> {
     /// The schema must have all its archetypes already. Panics if the options aren't valid, or if the registry isn't the
     /// one that the schema was made for.
     #[partial]
@@ -77,7 +78,7 @@ impl<C: Components, Q: Cues> Server<C, Q> {
     }
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Like `new`, for a server that reports what it does.
     #[partial]
     pub fn with_tracer(
@@ -98,11 +99,11 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             input_capacity,
             world: World::new(),
             clients: Clients::new(),
-            frame: 0,
-            accumulated: MaybeNan::new(0.0),
+            timeline: Timeline::new(),
             stats: ServerStats::default(),
             bad_packets_by_peer: HashMap::new(),
             received: Vec::new(),
+            acks: Vec::new(),
             watch,
             arrivals: Arrivals::new(),
             has_looked: false,
@@ -146,7 +147,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
 
     /// The last simulated frame. 0 before the first tick.
     pub fn frame(&self) -> u32 {
-        self.frame
+        self.timeline.frame()
     }
 
     /// How much of the next frame's time has passed, from 0 to 1.
@@ -156,18 +157,18 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     }
 
     pub fn accumulated_seconds(&self) -> f64 {
-        f64::from_bits(self.accumulated.to_bits())
+        f64::from_bits(self.timeline.unspent().to_bits())
     }
 
     /// The frame, and how much of the next one has passed.
     pub fn continuous_frame(&self) -> f64 {
-        let frame: MaybeNan<f64> = self.frame.cast();
+        let frame: MaybeNan<f64> = self.frame().cast();
         f64::from_bits((frame + self.frames_passed()).to_bits())
     }
 
     /// How many frames' time has passed since the last frame.
     pub(crate) fn frames_passed(&self) -> MaybeNan<f64> {
-        self.accumulated / MaybeNan::new(self.schema.seconds_per_frame())
+        self.timeline.unspent() / MaybeNan::new(self.schema.seconds_per_frame())
     }
 
     /// Lets time pass: takes the packets that `receive` has queued, simulates the frames that are due, and sends each
@@ -179,7 +180,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             return false;
         }
         self.clients.let_time_pass(MaybeNan::new(seconds));
-        self.accumulated += MaybeNan::new(seconds);
+        self.timeline.let_pass(seconds);
         self.process_queued(host);
         if seconds > 0.0 && self.options.connect_resend_seconds > 0.0 {
             self.resend_connect_responses(seconds, host);
@@ -188,9 +189,10 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
 
         let frames = self.take_due_frames();
         for _ in 0..frames {
-            self.start_frame(registry, self.frame.wrapping_add(1));
+            self.timeline.advance();
+            self.announce_frame(registry);
             self.apply_inputs(registry);
-            host.simulate(registry, self.frame);
+            host.simulate(registry, self.frame());
             self.publish_changes(registry, host);
         }
         if frames > 0 {
@@ -199,10 +201,11 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         true
     }
 
-    /// Sends the registry as it is as the state of this frame. Panics for frame 0.
+    /// Sends the registry as it is as the state of this frame. Panics for frame 0, for one from before the
+    /// server's, and for one that was published already.
     #[partial]
     pub fn publish_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, host: &mut H) {
-        self.restart_at(registry, frame);
+        self.skip_to(registry, frame);
         self.publish_changes(registry, host);
         let batch = FrameBatch { seconds: self.schema.seconds_per_frame(), frames: 1 };
         self.complete_frames(registry, batch, host);
@@ -214,37 +217,29 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         host.frames_completed(registry, batch);
     }
 
-    /// Sets the clock and sends nothing, for playing back a recording. Panics for frame 0.
+    /// Sets the clock and sends nothing, for playing back a recording. Panics for frame 0, and for one from before the
+    /// server's: clients take what comes with an older frame for stale.
     #[partial]
-    pub fn restart_at(&mut self, registry: &mut Registry, frame: u32) {
+    pub fn skip_to(&mut self, registry: &mut Registry, frame: u32) {
         assert!(frame != 0);
-        self.accumulated = MaybeNan::new(0.0);
-        self.start_frame(registry, frame);
+        assert!(self.timeline.frame() <= frame, "the server's frame never goes back");
+        self.timeline.skip_to(frame);
+        self.announce_frame(registry);
     }
 
     #[partial]
-    fn start_frame(&mut self, registry: &mut Registry, frame: u32) {
-        self.frame = frame;
-        self.schema.set_frame(registry, FrameInfo { frame, authoritative: true });
+    fn announce_frame(&self, registry: &mut Registry) {
+        self.schema.set_frame(registry, FrameInfo { frame: self.frame(), authoritative: true });
     }
 
     /// Takes the whole frames out of the time that has passed. More than the limit are lost.
     fn take_due_frames(&mut self) -> u32 {
-        let per_frame = MaybeNan::new(self.schema.seconds_per_frame());
-        let due = (self.accumulated / per_frame).floor();
-        if !(due >= MaybeNan::new(1.0)) {
-            return 0;
+        let due = self.timeline.take_due(self.schema.seconds_per_frame(), self.options.max_steps_per_tick);
+        if due.dropped > 0 {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(due.dropped);
+            self.stats.long_ticks = self.stats.long_ticks.saturating_add(1);
         }
-        self.accumulated = (self.accumulated - due * per_frame).max(MaybeNan::new(0.0));
-        let limit = if self.options.max_steps_per_tick == 0 { u32::MAX } else { self.options.max_steps_per_tick };
-        let most: MaybeNan<f64> = limit.cast();
-        if due <= most {
-            return due.cast();
-        }
-        let dropped: u64 = (due - most).cast();
-        self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(dropped);
-        self.stats.long_ticks = self.stats.long_ticks.saturating_add(1);
-        limit
+        due.frames
     }
 
     #[partial]
@@ -260,7 +255,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             };
             let entity = entity_at(registry, index);
             let owner = self.schema.owner_of(registry, entity);
-            if let Some(inputs) = self.clients.input_for(owner, self.frame) {
+            if let Some(inputs) = self.clients.input_for(owner, self.frame()) {
                 self.schema.components.apply(inputs.component(), registry, entity, inputs.selected());
             }
             self.trace_input(registry, entity, owner);
@@ -270,6 +265,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     /// Finds out what the last frame changed, and marks it as unsent for each client.
     #[partial]
     fn publish_changes<H: Host>(&mut self, registry: &mut Registry, host: &mut H) {
+        self.timeline.publish();
         self.note_changes(registry);
         self.trace_frame(registry);
 
@@ -280,7 +276,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             registry,
             schema: &self.schema,
             options: &self.options,
-            frame: self.frame,
+            frame: self.frame(),
             slots: &self.world.slots,
             destroyed: &self.destroyed,
             changed: &self.changed.listed,
@@ -321,7 +317,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         self.take_arrivals();
         self.watch.count_changes(registry, &self.schema, &mut self.world.slots, &mut self.changed);
         self.watch.clear(registry, &self.schema);
-        self.clients.mark_dirty(&self.changed.listed, self.frame, &self.world.frames);
+        self.clients.mark_dirty(&self.changed.listed, self.frame(), &self.world.frames);
         self.subscribers.note(&self.destroyed, &self.changed.listed);
     }
 
@@ -390,7 +386,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             return;
         };
         self.destroyed.push(Destroyed { slot, entity });
-        self.clients.destroy(slot, entity, self.frame, &mut self.world.frames);
+        self.clients.destroy(slot, entity, self.frame(), &mut self.world.frames);
     }
 
     /// Connects a client that needs no handshake, with its id as its peer. False if it is there already.
@@ -442,7 +438,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     }
 
     pub(crate) fn new_replication(&self, client: ClientId, peer: PeerId) -> Replication {
-        Replication::new(client, peer, &self.options, &self.world, self.frame)
+        Replication::new(client, peer, &self.options, &self.world, self.frame())
     }
 
     /// False if there is no such client.
@@ -479,7 +475,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     /// What the client calls the entity, or `NONE` if it was never told of it.
     pub fn network_id_of(&self, client: ClientId, entity: Entity) -> NetworkId {
         match (self.replication_of(client), self.world.slots.of_entity(entity)) {
-            (Some(replication), Some(slot)) => replication.entities.network_id_of(slot, client),
+            (Some(replication), Some(slot)) => replication.entities.names.network_id_of(slot, client),
             _ => NetworkId::NONE,
         }
     }
@@ -516,7 +512,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
     pub fn set_local_input(&mut self, input: &[u32]) -> bool {
         match self.clients.local_inputs() {
             Some(inputs) => {
-                inputs.set_local(self.frame.wrapping_add(1), input);
+                inputs.set_local(self.timeline.next_frame(), input);
                 true
             }
             None => false,

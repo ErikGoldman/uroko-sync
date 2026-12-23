@@ -4,17 +4,20 @@ from RattleGenerated.Prelude use ThisTarget
 mod Buffered ⦃this_target : ThisTarget⦄ where
 
 use Rattle.client.crate.needs as needs
-from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌,
+    ◌⊎◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.client.specs use
-    CoversChanges, DisplacesOne, KeptState, KnowsChanges, data_in, data_of, existing_in, existing_of, kept_in, part, present_as, state_of
+    CoversChanges, DisplacesOne, KeptState, KnowsChanges, data_in, data_of, existing_in, existing_of, kept_in, part,
+    present_as, state_of
 from Rattle.client.types use ring-Ring as Ring
 from Rattle.component.specs use has_changed, same_words, test_bit, words_at
 use Rattle.component.specs.Lemmas.Stored as Stored
 from Rattle.component.specs.Lemmas.Slots use every_bit
-from Rattle.component.types use archetype-Archetype as Archetype, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.component.types use archetype-Archetype as Archetype, frame-FrameData as FrameData,
+    frame-FrameView as FrameView
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -83,7 +86,7 @@ replica-impl-Replica-V-buffer_through-returns-clause-knows_changes generics know
     let before : KnowsChanges archetype mid frame × (mid.words.width ≡ old.words.width) =
           elim known.after-match-latest.branch [
             | inl way ↦
-                let (shape, _, in_order, still_knows) = way.loop-current.invariant in
+                let (shape, _, in_order, still_knows, _) = way.loop-current.invariant in
                 let as_wide : length way.in-Some.field-0.words.now ≡ old.words.width =
                       grind (wide, known.latest.ensures.value, way.in-Some.is) in
                 let at_end : way.loop-current.current ≡ frame =

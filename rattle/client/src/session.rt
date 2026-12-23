@@ -5,14 +5,15 @@ use std::num::casts::FloatCast;
 use bit_buffer::BitBuffer;
 use clock::TimeSyncSample;
 use component::{ClientId, Components, NO_CLIENT};
-use cue::Cues;
+use cue::PlayCues;
 use registry::Registry;
 use trace::{EventKind, Tracer};
 use wire::{
-    ACK_COUNT_BITS, CLIENT_ID_BITS, MAX_ACK_COUNT, Message, Moment, Pong, SUBFRAMES, read_flag, read_message,
-    read_number, read_pong, read_text, write_message, write_number, write_text,
+    ACK_COUNT_BITS, CLIENT_ID_BITS, Message, Moment, Pong, SUBFRAMES, read_flag, read_message, read_number, read_pong,
+    read_text, write_acks, write_message, write_number, write_text,
 };
 
+use crate::acks::Acks;
 use crate::client::Client;
 use crate::float::{plain, plain_single, sum};
 use crate::host::{Connection, Event, Host, PacketProblem};
@@ -28,8 +29,7 @@ const MAX_PENDING_PINGS: usize = 64;
 pub(crate) struct Session {
     pub link: Link,
     received: Vec<BitBuffer>,
-    /// The updates that the server hasn't been told of yet.
-    pub acks: Vec<u32>,
+    pub acks: Acks,
     since_connect: f64,
     has_asked: bool,
     pings: Pings,
@@ -69,7 +69,7 @@ impl Session {
         Session {
             link,
             received: Vec::new(),
-            acks: Vec::new(),
+            acks: Acks::new(),
             since_connect: 0.0,
             has_asked: false,
             pings: Pings {
@@ -113,7 +113,7 @@ impl Pings {
     }
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     /// Keeps a packet for the next tick.
     pub fn receive(&mut self, packet: BitBuffer) {
         self.session.received.push(packet);
@@ -334,7 +334,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             &self.schema.components,
             self.options.protocol,
             self.options.mtu_bytes,
-            &self.session.acks,
+            self.session.acks.waiting(),
         );
         let Some(written) = written else {
             return;
@@ -342,7 +342,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         if written.acks != 0 || written.inputs != 0 {
             self.trace_sent(registry);
             host.send(&self.session.out);
-            self.session.acks.drain(..written.acks);
+            self.session.acks.remove_sent(written.acks);
         }
         if written.cut_inputs != 0 {
             self.stats.cut_input_packets = self.stats.cut_input_packets.wrapping_add(1);
@@ -356,20 +356,16 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     pub fn send_acks<H: Host>(&mut self, registry: &Registry, host: &mut H) {
         let id_bits = self.options.protocol.packet_id_bits();
         let most = self.limits.acks_per_packet;
-        let mut acks = std::mem::take(&mut self.session.acks);
+        let acks = self.session.acks.take_all();
         for ids in acks.chunks(most) {
             let out = &mut self.session.out;
             out.clear();
             write_message(out, Message::ClientAck);
-            write_number(out, ids.len().min(MAX_ACK_COUNT) as u32, ACK_COUNT_BITS);
-            for i in 0..ids.len() {
-                write_number(out, ids[i], id_bits);
-            }
+            write_acks(out, ids, id_bits);
             self.trace_sent(registry);
             host.send(&self.session.out);
         }
-        acks.clear();
-        self.session.acks = acks;
+        self.session.acks.reuse(acks);
     }
 }
 

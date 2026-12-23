@@ -10,12 +10,13 @@ from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Rattle.core.specs.Lemmas.Unsafe.Elements use
     at_back, at_bound, at_end, at_front, at_set, at_set_other, at_set_same, at_take, same_or_not
 from Rattle.server.crate.needs use
-    clients-impl-Clients-C-add-invariant_of-self-goal, clients-impl-Clients-C-identity-returns-goal, clients-impl-Clients-C-new-invariant_of-result-goal,
-    clients-impl-Clients-C-remove-invariant_of-self-goal
+    clients-impl-Clients-C-add-invariant_of-self-goal, clients-impl-Clients-C-identity-returns-goal,
+    clients-impl-Clients-C-new-invariant_of-result-goal,
+    clients-impl-Clients-C-remove-invariant_of-self-goal, clients-impl-Clients-C-place_with-returns-clause-none-goal
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
-from Rattle.server.specs use ArePlaced, IsAt, IsFree
+from Rattle.server.specs use ArePlaced, HaveOwnPeers, IsAt, IsFree, IsNobody, IsPeerAt
 from Rattle.server.types use clients-Identity as Identity
 from Rattle.core.specs.Sequences.Slice use Gets
 from RattleOwnership.References use RefValue
@@ -76,6 +77,33 @@ added identities places who placed free inside = (forth, back)
           (it, at_front identities [ who ] place (at_bound identities place there) ∙ there, same)
       ]
 
+nobody_twice : HaveOwnPeers []
+nobody_twice _ _ _ (_, found, _) _ = absurd (grind only found)
+
+-- Somebody with a new peer comes to the others.
+one_with_own_peer : (identities : List Identity) (who : Identity) → HaveOwnPeers identities → IsNobody identities who.peer
+    → HaveOwnPeers (identities ++ [ who ])
+one_with_own_peer identities who own new place other peer one two =
+    elim (split place one) [
+      | inl was ↦ elim (split other two) [
+          | inl too ↦ own place other peer was too
+          | inr (_, is) ↦ absurd (new place (subst (IsPeerAt identities place) (sym is) was))
+          ]
+      | inr (last, is) ↦ elim (split other two) [
+          | inl was ↦ absurd (new other (subst (IsPeerAt identities other) (sym is) was))
+          | inr (last_too, _) ↦ last ∙ sym last_too
+          ]
+      ]
+  where
+    split : (at : ℕ) → IsPeerAt (identities ++ [ who ]) at peer → IsPeerAt identities at peer ⊎ ((at ≡ length identities) × (who.peer ≡ peer))
+    split at (it, found, has) = elim (same_or_not at (length identities)) [
+      | inl last ↦ inr (last, grind (found, last, at_end identities who, has))
+      | inr earlier ↦
+          let front : at < length identities =
+                omega only (at_bound (identities ++ [ who ]) at found, length-append identities [ who ], earlier) in
+          inl (it, sym (at_front identities [ who ] at front) ∙ found, has)
+      ]
+
 -- What `remove` leaves: the last client in the place of the one that is gone.
 mod _ (identities : List Identity) (places : Places) (place : ℕ) (gone : Identity)
     (placed : ArePlaced identities places) (found : get_elem? identities place ≡ Some gone)
@@ -98,6 +126,27 @@ mod _ (identities : List Identity) (places : Places) (place : ℕ) (gone : Ident
       ∙ at_set_same identities place _ (at_bound identities place found)
       ∙ sym (get_elem?-eq-get_or identities gone (omega only (sized)))
       ∙ ap (get_elem? identities) last
+
+  -- Whoever is left was somewhere before, and no two were at one place.
+  came_from : (k : ℕ) (peer : Option ℕ) → IsPeerAt new k peer
+      → (before : ℕ) × IsPeerAt identities before peer
+        × ((k ≡ place) × (before ≡ length new) ⊎ ((k ≡ place → ⊥) × (before ≡ k)))
+  came_from k peer (who, there, has) =
+      let below = at_bound new k there in
+      elim (same_or_not k place) [
+        | inl here ↦
+            (length new, (who, sym (moved (omega only (here, below))) ∙ ap (get_elem? new) (sym here) ∙ there, has), inl (here, refl))
+        | inr apart ↦ (k, (who, sym (at_new k below apart) ∙ there, has), inr (apart, refl))
+        ]
+
+  own_peers_left : HaveOwnPeers identities → HaveOwnPeers new
+  own_peers_left own one other peer at_one at_other =
+      let (_, there_one, _) = at_one in
+      let (_, there_other, _) = at_other in
+      let (before_one, was_one, how_one) = came_from one peer at_one in
+      let (before_other, was_other, how_other) = came_from other peer at_other in
+      let same = own before_one before_other peer was_one was_other in
+      omega (same, how_one, how_other, at_bound new one there_one, at_bound new other there_other)
 
   -- Ids of clients at other places are other ids.
   apart_ids : (one other : ℕ) (who it : Identity) → get_elem? identities one ≡ Some who
@@ -171,6 +220,7 @@ clients-impl-Clients-C-new-invariant_of-result generics known = record {
   paired = grind (known.new.ensures.value, known.new-2.ensures.value);
   few = grind (known.new.ensures.value);
   placed = subst (λ it. ArePlaced it (replicate 256 None)) (sym known.new-2.ensures.value) (none_placed 256);
+  one_each = subst HaveOwnPeers (sym known.new-2.ensures.value) nobody_twice;
 }
 
 pub clients-impl-Clients-C-identity-returns {𝓁} :
@@ -208,8 +258,10 @@ clients-impl-Clients-C-add-invariant_of-self generics known =
         length-append old.all [ known.args.client ]);
       placed = subst (λ it. ArePlaced it (set old.places who.id (Some known.len-count.result))) (sym known.push.ensures.value)
         (subst (λ it. ArePlaced (old.identities ++ [ who ]) (set old.places who.id (Some it))) paired
-          (added old.identities old.places who before.placed known.requires
-            (at_bound old.places who.id known.requires)));
+          (added old.identities old.places who before.placed known.requires.free
+            (at_bound old.places who.id known.requires.free)));
+      one_each = subst HaveOwnPeers (sym known.push.ensures.value)
+        (one_with_own_peer old.identities who before.one_each known.requires.new);
     }
 
 pub clients-impl-Clients-C-remove-invariant_of-self {𝓁} :
@@ -238,4 +290,15 @@ clients-impl-Clients-C-remove-invariant_of-self generics known =
               (was_last old.identities old.places place gone before.placed rest.value new rest.rest rest.len
                 (grind (way.if-place-len-2.is, known.len-2.ensures.value)))
         ];
+      one_each = own_peers_left old.identities old.places place gone before.placed rest.value new rest.rest rest.len before.one_each;
     }
+
+pub clients-impl-Clients-C-place_with-returns-clause-none {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → clients-impl-Clients-C-place_with-returns-clause-none-goal {𝓁}
+clients-impl-Clients-C-place_with-returns-clause-none generics known _ place there =
+    let (_, found, _) = there in
+    known.loop-i.invariant place
+      (omega (at_bound known.args.self.now.identities place found, known.len.ensures.value, known.loop-i-test.is)) there

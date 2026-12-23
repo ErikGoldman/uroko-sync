@@ -3,13 +3,20 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Guarded ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use false
+from RattleGenerated.Prelude use Bool, false, refl, true, ◌≡◌, ◌⊎◌
 from Rattle.registry.specs.Lemmas.Merging use paired_distinct
 from Rattle.registry.specs.Lemmas.Worlds use found_at
-from Rattle.schema.crate.needs use guarded-set_tag-returns-clause-sets-goal
+from Rattle.schema.crate.needs use guarded-set_tag-returns-clause-beside-goal, guarded-set_tag-returns-clause-sets-goal
+from Rattle.registry.specs use alive, contains
+from Rattle.schema.crate.proofs.Beside use contains_beside, removed_beside, tagged_beside
 from Rattle.schema.crate.proofs.Tagging use changed_contains, removed_out, tagged_in
+from Rattle.storage.specs.Lists use is_some, place_of
 from std.Logic use inl, inr
-from std.Path use sym, ◌∙◌
+from std.Path use ap, sym, ◌∙◌
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
 
 pub guarded-set_tag-returns-clause-sets {𝓁} : guarded-set_tag-returns-clause-sets-goal {𝓁}
 guarded-set_tag-returns-clause-sets known was_alive = elim known.if-is_on.branch [
@@ -25,3 +32,30 @@ guarded-set_tag-returns-clause-sets known was_alive = elim known.if-is_on.branch
       changed_contains known.args.entity changes
       ∙ grind (removed_out changes.old.entities known.args.entity false distinct, changes.holds) ∙ sym way.if-is_on.is
   ]
+
+pub guarded-set_tag-returns-clause-beside {𝓁} : guarded-set_tag-returns-clause-beside-goal {𝓁}
+guarded-set_tag-returns-clause-beside known other tag_id differs =
+    elim (bool_cases (alive known.args.registry.old known.args.entity)) [
+      | inl lives ↦ elim known.if-is_on.branch [
+          | inl way ↦
+              let changes = way.add_tag.ensures.when_alive lives in
+              let (at, _) = found_at known.args.registry.old known.args.tag changes.old changes.found in
+              let distinct = paired_distinct changes.old.entities changes.old.values
+                    (known.show_valid.ensures.paired known.args.tag.index changes.old at) in
+              contains_beside changes other tag_id
+                (ap (λ it. is_some (place_of it.entities.members other.index)) changes.holds
+                  ∙ tagged_beside changes.old.entities known.args.entity other.index distinct differs)
+          | inr way ↦
+              let changes = way.remove_by_id.ensures.when_alive lives in
+              let (at, _) = found_at known.args.registry.old known.args.tag changes.old changes.found in
+              let distinct = paired_distinct changes.old.entities changes.old.values
+                    (known.show_valid.ensures.paired known.args.tag.index changes.old at) in
+              contains_beside changes other tag_id
+                (ap (λ it. is_some (place_of it.entities.members other.index)) changes.holds
+                  ∙ removed_beside changes.old.entities known.args.entity false other.index distinct differs)
+          ]
+      | inr dead ↦ elim known.if-is_on.branch [
+          | inl way ↦ ap (λ it. contains it tag_id other) (way.add_tag.ensures.when_dead dead)
+          | inr way ↦ ap (λ it. contains it tag_id other) (way.remove_by_id.ensures.when_dead dead)
+          ]
+      ]

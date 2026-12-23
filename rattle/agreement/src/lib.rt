@@ -1,0 +1,5 @@
+//! What holds of a server and a client together, however the link between them behaves. There is only the theorem, in
+//! `specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+#![total]

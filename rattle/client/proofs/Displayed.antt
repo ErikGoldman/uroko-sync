@@ -1,0 +1,32 @@
+-- What was displayed of a frame stays what is predicted for it, or is known to be apart from that.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Displayed ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, true, ℕ, ⊤, ◌≡◌
+from Rattle.client.specs use AgreeUnlessApart, DisplacesOne, KeptState, kept_in
+from Rattle.client.types use predicted-Displayed as Displayed, ring-Ring as Ring
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from std.Path use ap, sym, ◌∙◌
+
+-- One frame was predicted again, and what was displayed of it is apart now.
+agree_again : (old new : Ring ⊤) (displayed : Ring Displayed) (frame : ℕ) → AgreeUnlessApart old displayed
+    → DisplacesOne old new frame
+    → ((shown : KeptState Displayed) → kept_in displayed frame ≡ Some shown → shown.extra.is_apart ≡ true)
+    → AgreeUnlessApart new displayed
+agree_again old new displayed frame agree displaces apart at kept shown is_kept is_shown not_apart =
+    elim (same_or_not at frame) [
+      | inl same ↦ absurd (grind (apart shown (ap (kept_in displayed) (sym same) ∙ is_shown), not_apart))
+      | inr other ↦ elim (displaces at other) [
+          | inl stays ↦ agree at kept shown (sym stays ∙ is_kept) is_shown not_apart
+          | inr (gone, _) ↦ absurd (grind (gone, is_kept))
+          ]
+      ]
+
+pub predicted-impl-Predicted-write-invariant_of-self {𝓁} : needs.predicted-impl-Predicted-write-invariant_of-self-goal {𝓁}
+predicted-impl-Predicted-write-invariant_of-self known = record {
+  shape = grind (known.ranges-returned-self.self-invariant.shape, known.write.ensures.shape);
+  agree = agree_again known.borrow-outdate.new.states known.borrow-write.new known.borrow-outdate.new.displayed known.args.frame
+    known.ranges-returned-self.self-invariant.agree known.write.ensures.displaced known.outdate.ensures.apart;
+}

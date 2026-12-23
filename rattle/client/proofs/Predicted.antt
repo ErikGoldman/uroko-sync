@@ -10,6 +10,7 @@ from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hi
 from Rattle.std.contracts use
     collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
 from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.crate.proofs.Joined use still_where_wrong
 from Rattle.client.specs use HasTaken, Replica, now_of, is_some, predicted_at, received_at, replica_at, to_resimulate
 from Rattle.component.specs use test_bit
 from Rattle.component.specs.Lemmas.Slots use every_bit
@@ -47,7 +48,7 @@ prediction-impl-Client-C-Q-T-keep_prediction-returns-clause-keeps generics known
     let now : Replica generics.Q-Value.Value = borrowed.new in
     let there : replica_at known.args.self.new.entities known.args.index ≡ Some now = grind (known.end-self, now_there) in
     let kept : predicted_at now.following known.args.frame ≡ Some state =
-          grind (known.end-replica, known.end-predicted, known.end-value, known.in-Predicted.is, known.write-out.ensures.kept not_0) in
+          grind (known.end-replica, known.end-value, known.in-Predicted.is, known.write-out.ensures.kept not_0) in
     let has : ℕ → Option (List ℕ) = λ index. generics.C-Components.words_in known.args.self.old.schema.components
           known.this-call.ends known.args.registry.now index entity in
     let tags_are : state.tags ≡ known.tags_of-tags.result = grind (known.end-out) in
@@ -112,19 +113,21 @@ pub prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows {𝓁} :
     ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
     → needs.prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows-goal {𝓁}
 prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows generics known replica archetype
-    state found at goes_back fits only_applied =
-    let no_own : received_at replica.received known.args.own ≡ None =
-          is_none (sym (known.show_whole.ensures.there replica archetype found at) ∙ known.if-show_whole.is) in
-    let (same, same_registry) = known.show_whole.ensures.nothing known.if-show_whole.is in
-    let found_2 = ap (λ it. replica_at it known.args.index) same ∙ found in
-    let at_2 = ap (λ it. get_elem? it.archetypes replica.archetype.field-0) known.show_whole.ensures.same.0 ∙ at in
-    let no_begin : received_at replica.received known.args.begin ≡ None =
-          is_none (sym (known.show_whole-2.ensures.there replica archetype found_2 at_2) ∙ known.if-show_whole-2.is) in
-    let (same', same_registry') = known.show_whole-2.ensures.nothing known.if-show_whole-2.is in
-    let predicted : predicted_at replica.following known.args.begin ≡ Some state = grind (goes_back, no_own, no_begin) in
-    let shown = known.show_whole-3.ensures.shows replica archetype state (grind (same', found_2))
-          (grind (known.show_whole-2.ensures.same, at_2)) predicted fits in
-    grind (shown, only_applied, same, same', same_registry, same_registry', known.show_whole.ensures.same, known.show_whole-2.ensures.same)
+    state found at goes_back fits only_applied = elim known.if-not-show_whole.branch [
+      | inl way ↦
+          let no_received : received_at replica.received known.args.from ≡ None =
+                is_none (sym (known.show_whole.ensures.there replica archetype found at) ∙ way.if-not-show_whole.is) in
+          let (same, same_registry) = known.show_whole.ensures.nothing way.if-not-show_whole.is in
+          let predicted : predicted_at replica.following known.args.from ≡ Some state = grind (goes_back, no_received) in
+          let shown = way.show_whole-then-not-show_whole.ensures.shows replica archetype state
+                (ap (λ it. replica_at it known.args.index) same ∙ found)
+                (ap (λ it. get_elem? it.archetypes replica.archetype.field-0) known.show_whole.ensures.same.0 ∙ at) predicted fits in
+          grind (shown, only_applied, same, same_registry, known.show_whole.ensures.same)
+      | inr way ↦
+          let received : received_at replica.received known.args.from ≡ Some state =
+                grind (known.show_whole.ensures.there replica archetype found at, way.if-not-show_whole.is, goes_back) in
+          grind (known.show_whole.ensures.shows replica archetype state found at received fits only_applied, way.end-self, way.end-registry)
+      ]
 
 pub prediction-impl-Client-C-Q-T-correct_past-returns-clause-replays {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
@@ -139,18 +142,15 @@ prediction-impl-Client-C-Q-T-correct_past-returns-clause-replays generics known 
     let begin = known.in-Some.field-0 in
     let far = known.first_misprediction-begin.ensures.far_enough begin known.in-Some.is in
     let is_last : known.unwrap_or-last.result ≡ last = grind (known.unwrap_or-last.ensures.chooses, last_is) in
+    let starts = still_where_wrong {scope = known.args.self.old.options.rollback_scope} {entities = known.args.self.old.entities} {begin = begin} known.pick_corrected.ensures.value known.set_back.ensures.starts in
     elim known.if-not-is_empty.branch [
-      | inl way ↦
-          let its = way.deref.result.now in
-          let start = way.borrow-rolled_back.new in
-          elim way.if-last-begin.branch [
-          | inl none_left ↦
-              let none : last - begin ≡ 0 = omega (none_left.if-last-begin.is, is_last) in
-              inr (begin, its, start, far, grind (none, none_left))
-          | inr some_left ↦
+      | inl way ↦ elim way.if-last-begin.branch [
+          | inl some_left ↦
               let ran = some_left.resimulate_frames.ensures.runs in
-              inr (begin, its, start, far, grind (ran, is_last, some_left.deref-else-last-begin.ensures.value,
-                way.deref.ensures.value, known.set_back.ensures.same, known.remember_states.ensures.same, known.pick_corrected.ensures.same))
+              inr (begin, known.borrow-set_back.new, way.borrow-rolled_back.new, far, starts, grind (way, some_left, ran, is_last))
+          | inr none_left ↦
+              let none : last - begin ≡ 0 = omega (none_left.if-last-begin.is, is_last) in
+              inr (begin, known.borrow-set_back.new, way.borrow-rolled_back.new, far, starts, grind (none, none_left, way))
           ]
       | inr way ↦ inl (grind (way))
       ]

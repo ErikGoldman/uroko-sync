@@ -1,0 +1,18 @@
+-- What is found in a list that was made longer.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], inl, inr, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, replicate
+
+of_padding : {A : Type 0} (count place : ℕ) (value : A) {x : A} → get_elem? (replicate count value) place ≡ Some x
+    → x ≡ value
+unfolding replicate
+of_padding zero _ _ found = absurd (grind (found))
+of_padding (suc _) zero _ found = grind (found)
+of_padding (suc count) (suc place) value found = of_padding count place value found
+
+pub before_padding : {A : Type 0} (list : List A) (count place : ℕ) (value : A) {x : A}
+    → get_elem? (list ++ replicate count value) place ≡ Some x → (get_elem? list place ≡ Some x) ⊎ (x ≡ value)
+before_padding [] count place value found = inr (of_padding count place value found)
+before_padding (_ ∷ _) _ zero _ found = inl found
+before_padding (_ ∷ rest) count (suc place) value found = before_padding rest count place value found

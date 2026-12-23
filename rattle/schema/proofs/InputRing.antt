@@ -4,11 +4,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod InputRing ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌<◌, ◌≡◌, ◌∷◌
+from RattleGenerated.Prelude use List, None, Some, [], inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌∷◌
 from Rattle.component.specs.Lemmas.Places use apart_when_near
 from Rattle.schema.crate.needs use
     input_ring-impl-InputRing-frame_in_place_of-returns-goal, input_ring-impl-InputRing-put-returns-clause-kept-goal,
-    input_ring-impl-InputRing-put-returns-clause-others-goal
+    input_ring-impl-InputRing-put-returns-clause-others-goal, input_ring-impl-InputRing-put-returns-clause-none_new-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.schema.specs use place_in
 from native.List use get_elem?, get_or, length-set, set
 from std.Path use ap, sym, ◌∙◌
@@ -60,3 +61,18 @@ input_ring-impl-InputRing-put-returns-clause-others known other not_it after bef
     grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
       known.row_mut.ensures.others there apart, set_elsewhere frames place there known.args.frame 0 apart,
       length-set frames place known.args.frame)
+
+pub input_ring-impl-InputRing-put-returns-clause-none_new {𝓁} : input_ring-impl-InputRing-put-returns-clause-none_new-goal {𝓁}
+input_ring-impl-InputRing-put-returns-clause-none_new known other not_it =
+    let frames = known.args.self.old.frames in
+    let place = known.place_of-place.result in
+    let there = place_in known.args.self.old other in
+    let same_length = length-set frames place known.args.frame in
+    elim (same_or_not there place) [
+      | inl same ↦
+          inr (grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, same, not_it,
+            set_here frames place known.args.frame 0 (grind (known.place_of-place.ensures.inside)), same_length))
+      | inr apart ↦
+          inl (grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+            known.row_mut.ensures.others there apart, set_elsewhere frames place there known.args.frame 0 apart, same_length))
+      ]

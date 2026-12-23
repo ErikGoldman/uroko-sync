@@ -1,0 +1,267 @@
+-- Playing back what the recorder wrote gives each entity a copy that has what the entity had.
+
+mod Mirrored where
+
+from Prim.Native.Nat use pred, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, cond, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌,
+    ◌≡◌, ◌⊎◌
+from Rattle.component.specs use Each, mapped_some, test_bit
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ArchetypeId as ArchetypeId
+from Rattle.registry.specs use World, contains
+from Rattle.replay.specs use
+    AreRecords, AreRecordsOf, CanBeNamed, CanBeTold, Entry, GoneFirst, HasCopy, HasEntity, HasNone, HasStandIn,
+    HasState, IsCopy, IsNone,
+    IsRecordOfSlot, IsStateOf, StatesApart, Tells, Told, entries_bits, gone_bits, state_bits, told_bits, words_at
+from Rattle.replay.specs.Lemmas.Words use words_at_found, words_at_none
+from Rattle.replay.types use Destroyed, State, format-Record as Record, format-StateHead as StateHead,
+    replayed-Replayed as Replayed
+from Rattle.server.types use slots-Slot as Slot
+from Rattle.storage.specs.Lists use IsIn, NoneTwice
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.wire.specs use Buffer, low_bits
+from native.List use get_elem?
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub each_with : {A : Type 0} {Holds : A → Type 0} (first : A) (rest : List A) → Holds first → Each Holds rest → Each Holds (first ∷ rest)
+each_with {A} {Holds} first rest holds all zero one at_k =
+    let same : first ≡ one = grind only at_k in
+    subst Holds same holds
+each_with first rest holds all (suc k) one at_k = all k one at_k
+
+same_record : (first one : Told) → Some first ≡ Some one → first.0 ≡ one.0
+same_record first one at_first =
+    let same : first ≡ one = grind only at_first in
+    ap (λ (it : Told). it.0) same
+
+-- States of different entities, with one of yet another before them.
+apart_with : (told : Told) (tolds : List Told) (head : StateHead) → told.0 ≡ State head
+    → ((k : ℕ) (other : Told) (other_head : StateHead) → get_elem? tolds k ≡ Some other → other.0 ≡ State other_head
+        → head.id ≡ other_head.id → ⊥)
+    → StatesApart tolds → StatesApart (told ∷ tolds)
+apart_with told tolds head is none apart zero zero _ _ _ _ _ _ _ _ _ = refl
+apart_with told tolds head is none apart zero (suc j) one other its_head other_head at_i at_j its_is other_is same =
+    let one_head : head ≡ its_head = cc (sym is ∙ same_record told one at_i ∙ its_is) in
+    absurd (none j other other_head at_j other_is (ap (λ (it : StateHead). it.id) one_head ∙ same))
+apart_with told tolds head is none apart (suc i) zero one other its_head other_head at_i at_j its_is other_is same =
+    let one_head : head ≡ other_head = cc (sym is ∙ same_record told other at_j ∙ other_is) in
+    absurd (none i one its_head at_i its_is (ap (λ (it : StateHead). it.id) one_head ∙ sym same))
+apart_with told tolds head is none apart (suc i) (suc j) one other its_head other_head at_i at_j its_is other_is same =
+    ap suc (apart i j one other its_head other_head at_i at_j its_is other_is same)
+
+bool_cases : (it : Bool) → (it ≡ true) ⊎ (it ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+named_in : (list : List ℕ) (slot : ℕ) → IsIn slot list → Each CanBeNamed list → CanBeNamed slot
+named_in [] slot is_in _ = absurd is_in
+named_in (first ∷ rest) slot is_in named = elim is_in [
+  | inl same ↦ subst CanBeNamed (sym same) (named 0 first refl)
+  | inr in_rest ↦ named_in rest slot in_rest (λ k it at_k. named (suc k) it at_k)
+  ]
+
+-- Each record is the state of the entity in one of the slots, and each of these entities has one.
+abbrev AreStates : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) (world : World) (slots : List Slot) (archetypes : List Archetype)
+    → (changed : List ℕ) → List Told → Type 0
+AreStates encoded portable words_in world slots archetypes changed tolds =
+    Each (λ told. (slot : ℕ) × IsIn slot changed × IsStateOf encoded portable words_in world slots archetypes slot told) tolds
+    × ((slot : ℕ) (entity : Entity) (id : ArchetypeId) (archetype : Archetype) → IsIn slot changed
+        → HasEntity slots archetypes slot entity id archetype
+        → (k : ℕ) × (told : Told) × (get_elem? tolds k ≡ Some told) × IsStateOf encoded portable words_in world slots archetypes slot told)
+
+states_told : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) (world : World) (slots : List Slot) (archetypes : List Archetype)
+    (changed : List ℕ) (bits : List Bool) (count : ℕ) → NoneTwice changed → Each CanBeNamed changed
+    → AreRecordsOf (IsRecordOfSlot encoded portable words_in world slots archetypes) (HasNone slots archetypes) changed bits count
+    → (tolds : List Told) × (bits ≡ told_bits encoded tolds) × (length tolds ≡ count) × StatesApart tolds
+      × AreStates encoded portable words_in world slots archetypes changed tolds
+states_told encoded portable words_in world slots archetypes [] bits count _ _ (none, nothing) =
+    ([], none, sym nothing, λ i j one other head other_head at_i. absurd (grind only at_i),
+      (λ i one at_i. absurd (grind only at_i), λ slot entity id archetype in_none. absurd in_none))
+states_told encoded portable words_in world slots archetypes (slot ∷ rest) bits count (apart, once) named (inl (empty, are)) =
+    let (tolds, bits_are, as_many, states_apart, (from, every)) =
+          states_told encoded portable words_in world slots archetypes rest bits count once (λ k it at_k. named (suc k) it at_k) are in
+    (tolds, bits_are, as_many, states_apart,
+      (λ k told at_k. let (other, is_in, is_state) = from k told at_k in (other, inr is_in, is_state),
+      λ other entity id archetype is_in there. elim is_in [
+        | inl same ↦ absurd (empty entity id archetype
+            (subst (λ it. HasEntity slots archetypes it entity id archetype) same there))
+        | inr in_rest ↦ every other entity id archetype in_rest there
+        ]))
+states_told encoded portable words_in world slots archetypes (slot ∷ rest) bits count (apart, once) named
+    (inr (first, later, others, split, count_is, (entity, id, archetype, has, (head, entries, id_is, is_archetype, fits, first_is, says)), are)) =
+    let (tolds, bits_are, as_many, states_apart, (from, every)) =
+          states_told encoded portable words_in world slots archetypes rest later others once (λ k it at_k. named (suc k) it at_k) are in
+    let told : Told = (State head, entries) in
+    let id_here : head.id ≡ suc slot = omega (id_is, named 0 slot refl) in
+    let is_state : IsStateOf encoded portable words_in world slots archetypes slot told =
+          (head, entity, id, archetype, refl, has, id_here, is_archetype, fits, says) in
+    let not_later : (k : ℕ) (other : Told) (other_head : StateHead) → get_elem? tolds k ≡ Some other → other.0 ≡ State other_head
+          → head.id ≡ other_head.id → ⊥ = λ k other other_head at_k is same.
+          let (other_slot, is_in, (its_head, _, _, _, its_is, _, its_id, _, _, _)) = from k other at_k in
+          let one_head : its_head ≡ other_head = cc (sym its_is ∙ is) in
+          let one_slot : other_slot ≡ slot =
+                omega (its_id, id_here, same, ap (λ (it : StateHead). it.id) one_head) in
+          apart (subst (λ it. IsIn it rest) one_slot is_in) in
+    (told ∷ tolds,
+      split ∙ ap (λ it. it ++ later) first_is ∙ ap (λ it. (false ∷ state_bits head ++ entries_bits encoded entries) ++ it) bits_are
+        ∙ append_assoc (false ∷ state_bits head) (entries_bits encoded entries) (told_bits encoded tolds),
+      omega (as_many, count_is),
+      apart_with told tolds head refl not_later states_apart,
+      (each_with told tolds (slot, inl refl, is_state)
+        (λ k one at_k. let (its_slot, is_in, is) = from k one at_k in (its_slot, inr is_in, is)),
+      λ other its_entity its_id its_archetype is_in there. elim is_in [
+        | inl same ↦ (0, told, refl, subst (λ it. IsStateOf encoded portable words_in world slots archetypes it told) (sym same) is_state)
+        | inr in_rest ↦
+            let (k, one, at_k, is) = every other its_entity its_id its_archetype in_rest there in (suc k, one, at_k, is)
+        ]))
+
+-- ---- What is gone comes first
+
+abbrev gone_told : List ℕ → List Told
+gone_told [] = []
+gone_told (slot ∷ rest) = (Destroyed ((slot + 1) % 2 ^ 32), []) ∷ gone_told rest
+
+abbrev IsState : Told → Type 0
+IsState told = (head : StateHead) × (told.0 ≡ State head)
+
+not_gone : (told : Told) (head : StateHead) (id : ℕ) → told.0 ≡ State head → told.0 ≡ Destroyed id → ⊥
+not_gone told head id is_state is_gone = absurd {A = ⊥} (cc (sym is_state ∙ is_gone))
+
+bits_with_gone : (encoded : ℕ → List ℕ → List Bool) (gone : List ℕ) (tolds : List Told)
+    → told_bits encoded (gone_told gone ++ tolds) ≡ gone_bits gone ++ told_bits encoded tolds
+bits_with_gone encoded [] tolds = refl
+bits_with_gone encoded (slot ∷ rest) tolds =
+    let first : List Bool = true ∷ low_bits 32 ((slot + 1) % 2 ^ 32) in
+    ap (λ it. first ++ it) (bits_with_gone encoded rest tolds) ∙ sym (append_assoc first (gone_bits rest) (told_bits encoded tolds))
+
+count_with_gone : (gone : List ℕ) (tolds : List Told) → length (gone_told gone ++ tolds) ≡ length gone + length tolds
+count_with_gone [] tolds = omega
+count_with_gone (_ ∷ rest) tolds = omega (count_with_gone rest tolds)
+
+each_with_gone : {Holds : Told → Type 0} (gone : List ℕ) (tolds : List Told)
+    → Each (λ slot. Holds (Destroyed ((slot + 1) % 2 ^ 32), [])) gone → Each Holds tolds → Each Holds (gone_told gone ++ tolds)
+each_with_gone [] tolds _ all = all
+each_with_gone (slot ∷ rest) tolds of_gone all =
+    each_with (Destroyed ((slot + 1) % 2 ^ 32), []) (gone_told rest ++ tolds) (of_gone 0 slot refl)
+      (each_with_gone rest tolds (λ k it at_k. of_gone (suc k) it at_k) all)
+
+apart_with_gone : (gone : List ℕ) (tolds : List Told) → StatesApart tolds → StatesApart (gone_told gone ++ tolds)
+apart_with_gone [] tolds apart i j one other head other_head at_i at_j is other_is same =
+    apart i j one other head other_head at_i at_j is other_is same
+apart_with_gone (slot ∷ rest) tolds apart zero j one other head other_head at_i _ is _ _ =
+    absurd (cc (same_record (Destroyed ((slot + 1) % 2 ^ 32), []) one at_i ∙ is))
+apart_with_gone (slot ∷ rest) tolds apart (suc i) zero one other head other_head _ at_j _ is _ =
+    absurd (cc (same_record (Destroyed ((slot + 1) % 2 ^ 32), []) other at_j ∙ is))
+apart_with_gone (slot ∷ rest) tolds apart (suc i) (suc j) one other head other_head at_i at_j is other_is same =
+    ap suc (apart_with_gone rest tolds apart i j one other head other_head at_i at_j is other_is same)
+
+gone_first : (gone : List ℕ) (tolds : List Told) → Each IsState tolds → GoneFirst (gone_told gone ++ tolds)
+gone_first [] tolds states i j one other head id _ _ at_j _ is_gone _ =
+    let (its_head, is) = states j other at_j in not_gone other its_head id is is_gone
+gone_first (slot ∷ rest) tolds states i zero _ _ _ _ below _ _ _ _ _ = absurd (omega only below)
+gone_first (slot ∷ rest) tolds states zero (suc j) one other head id _ at_i _ is _ _ =
+    absurd (cc (same_record (Destroyed ((slot + 1) % 2 ^ 32), []) one at_i ∙ is))
+gone_first (slot ∷ rest) tolds states (suc i) (suc j) one other head id below at_i at_j is is_gone same =
+    gone_first rest tolds states i j one other head id (omega only below) at_i at_j is is_gone same
+
+after_gone : (gone : List ℕ) (tolds : List Told) (k : ℕ) (told : Told) → get_elem? tolds k ≡ Some told
+    → (at : ℕ) × (get_elem? (gone_told gone ++ tolds) at ≡ Some told)
+after_gone [] tolds k told at_k = (k, at_k)
+after_gone (_ ∷ rest) tolds k told at_k = let (at, there) = after_gone rest tolds k told at_k in (suc at, there)
+
+-- ---- Played back
+
+can_be_told : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) (world : World) (slots : List Slot) (archetypes : List Archetype)
+    (slot : ℕ) (told : Told) → CanBeNamed slot → IsStateOf encoded portable words_in world slots archetypes slot told → CanBeTold encoded portable archetypes told
+can_be_told encoded portable words_in world slots archetypes slot (what, entries) named
+    (head, entity, id, archetype, is, (_, at_archetype), id_is, is_archetype, fits, (count, readable, apart, covers, _, _, _)) =
+    subst (λ (it : Record). CanBeTold encoded portable archetypes (it, entries)) (sym is)
+      (((omega id_is, omega (id_is, named)), fits),
+        (archetype, ap (get_elem? archetypes) is_archetype ∙ at_archetype, count, readable, apart, covers))
+
+copied : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) (world : World) (slots : List Slot) (archetypes : List Archetype)
+    (words_played : ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ) (played : World) (entities : List Replayed)
+    (slot : ℕ) (told : Told) → IsStateOf encoded portable words_in world slots archetypes slot told → HasStandIn entities told
+    → HasState words_played requantized played archetypes entities told
+    → HasCopy words_in words_played requantized world played slots archetypes entities slot
+copied encoded portable words_in world slots archetypes words_played requantized played entities slot (what, entries)
+    (head, entity, id, archetype, is, (there, at_archetype), id_is, is_archetype, _, (_, readable, apart, (set, covers), words_are, tags_are, present_is))
+    stands has its_entity its_id its_archetype (its_there, its_at) =
+    let Records : Type 0 = Entity × ArchetypeId in
+    let same : (entity, id) ≡ (its_entity, its_id) = cc (sym there ∙ its_there) in
+    let same_entity : entity ≡ its_entity = ap (λ (it : Records). it.0) same in
+    let same_id : id ≡ its_id = ap (λ (it : Records). it.1) same in
+    let same_archetype : archetype ≡ its_archetype =
+          cc (sym at_archetype ∙ ap (λ (it : ArchetypeId). get_elem? archetypes it.field-0) same_id ∙ its_at) in
+    let (one, at_one, some) = subst (λ (it : Record). HasStandIn entities (it, entries)) is stands in
+    let (tags_have, words_have) = subst (λ (it : Record). HasState words_played requantized played archetypes entities (it, entries)) is has
+          archetype one (ap (get_elem? archetypes) is_archetype ∙ at_archetype) at_one in
+    subst (λ (it : Archetype). (one : Replayed) × (get_elem? entities (suc slot) ≡ Some one) × (IsNone one.entity → ⊥)
+        × IsCopy words_in words_played requantized world played it its_entity one.entity) same_archetype
+      (subst (λ (it : Entity). (one : Replayed) × (get_elem? entities (suc slot) ≡ Some one) × (IsNone one.entity → ⊥)
+          × IsCopy words_in words_played requantized world played archetype it one.entity) same_entity
+        (one, ap (get_elem? entities) (sym id_is) ∙ at_one, some,
+          (λ place tag at_tag. tags_have place tag at_tag ∙ tags_are place tag at_tag,
+            λ place component at_component. words_have place component at_component
+              ∙ (elim (bool_cases (test_bit head.present place)) [
+                  | inl is_set ↦
+                      let (k, entry, at_k, its_place) = covers place component at_component is_set in
+                      let (at_entry, _, _, _) = readable k entry at_k in
+                      let one_component : entry.1 ≡ component =
+                            cc (sym at_entry ∙ ap (get_elem? archetype.components) its_place ∙ at_component) in
+                      let found : words_at entries place ≡ words_in component.index entity =
+                            ap (words_at entries) (sym its_place) ∙ words_at_found entries apart k entry at_k
+                            ∙ sym (words_are k entry at_k) ∙ ap (λ (it : ArchetypeComponent). words_in it.index entity) one_component in
+                      ap (mapped_some (requantized component.index)) found
+                      ∙ ap (λ it. cond it (mapped_some (requantized component.index) (words_in component.index entity)) None)
+                          (sym is_set ∙ present_is place component at_component)
+                  | inr is_clear ↦
+                      let nothing : words_at entries place ≡ None = words_at_none entries place (λ k entry at_k its_place.
+                            absurd (cc (sym (set k entry at_k) ∙ ap (test_bit head.present) its_place ∙ is_clear))) in
+                      ap (mapped_some (requantized component.index)) nothing
+                      ∙ ap (λ it. cond it (mapped_some (requantized component.index) (words_in component.index entity)) None)
+                          (sym is_clear ∙ present_is place component at_component)
+                  ]))))
+
+-- What the recorder promises of a frame's payload is what playback asks for, and what playback then promises is that
+-- every entity whose state was recorded has a copy.
+pub plays_back : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) (world : World) (slots : List Slot) (archetypes : List Archetype)
+    (gone changed : List ℕ) (payload : Buffer) (records rest : List Bool)
+    → payload.cursor ≡ 0 → payload.bits ≡ records ++ rest → AreRecords encoded portable words_in world slots archetypes gone changed records
+    → NoneTwice changed → Each CanBeNamed gone → Each CanBeNamed changed
+    → (tolds : List Told) × Tells encoded portable archetypes payload tolds rest
+      × ((words_played : ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ) (played : World) (entities : List Replayed)
+        → Each (HasStandIn entities) tolds → Each (HasState words_played requantized played archetypes entities) tolds
+        → (slot : ℕ) → IsIn slot changed
+        → HasCopy words_in words_played requantized world played slots archetypes entities slot)
+plays_back encoded portable words_in world slots archetypes gone changed payload records rest at_start bits
+    (states, count, few, records_are, states_are) once gone_named changed_named =
+    let (tolds, are, as_many, apart, (from, every)) = states_told encoded portable words_in world slots archetypes changed states count once changed_named states_are in
+    let all = gone_told gone ++ tolds in
+    let total : length all ≡ length gone + count = count_with_gone gone tolds ∙ ap (λ n. length gone + n) as_many in
+    let all_bits : records ≡ low_bits 16 (length all) ++ told_bits encoded all =
+          records_are ∙ ap (λ n. low_bits 16 n ++ gone_bits gone ++ states) (sym total)
+          ∙ ap (λ it. low_bits 16 (length all) ++ gone_bits gone ++ it) are
+          ∙ ap (λ it. low_bits 16 (length all) ++ it) (sym (bits_with_gone encoded gone tolds)) in
+    (all,
+      (at_start,
+        bits ∙ ap (λ it. it ++ rest) all_bits ∙ append_assoc (low_bits 16 (length all)) (told_bits encoded all) rest,
+        omega (few, total),
+        each_with_gone gone tolds
+          (λ k slot at_k. let named = gone_named k slot at_k in ((omega named, omega named), refl))
+          (λ k told at_k. let (slot, is_in, is_state) = from k told at_k in
+            can_be_told encoded portable words_in world slots archetypes slot told (named_in changed slot is_in changed_named) is_state),
+        gone_first gone tolds (λ k told at_k. let (_, _, (head, _, _, _, is, _, _, _, _, _)) = from k told at_k in (head, is)),
+        apart_with_gone gone tolds apart),
+      λ words_played requantized played entities stand have slot is_in entity id archetype there.
+        let (k, told, at_k, is_state) = every slot entity id archetype is_in there in
+        let (at, found) = after_gone gone tolds k told at_k in
+        copied encoded portable words_in world slots archetypes words_played requantized played entities slot told is_state (stand at told found) (have at told found)
+          entity id archetype there)

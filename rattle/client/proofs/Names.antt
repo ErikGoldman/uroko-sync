@@ -8,10 +8,12 @@ from RattleGenerated.Prelude use
     List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 use Rattle.client.crate.needs as needs
 from Rattle.client.specs use
-    Adds, AreVacant, Forgets, IsLeadTo, IsNamed, IsUnnamed, LocalsLead, OutlivedLead, WiresLead, filled_at, no_index, unused_wire,
+    Adds, AreVacant, Forgets, IsLeadTo, IsNamed, IsUnnamed, LocalsLead, OutlivedLead, WiresLead, filled_at, no_index,
+    unused_wire,
     wire_at, wire_in
 from Rattle.client.types use names-Identity as Identity, names-LocalSlot as LocalSlot, names-Wire as Wire
 from Rattle.component.specs use Entity, is_some, wire_id_of
+from Rattle.component.specs.Lemmas.Padded use before_padding
 from Rattle.core.specs.Lemmas.Unsafe.Elements use
     at_bound, at_end, at_front, at_set, at_set_other, at_set_same, at_take, same_or_not
 from Rattle.core.specs.Lemmas.Auto use with_elements
@@ -39,19 +41,6 @@ pub wire_after_padding : (wires : List Wire) (count wire_id : ℕ)
 wire_after_padding [] count wire_id = wire_in_padding count wire_id
 wire_after_padding (_ ∷ _) _ zero = refl
 wire_after_padding (_ ∷ rest) count (suc wire_id) = wire_after_padding rest count wire_id
-
-of_padding : {A : Type 0} (count place : ℕ) (value : A) {x : A} → get_elem? (replicate count value) place ≡ Some x
-    → x ≡ value
-unfolding replicate
-of_padding zero _ _ found = absurd (grind (found))
-of_padding (suc _) zero _ found = grind (found)
-of_padding (suc count) (suc place) value found = of_padding count place value found
-
-pub before_padding : {A : Type 0} (list : List A) (count place : ℕ) (value : A) {x : A}
-    → get_elem? (list ++ replicate count value) place ≡ Some x → (get_elem? list place ≡ Some x) ⊎ (x ≡ value)
-before_padding [] count place value found = inr (of_padding count place value found)
-before_padding (_ ∷ _) _ zero _ found = inl found
-before_padding (_ ∷ rest) count (suc place) value found = before_padding rest count place value found
 
 -- ---- What stays true when the identity at one index changes
 

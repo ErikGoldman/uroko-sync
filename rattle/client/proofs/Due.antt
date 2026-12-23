@@ -1,0 +1,283 @@
+-- Which cues still wait once those that are due were played.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Due ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.crate.proofs.Handled use
+    all_drained, all_handled, leaving_later, none_handled, one_handled, taking_due_one
+from Rattle.client.specs use
+    AreHandled, HandledUpTo, NoneDue, all_due, is_buffered_at, is_due, is_some, local_of, not_due, played_at,
+    received_of, replica_at, waiting_at
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.record.types use cues-ReceivedCue as ReceivedCue
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
+from std.List use append-nil, append_assoc
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.List use drop, get_elem?, take
+from std.Bool use cond, false, true
+from std.Path use ap, subst, sym, ◌∙◌
+
+now_due : (frame shown : ℕ) → frame ≤ shown → is_due (Some shown) frame ≡ true
+now_due frame shown within = grind (within)
+
+not_yet : (frame shown : ℕ) → shown < frame → is_due (Some shown) frame ≡ false
+not_yet frame shown after = grind (after)
+
+skipping : {V : Type 0} (shown : Option ℕ) (cue : ReceivedCue V) (rest : List (ReceivedCue V))
+    → is_due shown cue.frame ≡ true → not_due shown (cue ∷ rest) ≡ not_due shown rest
+skipping shown cue rest due = ap (λ it. cond it (not_due shown rest) (cue ∷ not_due shown rest)) due
+
+keeping : {V : Type 0} (shown : Option ℕ) (cue : ReceivedCue V) (rest : List (ReceivedCue V))
+    → is_due shown cue.frame ≡ false → not_due shown (cue ∷ rest) ≡ cue ∷ not_due shown rest
+keeping shown cue rest later = ap (λ it. cond it (not_due shown rest) (cue ∷ not_due shown rest)) later
+
+-- Taking a cue that is due leaves the same ones to come.
+taking_due : {V : Type 0} (shown : ℕ) (all : List (ReceivedCue V)) (place : ℕ) (cue : ReceivedCue V)
+    → get_elem? all place ≡ Some cue → cue.frame ≤ shown
+    → not_due (Some shown) (take place all ++ drop (suc place) all) ≡ not_due (Some shown) all
+taking_due _ [] _ _ there _ = absurd (grind only there)
+taking_due shown (first ∷ rest) zero cue there due =
+    sym (skipping (Some shown) first rest
+      (now_due first.frame shown (subst (λ it. it.frame ≤ shown) (sym (some_same there)) due)))
+taking_due shown (first ∷ rest) (suc place) cue there due =
+    ap (λ it. cond (is_due (Some shown) first.frame) it (first ∷ it)) (taking_due shown rest place cue there due)
+
+all_to_come : {V : Type 0} (shown : ℕ) (all : List (ReceivedCue V)) → NoneDue all shown → not_due (Some shown) all ≡ all
+all_to_come _ [] _ = refl
+all_to_come shown (first ∷ rest) none_due =
+    keeping (Some shown) first rest (not_yet first.frame shown (none_due 0 first refl))
+    ∙ ap (λ it. first ∷ it) (all_to_come shown rest (λ place cue there. none_due (suc place) cue there))
+
+-- The first cue that is due is the first of all that are.
+taking_first : {V : Type 0} (shown : ℕ) (all : List (ReceivedCue V)) (place : ℕ) (cue : ReceivedCue V)
+    → get_elem? all place ≡ Some cue → cue.frame ≤ shown → NoneDue (take place all) shown
+    → all_due (Some shown) all ≡ cue ∷ all_due (Some shown) (take place all ++ drop (suc place) all)
+taking_first _ [] _ _ there _ _ = absurd (grind only there)
+taking_first shown (first ∷ rest) zero cue there due _ =
+    let same = some_same there in
+    taking_due_one (Some shown) first rest (now_due first.frame shown (subst (λ it. it.frame ≤ shown) (sym same) due))
+    ∙ ap (λ it. it ∷ all_due (Some shown) rest) same
+taking_first shown (first ∷ rest) (suc place) cue there due none_before =
+    let later = not_yet first.frame shown (none_before 0 first refl) in
+    leaving_later (Some shown) first rest later
+    ∙ taking_first shown rest place cue there due (λ at other found. none_before (suc at) other found)
+    ∙ ap (λ it. cue ∷ it) (sym (leaving_later (Some shown) first (take place rest ++ drop (suc place) rest) later))
+
+none_are_due : {V : Type 0} (shown : ℕ) (all : List (ReceivedCue V)) → NoneDue all shown → all_due (Some shown) all ≡ []
+none_are_due _ [] _ = refl
+none_are_due shown (first ∷ rest) none_due =
+    leaving_later (Some shown) first rest (not_yet first.frame shown (none_due 0 first refl))
+    ∙ none_are_due shown rest (λ place cue there. none_due (suc place) cue there)
+
+mod _ {𝓁}
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ where
+
+  pub update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-keeps_later :
+      needs.update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-keeps_later-goal {𝓁}
+  update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-keeps_later generics known =
+      let (none_due, unchanged) = known.take_due_cue-cue.ensures.none known.in-None-take_due_cue.is in
+      let index = known.args.index in
+      let frame = known.args.frame in
+      ap (λ it. waiting_at it.entities index) known.end-self
+      ∙ sym (all_to_come frame (waiting_at known.borrow-take_due_cue.new.entities index) none_due)
+      ∙ ap (not_due (Some frame)) unchanged ∙ known.loop-self.invariant.2
+
+  pub update-impl-Client-C-Q-T-play_cues_through-returns-clause-none_left :
+      needs.update-impl-Client-C-Q-T-play_cues_through-returns-clause-none_left-goal {𝓁}
+  update-impl-Client-C-Q-T-play_cues_through-returns-clause-none_left generics known place cue found =
+      let empty : length (waiting_at known.loop-self.self.entities known.args.index) ≡ 0 =
+            omega (known.loop-self.invariant.1, known.loop-self-test.is) in
+      let there : get_elem? (waiting_at known.loop-self.self.entities known.args.index) place ≡ Some cue =
+            ap (λ it. get_elem? (waiting_at it.entities known.args.index) place) (sym known.end-self) ∙ found in
+      absurd (omega (at_bound (waiting_at known.loop-self.self.entities known.args.index) place there, empty))
+
+  pub update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-plays :
+      needs.update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-plays-goal {𝓁}
+  update-impl-Client-C-Q-T-play_cues_through-returns-else-take_due_cue-clause-plays generics known is_there =
+      let (_, _, _, _, _, handled) = known.loop-self.invariant in
+      let (none_due, unchanged) = known.take_due_cue-cue.ensures.none known.in-None-take_due_cue.is in
+      let index = known.args.index in
+      let frame = known.args.frame in
+      let first = known.args.self.old.entities in
+      let entity = local_of first.names index in
+      let plays = generics.Q-PlayCues.Plays known.args.self.old.schema.cues in
+      let due_cues = all_due (Some frame) (waiting_at first index) in
+      let world = known.args.registry.old in
+      let none_left : all_due (Some frame) (waiting_at known.loop-self.self.entities index) ≡ [] =
+            ap (all_due (Some frame)) (sym unchanged)
+            ∙ none_are_due frame (waiting_at known.borrow-take_due_cue.new.entities index) none_due in
+      let handles = all_handled plays entity due_cues (played_at first index) world none_left (handled is_there) in
+      subst (λ it. AreHandled plays entity due_cues (played_at first index) world it known.args.registry.new)
+        (sym (ap (λ it. played_at it.entities index) known.end-self ∙ known.take_due_cue-cue.ensures.plays_none.0))
+        (subst (λ it. AreHandled plays entity due_cues (played_at first index) world
+            (played_at known.loop-self.self.entities index) it) (sym known.end-registry) handles)
+
+  pub update-impl-Client-C-Q-T-play_cues_through-loop-self-preserved :
+      needs.update-impl-Client-C-Q-T-play_cues_through-loop-self-preserved-goal {𝓁}
+  update-impl-Client-C-Q-T-play_cues_through-loop-self-preserved generics known =
+      let (received, room, same, schema_is, (there_still, stands), handled) = known.loop-self.invariant in
+      let index = known.args.index in
+      let frame = known.args.frame in
+      let first = known.args.self.old.entities in
+      let entity = local_of first.names index in
+      let plays = generics.Q-PlayCues.Plays known.args.self.old.schema.cues in
+      let due_cues = all_due (Some frame) (waiting_at first index) in
+      let world = known.args.registry.old in
+      let (same_played, (taken_there, taken_stands), schema_same) = known.take_due_cue-cue.ensures.plays_none in
+      let (still_there, still_stands) = known.play_cue.ensures.there in
+      let before = waiting_at known.loop-self.self.entities index in
+      let after = waiting_at known.borrow-take_due_cue.new.entities index in
+      let cue = known.in-Some-take_due_cue.field-0 in
+      let (place, there, is_after, shorter, due, none_before) = known.take_due_cue-cue.ensures.takes cue known.in-Some-take_due_cue.is in
+      let next : place + 1 ≡ suc place = omega in
+      let played = known.play_cue.ensures.waiting index in
+      (λ at. known.play_cue.ensures.received at ∙ known.take_due_cue-cue.ensures.received at ∙ received at,
+        grind (ap length played, shorter, room, known.loop-self-test.is, known.target-width, known.len.range),
+        ap (not_due (Some frame)) (played ∙ is_after ∙ ap (λ it. take place before ++ drop it before) next)
+        ∙ taking_due frame before place cue there due ∙ same,
+        known.play_cue.ensures.same.0 ∙ schema_same ∙ schema_is,
+        (still_there ∙ taken_there ∙ there_still, still_stands ∙ taken_stands ∙ stands),
+        λ is_there.
+          let one = known.play_cue.ensures.handles (taken_there ∙ there_still ∙ is_there) in
+          subst (λ it. HandledUpTo plays entity due_cues (all_due (Some frame) it) (played_at first index) world
+              (played_at known.borrow-play_cue-2.new.entities index) known.borrow-play_cue.new) (sym played)
+            (one_handled plays entity due_cues (played_at first index) world cue (all_due (Some frame) after)
+              (taking_first frame before place cue there due none_before
+                ∙ ap (λ it. cue ∷ all_due (Some frame) it) (sym (is_after ∙ ap (λ it. take place before ++ drop it before) next)))
+              (subst (λ it. HandledUpTo plays entity due_cues (all_due (Some frame) before) (played_at first index) world it
+                  known.loop-self.registry) (sym same_played) (handled is_there))
+              (ap (λ it. generics.Q-PlayCues.Plays it.cues) (schema_same ∙ schema_is)) (taken_stands ∙ stands) one))
+
+  pub update-impl-Client-C-Q-T-play_due_cues-loop-cue-init :
+      needs.update-impl-Client-C-Q-T-play_due_cues-loop-cue-init-goal {𝓁}
+  update-impl-Client-C-Q-T-play_due_cues-loop-cue-init generics known =
+      let (_, _, starts, ends, _, _, (cut, _)) = known.drain.ensures.cuts in
+      let entire = all_drained cut starts ends ∙ known.take-cues.ensures.taken in
+      let entities = known.args.self.old.entities in
+      let applied = known.args.self.old.buffered_frame in
+      (λ _. refl, refl, λ _. ap (λ it. waiting_at entities known.args.index ++ not_due applied it) entire, refl, refl, (refl, refl),
+        λ _. none_handled (generics.Q-PlayCues.Plays known.args.self.old.schema.cues) (local_of entities.names known.args.index)
+          (all_due applied known.args.self.old.decoded_cues) (played_at entities known.args.index) known.args.registry.old
+          (ap (all_due applied) entire))
+
+  pub update-impl-Client-C-Q-T-play_due_cues-loop-cue-preserved :
+      needs.update-impl-Client-C-Q-T-play_due_cues-loop-cue-preserved-goal {𝓁}
+  update-impl-Client-C-Q-T-play_due_cues-loop-cue-preserved generics known =
+      let (received, still, waits, applied_is, schema_is, (there, stands), handled) = known.loop-cue.invariant in
+      let cue = known.in-Some.field-0 in
+      let index = known.args.index in
+      let applied = known.args.self.old.buffered_frame in
+      let next = known.next.ensures.value.lower.0 in
+      let rest = known.borrow-next.new.left in
+      let waiting = waiting_at known.loop-cue.self.entities index in
+      let is_first : known.loop-cue.cue-iterator.left ≡ cue ∷ rest =
+            subst (λ it. YieldsFirst known.loop-cue.cue-iterator.left it rest) known.in-Some.is next in
+      let before = known.args.self.old.entities in
+      let entity = local_of before.names index in
+      let plays = generics.Q-PlayCues.Plays known.args.self.old.schema.cues in
+      let due_cues = all_due applied known.args.self.old.decoded_cues in
+      let world = known.args.registry.old in
+      let so_far = λ (is_buffered : is_buffered_at known.args.self.old.entities index ≡ true).
+            ap (λ it. waiting ++ not_due applied it) (sym is_first) ∙ waits is_buffered in
+      elim known.after-match-applied.branch [
+        | inl way ↦
+          let due : is_due applied cue.frame ≡ true =
+                ap (λ it. is_due it cue.frame) way.in-Some-applied.is
+                ∙ now_due cue.frame way.in-Some-applied.field-0 way.if-frame-applied.is in
+          let skips = skipping applied cue rest due in
+          (λ at. ap (λ it. received_of it.entities at) way.self-is ∙ way.play_cue.ensures.received at ∙ received at,
+            ap (λ it. is_buffered_at it.entities index) way.self-is ∙ way.play_cue.ensures.buffered index ∙ still,
+            λ is_buffered.
+              ap (λ it. waiting_at it.entities index ++ not_due applied rest) way.self-is
+              ∙ ap (λ it. it ++ not_due applied rest) (way.play_cue.ensures.waiting index)
+              ∙ ap (λ it. waiting ++ it) (sym skips) ∙ so_far is_buffered,
+            refl,
+            ap (λ it. it.schema) way.self-is ∙ way.play_cue.ensures.same.0 ∙ schema_is,
+            (ap (λ it. is_some (replica_at it.entities index)) way.self-is ∙ way.play_cue.ensures.there.0 ∙ there,
+            ap (λ it. local_of it.entities.names index) way.self-is ∙ way.play_cue.ensures.there.1 ∙ stands),
+            λ is_there.
+              subst (λ it. HandledUpTo plays entity due_cues (all_due applied rest) (played_at before index) world
+                  (played_at it.entities index) known.after-match-applied.registry) (sym way.self-is)
+                (subst (λ it. HandledUpTo plays entity due_cues (all_due applied rest) (played_at before index) world
+                    (played_at way.borrow-play_cue-then-frame-applied.new.entities index) it) (sym way.registry-is)
+                (one_handled plays entity due_cues (played_at before index) world cue (all_due applied rest)
+                  (ap (all_due applied) is_first ∙ taking_due_one applied cue rest due) (handled is_there)
+                  (ap (λ it. generics.Q-PlayCues.Plays it.cues) schema_is) stands
+                  (way.play_cue.ensures.handles (there ∙ is_there)))))
+        | inr way ↦
+          let later : is_due applied cue.frame ≡ false =
+                elim way.not-in-Some.branch [
+                  | inl nothing ↦ ap (λ it. is_due it cue.frame) nothing.in-None.is
+                  | inr shown ↦
+                    ap (λ it. is_due it cue.frame) shown.in-Some-applied.is
+                    ∙ not_yet cue.frame shown.in-Some-applied.field-0 shown.if-frame-applied.is
+                  ] in
+          let keeps = keeping applied cue rest later in
+          (λ at. ap (λ it. received_of it.entities at) way.self-is ∙ way.keep_cue.ensures.received at ∙ received at,
+            ap (λ it. is_buffered_at it.entities index) way.self-is ∙ way.keep_cue.ensures.buffered ∙ still,
+            λ is_buffered.
+              ap (λ it. waiting_at it.entities index ++ not_due applied rest) way.self-is
+              ∙ ap (λ it. it ++ not_due applied rest) (way.keep_cue.ensures.waits (still ∙ is_buffered))
+              ∙ append_assoc waiting (cue ∷ []) (not_due applied rest)
+              ∙ ap (λ it. waiting ++ it) (sym keeps) ∙ so_far is_buffered,
+            refl,
+            ap (λ it. it.schema) way.self-is ∙ way.keep_cue.ensures.plays_none.3 ∙ schema_is,
+            (ap (λ it. is_some (replica_at it.entities index)) way.self-is ∙ way.keep_cue.ensures.plays_none.1 ∙ there,
+            ap (λ it. local_of it.entities.names index) way.self-is
+            ∙ ap (λ it. local_of it index) way.keep_cue.ensures.plays_none.2 ∙ stands),
+            λ is_there.
+              subst (λ it. HandledUpTo plays entity due_cues (all_due applied rest) (played_at before index) world it
+                  known.after-match-applied.registry)
+                (sym (ap (λ it. played_at it.entities index) way.self-is ∙ way.keep_cue.ensures.plays_none.0))
+                (subst (λ it. HandledUpTo plays entity due_cues (all_due applied rest) (played_at before index) world
+                    (played_at known.loop-cue.self.entities index) it) (sym way.registry-is)
+                  (subst (λ it. HandledUpTo plays entity due_cues it (played_at before index) world
+                      (played_at known.loop-cue.self.entities index) known.loop-cue.registry)
+                    (ap (all_due applied) is_first ∙ leaving_later applied cue rest later) (handled is_there))))
+        ]
+
+  pub update-impl-Client-C-Q-T-play_due_cues-returns-clause-waits :
+      needs.update-impl-Client-C-Q-T-play_due_cues-returns-clause-waits-goal {𝓁}
+  update-impl-Client-C-Q-T-play_due_cues-returns-clause-waits generics known is_buffered =
+      let (received, still, waits, applied_is, schema_is, (there, stands), handled) = known.loop-cue.invariant in
+      let none_left : known.loop-cue.cue-iterator.left ≡ [] =
+            (subst (λ it. YieldsFirst known.loop-cue.cue-iterator.left it known.borrow-next.new.left) known.in-None-next.is
+              known.next.ensures.value.lower.0).0 in
+      let applied = known.args.self.old.buffered_frame in
+      let index = known.args.index in
+      ap (λ it. waiting_at it.entities index) known.end-self ∙ sym (append-nil _)
+      ∙ ap (λ it. waiting_at known.loop-cue.self.entities index ++ not_due applied it) (sym none_left) ∙ waits is_buffered
+
+  pub update-impl-Client-C-Q-T-play_due_cues-returns-clause-plays :
+      needs.update-impl-Client-C-Q-T-play_due_cues-returns-clause-plays-goal {𝓁}
+  update-impl-Client-C-Q-T-play_due_cues-returns-clause-plays generics known is_there =
+      let (_, _, _, _, _, _, handled) = known.loop-cue.invariant in
+      let index = known.args.index in
+      let applied = known.args.self.old.buffered_frame in
+      let before = known.args.self.old.entities in
+      let entity = local_of before.names index in
+      let plays = generics.Q-PlayCues.Plays known.args.self.old.schema.cues in
+      let due_cues = all_due applied known.args.self.old.decoded_cues in
+      let none_left : known.loop-cue.cue-iterator.left ≡ [] =
+            (subst (λ it. YieldsFirst known.loop-cue.cue-iterator.left it known.borrow-next.new.left) known.in-None-next.is
+              known.next.ensures.value.lower.0).0 in
+      let handles = all_handled plays entity due_cues (played_at before index) known.args.registry.old
+            (ap (all_due applied) none_left) (handled is_there) in
+      subst (λ it. AreHandled plays entity due_cues (played_at before index) known.args.registry.old
+          (played_at it.entities index) known.args.registry.new) (sym known.end-self)
+        (subst (λ it. AreHandled plays entity due_cues (played_at before index) known.args.registry.old
+            (played_at known.loop-cue.self.entities index) it) (sym known.end-registry) handles)

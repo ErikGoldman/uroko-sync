@@ -1,0 +1,117 @@
+-- The bits of an update are its start and then what its reader takes for it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Update ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use Bool, List, [], None, Option, Some, inl, inr, length, refl, ℕ, ◌++◌, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.record.specs.Lemmas.States use append_none
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use collections-binary_heap-BinaryHeap-read-Hidden,
+    collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from Rattle.server.specs use CanSendAll, IsBasedOn, Pooled, Serializes, Writes, WritesDelta, baseline_of, encoded_at,
+    frame_in, mapped, view_of
+from Rattle.record.types use write-Sent as Sent
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.types use update-About as About
+from Rattle.wire.specs use Buffer, append
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+one_after_other : (old mid new : Buffer) (first second : List Bool) → mid ≡ append old first → new ≡ append mid second
+    → new ≡ append old (first ++ second)
+one_after_other old mid new first second is_mid is_new =
+    is_new ∙ ap (λ it. append it second) is_mid
+    ∙ ap (λ it. record { bits = it; cursor = old.cursor }) (append_assoc old.bits first second)
+
+pub update-write_state-returns-clause-whole {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.update-write_state-returns-clause-whole-goal {𝓁}
+update-write_state-returns-clause-whole generics known none small can = elim known.match-baseline.branch [
+  | inl way ↦ absurd (grind (way.in-Some.is, none))
+  | inr way ↦
+      let (slots, there, as_mask, is) = way.write_full.ensures.encodes small can in
+      (_, one_after_other _ _ _ _ _ way.write_update_start-in-None.ensures.value is,
+        λ tags_fit rest. ((known.requires.fits, tags_fit), can, slots, there, as_mask, rest, refl))
+  ]
+
+pub update-write_state-returns-clause-delta {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.update-write_state-returns-clause-delta-goal {𝓁}
+update-write_state-returns-clause-delta generics known before is can = elim known.match-baseline.branch [
+  | inr way ↦ absurd (grind (way.in-None.is, is))
+  | inl way ↦
+      let read_for = way.in-Some.field-0 in
+      let same : before ≡ read_for = some_same (sym is ∙ way.in-Some.is) in
+      let portable = generics.C-Components.portable known.args.components.now in
+      let encoded = encoded_at (generics.C-Components.encoded known.args.components.now) in
+      let (slots, changes, bits) =
+            way.write_delta.ensures.encodes
+              (subst (λ it. CanSendAll portable (Some it.«data») known.args.state known.args.about.archetype.now.components) same can) in
+      subst (λ it. WritesDelta portable encoded known.args.about known.args.state it known.args.out.old known.args.out.new) (sym same)
+        (_, one_after_other _ _ _ _ _ way.write_update_start.ensures.value bits,
+          λ tags_fit base_tags_fit rest.
+            ((known.requires.fits, tags_fit), (known.requires.baseline_fits read_for way.in-Some.is, base_tags_fit),
+              subst (λ it. CanSendAll portable (Some it.«data») known.args.state known.args.about.archetype.now.components) same can,
+              slots, changes, rest, refl))
+  ]
+
+pub flush-write_cues-loop-i-init {𝓁} : needs.flush-write_cues-loop-i-init-goal {𝓁}
+flush-write_cues-loop-i-init known = ([], sym (append_none known.args.out.old))
+
+pub flush-write_cues-loop-i-preserved {𝓁} : needs.flush-write_cues-loop-i-preserved-goal {𝓁}
+flush-write_cues-loop-i-preserved known =
+    let (bits, is) = known.loop-i.invariant in
+    (_, one_after_other known.args.out.old _ known.borrow-write_cue.new bits _ is known.write_cue.ensures.value)
+
+pub flush-write_cues-returns {𝓁} : needs.flush-write_cues-returns-goal {𝓁}
+flush-write_cues-returns known =
+    let (bits, is) = known.loop-i.invariant in
+    (_, one_after_other known.args.out.old _ known.args.out.new bits _ is known.write_no_more_cues.ensures.value)
+
+pub flush-impl-Flush-a-C-Q-H-T-serialize-returns-clause-says {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.flush-impl-Flush-a-C-Q-H-T-serialize-returns-clause-says-goal {𝓁}
+flush-impl-Flush-a-C-Q-H-T-serialize-returns-clause-says generics known id tracked is found =
+    let pool = known.borrow-frame_for.new.frames in
+    let portable = generics.C-Components.portable known.args.self.old.schema.now.components in
+    let encoded = encoded_at (generics.C-Components.encoded known.args.self.old.schema.now.components) in
+    let reader = known.tracked-tracked.result.now in
+    let same : reader ≡ tracked = some_same (sym known.tracked-tracked.ensures.value ∙ found) in
+    let made = known.in_ok-data.field-0 in
+    let is_made : made ≡ id = some_same is in
+    let (it, named, at) = known.frame_for-data.ensures.of_frame made known.in_ok-data.is in
+    let state = known.expect-state.result in
+    let state_is : state ≡ view_of it.state =
+          some_same (sym known.expect-state.ensures.value ∙ known.view.ensures.value ∙ ap (mapped (λ (one : Pooled). view_of one.state)) named) in
+    let about : About = record {
+          wire_id = known.expect-number.result; width = known.network_ids-width.result; archetype_id = known.get-id.result.now.archetype;
+          archetype = known.expect-archetype.result; frame = known.args.self.old.frame; mask = reader.component_mask
+        } in
+    let written = known.borrow-write_state-2.new in
+    let sent = known.baseline_for-known.result in
+    let (cues, with_cues) = known.write_cues.ensures.value in
+    let based : (one : Option Sent) → sent ≡ one → IsBasedOn pool tracked it.state (mapped baseline_of one) =
+          λ one is_one. elim one as (λ one. sent ≡ one → IsBasedOn pool tracked it.state (mapped baseline_of one)) [
+            | None ↦ λ _. tt
+            | Some before ↦ λ is_before.
+                let (base, base_it, is_base, base_named, before_is, present) = known.baseline_for-known.ensures.value before is_before in
+                (base, base_it, ap (λ it. it.baseline) (sym same) ∙ sym known.baseline.ensures.value ∙ is_base, base_named, ap baseline_of before_is,
+                  ap (λ it. it.present) (sym state_is) ∙ present)
+            ] is_one in
+    let writes : (one : Option Sent) → sent ≡ one → Writes portable encoded about state one known.borrow-clear.new written =
+          λ one is_one. elim one as (λ one. sent ≡ one → Writes portable encoded about state one known.borrow-clear.new written) [
+            | None ↦ known.write_state.ensures.whole
+            | Some before ↦ known.write_state.ensures.delta before
+            ] is_one in
+    subst (λ it. Serializes portable encoded it tracked known.args.self.old.frame id known.args.self.new.buffers.old.update)
+      (sym (ap (λ it. it.world.old.frames) known.end-self))
+      (subst (Serializes portable encoded pool tracked known.args.self.old.frame id) (sym (ap (λ it. it.buffers.old.update) known.end-self))
+        (about, it, sent, written, cues, refl, ap (λ it. it.component_mask) same, ap (frame_in pool) (sym is_made) ∙ named, at,
+          based sent refl, with_cues,
+          subst (λ it. Writes portable encoded about it sent (record { bits = []; cursor = 0 }) written) state_is
+            (subst (λ it. Writes portable encoded about state sent it written) known.clear.ensures.value (writes sent refl))))

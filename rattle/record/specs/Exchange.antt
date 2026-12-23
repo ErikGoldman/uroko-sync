@@ -1,0 +1,139 @@
+-- What a reader has of an entity, over any link: updates may be lost, repeated, late and out of order.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], length, true, ℕ, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.component.specs use test_bit, view_of
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.record.specs use AreChanges, AreThere, CanSendAll, CarriesAll, Received, full_bits, low_bits,
+    no_components, state_bits
+from native.List use get_elem?
+
+-- What is held is what was sent: the same tags, and of the components in `mask` the same that are there, with the same
+-- words. A reader isn't told of the others, so it may have an older state of them, or none.
+abbrev pub AgreesOn : List ArchetypeComponent → (mask : ℕ) → (held sent : FrameData) → Type 0
+AgreesOn components mask held sent =
+    (held.tags ≡ sent.tags) × (length held.words ≡ length sent.words)
+    × ((i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit mask i ≡ true
+      → (test_bit held.present i ≡ test_bit sent.present i)
+        × (test_bit sent.present i ≡ true
+          → between held.words place.offset (place.offset + place.words)
+            ≡ between sent.words place.offset (place.offset + place.words)))
+
+-- What an update is relative to: the state that it was written against, and the frame of that, by which the reader looks
+-- for what it has.
+pub record Baseline : Type 0 where
+  pub frame : ℕ
+  pub state : FrameData
+
+-- What a sender says of an entity in a frame: its state, the components that the reader may know of, and the baseline
+-- unless it is a whole update.
+pub record Update : Type 0 where
+  pub frame : ℕ
+  pub state : FrameData
+  pub mask : ℕ
+  pub base : Option Baseline
+
+abbrev pub WasSent : List Update → Update → Type 0
+WasSent log update = (place : ℕ) × (get_elem? log place ≡ Some update)
+
+-- The baseline is what this earlier update said. The reader may know of no more components than that told it of, and the
+-- entity had the same ones.
+abbrev pub IsRelativeTo : Update → Baseline → (base : Update) → Type 0
+IsRelativeTo update baseline base =
+    (base.frame ≡ baseline.frame) × (base.state ≡ baseline.state) × (update.state.present ≡ base.state.present)
+    × ((i : ℕ) → test_bit update.mask i ≡ true → test_bit base.mask i ≡ true)
+
+-- The sender may say this after all that it has said: something of a frame of which it has said nothing, relative to
+-- nothing or to something that it did say.
+abbrev pub CanFollow : List Update → Update → Type 0
+CanFollow log update =
+    ((other : Update) → WasSent log other → other.frame ≡ update.frame → ⊥)
+    × ((baseline : Baseline) → update.base ≡ Some baseline
+      → (base : Update) × WasSent log base × IsRelativeTo update baseline base)
+
+-- What the reader has of each frame, if anything.
+abbrev pub Held : Type 0
+Held = ℕ → Option FrameData
+
+abbrev pub HoldsAt : (frame : ℕ) (state : FrameData) → (old new : Held) → Type 0
+HoldsAt frame state old new = (new frame ≡ Some state) × ((other : ℕ) → (other ≡ frame → ⊥) → new other ≡ old other)
+
+-- One thing that happens. `Reads` is what the reader makes of an update and of what it has of the baseline.
+--
+-- An update that was sent may come at any time later, any number of times or never. One whose baseline the reader hasn't
+-- got is refused, so that nothing happens. The reader may forget anything at any time.
+pub data Step (Reads : Update → (before : Option FrameData) → (after : FrameData) → Type 0)
+    : (old : List Update) → Held → (new : List Update) → Held → Type 0 where
+  sends : (log : List Update) (held : Held) (update : Update) → CanFollow log update → Step Reads log held (log ++ [ update ]) held
+  reads_whole : (log : List Update) (held after : Held) (update : Update) (state : FrameData) → WasSent log update
+      → update.base ≡ None → Reads update None state → HoldsAt update.frame state held after → Step Reads log held log after
+  reads_changes : (log : List Update) (held after : Held) (update : Update) (baseline : Baseline) (before state : FrameData)
+      → WasSent log update → update.base ≡ Some baseline → held baseline.frame ≡ Some before → Reads update (Some before) state
+      → HoldsAt update.frame state held after → Step Reads log held log after
+  forgets : (log : List Update) (held after : Held) → ((frame : ℕ) → (after frame ≡ held frame) ⊎ (after frame ≡ None))
+      → Step Reads log held log after
+
+-- Any number of them, one after another, from a link on which nothing was said yet.
+pub data Reaches (Reads : Update → (before : Option FrameData) → (after : FrameData) → Type 0)
+    : List Update → Held → Type 0 where
+  starts : Reaches Reads [] (λ _. None)
+  goes_on : (old new : List Update) (held after : Held) → Reaches Reads old held → Step Reads old held new after
+      → Reaches Reads new after
+
+-- ---- What a reader makes of an update
+
+-- `encoded` and `portable` are the codecs' own, and `encoded` is also given the frames of the update and its baseline. `end` is
+-- how many words the archetype has.
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool)
+    (tag_count : ℕ) (components : List ArchetypeComponent) (end : ℕ) where
+  -- It is a state of the archetype, and what it is relative to is one too.
+  abbrev pub IsState : FrameData → Type 0
+  IsState state = (length state.words ≡ end) × (state.tags < 2 ^ tag_count)
+
+  -- The reader leaves `after` whenever it reads the bits that the writer writes of the update, as its contract says for bits
+  -- that are of any state at all. This is so if the codecs can send every value of the update.
+  abbrev pub ReadsWhole : Update → (after : FrameData) → Type 0
+  ReadsWhole update after =
+      IsState update.state × CanSendAll portable None (view_of update.state) components
+      × (slots : ℕ) × AreThere components tag_count (view_of update.state) update.mask slots × (as_mask : Bool)
+      × ((tags : ℕ) (words : List ℕ)
+        → CarriesAll portable None (no_components 0 end) tag_count components slots tags words
+        → full_bits (encoded update.frame 0) tag_count components as_mask slots update.state.tags update.state.words
+          ≡ full_bits (encoded update.frame 0) tag_count components as_mask slots tags words
+        → Received (no_components tags end) after words (slots / 2) (length components))
+
+  abbrev pub ReadsDelta : Update → Baseline → (before after : FrameData) → Type 0
+  ReadsDelta update baseline before after =
+      IsState update.state × IsState baseline.state
+      × CanSendAll portable (Some (view_of baseline.state)) (view_of update.state) components
+      × (slots : ℕ) × AreChanges components (view_of baseline.state) (view_of update.state) update.mask slots
+      × ((tags : ℕ) (words : List ℕ)
+        → CarriesAll portable (Some (view_of before)) before tag_count components slots tags words
+        → state_bits (encoded update.frame baseline.frame) (Some (view_of baseline.state)) 0 tag_count components slots
+              update.state.tags update.state.words
+          ≡ state_bits (encoded update.frame baseline.frame) (Some (view_of before)) 0 tag_count components slots tags words
+        → after ≡ record { tags = tags; present = before.present; words = words })
+
+  -- The bits start with those that `write_full` writes of the update, which the codecs can send.
+  abbrev pub SaysWhole : Update → (bits : List Bool) → Type 0
+  SaysWhole update bits =
+      IsState update.state × CanSendAll portable None (view_of update.state) components
+      × (slots : ℕ) × AreThere components tag_count (view_of update.state) update.mask slots × (as_mask : Bool) × (rest : List Bool)
+      × (bits ≡ full_bits (encoded update.frame 0) tag_count components as_mask slots update.state.tags update.state.words ++ rest)
+
+  -- The same of `write_delta` and the baseline.
+  abbrev pub SaysDelta : Update → Baseline → (bits : List Bool) → Type 0
+  SaysDelta update baseline bits =
+      IsState update.state × IsState baseline.state
+      × CanSendAll portable (Some (view_of baseline.state)) (view_of update.state) components
+      × (slots : ℕ) × AreChanges components (view_of baseline.state) (view_of update.state) update.mask slots × (rest : List Bool)
+      × (bits
+        ≡ (low_bits (length components + 1) slots
+            ++ state_bits (encoded update.frame baseline.frame) (Some (view_of baseline.state)) 0 tag_count components slots
+                update.state.tags update.state.words) ++ rest)
+
+  abbrev pub ReadsUpdate : Update → (before : Option FrameData) → (after : FrameData) → Type 0
+  ReadsUpdate update None after = (update.base ≡ None) × ReadsWhole update after
+  ReadsUpdate update (Some before) after =
+      (baseline : Baseline) × (update.base ≡ Some baseline) × ReadsDelta update baseline before after

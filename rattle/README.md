@@ -8,8 +8,9 @@ has it whole.
 ## Checking parity with C++
 
 `difftest/cpp/build.sh OUT` takes the C++ library from this repository's history and builds its drivers and benchmarks
-into `OUT`. The client driver is built with `difftest/cpp/fixes.patch`, which mends the C++ bugs listed below that the
-client difftest would otherwise trip on. It and `replay_traced_cpp` have tracing compiled in.
+into `OUT`. The server and client drivers are built with `difftest/cpp/server_fixes.patch` and `difftest/cpp/fixes.patch`,
+which mend the C++ bugs listed below that their difftests would otherwise trip on. These two and `replay_traced_cpp`
+have tracing compiled in.
 
 | Check | Command, from `rattle/` |
 |---|---|
@@ -62,6 +63,18 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 **Server**
 - Acknowledgements are taken for the last `max_pending_acks` packets, however many of them are acknowledged already.
   C++ counts only the others, which differs if the number isn't one less than a power of two.
+- Sending a state gives up the unacknowledged one of 64, 128, … frames before, whose place it takes in the client's
+  history. C++ keeps the last 64 that were sent, however old. If an entity is sent rarely, a late acknowledgement can
+  then make a baseline of a state that the client has dropped, and the client refuses every later update of the entity
+  (in `tests/stress`, `a_late_ack_of_a_state_that_the_client_has_dropped_does_not_stop_its_entity`).
+- An acknowledged destroy is matched by the wire id and version that the packet named. C++ looks for a destroy of the same
+  entity that isn't older. If an entity stops to be replicated, starts again and stops again within a round trip, a late
+  acknowledgement of the first destroy is then taken for one of the second, which is never sent again, and the client
+  keeps the entity for good (in `tests/stress`,
+  `a_late_ack_of_a_destroy_says_nothing_of_the_next_destroy_of_the_same_entity`). The difftests don't get there.
+- An update packet has at most 65535 records, however large the MTU, as its header counts them in 16 bits. In C++ the
+  count wraps around, and Rattle's port panicked (`more_records_than_a_packet_can_count_go_in_two_packets` in
+  `tests/server`).
 - Options refuse an input capacity of more than 65536 frames.
 - Dirty marks are cleared only for the components that some archetype sends.
 - No empty update when a component changes that the entity's archetype doesn't send.
@@ -69,6 +82,10 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Clients are flushed in another order. Entities that change in the same frame and have the same priority are sent in
   the order of the archetypes' components, where C++ has that of a hash map.
 - No `rediscover_all_replicated_entities`: every change of `Replicated` is seen at the next tick.
+- The server's frame never goes back, and each is published once: `publish_frame` panics if it is given an earlier frame
+  than the server's, or one that was published. C++ takes both. But an acknowledgement names only the frame, so that of
+  a frame's first state would count for its second, and the client would keep the first for good.
+- What `flush` sends between `skip_to` and `publish_frame` is of the last frame that was published, for the same reason.
 - Sharing bandwidth: a weight of 0 gets no turn.
 - `server::Display` replaces `FractionalTickSampler` for a server: fed from `Host::simulated`, it keeps the last two
   frames and interpolates with `Server::frame_fraction`.
@@ -84,7 +101,19 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Which inputs the server has isn't forgotten when `set_input` is called twice before the first frame, and `set_input`
   doesn't bring back the baseline of an acknowledged input that has left the ring. In C++ the second makes the server
   read wrong inputs.
+- The input that is recorded for a frame never changes. In C++ it does when the frame comes due after it was recorded
+  ahead, as with `max_fixed_steps_per_tick`, or again after the clock went back. If the server had the earlier one, all
+  later inputs are read relative to another input than they were written, and the server applies some that the player
+  never made (`the_server_only_ever_applies_what_the_player_did` in `tests/client`).
 - When the clock goes back so far that the last recorded input is overwritten, acknowledgements go in their own packet.
+- Showing a frame of a buffered entity plays its waiting cues of that frame and of earlier ones, and says how late they
+  are. C++ plays those of that frame and discards the rest, so a cue is lost if the state of its frame never comes, as
+  when the first packet about an entity is lost
+  (`a_buffered_cue_of_a_frame_before_the_first_state_that_came_plays_with_that_state`).
+- With `RollbackScope::Affected`, each entity is only simulated again in the frames after the one that it goes back to,
+  and only its cues of those frames can be taken back. In C++ all are simulated again from the earliest frame that any
+  goes back to, so one that goes back less far is simulated too often and is wrong until the server's next state
+  (`an_entity_that_goes_back_less_far_than_another_is_not_simulated_too_often` in `tests/client`).
 - `roll_back` of a cue can't fail a tick.
 - A gap of many frames is clamped to the capacity of the ring, where C++ loops over all of them.
 - Displayed components that don't blend errors aren't corrected smoothly, where C++ asserts.
@@ -102,12 +131,12 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Simulating again with `RollbackScope::All` puts snapped and buffered entities back to where they are now afterwards.
   In C++ they stay a frame or more in the past until their next state, the frames count twice as due, and buffered
   entities can be destroyed and cues played in the middle of it.
-
 - A displayed sample that is shown again keeps `has_next`, as it keeps the `alpha` that goes with it. C++ clears it.
 
 **Clock, bandwidth, link**
 - The clock's options are grouped; two counters that nothing wrote are gone; a range of frames is an `Option`;
   `PacketLoss::new` takes the highest id.
+- `predicted_subframe` is never more than 1. In C++ rounding can leave a little more after very many frames at once.
 - `begin_tick` never leaves less than 0 bytes. `uniform` follows libstdc++.
 
 **Trace**
@@ -128,13 +157,23 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 **Replay**
 - References to entities that come later in the same frame are found; C++ loses them until the entity's next record.
 - An unknown component index, an undecodable cue, id 0 or one over 20 bits, frame 0 and a bad relevance are errors.
+- A playback that was paused for so long that the recording dropped frames it hadn't taken goes on from the next full
+  frame. C++ plays the changes of the frames that are left, without those of the ones that are gone.
 - Pushing a frame that isn't later than the last one starts a new recording. The end frame saturates.
 - A component over 65535 bits, or a frame of more than 65535 records, asserts. C++ cuts the frame off there. Changes to a
   component that the archetype doesn't send aren't recorded.
 - The recorder subscribes to the server's changes as a client does: the server keeps adding up what changed for it until
   it takes them with `SimulatedFrame::take_changes`, so the frame that it records after a pause has what changed while
-  it was paused. Cues that come while it is paused are left out. When the server's clock goes back, the next recorded
-  frame is a full one.
+  it was paused. Cues that come while it is paused are left out.
+
+## Known problems
+
+Each has a test that is ignored until it is fixed. C++ has them too.
+
+- If the destroy of an entity overtakes its whole state, and an earlier entity with the same wire id was destroyed, the
+  client takes it for that one's destroy and doesn't move on to the next version of the id, while the server does.
+  Telling them apart takes the version on the wire (in `tests/stress`,
+  `a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on`).
 
 ## Bugs found on the way
 
@@ -159,12 +198,6 @@ are longer, so watching an id for an earlier archetype after a later one would s
 counted. `Watch::new` goes through the archetypes in order, so it never happened. Proving that every archetype's
 components are watched showed it; `add` now only grows the list.
 
-In both, not fixed, because the fix changes the protocol: when a wire id already has a destroy tombstone and a later
-entity with that id is destroyed, a destroy that reaches the client before the entity's full state is taken for the
-old one, and the client's version of the id falls one behind the server's (`tests/stress`, the ignored test
-`a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on`). Telling the two destroys apart needs
-the version on the wire.
-
 In both, made much rarer here: packet ids repeat, and an acknowledgement names a packet only by its id. In C++ the ids
 start again after as many packets as the server waits for, 255 by default, so an acknowledgement that comes later than
 that counts for a later packet. If the client never got that one, the server encodes against a state the client lacks,
@@ -187,6 +220,11 @@ seconds at 8 packets a tick and 60 ticks a second. A game that sends less can ch
   the benchmarks measure is slower for it. A proved aligned copy is on Uroko's `registry-facts` branch.
 - A registry query that proves a component is ordinary (`IsOrdinary`), and a lemma that `IsKeyOf` implies
   `IsComponent`, would let the server and client drop some run-time `is_component` checks.
+- `IsRegistry` could say that no entity with version 0 is alive. Nothing that `show_valid` promises rules out that
+  `Entity::default()` is, so replay checks for it before it looks up an entity's archetype.
+- `Registry::create` could promise that the holder of singletons stays the same, as the contracts of `add` and
+  `destroy` do. Without it, no contract can say that a singleton, such as the queue that cues are emitted to, is as it
+  was after entities are created.
 - `storage` could export its `IndexMap`, a proved map from small numbers to places in a list. `component/src/index_map.rt`
   is a copy of it.
 - `SparseSet` keeps its dirty marks beside the members, so finding what changed takes a pass over every member of every

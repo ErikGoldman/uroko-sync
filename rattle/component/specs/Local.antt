@@ -7,7 +7,7 @@ from Prim.Native.Nat use suc, zero
 from native.List use get_elem?
 from std.Path use ap, sym, ◌∙◌
 from RattleOwnership.Ends use Ends
-from Rattle.registry.specs use IsRegistry, KeyValue, World, alive, value_of, values_if_some
+from Rattle.registry.specs use IsRegistry, KeyValue, UsersKept, World, alive, value_of, values_if_some
 from Rattle.registry.specs.Components use Component
 from Rattle.registry.specs.Worlds use if_is
 from Rattle.storage.specs.Handles use Creates
@@ -15,7 +15,8 @@ from Rattle.storage.specs.Lists use IsIn
 from Rattle.storage.specs.Lemmas.Lists use no_place
 from Rattle.storage.types use entity-Entity as Entity
 from Rattle.component.specs.Codecs use first_or, mapped_some
-from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ReplicateTag as ReplicateTag
 
 abbrev pub ReadsOwn : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → Type 0
 ReadsOwn ids words_in =
@@ -29,12 +30,28 @@ NewHasNone words_in =
     (ends : Ends) (old new : World) (index : ℕ) (entity : Entity) → IsRegistry old
     → Creates old.entities entity new.entities → new.components ≡ old.components → words_in ends new index entity ≡ None
 
--- Only the storage of the archetype's components changed, and no entity was made or destroyed.
+-- Only the storage of the archetype's components changed, and no entity was made or destroyed, or became a component.
 abbrev pub KeptOutside : List ArchetypeComponent → (old new : World) → Type 0
 KeptOutside components old new =
     ((at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? components place ≡ Some one → at ≡ one.id.index → ⊥)
       → new.components at ≡ old.components at)
-    × (new.entities ≡ old.entities)
+    × (new.entities ≡ old.entities) × UsersKept old new
+
+-- No component is there twice, to be sent in two ways.
+abbrev pub IdsApart : List Entity → Type 0
+IdsApart ids = (i j : ℕ) (one other : Entity) → get_elem? ids i ≡ Some one → get_elem? ids j ≡ Some other
+    → one.index ≡ other.index → i ≡ j
+
+-- None of the tags keeps its values where a component does.
+abbrev pub TagsOutside : List ReplicateTag → List Entity → Type 0
+TagsOutside tags ids = (i j : ℕ) (tag : ReplicateTag) (id : Entity) → get_elem? tags i ≡ Some tag → get_elem? ids j ≡ Some id
+    → id.index ≡ tag.tag.index → ⊥
+
+-- What every other entity has of the components is as it was.
+abbrev pub SameBeside : (ids : List Entity) (words_in : World → ℕ → Entity → Option (List ℕ)) → Entity → (old new : World) → Type 0
+SameBeside ids words_in entity old new =
+    IdsApart ids → (other : Entity) → (other.index ≡ entity.index → ⊥)
+    → (index : ℕ) (id : Entity) → get_elem? ids index ≡ Some id → words_in new index other ≡ words_in old index other
 
 -- A value of the key reads only the key's storage and whether the entity is alive.
 pub value_local : {T : Type 0} (key : KeyValue T) (ends : Ends) (old new : World) (entity : Entity)

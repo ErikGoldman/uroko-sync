@@ -1,0 +1,91 @@
+-- A flush comes first to the entities that have waited longest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Order ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Some, inl, inr, refl, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.server.crate.proofs.SendQueue use lower_after
+from Rattle.server.crate.proofs.Unsent use at_frame, stays_and_stays
+from Rattle.server.specs use ComesBefore, StaysUnsent, TookFirst, place_in
+from Rattle.server.types use send_queue-SendQueue as SendQueue
+from Rattle.std.contracts use
+    collections-binary_heap-BinaryHeap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    string-String-read-Hidden
+use std.List.Perm
+from native.Bridge use le_prop
+from std.List use Mem, Perm, eq-or-mem_of_mem-cons, mem-cons_of_mem, mem-map
+from std.Logic use ∥∥₁_elim
+from std.Path use ap, subst, sym, ◌∙◌
+
+lower_if : (first other : ℕ) → ComesBefore first other → other ≤ first
+lower_if first other (waited, place) = grind (waited, place)
+
+not_not_lower : (one other : ℕ) → ((one ≤ other → ⊥) → ⊥) → one ≤ other
+not_not_lower one other not_not = grind (not_not)
+
+-- The one that was just taken comes before all that are left, as those before it did.
+took_another : (start now after : SendQueue) (first : ℕ) → Perm (first ∷ after.ranked) now.ranked
+    → ((other : ℕ) → Mem other now.ranked → ComesBefore first other) → TookFirst start now → TookFirst start after
+took_another start now after first taking longest took taken other was gone there =
+    let left : Mem other now.ranked = (Perm.mem_iff taking).0 (mem-cons_of_mem _ there) in
+    lower_after taken other (not_not_lower other taken (λ higher.
+      let not_now : Mem taken now.ranked → ⊥ = λ held.
+            higher (∥∥₁_elim (eq-or-mem_of_mem-cons ((Perm.mem_iff taking).1 held)) le_prop λ found. elim found [
+              | inl same ↦ lower_if taken other (subst (λ it. ComesBefore it other) (sym same) (longest other left))
+              | inr still ↦ absurd (gone still)
+              ]) in
+      higher (lower_if taken other (took taken other was not_now left))))
+
+mod _ {𝓁}
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+
+  pub flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved :
+      needs.flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved-goal {𝓁}
+  flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved generics known =
+      let (same_queue, _, options, took, same_frame, stays) = known.loop-self.invariant in
+      let start = known.args.self.old.buffers.old.candidates in
+      let (first, _, taking, longest) = known.pop.ensures.longest known.in-Some.field-0 known.in-Some.is in
+      let writes = known.write_entity.ensures in
+      (writes.queue ∙ same_queue, writes.room, writes.options ∙ options,
+        subst (TookFirst start) (sym writes.same_run.0)
+          (took_another start known.loop-self.self.buffers.old.candidates known.borrow-pop.new first taking longest took),
+        writes.same_run.1 ∙ same_frame,
+        stays_and_stays stays (at_frame same_frame writes.unsent))
+
+  pub flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first :
+      needs.flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first-goal {𝓁}
+  flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first generics known =
+      let (_, _, _, took, _, _) = known.loop-self.invariant in
+      let start = known.args.self.old.buffers.old.candidates in
+      elim known.after-loop-self.branch [
+        | inl way ↦
+          let (first, _, taking, longest) = known.pop.ensures.longest way.in-Some.field-0 way.in-Some.is in
+          subst (TookFirst start)
+            (sym (ap (λ it. it.buffers.old.candidates) (known.end-self ∙ way.self-is) ∙ way.write_entity.ensures.same_run.0))
+            (took_another start known.loop-self.self.buffers.old.candidates known.borrow-pop.new first taking longest took)
+        | inr way ↦ λ taken other was gone there.
+          absurd (known.pop.ensures.none way.in-None.is (place_in other)
+            (mem-map.1 ∣ (other, subst (λ it. Mem other it.buffers.old.candidates.ranked) (known.end-self ∙ way.self-is) there, refl) ∣₁))
+        ]
+
+  pub flush-impl-Flush-a-C-Q-H-T-run-returns : needs.flush-impl-Flush-a-C-Q-H-T-run-returns-goal {𝓁}
+  flush-impl-Flush-a-C-Q-H-T-run-returns generics known =
+      let frame = known.args.self.frame in
+      let frame_then = known.write_destroys.ensures.same_run.0 ∙ known.collect_updates.ensures.frame in
+      let expired = known.expire_cues.ensures.unsent frame in
+      let collected = known.collect_updates.ensures.unsent in
+      let told = known.write_destroys.ensures.same_run.1 in
+      let start = known.args.client.old.entities.tracked in
+      let all_collected : StaysUnsent frame start _ = stays_and_stays expired collected in
+      let after_destroys = subst (StaysUnsent frame start) (sym told) all_collected in
+      let written = at_frame frame_then known.write_updates.ensures.unsent in
+      subst (StaysUnsent frame start)
+        (sym (ap (λ it. it.entities.tracked) known.end-client ∙ known.unlist_sent.ensures.tracked ∙ known.send_records.ensures.tracked))
+        (stays_and_stays after_destroys written)

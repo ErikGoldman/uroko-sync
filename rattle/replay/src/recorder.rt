@@ -1,6 +1,6 @@
 use bit_buffer::BitBuffer;
 use component::{Archetype, ArchetypeComponent, Components, EntityReference, Frames, References};
-use cue::{Cues, MAX_CUE_BITS};
+use cue::{Cues, MAX_CUE_BITS, PlayCues};
 use registry::Registry;
 use schema::guarded;
 use server::{Changes, Server, SimulatedFrame, Slots, SubscriberId};
@@ -8,13 +8,18 @@ use storage::Entity;
 use trace::{NoTrace, Tracer};
 use wire::NetworkIdWidth;
 
-ghost { from Rattle.component.specs use Holds, no_reference };
+ghost { from Rattle.component.specs use Each, Holds, no_reference, test_bit };
+ghost {
+    from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponentModel
+};
+ghost { from Rattle.registry.specs use contains };
 ghost { from native.List use get_elem? };
-ghost { from Rattle.storage.specs.Lists use is_some };
+ghost { from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of };
+ghost { from Rattle.replay.types use Delta, Full, recorder-PendingCue as PendingCueModel };
 ghost { from Rattle.wire.specs use append, low_bits };
 
 use crate::format::{
-    CueHead, MAX_COUNT, StateHead, id_of_slot, write_component, write_count, write_cue, write_destroyed,
+    COUNT_BITS, CueHead, MAX_COUNT, StateHead, id_of_slot, write_component, write_count, write_cue, write_destroyed,
     write_no_more_cues, write_state,
 };
 use crate::recording::{FrameKind, RecordedFrame};
@@ -58,12 +63,13 @@ pub struct Recorder<T: Tracer = NoTrace> {
     quantized: Vec<u32>,
     serialized: BitBuffer,
     tracer: T,
+    ghost short: { Each (λ (cue : PendingCueModel). specs.CueIsShort cue.head cue.value) cues },
 }
 
 impl Recorder {
     /// A recorder of this server, which stays subscribed to it until `stop`.
     #[partial]
-    pub fn new<C: Components, Q: Cues, S: Tracer>(options: RecorderOptions, server: &mut Server<C, Q, S>) -> Recorder {
+    pub fn new<C: Components, Q: PlayCues, S: Tracer>(options: RecorderOptions, server: &mut Server<C, Q, S>) -> Recorder {
         Recorder::with_tracer(options, server, NoTrace)
     }
 }
@@ -71,7 +77,7 @@ impl Recorder {
 impl<T: Tracer> Recorder<T> {
     /// A recorder that traces the payloads that it writes.
     #[partial]
-    pub fn with_tracer<C: Components, Q: Cues, S: Tracer>(
+    pub fn with_tracer<C: Components, Q: PlayCues, S: Tracer>(
         options: RecorderOptions,
         server: &mut Server<C, Q, S>,
         tracer: T,
@@ -94,44 +100,89 @@ impl<T: Tracer> Recorder<T> {
     }
 
     /// Unsubscribes from the server, which then stops keeping changes for it.
-    pub fn stop<C: Components, Q: Cues, S: Tracer>(self, server: &mut Server<C, Q, S>) {
+    pub fn stop<C: Components, Q: PlayCues, S: Tracer>(self, server: &mut Server<C, Q, S>) {
         server.unsubscribe(self.subscriber);
     }
 
     /// None if this frame isn't one of those to record. What happened in it is then in the next one that is. Panics if
     /// a cue is longer than `MAX_CUE_BITS`, a component than 65535 bits, or a frame has more than 65535 records.
     #[partial]
-    pub fn record<C: Components, Q: Cues>(&mut self, simulated: &mut SimulatedFrame<'_, C, Q>) -> Option<RecordedFrame> {
-        self.note_cues(simulated);
+    pub fn record<C: Components, Q: Cues>(&mut self, simulated: &mut SimulatedFrame<'_, C, Q>) -> Option<RecordedFrame>
+        ensures {
+            (recorded : _) → result ≡ Some recorded
+            → (recorded.frame ≡ simulated.old.frame) × (self.new.last_recorded ≡ Some recorded.frame)
+              × (recorded.kind ≡ Delta
+                → (last : ℕ) × (self.old.last_recorded ≡ Some last) × last < recorded.frame × (self.new.last_full ≡ self.old.last_full))
+              × (recorded.kind ≡ Full → self.new.last_full ≡ Some recorded.frame)
+        }
+        ensures payload {
+            elim result [
+              | None ↦ ⊤
+              | Some recorded ↦
+                (gone changed : List ℕ) × (records : List Bool) × (noted : List _)
+                × (recorded.payload.bits ≡ records ++ specs.cues_bits recorded.frame (self.old.cues ++ noted) ++ [ false ])
+                × Each (λ (cue : PendingCueModel). specs.CueIsShort cue.head cue.value) (self.old.cues ++ noted)
+                × (self.new.cues ≡ []) × NoneTwice changed
+                × specs.AreNoted (Q-Cues.encoded simulated.old.schema.now.cues) (Q-Cues.portable simulated.old.schema.now.cues)
+                  Q-Cues.kind_of simulated.old.slots.now simulated.old.cues.now noted
+                × (recorded.kind ≡ Full → (gone ≡ [])
+                    × ((slot : ℕ) → slot < length simulated.old.slots.now.slots → is_some (place_of changed slot) ≡ true))
+                × (specs.AllPortable (C-Components.portable simulated.old.schema.now.components)
+                      (C-Components.words_in simulated.old.schema.now.components this-call.ends simulated.old.registry.now)
+                      simulated.old.slots.now.slots simulated.old.schema.now.archetypes
+                  → (recorded.payload.cursor ≡ 0) × specs.AreRecords
+                      (λ index. C-Components.encoded simulated.old.schema.now.components index
+                        (record { current = simulated.old.frame; baseline = 0 }) None)
+                      (C-Components.portable simulated.old.schema.now.components)
+                      (C-Components.words_in simulated.old.schema.now.components this-call.ends simulated.old.registry.now)
+                      simulated.old.registry.now simulated.old.slots.now.slots simulated.old.schema.now.archetypes gone changed records)
+              ]
+        }
+    {
         let frame = simulated.frame;
-        if self.last_full.is_some() && frame % self.options.interval_frames.max(1) != 0 {
+        let is_due = self.last_full.is_none() || frame % self.options.interval_frames.max(1) == 0;
+        let kind = self.kind_of(frame);
+        let last_full = if kind == FrameKind::Full { Some(frame) } else { self.last_full };
+        self.note_cues(simulated);
+        if !is_due {
             return None;
         }
-        let kind = self.kind_of(frame);
         simulated.take_changes(self.subscriber, &mut self.changes);
         if kind == FrameKind::Full {
-            self.last_full = Some(frame);
-            self.changes.clear();
-            for slot in 0..slot_count(simulated.slots) {
-                self.changes.changed.add(slot);
-            }
+            self.change_every_slot(slot_count(simulated.slots));
         }
-        let mut payload = BitBuffer::new();
-        self.write_records(simulated, &mut payload);
-        for i in 0..self.cues.len() {
-            write_cue(&mut payload, frame, self.cues[i].head, &self.cues[i].value);
-        }
-        write_no_more_cues(&mut payload);
+        let mut payload = self.write_records(simulated);
+        write_cues(&mut payload, frame, &self.cues);
         trace_frame(&mut self.tracer, simulated, kind, &payload);
+        self.last_full = last_full;
         self.last_recorded = Some(frame);
         self.changes.clear();
         self.cues.clear();
         Some(RecordedFrame { frame, kind, payload })
     }
 
-    /// A frame that isn't after the last recorded one, since the server's clock was set back, starts anew with a full
+    /// Has the frame say what is in every slot, of which those that are empty are left out, and nothing of what is gone.
+    fn change_every_slot(&mut self, count: u32)
+        ensures {
+            (self.new.cues ≡ self.old.cues) × (self.new.changes.destroyed.listed ≡ [])
+            × ((slot : ℕ) → slot < count → is_some (place_of self.new.changes.changed.listed slot) ≡ true)
+        }
+    {
+        self.changes.clear();
+        for slot in 0..count {
+            self.changes.changed.add(slot);
+        }
+    }
+
+    /// A frame that isn't after the last recorded one, as one that is published again isn't, starts anew with a full
     /// one, as a recording does.
-    fn kind_of(&self, frame: u32) -> FrameKind {
+    fn kind_of(&self, frame: u32) -> FrameKind
+        ensures {
+            result ≡ Delta
+            → (full : ℕ) × (last : ℕ) × (self.now.last_full ≡ Some full) × (self.now.last_recorded ≡ Some last) × last < frame
+              × ((self.now.options.full_interval_frames ≡ 0) ⊎ (frame - full < self.now.options.full_interval_frames))
+        }
+    {
         let interval = self.options.full_interval_frames;
         match (self.last_full, self.last_recorded) {
             (Some(full), Some(last)) if frame > last && (interval == 0 || frame.saturating_sub(full) < interval) => {
@@ -142,7 +193,13 @@ impl<T: Tracer> Recorder<T> {
     }
 
     #[partial]
-    fn note_cues<C: Components, Q: Cues>(&mut self, simulated: &SimulatedFrame<'_, C, Q>) {
+    fn note_cues<C: Components, Q: Cues>(&mut self, simulated: &SimulatedFrame<'_, C, Q>)
+        ensures noted {
+            (noted : List _) × (self.new.cues ≡ self.old.cues ++ noted)
+              × specs.AreNoted (Q-Cues.encoded simulated.now.schema.now.cues) (Q-Cues.portable simulated.now.schema.now.cues)
+                Q-Cues.kind_of simulated.now.slots.now simulated.now.cues.now noted
+        }
+    {
         let mut references = SlotReferences::of(simulated);
         for i in 0..simulated.cues.len() {
             let cue = &simulated.cues[i];
@@ -152,7 +209,7 @@ impl<T: Tracer> Recorder<T> {
             let kind = simulated.schema.cue_kind(&cue.value);
             trace_cue(&mut self.tracer, simulated.frame, cue.entity, kind, Q::name(kind as usize), &value);
             let head = CueHead {
-                owner: references.wire_id(cue.entity),
+                owner: id_of_entity(simulated.slots, cue.entity),
                 frame: cue.frame,
                 kind: kind as u32,
                 relevance_seconds: cue.relevance_seconds,
@@ -163,27 +220,40 @@ impl<T: Tracer> Recorder<T> {
         }
     }
 
+    /// The start of the payload, up to the cues.
     #[partial]
-    fn write_records<C: Components, Q: Cues>(
-        &mut self,
-        simulated: &SimulatedFrame<'_, C, Q>,
-        out: &mut BitBuffer,
-    ) {
-        write_count(out, 0);
+    fn write_records<C: Components, Q: Cues>(&mut self, simulated: &SimulatedFrame<'_, C, Q>) -> BitBuffer
+        ensures writes {
+            specs.AllPortable (C-Components.portable simulated.now.schema.now.components)
+                (C-Components.words_in simulated.now.schema.now.components this-call.ends simulated.now.registry.now)
+                simulated.now.slots.now.slots simulated.now.schema.now.archetypes
+            → (result.cursor ≡ 0) × specs.AreRecords
+                  (λ index. C-Components.encoded simulated.now.schema.now.components index
+                    (record { current = simulated.now.frame; baseline = 0 }) None)
+                  (C-Components.portable simulated.now.schema.now.components)
+                  (C-Components.words_in simulated.now.schema.now.components this-call.ends simulated.now.registry.now)
+                  simulated.now.registry.now simulated.now.slots.now.slots simulated.now.schema.now.archetypes
+                self.old.changes.destroyed.listed self.old.changes.changed.listed result.bits
+        }
+        ensures keeps_cues { self.new.cues ≡ self.old.cues }
+    {
+        let mut out = BitBuffer::new();
+        write_count(&mut out, 0);
         let mut records = 0;
-        for slot in &self.changes.destroyed.listed {
+        for i in 0..self.changes.destroyed.listed.len() {
             assert!(records < MAX_COUNT, "a frame has more than 65535 records");
-            write_destroyed(out, id_of_slot(*slot));
+            write_destroyed(&mut out, id_of_slot(self.changes.destroyed.listed[i]));
             records += 1;
         }
         for i in 0..self.changes.changed.listed.len() {
             let slot = self.changes.changed.listed[i];
             assert!(records < MAX_COUNT, "a frame has more than 65535 records");
-            if self.write_entity(simulated, slot, out) {
+            if self.write_entity(simulated, slot, &mut out) {
                 records += 1;
             }
         }
-        out.overwrite_unsigned_bits(0, records as u64, 16);
+        out.overwrite_unsigned_bits(0, records as u64, COUNT_BITS);
+        out
     }
 
     /// False if there is no entity in the slot any more.
@@ -194,7 +264,22 @@ impl<T: Tracer> Recorder<T> {
         slot: u32,
         out: &mut BitBuffer,
     ) -> bool
-        ensures keeps_changes { self.new.changes ≡ self.old.changes }
+        ensures keeps_changes { (self.new.changes ≡ self.old.changes) × (self.new.cues ≡ self.old.cues) }
+        ensures writes {
+            result ≡ true → specs.AllPortable (C-Components.portable simulated.now.schema.now.components)
+                (C-Components.words_in simulated.now.schema.now.components this-call.ends simulated.now.registry.now)
+                simulated.now.slots.now.slots simulated.now.schema.now.archetypes
+            → (bits : List Bool) × (out.new ≡ append out.old bits)
+              × specs.IsRecordOfSlot
+                  (λ index. C-Components.encoded simulated.now.schema.now.components index
+                    (record { current = simulated.now.frame; baseline = 0 }) None)
+                  (C-Components.portable simulated.now.schema.now.components)
+                  (C-Components.words_in simulated.now.schema.now.components this-call.ends simulated.now.registry.now)
+                  simulated.now.registry.now simulated.now.slots.now.slots simulated.now.schema.now.archetypes slot bits
+        }
+        ensures leaves_out {
+            result ≡ false → (out.new ≡ out.old) × specs.HasNone simulated.now.slots.now.slots simulated.now.schema.now.archetypes slot
+        }
     {
         let Some((entity, id)) = simulated.slots.entity_in(slot) else {
             return false;
@@ -203,16 +288,14 @@ impl<T: Tracer> Recorder<T> {
             return false;
         };
         let present = present_components(simulated.registry, archetype, entity);
-        write_state(
-            out,
-            StateHead {
-                id: id_of_slot(slot),
-                archetype: id.0,
-                tags: guarded::tags_of(simulated.registry, archetype, entity),
-                present,
-                components: present.count_ones(),
-            },
-        );
+        let head = StateHead {
+            id: id_of_slot(slot),
+            archetype: id.0,
+            tags: guarded::tags_of(simulated.registry, archetype, entity),
+            present,
+            components: present.count_ones(),
+        };
+        write_state(out, head);
         let mut references = SlotReferences::of(simulated);
         let frames = Frames { current: simulated.frame, baseline: 0 };
         let codecs = &simulated.schema.components;
@@ -242,7 +325,7 @@ impl<T: Tracer> Recorder<T> {
         out: &mut BitBuffer,
     )
         requires { get_elem? C-Components.sizes component.now.index ≡ Some component.now.words }
-        ensures keeps_changes { self.new.changes ≡ self.old.changes }
+        ensures keeps_changes { (self.new.changes ≡ self.old.changes) × (self.new.cues ≡ self.old.cues) }
         ensures has_value {
             is_some (C-Components.words_in codecs.now this-call.ends registry.now component.now.index entity) ≡ true
         }
@@ -252,6 +335,11 @@ impl<T: Tracer> Recorder<T> {
             → out.new ≡ append out.old (low_bits 16 place
                 ++ low_bits 16 (length (C-Components.encoded codecs.now component.now.index frames None words))
                 ++ C-Components.encoded codecs.now component.now.index frames None words)
+        }
+        ensures short {
+            (words : List ℕ) → C-Components.words_in codecs.now this-call.ends registry.now component.now.index entity ≡ Some words
+            → Holds (C-Components.portable codecs.now component.now.index) words
+            → length (C-Components.encoded codecs.now component.now.index frames None words) < 2 ^ 16
         }
     {
         self.quantized.clear();
@@ -265,13 +353,30 @@ impl<T: Tracer> Recorder<T> {
     }
 }
 
+fn write_cues(out: &mut BitBuffer, recorded_frame: u32, cues: &[PendingCue])
+    ensures { out.new ≡ append out.old (specs.cues_bits recorded_frame cues.now ++ [ false ]) }
+{
+    for i in 0..cues.len() {
+        write_cue(out, recorded_frame, cues[i].head, &cues[i].value);
+    }
+    write_no_more_cues(out);
+}
+
 /// Slots are numbered by a `u32`.
-fn slot_count(slots: &Slots) -> u32 {
+fn slot_count(slots: &Slots) -> u32
+    ensures { result ≡ length slots.now.slots }
+{
     slots.len() as u32
 }
 
 #[partial]
-fn present_components(registry: &Registry, archetype: &Archetype, entity: Entity) -> u64 {
+fn present_components(registry: &Registry, archetype: &Archetype, entity: Entity) -> u64
+    ensures says {
+        (place : ℕ) (component : ArchetypeComponentModel) → get_elem? archetype.now.components place ≡ Some component
+        → test_bit result place ≡ contains registry.now component.id entity
+    }
+    ensures no_more { result < 2 ^ length archetype.now.components }
+{
     let components = archetype.components();
     let mut present = 0;
     for i in 0..components.len() {
@@ -280,6 +385,16 @@ fn present_components(registry: &Registry, archetype: &Archetype, entity: Entity
         }
     }
     present
+}
+
+/// 0 if the entity isn't replicated.
+fn id_of_entity(slots: &Slots, entity: Entity) -> u32
+    ensures { specs.IsIdOf slots.now entity result }
+{
+    match slots.of_entity(entity) {
+        Some(slot) => id_of_slot(slot),
+        None => 0,
+    }
 }
 
 /// Names entities by their slots.
@@ -304,10 +419,7 @@ impl<'a> References for SlotReferences<'a> {
     }
 
     fn wire_id(&mut self, entity: Entity) -> u32 {
-        match self.slots.of_entity(entity) {
-            Some(slot) => id_of_slot(slot),
-            None => 0,
-        }
+        id_of_entity(self.slots, entity)
     }
 
     fn resolve(&self, _: u32) -> EntityReference {

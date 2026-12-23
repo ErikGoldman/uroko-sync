@@ -4,9 +4,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod Tags ⦃this_target : ThisTarget⦄ where
 
 use Rattle.schema.crate.needs as needs
-from RattleGenerated.Prelude use Bool, Some, bit_or, cond, false, inl, inr, length, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, Some, bit_or, cond, false, inl, inr, length, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
 from Rattle.component.specs.Lemmas.Kept use contains_kept
-from Rattle.component.specs.Lemmas.Slots use set_in, shifted_down
+from Rattle.component.specs.Lemmas.Slots use no_bits, set_next, shifted_down
 from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
@@ -46,7 +47,8 @@ guarded-set_tags-loop-i-preserved known =
              grind (is_i, here, known.set_tag.ensures.sets alive_now, shifted_down known.args.tags i)
        ],
      λ at not_tag. known.set_tag.ensures.others at (λ same. not_tag i tag_i at_i same) ∙ inv.1 at not_tag,
-     same_entities)
+     same_entities, λ one is. known.set_tag.ensures.users one (inv.3 one is),
+     λ other tag_id differs. known.set_tag.ensures.beside other tag_id differs ∙ inv.4 other tag_id differs)
 
 pub guarded-set_tags-returns-clause-sets {𝓁} : needs.guarded-set_tags-returns-clause-sets-goal {𝓁}
 guarded-set_tags-returns-clause-sets known place tag found was_alive =
@@ -56,17 +58,6 @@ guarded-set_tags-returns-clause-sets known place tag found was_alive =
           omega (at_bound known.args.archetype.now.tags place found, known.loop-i-test.is, known.len.ensures.value,
             same_length) in
     grind (known.loop-i.invariant.0 place tag below found was_alive, known.end-registry)
-
--- A bit is set, or not, in a mask that has none from there on.
-set_next : (mask i : ℕ) (is_on : Bool) → ((k : ℕ) → i ≤ k → test_bit mask k ≡ false)
-    → (test_bit (cond is_on (bit_or mask (2 ^ i)) mask) i ≡ is_on)
-      × ((k : ℕ) → (k ≡ i → ⊥) → test_bit (cond is_on (bit_or mask (2 ^ i)) mask) k ≡ test_bit mask k)
-set_next mask i is_on none_yet =
-    (grind (set_in mask i i, none_yet i (omega), is_on), λ k apart. grind (set_in mask i k, apart, is_on))
-
-no_bits : (i : ℕ) → test_bit 0 i ≡ false
-unfolding test_bit
-no_bits i = grind
 
 pub guarded-tags_of-loop-i-init {𝓁} : needs.guarded-tags_of-loop-i-init-goal {𝓁}
 guarded-tags_of-loop-i-init known = (λ place tag below. absurd (omega only below), λ place _. no_bits place)

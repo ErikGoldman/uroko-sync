@@ -1,5 +1,8 @@
 -- What a schema says of its archetypes, its input and its cues.
 
+pub mod Inputs
+pub from Inputs use *
+
 from RattleGenerated.Prelude use List, None, Option, Some, cond, eqb, not, ℕ, ◌%◌, ◌&&◌, ◌<◌, ◌^◌, ◌≡◌
 from Rattle.component.types use archetype-Archetype as Archetype
 from Rattle.schema.types use Input, input_ring-InputRing as InputRing

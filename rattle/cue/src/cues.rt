@@ -7,6 +7,7 @@ use storage::Entity;
 use crate::{CueCodec, Played};
 
 ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.registry.specs use World };
 
 /// A cue of the first of some types, or of one of the rest.
 #[derive(Clone, Debug, Drop)]
@@ -34,6 +35,8 @@ pub trait Cues: Drop {
     ghost sizes: { List ℕ };
     ghost stored: { Self-Value → List ℕ };
     ghost restored: { ℕ → List ℕ → Option Self-Value };
+    /// The same as of a `CueCodec`, and true of two cues of different kinds.
+    ghost differ: { Self → (one other : Self-Value) → Bool };
 
     fn count() -> usize
         ensures { result ≡ specs.counted kinds };
@@ -88,10 +91,19 @@ pub trait Cues: Drop {
         requires size { specs.IsSize sizes kind words.now }
         ensures { restored kind words.now ≡ Some result };
 
-    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool;
-    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value);
-    fn same(&self, one: &Self::Value, other: &Self::Value) -> bool;
+    fn same(&self, one: &Self::Value, other: &Self::Value) -> bool
+        ensures { result ≡ false → differ self.now one.now other.now ≡ true };
     fn describe(&self, value: &Self::Value, out: &mut String);
+}
+
+/// Cues that can be shown, too. Whatever only sends or keeps cues doesn't ask for this.
+pub trait PlayCues: Cues {
+    /// The same as of a `CueCodec`.
+    ghost Plays: { Self → World → specs.Entity → Self-Value → specs.Played → World → Type 0 };
+
+    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool
+        ensures { Plays self.now registry.old entity value.now played registry.new };
+    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value);
 }
 
 impl Cues for () {
@@ -104,6 +116,7 @@ impl Cues for () {
     ghost sizes = { [] };
     ghost stored = { λ _. [] };
     ghost restored = { λ _ _. None };
+    ghost differ = { λ _ _ _. true };
 
     fn count() -> usize {
         0
@@ -145,14 +158,6 @@ impl Cues for () {
         no_such_kind(kind)
     }
 
-    fn play(&self, _: &mut Registry, _: Entity, value: &NoCue, _: Played) -> bool {
-        match *value {}
-    }
-
-    fn roll_back(&self, _: &mut Registry, _: Entity, value: &NoCue) {
-        match *value {}
-    }
-
     fn same(&self, one: &NoCue, _: &NoCue) -> bool {
         match *one {}
     }
@@ -181,6 +186,11 @@ impl<C: CueCodec, Others: Cues> Cues for (C, Others) {
     ghost restored = {
         specs.first_or (λ words. Some (types.First (C-CueCodec.restored (C-Stored-Words.loaded words))))
           (λ kind words. specs.as_rest (Others-Cues.restored kind words))
+    };
+    ghost differ = {
+        λ codecs. specs.either_cue
+          (λ one. specs.either_cue (C-CueCodec.differ codecs.0 one) (λ _. true))
+          (λ one. specs.either_cue (λ _. true) (Others-Cues.differ codecs.1 one))
     };
 
     fn count() -> usize {
@@ -252,20 +262,6 @@ impl<C: CueCodec, Others: Cues> Cues for (C, Others) {
         }
     }
 
-    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool {
-        match value {
-            CueValue::First(value) => self.0.play(registry, entity, value, played),
-            CueValue::Rest(value) => self.1.play(registry, entity, value, played),
-        }
-    }
-
-    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value) {
-        match value {
-            CueValue::First(value) => self.0.roll_back(registry, entity, value),
-            CueValue::Rest(value) => self.1.roll_back(registry, entity, value),
-        }
-    }
-
     fn same(&self, one: &Self::Value, other: &Self::Value) -> bool {
         match (one, other) {
             (CueValue::First(one), CueValue::First(other)) => self.0.same(one, other),
@@ -278,6 +274,39 @@ impl<C: CueCodec, Others: Cues> Cues for (C, Others) {
         match value {
             CueValue::First(value) => self.0.describe(value, out),
             CueValue::Rest(value) => self.1.describe(value, out),
+        }
+    }
+}
+
+impl PlayCues for () {
+    ghost Plays = { λ _ _ _ _ _ _. ⊤ };
+
+    fn play(&self, _: &mut Registry, _: Entity, value: &NoCue, _: Played) -> bool {
+        match *value {}
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, value: &NoCue) {
+        match *value {}
+    }
+}
+
+impl<C: CueCodec, Others: PlayCues> PlayCues for (C, Others) {
+    ghost Plays = {
+        λ codecs before entity.
+          specs.either_cue (C-CueCodec.Plays codecs.0 before entity) (Others-PlayCues.Plays codecs.1 before entity)
+    };
+
+    fn play(&self, registry: &mut Registry, entity: Entity, value: &Self::Value, played: Played) -> bool {
+        match value {
+            CueValue::First(value) => self.0.play(registry, entity, value, played),
+            CueValue::Rest(value) => self.1.play(registry, entity, value, played),
+        }
+    }
+
+    fn roll_back(&self, registry: &mut Registry, entity: Entity, value: &Self::Value) {
+        match value {
+            CueValue::First(value) => self.0.roll_back(registry, entity, value),
+            CueValue::Rest(value) => self.1.roll_back(registry, entity, value),
         }
     }
 }

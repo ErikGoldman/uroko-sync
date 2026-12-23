@@ -1,0 +1,75 @@
+use std::collections::BinaryHeap;
+use std::num::MaybeNan;
+
+ghost { from std.List use Mem, Nodup, Perm, map };
+
+/// Places of a client's queue, each at most once, of which those that have waited longest come first.
+#[derive(Drop)]
+pub(crate) struct SendQueue {
+    ranked: BinaryHeap<u64>,
+    ghost once: { Nodup (map specs.place_in ranked) },
+}
+
+impl SendQueue {
+    pub fn new() -> SendQueue
+        ensures { specs.places_in result ≡ [] }
+    {
+        SendQueue { ranked: BinaryHeap::new() }
+    }
+
+    pub fn clear(&mut self)
+        ensures { specs.AllBefore (specs.places_in self.new) 0 }
+    {
+        self.ranked.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranked.is_empty()
+    }
+
+    /// Adds a place that comes after all that are in the queue.
+    pub fn add(&mut self, waited: MaybeNan<f32>, place: u32)
+        requires after { specs.AllBefore (specs.places_in self.old) place }
+        ensures before { specs.AllBefore (specs.places_in self.new) (place + 1) }
+        ensures added { Mem place (specs.places_in self.new) }
+        ensures kept { (other : ℕ) → Mem other (specs.places_in self.old) → Mem other (specs.places_in self.new) }
+        ensures ranks {
+            (rank : ℕ) × Perm self.new.ranked (rank ∷ self.old.ranked) × specs.Waited rank waited
+            × (specs.place_in rank ≡ place)
+        }
+    {
+        self.ranked.push(rank(waited, place));
+    }
+
+    /// The place that has waited longest. The queue doesn't have it any more.
+    pub fn pop(&mut self) -> Option<usize>
+        ensures once {
+            (place : ℕ) → result ≡ Some place
+            → Mem place (specs.places_in self.old) × (Mem place (specs.places_in self.new) → ⊥)
+        }
+        ensures longest {
+            (place : ℕ) → result ≡ Some place
+            → (first : ℕ) × (specs.place_in first ≡ place) × Perm (first ∷ self.new.ranked) self.old.ranked
+              × ((other : ℕ) → Mem other self.old.ranked → specs.ComesBefore first other)
+        }
+        ensures none { result ≡ None → (place : ℕ) → Mem place (specs.places_in self.new) → ⊥ }
+        ensures fewer { (place : ℕ) → Mem place (specs.places_in self.new) → Mem place (specs.places_in self.old) }
+    {
+        Some(place_in(self.ranked.pop()?))
+    }
+}
+
+/// Orders by how long updates have waited, and those that have waited as long by their place in the queue. The bits of
+/// positive floats are in the order of the floats.
+fn rank(waited: MaybeNan<f32>, place: u32) -> u64
+    ensures place { specs.place_in result ≡ place }
+    ensures waited { specs.Waited result waited }
+{
+    ((waited.to_bits() as u64) << 32) + (u32::MAX - place) as u64
+}
+
+fn place_in(ranked: u64) -> usize
+    ensures { result ≡ specs.place_in ranked }
+{
+    (u32::MAX - (ranked % (1 << 32)) as u32) as usize
+}

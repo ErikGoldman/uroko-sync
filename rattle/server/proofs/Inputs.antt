@@ -1,0 +1,176 @@
+-- Whatever inputs a client sends, late or again, the server has what the player did.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Inputs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Ok, Option, Result, Some, [], cond, false, inl, inr, not, refl,
+    true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.types use codec-Frames as Frames
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.wire.specs use low_bits
+from Rattle.server.specs use CanSend, HasWhatWasMade, frames_of, input_packet, inputs_bits, previous, unread
+from Rattle.std.contracts use string-String-read-Hidden
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc
+from std.Path use Path, ap, subst, sym, ◌∙◌
+
+ok_same : {A E : Type 0} {x y : A} → Path (Result A E) (Ok x) (Ok y) → x ≡ y
+ok_same same = grind only (same)
+
+mod _ (encoded : Frames → Option (List ℕ) → List ℕ → List Bool) (made : ℕ → List ℕ) where
+  one_then_the_rest : (relative : Bool) (first count : ℕ) → 0 < count
+      → inputs_bits encoded made relative first count
+        ≡ encoded (frames_of relative first) (previous made relative first) (made first)
+          ++ inputs_bits encoded made true (first + 1) (count - 1)
+  one_then_the_rest relative first zero some = absurd (omega only some)
+  one_then_the_rest relative first (suc count) _ =
+      let less : count ≡ suc count - 1 = omega in
+      ap (λ n. encoded (frames_of relative first) (previous made relative first) (made first) ++ inputs_bits encoded made true (first + 1) n) less
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  -- What one more input leaves, if the packet is one of `made`.
+  one_more : (generics : _) (known : needs.inputs-impl-Inputs-C-read_run-known-3 {𝓁} generics) (made : ℕ → List ℕ) (rest : List Bool)
+      → (let old = known.args.self.old in let codecs = known.args.components.now in
+        CanSend (generics.C-Components.portable codecs old.component) old.size made
+        → (known.args.first ≡ 0 → ⊥) → known.args.first + known.args.count ≤ 2 ^ 32
+        → (known.args.is_relative ≡ true → old.decoded ≡ made (known.args.first - 1))
+        → unread known.args.input.old
+          ≡ inputs_bits (generics.C-Components.encoded codecs old.component) made known.args.is_relative known.args.first
+              known.args.count ++ rest
+        → HasWhatWasMade made old
+        → HasWhatWasMade made known.borrow-read_one-2.new
+          × (known.read_one.result ≡ Ok tt
+            → (known.borrow-read_one-2.new.decoded ≡ made (known.args.first + known.loop-i.i))
+              × (unread known.borrow-read_one.new
+                ≡ inputs_bits (generics.C-Components.encoded codecs old.component) made true (known.args.first + known.loop-i.i + 1)
+                    (known.args.count - known.loop-i.i - 1) ++ rest)))
+  one_more generics known made rest can not_0 fits relative bits has =
+      let first = known.args.first in
+      let i = known.loop-i.i in
+      let codecs = known.args.components.now in
+      let encoded = generics.C-Components.encoded codecs known.args.self.old.component in
+      let now = known.loop-i.self in
+      let (_, same_component, same_size, _, _, holds) = known.loop-i.invariant in
+      let (has_now, last, left) = holds made rest can not_0 fits relative bits has in
+      let frame_is : known.wrapping_add-frame.result ≡ first + i =
+            known.wrapping_add-frame.ensures.value ∙ mod-eq_of_lt (omega (fits, known.loop-i-test.is)) in
+      let tail = inputs_bits encoded made true (first + i + 1) (known.args.count - i - 1) in
+      let previous_known = known.loop-i.has_previous in
+      let next : unread known.loop-i.input
+              ≡ encoded (frames_of previous_known (first + i)) (previous made previous_known (first + i)) (made (first + i))
+                ++ (tail ++ rest) =
+            left
+            ∙ ap (λ it. it ++ rest) (one_then_the_rest encoded made previous_known (first + i) (known.args.count - i)
+              (omega (known.loop-i-test.is)))
+            ∙ append_assoc _ tail rest in
+      let (after, read) = known.read_one.ensures.follows made (tail ++ rest)
+            (subst (λ it. CanSend (generics.C-Components.portable codecs it) now.size made) (sym same_component)
+              (subst (λ it. CanSend (generics.C-Components.portable codecs known.args.self.old.component) it made) (sym same_size) can))
+            (λ is. not_0 (omega (is, frame_is)))
+            (λ is. last is ∙ ap (λ it. made (it - 1)) (sym frame_is))
+            (subst (λ it. unread known.loop-i.input
+                ≡ generics.C-Components.encoded codecs it (frames_of previous_known known.wrapping_add-frame.result)
+                    (previous made previous_known known.wrapping_add-frame.result) (made known.wrapping_add-frame.result) ++ (tail ++ rest))
+              (sym same_component)
+              (subst (λ it. unread known.loop-i.input
+                  ≡ encoded (frames_of previous_known it) (previous made previous_known it) (made it) ++ (tail ++ rest)) (sym frame_is) next))
+            has_now in
+      (after, λ done. let (decoded, unread_is) = read done in (decoded ∙ ap made frame_is, unread_is))
+
+  pub inputs-impl-Inputs-C-read_run-loop-i-preserved : needs.inputs-impl-Inputs-C-read_run-loop-i-preserved-goal {𝓁}
+  inputs-impl-Inputs-C-read_run-loop-i-preserved generics known =
+      let old = known.args.self.old in
+      let first = known.args.first in
+      let count = known.args.count in
+      let i = known.loop-i.i in
+      let encoded = generics.C-Components.encoded known.args.components.now old.component in
+      let (_, same_component, same_size, grown, applied, _) = known.loop-i.invariant in
+      let next : i + 1 ≡ (i + 1) % 2 ^ 32 = sym (mod-eq_of_lt (omega (known.loop-i-test.is, known.ranges.count))) in
+      let same = known.read_one.ensures.same in
+      (known.ranges-returned-self.self-invariant, same.0 ∙ same_component, same.1 ∙ same_size,
+        omega only (grown, known.read_one.ensures.grows), grind (applied, known.read_one.ensures.applied),
+        λ made rest can not_0 fits relative bits has.
+          let (after, read) = one_more generics known.before made rest can not_0 fits relative bits has in
+          let (decoded, left) = read known.in_ok-read_one.is in
+          (after, λ _. decoded ∙ ap made (omega (next)),
+            left ∙ ap (λ n. inputs_bits encoded made true n (count - i - 1) ++ rest) {x = first + i + 1} (omega (next))
+            ∙ ap (λ n. inputs_bits encoded made true (first + (i + 1) % 2 ^ 32) n ++ rest) (omega (next))))
+
+  pub inputs-impl-Inputs-C-read_run-returns-in_err-read_one-clause-follows :
+      needs.inputs-impl-Inputs-C-read_run-returns-in_err-read_one-clause-follows-goal {𝓁}
+  inputs-impl-Inputs-C-read_run-returns-in_err-read_one-clause-follows generics known made rest can not_0 fits relative bits has =
+      subst (HasWhatWasMade made) (sym known.end-self) (one_more generics known.before made rest can not_0 fits relative bits has).0
+
+  pub inputs-impl-Inputs-C-read-returns-clause-follows : needs.inputs-impl-Inputs-C-read-returns-clause-follows-goal {𝓁}
+  inputs-impl-Inputs-C-read-returns-clause-follows generics known made acknowledged first count full rest can earlier relative small
+      small_first few fits bits has =
+      let old = known.args.self.old in
+      let encoded = generics.C-Components.encoded known.args.components.now old.component in
+      let inputs = inputs_bits encoded made (not full) first count in
+      let after_first = low_bits 5 count ++ inputs in
+      let after_flag = cond full (low_bits 32 first) [] ++ after_first in
+      let (baseline_ok, left_1) = known.read_number-baseline.ensures.reads_back acknowledged (((full ∷ []) ++ after_flag) ++ rest) small
+            (bits ∙ append_assoc (low_bits 32 acknowledged) ((full ∷ []) ++ after_flag) rest) in
+      let baseline_is : known.in_ok-baseline.field-0 ≡ acknowledged = ok_same (sym known.in_ok-baseline.is ∙ baseline_ok) in
+      let (flag_ok, left_2) = known.read_flag-first_is_full.ensures.reads_back full (after_flag ++ rest) (record {}) left_1 in
+      let flag_is : known.in_ok-first_is_full.field-0 ≡ full = ok_same (sym known.in_ok-first_is_full.is ∙ flag_ok) in
+      let (first_is, left_3) : (known.if-first_is_full.first ≡ first) × (unread known.if-first_is_full.input ≡ after_first ++ rest) =
+            elim known.if-first_is_full.branch [
+              | inl way ↦
+                  let is_full : full ≡ true = sym flag_is ∙ way.if-first_is_full.is in
+                  let there = left_2 ∙ ap (λ it. (cond it (low_bits 32 first) [] ++ after_first) ++ rest) is_full
+                        ∙ append_assoc (low_bits 32 first) after_first rest in
+                  let (ok, left) = way.read_number-first.ensures.reads_back first (after_first ++ rest) small_first there in
+                  (way.first-is ∙ ok_same (sym way.in_ok-first.is ∙ ok), ap unread way.input-is ∙ left)
+              | inr way ↦
+                  let not_full : full ≡ false = sym flag_is ∙ way.if-first_is_full.is in
+                  (way.first-is ∙ way.wrapping_add-first.ensures.value
+                    ∙ mod-eq_of_lt (omega (baseline_is, relative not_full, small_first)) ∙ omega (baseline_is, relative not_full),
+                    ap unread way.input-is ∙ left_2
+                    ∙ ap (λ it. (cond it (low_bits 32 first) [] ++ after_first) ++ rest) not_full)
+              ] in
+      let (count_ok, left_4) = known.read_number-count.ensures.reads_back count (inputs ++ rest) few
+            (left_3 ∙ append_assoc (low_bits 5 count) inputs rest) in
+      let count_is : known.in_ok-count.field-0 ≡ count = ok_same (sym known.in_ok-count.is ∙ count_ok) in
+      let mid = known.not-then-not-first_is_full.self in
+      let still : known.max-acknowledged.result ≡ old.acknowledged = omega (known.max-acknowledged.ensures.value, baseline_is, earlier) in
+      let start = record old { acknowledged = known.max-acknowledged.result } in
+      let start_is : start ≡ old = ap (λ it. record old { acknowledged = it }) still in
+      let has_start : HasWhatWasMade made start = subst (HasWhatWasMade made) (sym start_is) has in
+      let codecs = known.args.components.now in
+      let (same_component, same_size, has_mid, decoded) :
+              (mid.component ≡ old.component) × (mid.size ≡ old.size) × HasWhatWasMade made mid
+                × (not full ≡ true → mid.decoded ≡ made (first - 1)) =
+            elim known.not-then-not-first_is_full.branch [
+              | inl way ↦
+                  let is_full : full ≡ true = sym flag_is ∙ way.if-not-first_is_full.is in
+                  (ap (λ it. it.component) way.self-is, ap (λ it. it.size) way.self-is,
+                    subst (HasWhatWasMade made) (sym way.self-is) has_start, λ is. absurd (grind (is, is_full)))
+              | inr way ↦
+                  let not_full : full ≡ false = sym flag_is ∙ way.if-not-first_is_full.is in
+                  let is = way.self-is ∙ way.load_baseline.ensures.same in
+                  (ap (λ it. it.component) is, ap (λ it. it.size) is, subst (HasWhatWasMade made) (sym is) has_start,
+                    λ _. ap (λ it. it.decoded) way.self-is ∙ way.load_baseline.ensures.loads made can.1 has_start way.if-not-load_baseline.is
+                      ∙ ap made (omega (baseline_is, relative not_full)))
+              ] in
+      let run_is : unread known.borrow-read_number-2.new
+              ≡ inputs_bits (generics.C-Components.encoded codecs mid.component) made (not known.in_ok-first_is_full.field-0)
+                  known.if-first_is_full.first known.in_ok-count.field-0 ++ rest =
+            left_4
+            ∙ ap (λ it. inputs_bits (generics.C-Components.encoded codecs it) made (not full) first count ++ rest) (sym same_component)
+            ∙ ap (λ it. inputs_bits (generics.C-Components.encoded codecs mid.component) made (not it) first count ++ rest) (sym flag_is)
+            ∙ ap (λ it. inputs_bits (generics.C-Components.encoded codecs mid.component) made (not known.in_ok-first_is_full.field-0) it count
+                ++ rest) (sym first_is)
+            ∙ ap (λ it. inputs_bits (generics.C-Components.encoded codecs mid.component) made (not known.in_ok-first_is_full.field-0)
+                known.if-first_is_full.first it ++ rest) (sym count_is) in
+      subst (HasWhatWasMade made) (sym known.end-self)
+        (known.read_run.ensures.follows made rest
+          (subst (λ it. CanSend (generics.C-Components.portable codecs it) mid.size made) (sym same_component)
+            (subst (λ it. CanSend (generics.C-Components.portable codecs old.component) it made) (sym same_size) can))
+          known.if-first-eq0.is (omega (first_is, count_is, fits))
+          (λ is. decoded (ap not (sym flag_is) ∙ is) ∙ ap (λ it. made (it - 1)) (sym first_is))
+          run_is has_mid)

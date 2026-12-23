@@ -2,14 +2,13 @@ use storage::Entity;
 
 use crate::network_ids::{NetworkIds, WireId};
 
+ghost { from native.List use get_elem? };
+
 /// An entity that is gone, which is sent until the client acknowledges it.
 #[derive(Clone, Copy)]
 pub(crate) struct Destroy {
     pub entity: Entity,
-    pub network_id: u32,
-    pub version: u32,
-    /// The last frame in which it was sent, or in which it was destroyed.
-    pub frame: u32,
+    pub id: WireId,
     /// How many flushes the client had had when it was last sent, or 0. The longest unsent ones go first.
     pub sent_in: u64,
 }
@@ -24,19 +23,27 @@ impl Destroys {
         Destroys { pending: Vec::new() }
     }
 
-    pub fn add(&mut self, entity: Entity, id: WireId, frame: u32) {
-        self.pending.push(Destroy { entity, network_id: id.number, version: id.version, frame, sent_in: 0 });
+    pub fn add(&mut self, entity: Entity, id: WireId)
+        ensures {
+            self.new.pending ≡ self.old.pending ++ [ record { entity = entity; id = id; sent_in = 0 } ]
+        }
+    {
+        self.pending.push(Destroy { entity, id, sent_in: 0 });
     }
 
-    pub fn awaits(&self, entity: Entity, frame: u32) -> bool {
-        self.place_of(entity, frame).is_some()
+    pub fn awaits(&self, id: WireId) -> bool {
+        self.place_of(id).is_some()
     }
 
-    fn place_of(&self, entity: Entity, frame: u32) -> Option<usize>
-        ensures { (place : ℕ) → result ≡ Some place → place < length self.now.pending }
+    fn place_of(&self, id: WireId) -> Option<usize>
+        ensures within { (place : ℕ) → result ≡ Some place → place < length self.now.pending }
+        ensures there {
+            (place : ℕ) → result ≡ Some place
+            → (destroy : _) × (get_elem? self.now.pending place ≡ Some destroy) × (destroy.id ≡ id)
+        }
     {
         for i in 0..self.pending.len() {
-            if self.pending[i].entity == entity && frame <= self.pending[i].frame {
+            if self.pending[i].id == id {
                 return Some(i);
             }
         }
@@ -44,10 +51,19 @@ impl Destroys {
     }
 
     /// The client knows of it, so its number can be used again.
-    pub fn acknowledge(&mut self, entity: Entity, frame: u32, ids: &mut NetworkIds) -> bool {
-        match self.place_of(entity, frame) {
+    pub fn acknowledge(&mut self, id: WireId, ids: &mut NetworkIds) -> bool
+        ensures others {
+            (destroy : _) → specs.Holds self.old.pending destroy → (destroy.id ≡ id → ⊥) → specs.Holds self.new.pending destroy
+        }
+        ensures frees { result ≡ true → (destroy : _) × specs.Holds self.old.pending destroy × (destroy.id ≡ id) }
+        ensures unknown { result ≡ false → (self.new ≡ self.old) × (ids.new ≡ ids.old) }
+        ensures keeps_numbers {
+            (number : ℕ) → (number ≡ id.number → ⊥) → specs.is_in_use ids.new number ≡ specs.is_in_use ids.old number
+        }
+    {
+        match self.place_of(id) {
             Some(place) => {
-                ids.free(self.pending.remove(place).network_id);
+                ids.free(self.pending.remove(place).id.number);
                 true
             }
             None => false,

@@ -8,7 +8,7 @@ use bit_buffer::BitBuffer;
 use codec::DecodeError;
 use component::{Archetype, Components, FrameView, NO_CLIENT};
 use schema::{Schema, guarded};
-use cue::Cues;
+use cue::{Cues, PlayCues};
 use registry::Registry;
 use storage::Entity;
 use trace::{Capture, Event, EventKind, INCOMING, PayloadSource, Role, Subject, Tracer};
@@ -19,6 +19,7 @@ use crate::float::plain;
 use crate::host::PacketProblem;
 use crate::layout::{place_of, sized_archetype};
 use crate::options::Mode;
+use crate::prediction::Corrected;
 use crate::replica::{Contradiction, Replica, StateOf};
 use crate::session::ReceiveTimes;
 
@@ -35,16 +36,16 @@ pub(crate) struct Presence {
 }
 
 /// Which entities to record.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Traced {
+#[derive(Clone, Copy)]
+pub(crate) enum Traced<'a> {
     /// Those that aren't predicted.
     Followed,
     Predicted,
-    /// Those that are being simulated again.
-    Corrected,
+    /// Those of these that the frame was simulated again for.
+    Corrected(&'a [Corrected]),
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     fn wants(&self, kind: EventKind) -> bool {
         T::ENABLED && self.tracer.wants(kind, self.id())
     }
@@ -77,14 +78,24 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         Event::new(kind, Role::Client, self.id(), frame)
     }
 
-    pub(crate) fn trace_entity(&mut self, kind: EventKind, index: u32, frame: u32) {
+    pub(crate) fn trace_entity(&mut self, kind: EventKind, index: u32, frame: u32)
+        ensures {
+            (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema)
+            × (self.new.decoded ≡ self.old.decoded)
+        }
+    {
         if self.wants(kind) {
             let event = self.event_about(kind, index, frame);
             self.tracer.trace(&Event { remove: kind == EventKind::EntityDestroyed, ..event });
         }
     }
 
-    pub(crate) fn trace_mode_change(&mut self, index: u32, previous: Mode, frame: u32) {
+    pub(crate) fn trace_mode_change(&mut self, index: u32, previous: Mode, frame: u32)
+        ensures {
+            (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema)
+            × (self.new.decoded ≡ self.old.decoded)
+        }
+    {
         let is_changed = self.entities.get(index).is_some_and(|replica| replica.mode() != previous);
         if self.wants(EventKind::ModeChanged) && is_changed {
             let event = self.event_about(EventKind::ModeChanged, index, frame);
@@ -212,6 +223,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     pub(crate) fn trace_changed_presence(&mut self, registry: &Registry, index: u32, before: Presence, frame: u32)
         ensures entities { self.new.entities ≡ self.old.entities }
         ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures cues {
+            (self.new.decoded_cues ≡ self.old.decoded_cues) × (self.new.buffered_frame ≡ self.old.buffered_frame)
+        }
     {
         let Some(after) = self.traced_presence(registry, index) else {
             return;
@@ -252,7 +266,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Reports how the state that was just decoded contradicts what was predicted for its frame.
     #[partial]
-    pub(crate) fn trace_contradiction(&mut self, registry: &Registry, index: u32, found: Contradiction, frame: u32) {
+    pub(crate) fn trace_contradiction(&mut self, registry: &Registry, index: u32, found: Contradiction, frame: u32)
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+    {
         let kind = EventKind::PredictionRollbackConflict;
         if !self.wants(kind) && !self.wants(EventKind::RollbackReason) {
             return;
@@ -305,6 +321,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Reports what became of the cue at this place among those that the entity has played.
     pub(crate) fn trace_played_cue(&mut self, kind: EventKind, index: u32, place: usize, is_confirmed: bool)
+        ensures entities { self.new.entities ≡ self.old.entities }
         ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
     {
         let Some(cue) = self.entities.get(index).and_then(|replica| replica.played.get(place)) else {
@@ -319,10 +336,10 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Reports the components of the entities as they are now in the registry.
     #[partial]
-    pub(crate) fn trace_frame(&mut self, registry: &Registry, frame: u32, traced: Traced)
+    pub(crate) fn trace_frame(&mut self, registry: &Registry, frame: u32, traced: Traced<'_>)
         ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
     {
-        let kind = if traced == Traced::Corrected {
+        let kind = if matches!(traced, Traced::Corrected(_)) {
             EventKind::ResimulatedFrameComponent
         } else {
             EventKind::FrameComponent
@@ -342,7 +359,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             let is_traced = match traced {
                 Traced::Followed => replica.mode() != Mode::Predicted,
                 Traced::Predicted => replica.mode() == Mode::Predicted,
-                Traced::Corrected => self.prediction.is_corrected(index),
+                Traced::Corrected(all) => all.iter().any(|one| one.is_simulated_in(index, frame)),
             };
             let Some(entity) = self.entities.names().local_of(index) else {
                 continue;
@@ -377,7 +394,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// Reports the input that a frame is simulated with, for each entity that will be given it.
     #[partial]
-    pub(crate) fn trace_input(&mut self, registry: &Registry, frame: u32) {
+    pub(crate) fn trace_input(&mut self, registry: &Registry, frame: u32)
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+    {
         if !self.wants(EventKind::FrameComponent) || !self.tracer.wants_frame_data() || self.id() == NO_CLIENT {
             return;
         }

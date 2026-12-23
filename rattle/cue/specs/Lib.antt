@@ -4,7 +4,8 @@ from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
 from Rattle.cue.types use
     First, Rest, cues-CueValue as CueValue, cues-NoCue as NoCue, queue-CueQueue as CueQueue
-from Rattle.storage.types use entity-Entity as Entity
+pub from Rattle.storage.types use entity-Entity as Entity
+pub from Rattle.cue.types use codec-Played as Played
 from RattleIeee.Float use Float
 pub from Rattle.component.specs use Appends, Holds, IsCount, IsSize, ReadsBack, append, counted, first_or
 

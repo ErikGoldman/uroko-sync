@@ -4,20 +4,117 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 pub mod Changes
+pub mod Budget
 pub mod Clients
 pub mod Arrivals
 pub mod Counting
+pub mod Frames
 pub mod Lists
+pub mod Inputs
+pub mod Keep
+pub mod NetworkIds
+pub mod Offers
+pub mod PendingCues
+pub mod Records
+pub mod Queued
+pub from Queued use
+    replication-impl-Entities-acknowledge-returns-clause-queued,
+    replication-impl-Entities-mark_dirty-returns-clause-queued,
+    replication-impl-Entities-unlist_sent-returns-clause-queued,
+    replication-impl-Entities-add_cue-returns-clause-queued,
+    replication-impl-Entities-grow-loop-self-preserved, replication-impl-Replication-destroy-invariant_of-self-2,
+    replication-impl-Replication-clear-loop-slot-preserved,
+    replication-is_queued-returns
+pub mod Unsent
+pub from Unsent use replication-impl-Entities-expire_cues-loop-i-preserved
+pub mod Packets
+pub from Packets use packets-impl-SentPackets-forget_oldest_taken-loop-self-preserved,
+    packets-impl-SentPackets-take_at-returns-clause-gone, packets-impl-SentPackets-take_at-returns-in_err-get_mut-clause-gone,
+    packets-impl-SentPackets-take_at-returns-clause-others, packets-impl-SentPackets-take-returns-clause-waited_for,
+    packets-impl-SentPackets-add-returns-clause-added, packets-impl-SentPackets-add-returns-clause-others
+pub mod SendQueue
+pub mod Order
 pub mod SlotSet
 pub mod Slots
 pub mod Subscribers
 pub mod Takes
+pub mod Tracked
+pub mod Update
 pub from Clients use
     clients-impl-Clients-C-add-invariant_of-self, clients-impl-Clients-C-identity-returns,
-    clients-impl-Clients-C-new-invariant_of-result, clients-impl-Clients-C-remove-invariant_of-self
+    clients-impl-Clients-C-place_with-returns-clause-none, clients-impl-Clients-C-new-invariant_of-result,
+    clients-impl-Clients-C-remove-invariant_of-self
+pub from Frames use
+    frames-impl-FramePool-get-in_bounds-value, frames-impl-FramePool-place_of-returns-clause-none,
+    frames-impl-FramePool-add-invariant_of-self, frames-impl-FramePool-add-invariant_of-self-2,
+    frames-impl-FramePool-add-returns-in-Some-clause-named, frames-impl-FramePool-add-returns-in-Some-clause-others,
+    frames-impl-FramePool-add-returns-clause-named, frames-impl-FramePool-add-returns-clause-unborn,
+    frames-impl-FramePool-add-returns-clause-others, frames-impl-FramePool-retain-invariant_of-self,
+    frames-impl-FramePool-retain-returns, frames-impl-FramePool-release-invariant_of-self,
+    frames-impl-FramePool-release-invariant_of-self-2, frames-impl-FramePool-release-returns,
+    frames-impl-FramePool-release-returns-then-references-ne0,
+    frames-impl-FramePool-retain-in_bounds-value, frames-impl-FramePool-retain-in_bounds-value-2,
+    frames-impl-FramePool-release-in_bounds-value
+pub from Update use update-write_state-returns-clause-whole, update-write_state-returns-clause-delta,
+    flush-write_cues-loop-i-init, flush-write_cues-loop-i-preserved, flush-write_cues-returns,
+    flush-impl-Flush-a-C-Q-H-T-serialize-returns-clause-says
+pub from Tracked use
+    tracked-impl-Tracked-place_of-returns-clause-none, tracked-impl-Tracked-record_sent-returns-clause-awaits,
+    tracked-impl-Tracked-acknowledge-returns-else-place_of-clause-settles, tracked-impl-Tracked-acknowledge-returns-clause-settles,
+    tracked-impl-Tracked-record_sent-returns-clause-usable, tracked-impl-Tracked-record_sent-returns-clause-displaced,
+    tracked-impl-Tracked-decide-returns-clause-usable,
+    tracked-impl-Tracked-give_up_baseline-loop-i-preserved, tracked-impl-Tracked-give_up_baseline-returns-clause-none,
+    tracked-impl-Tracked-acknowledge-returns-clause-usable
+pub from Inputs use
+    inputs-impl-Inputs-C-read_run-loop-i-preserved,
+    inputs-impl-Inputs-C-read_run-returns-in_err-read_one-clause-follows,
+    inputs-impl-Inputs-C-read-returns-clause-follows
+pub from Keep use keep-move_kept_to_front-loop-i-preserved
+pub from NetworkIds use
+    network_ids-impl-NetworkIds-allocate-in_bounds-value, network_ids-impl-NetworkIds-allocate-overflow_add-result,
+    network_ids-impl-NetworkIds-allocate-invariant_of-self,
+    network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-fresh,
+    network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-others,
+    network_ids-impl-NetworkIds-allocate-returns-clause-others,
+    network_ids-impl-NetworkIds-free-returns-clause-others, network_ids-impl-NetworkIds-allocate-returns-clause-fresh,
+    network_ids-impl-NetworkIds-free-invariant_of-self,
+    network_ids-impl-NetworkIds-free-returns-clause-freed, network_ids-impl-NetworkIds-is_in_use-returns,
+    destroys-impl-Destroys-acknowledge-returns-clause-others
+pub from Budget use
+    flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3,
+    flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends
+pub mod References
+pub from References use names-impl-Names-is_referred_to-returns, names-impl-Names-note_reference-returns-clause-noted,
+    names-impl-Names-note_reference-returns-clause-others, names-impl-Names-note_sent-returns-clause-done,
+    names-impl-Names-note_sent-returns-clause-others
+pub from Offers use flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-init,
+    flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-2, flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3
+pub from PendingCues use
+    pending_cues-impl-PendingCues-add-returns, pending_cues-impl-PendingCues-retain-returns-clause-keeps,
+    pending_cues-impl-PendingCues-retain-returns-clause-drops
+pub from Records use
+    replication-impl-Entities-tracked_mut-returns-clause-lends,
+    replication-impl-Entities-tracked_mut-returns-clause-others,
+    replication-impl-Entities-acknowledge-returns-clause-fewer,
+    replication-impl-Entities-acknowledge-returns-clause-hears,
+    replication-impl-Entities-acknowledge-returns-clause-others
+pub from Order use
+    flush-impl-Flush-a-C-Q-H-T-run-returns,
+    flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved,
+    flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first
+pub from SendQueue use
+    send_queue-impl-SendQueue-new-invariant_of-result, send_queue-impl-SendQueue-clear-invariant_of-self,
+    send_queue-impl-SendQueue-clear-returns,
+    send_queue-impl-SendQueue-add-invariant_of-self, send_queue-impl-SendQueue-add-returns-clause-before,
+    send_queue-impl-SendQueue-add-returns-clause-added, send_queue-impl-SendQueue-add-returns-clause-kept,
+    send_queue-impl-SendQueue-pop-invariant_of-self-2,
+    send_queue-impl-SendQueue-pop-returns-clause-once, send_queue-impl-SendQueue-add-returns-clause-ranks,
+    send_queue-impl-SendQueue-pop-returns-clause-longest, send_queue-impl-SendQueue-pop-returns-clause-fewer
 pub from SlotSet use
+    slot_set-impl-SlotSet-add-returns-clause-stays, slot_set-impl-SlotSet-add-returns-clause-there,
     slot_set-impl-SlotSet-contains-returns, slot_set-impl-SlotSet-retain-in_bounds-value,
-    slot_set-impl-SlotSet-retain-invariant_of-self, slot_set-impl-SlotSet-retain-loop-slot-preserved
+    slot_set-impl-SlotSet-retain-invariant_of-self, slot_set-impl-SlotSet-retain-loop-slot-preserved,
+    slot_set-impl-SlotSet-retain-returns
 
 from Rattle.server.crate.needs use inputs-impl-Inputs-C-component-returns-clause-within-goal
 from Rattle.std.contracts use string-String-read-Hidden

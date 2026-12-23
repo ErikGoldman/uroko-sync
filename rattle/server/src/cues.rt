@@ -1,12 +1,12 @@
 use component::Components;
-use cue::{Cues, MAX_CUE_BITS, Played};
+use cue::{MAX_CUE_BITS, PlayCues, Played};
 use registry::Registry;
 use trace::Tracer;
 
 use crate::replication::ClientReferences;
 use crate::server::Server;
 
-impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Plays the cue for the local client, and keeps it for the others until they have it.
     #[partial]
     pub(crate) fn publish_cue(&mut self, registry: &mut Registry, index: usize) {
@@ -39,7 +39,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             };
             let mut references = ClientReferences {
                 slots: &self.world.slots,
-                entities: &mut replication.entities,
+                names: &mut replication.entities.names,
                 width: self.options.protocol.network_ids(),
                 source: slot,
             };
@@ -47,7 +47,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             self.schema.cues.serialize(&cue.value, &mut references, &mut self.cue_value);
             assert!(self.cue_value.bit_size() <= MAX_CUE_BITS);
             replication.entities.add_cue(slot, cue.frame, cue.expires, kind, &self.cue_value);
-            replication.entities.mark_dirty(slot, self.frame, &self.world.frames);
+            replication.entities.mark_dirty(slot, self.timeline.frame(), &self.world.frames);
             self.trace_cue_payload(who.id, slot, index);
         }
     }

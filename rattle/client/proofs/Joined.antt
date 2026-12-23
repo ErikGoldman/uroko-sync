@@ -1,0 +1,145 @@
+-- The entities that are simulated again, each from the frame that it was predicted wrongly in.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Joined ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, inl, inr, length, refl, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.client.specs use Entity, rollback_in, SameStarts, StartWhereWrong, joined_by
+from Rattle.client.types use All, Affected, options-RollbackScope as RollbackScope, entities-Entities as Entities,
+    prediction-Corrected as Corrected
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_other, at_set_same, same_or_not
+from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    collections-hash_map-map-HashMap-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden, key-Key-read-Hidden, key-SingletonKey-read-Hidden
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from native.Bool use ltb
+from RattleLanguage.Target use address_space
+from native.Nat use mod-eq_of_lt
+from native.List use drop, get_elem?, length-append, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+joined_from : (all : List Corrected) (i frame : ℕ) (one : Corrected) → get_elem? all i ≡ Some one
+    → joined_by (drop i all) frame ≡ joined_by (one ∷ drop (suc i) all) frame
+joined_from [] _ _ _ found = absurd (grind only found)
+joined_from (first ∷ rest) zero frame one found =
+    let same : first ≡ one = grind only found in
+    ap (λ it. joined_by (it ∷ rest) frame) same
+joined_from (_ ∷ rest) (suc i) frame one found = joined_from rest i frame one found
+
+nothing_left : (all : List Corrected) (i : ℕ) → length all ≤ i → drop i all ≡ []
+nothing_left [] zero _ = refl
+nothing_left [] (suc _) _ = refl
+nothing_left (_ ∷ _) zero never = absurd (omega only never)
+nothing_left (_ ∷ rest) (suc i) past = nothing_left rest i (omega only past)
+
+moved_over : (kept : List Entity) (one : Entity) (rest : List Entity) → (kept ++ (one ∷ [])) ++ rest ≡ kept ++ (one ∷ rest)
+moved_over [] _ _ = refl
+moved_over (first ∷ kept) one rest = ap (λ it. first ∷ it) (moved_over kept one rest)
+
+nothing_after : (list : List Entity) → list ++ [] ≡ list
+nothing_after [] = refl
+nothing_after (first ∷ rest) = ap (λ it. first ∷ it) (nothing_after rest)
+
+joins : (one : Corrected) (rest : List Corrected) (frame : ℕ) (entity : Entity) → one.entity ≡ Some entity → one.from < frame
+    → joined_by (one ∷ rest) frame ≡ entity ∷ joined_by rest frame
+joins one rest frame entity is early = grind (is, early)
+
+waits : (one : Corrected) (rest : List Corrected) (frame : ℕ) (entity : Entity) → one.entity ≡ Some entity → frame ≤ one.from
+    → joined_by (one ∷ rest) frame ≡ joined_by rest frame
+waits one rest frame entity is late = grind (is, late)
+
+pub prediction-joined_by-loop-i-preserved {𝓁} : needs.prediction-joined_by-loop-i-preserved-goal {𝓁}
+prediction-joined_by-loop-i-preserved known =
+    let all = known.args.corrected.now in
+    let i = known.loop-i.i in
+    let frame = known.args.frame in
+    let one = known.element-corrected.value in
+    let rest = joined_by (drop (suc i) all) frame in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.len.range)) ∙ omega in
+    let so_far : known.loop-i.out ++ joined_by (one ∷ drop (suc i) all) frame ≡ joined_by all frame =
+          ap (λ it. known.loop-i.out ++ it) (sym (joined_from all i frame one known.element-corrected.is)) ∙ known.loop-i.invariant in
+    let after : known.after-match-entity.out ++ rest ≡ known.loop-i.out ++ joined_by (one ∷ drop (suc i) all) frame =
+        elim known.after-match-entity.branch [
+          | inl way ↦
+              let entity = way.in-Some.field-0 in
+              elim way.if-from-frame.branch [
+              | inl early ↦
+                  ap (λ it. it ++ rest) (way.out-is ∙ early.out-is ∙ early.push.ensures.value) ∙ moved_over known.loop-i.out entity rest
+                  ∙ ap (λ it. known.loop-i.out ++ it) (sym (joins one (drop (suc i) all) frame entity way.in-Some.is early.if-from-frame.is))
+              | inr late ↦
+                  ap (λ it. it ++ rest) (way.out-is ∙ late.out-is)
+                  ∙ ap (λ it. known.loop-i.out ++ it) (sym (waits one (drop (suc i) all) frame entity way.in-Some.is late.if-from-frame.is))
+              ]
+          | inr way ↦ ap (λ it. it ++ rest) way.out-is ∙ ap (λ it. known.loop-i.out ++ it) (grind (way.in-None.is))
+          ] in
+    subst (λ at. known.after-match-entity.out ++ joined_by (drop at all) frame ≡ joined_by all frame) (sym next) (after ∙ so_far)
+
+pub prediction-joined_by-returns {𝓁} : needs.prediction-joined_by-returns-goal {𝓁}
+prediction-joined_by-returns known =
+    let all = known.args.corrected.now in
+    let frame = known.args.frame in
+    let done : joined_by (drop known.loop-i.i all) frame ≡ [] =
+          ap (λ it. joined_by it frame) (nothing_left all known.loop-i.i (omega (known.loop-i-test, known.len.ensures.value))) in
+    known.end-out ∙ sym (nothing_after known.loop-i.out) ∙ ap (λ it. known.loop-i.out ++ it) (sym done) ∙ known.loop-i.invariant
+
+pushed : (list : List Corrected) (more : Corrected) (place : ℕ) (one : Corrected) → get_elem? (list ++ (more ∷ [])) place ≡ Some one
+    → (get_elem? list place ≡ Some one) ⊎ ((place ≡ length list) × (one ≡ more))
+pushed list more place one found = elim (same_or_not place (length list)) [
+  | inl last ↦ inr (last, grind (found, last, at_end list more))
+  | inr earlier ↦
+      inl (sym (at_front list (more ∷ []) place
+          (omega only (at_bound (list ++ (more ∷ [])) place found, length-append list (more ∷ []), earlier))) ∙ found)
+  ]
+
+pub still_where_wrong : {V : Type 0} {scope : RollbackScope} {entities : Entities V} {begin : ℕ} {old new : List Corrected}
+    → StartWhereWrong scope entities begin old → SameStarts old new → StartWhereWrong scope entities begin new
+still_where_wrong {scope = scope} {entities = entities} {begin = begin} right (_, starts) place one found =
+    let (was, at_was, index, from) = starts place one found in
+    from ∙ subst (λ it. was.from ≡ elim scope [ | All ↦ begin | Affected ↦ rollback_in entities it ]) (sym index) (right place was at_was)
+
+one_filled : (old now : List Corrected) (i : ℕ) (one : Corrected) (entity : Option Entity) → get_elem? now i ≡ Some one
+    → SameStarts old now → SameStarts old (set now i (record one { entity = entity }))
+one_filled old now i one entity found (long, starts) =
+    (length-set now i _ ∙ long, λ place other there. elim (same_or_not place i) [
+      | inl here ↦
+          let (was, at_was, index, from) = starts i one found in
+          let is : other ≡ record one { entity = entity } =
+                grind only (there, here, at_set_same now i (record one { entity = entity }) (at_bound now i found)) in
+          (was, subst (λ it. get_elem? old it ≡ Some was) (sym here) at_was, ap (λ it. it.index) is ∙ index, ap (λ it. it.from) is ∙ from)
+      | inr apart ↦ starts place other (sym (at_set_other now i place _ apart) ∙ there)
+      ])
+
+mod _ {𝓁}
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ where
+  pub prediction-impl-Client-C-Q-T-pick_corrected-loop-place-preserved : needs.prediction-impl-Client-C-Q-T-pick_corrected-loop-place-preserved-goal {𝓁}
+  prediction-impl-Client-C-Q-T-pick_corrected-loop-place-preserved generics known place one found =
+      elim (pushed known.loop-place.out _ place one (sym (ap (λ it. get_elem? it place) known.push.ensures.value) ∙ found)) [
+        | inl was ↦ known.loop-place.invariant place one was
+        | inr (_, is) ↦ subst (λ it. it.from ≡ elim known.args.self.now.options.rollback_scope [ | All ↦ known.args.begin | Affected ↦ rollback_in known.args.self.now.entities it.index ]) (sym is) (elim known.match-rollback_scope-2.branch [
+              | inl every ↦ grind (every.from-is, every.in-All-rollback_scope.is)
+              | inr own ↦ grind (own.from-is, own.in-Affected-rollback_scope.is, own.rollback_of-from.ensures.value)
+              ])
+        ]
+
+  pub prediction-impl-Client-C-Q-T-set_back-loop-i-preserved : needs.prediction-impl-Client-C-Q-T-set_back-loop-i-preserved-goal {𝓁}
+  prediction-impl-Client-C-Q-T-set_back-loop-i-preserved generics known =
+      let (schema, options, same) = known.loop-i.invariant in
+      let i = known.loop-i.i in
+      let one = known.element-value.value in
+      let corrected : known.borrow-deref_mut.new ≡ set known.loop-i.corrected i (record one { entity = known.local_alive-entity.result }) =
+            sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ it. set it i (record one { entity = known.local_alive-entity.result })) known.deref_mut.ensures.before in
+      (known.set_entity_back.ensures.same.0 ∙ schema, known.set_entity_back.ensures.same.1 ∙ options,
+        subst (SameStarts known.args.corrected.old) (sym corrected)
+          (one_filled known.args.corrected.old known.loop-i.corrected i one known.local_alive-entity.result
+            (grind (known.element-value.is, known.deref-index.ensures.value)) same))

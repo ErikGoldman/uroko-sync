@@ -1,0 +1,60 @@
+-- One entity between the server and one client, over any link.
+
+from RattleGenerated.Prelude use List, [], false, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.component.specs use test_bit
+from Rattle.component.types use frame-FrameData as FrameData
+from Rattle.record.specs.Exchange use Baseline, Held, HoldsAt, Update, WasSent
+from Rattle.server.specs.Frames use IsUsable, KeepsOrDrops, Pooled, frame_in
+from Rattle.server.types use frames-FrameId as FrameId, frames-FramePool as FramePool, tracked-Tracked as Tracked
+from std.Option use Option, none, some
+
+-- As many of the entity's components may be seen as before, or fewer.
+abbrev pub SeesNoMore : (old new : Tracked) → Type 0
+SeesNoMore old new = (i : ℕ) → test_bit new.component_mask i ≡ true → test_bit old.component_mask i ≡ true
+
+-- What an update is relative to: nothing, or the client's baseline, if that has the same components.
+abbrev pub IsBasedOn : FramePool → Tracked → FrameData → Option Baseline → Type 0
+IsBasedOn pool tracked state none = ⊤
+IsBasedOn pool tracked state (some base) =
+    (id : FrameId) × (known : Pooled) × (tracked.baseline ≡ some id) × (frame_in pool id ≡ some known)
+    × (base ≡ record { frame = known.frame; state = known.state }) × (state.present ≡ known.state.present)
+
+-- What the server does to its record of the client's entity, and to the pool, which all clients and entities share. Each step
+-- is what the contracts of `Tracked` and `FramePool` say.
+--
+-- `changes` are `acknowledge`, for whatever packet the client says that it got, `decide`, `give_up_baseline` and `clear`,
+-- and whatever is done to the pool for others. `sends` is `record_sent`, for an update of a frame that is in the pool.
+pub data ServerStep : (old : List Update) → FramePool → Tracked → (new : List Update) → FramePool → Tracked → Type 0 where
+  changes : (log : List Update) (pool pool_after : FramePool) (tracked after : Tracked) → KeepsOrDrops pool pool_after
+      → ((id : FrameId) → IsUsable after id → IsUsable tracked id × SeesNoMore tracked after)
+      → ServerStep log pool tracked log pool_after after
+  sends : (log : List Update) (pool pool_after : FramePool) (tracked after : Tracked) (id : FrameId) (it : Pooled) (base : Option Baseline)
+      → frame_in pool id ≡ some it → ((other : Update) → WasSent log other → other.frame ≡ it.frame → ⊥)
+      → IsBasedOn pool tracked it.state base → KeepsOrDrops pool pool_after
+      → ((other : FrameId) → IsUsable after other → IsUsable tracked other ⊎ (other ≡ id))
+      → after.component_mask ≡ tracked.component_mask
+      → ServerStep log pool tracked
+          (log ++ [ record { frame = it.frame; state = it.state; mask = tracked.component_mask; base = base } ]) pool_after after
+
+-- What the client does: it reads an update that was sent at any time before, any number of times or never, or it forgets
+-- what it has of some frames. `Reads` is what it makes of an update and of what it has of the baseline, without which it
+-- refuses the update.
+pub data ClientStep (Reads : Update → (before : Option FrameData) → (after : FrameData) → Type 0) (log : List Update)
+    : Held → Held → Type 0 where
+  reads_whole : (held after : Held) (update : Update) (state : FrameData) → WasSent log update → update.base ≡ none
+      → Reads update none state → HoldsAt update.frame state held after → ClientStep Reads log held after
+  reads_changes : (held after : Held) (update : Update) (baseline : Baseline) (before state : FrameData) → WasSent log update
+      → update.base ≡ some baseline → held baseline.frame ≡ some before → Reads update (some before) state
+      → HoldsAt update.frame state held after → ClientStep Reads log held after
+  forgets : (held after : Held) → ((frame : ℕ) → (after frame ≡ held frame) ⊎ (after frame ≡ none)) → ClientStep Reads log held after
+
+-- Both sides, from when neither has anything of the entity.
+pub data Exchanged (Reads : Update → (before : Option FrameData) → (after : FrameData) → Type 0)
+    : List Update → FramePool → Tracked → Held → Type 0 where
+  starts : (pool : FramePool) (tracked : Tracked) → ((id : FrameId) → IsUsable tracked id → ⊥)
+      → Exchanged Reads [] pool tracked (λ _. none)
+  server : (log log_after : List Update) (pool pool_after : FramePool) (tracked after : Tracked) (held : Held)
+      → Exchanged Reads log pool tracked held → ServerStep log pool tracked log_after pool_after after
+      → Exchanged Reads log_after pool_after after held
+  client : (log : List Update) (pool : FramePool) (tracked : Tracked) (held after : Held)
+      → Exchanged Reads log pool tracked held → ClientStep Reads log held after → Exchanged Reads log pool tracked after

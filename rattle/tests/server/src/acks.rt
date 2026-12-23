@@ -333,3 +333,16 @@ fn only_the_newest_packets_that_a_client_may_leave_unacknowledged_can_be_acknowl
     assert!(!server.process(1, &mut ack(&[2], protocol), &mut net));
     assert!(server.process(1, &mut ack(&[3], protocol), &mut net));
 }
+
+#[test]
+fn more_records_than_a_packet_can_count_go_in_two_packets() {
+    let options = ServerOptions { bytes_per_tick: 1 << 30, mtu_bytes: 1 << 30, ..options() };
+    let (mut world, mut server, moving) = moving_server(options);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    for i in 0..66000 {
+        world.spawn(server.schema(), moving, i, i);
+    }
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.sent.len(), 2);
+}

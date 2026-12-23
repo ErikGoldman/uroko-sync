@@ -23,6 +23,10 @@ impl SlotSet {
 
     pub fn add(&mut self, slot: u32)
         ensures { self.new.listed ≡ cond (is_some (place_of self.old.listed slot)) self.old.listed (self.old.listed ++ [ slot ]) }
+        ensures there { is_some (place_of self.new.listed slot) ≡ true }
+        ensures stays {
+            (other : ℕ) → is_some (place_of self.old.listed other) ≡ true → is_some (place_of self.new.listed other) ≡ true
+        }
     {
         let place = slot as usize;
         while self.is_listed.len() <= place {
@@ -50,9 +54,13 @@ impl SlotSet {
     }
 
     /// Takes out the slots that `keep` refuses. The others stay in their order.
-    pub fn retain<F>(&mut self, mut keep: F)
+    pub fn retain<F>(&mut self, keep: F)
     where
-        F: FnMut(u32) -> bool + Unconditional + Drop,
+        F: Fn(u32) -> bool + Unconditional + Drop,
+        ensures {
+            (slot : ℕ) → is_some (place_of self.old.listed slot) ≡ true
+            → (is_some (place_of self.new.listed slot) ≡ true) ⊎ F-Fn.post keep slot false
+        }
     {
         std::mem::swap(&mut self.listed, &mut self.spare);
         self.listed.clear();

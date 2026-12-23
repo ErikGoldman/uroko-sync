@@ -1,0 +1,279 @@
+-- The client always has what the server's next update is relative to.
+
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, refl, ℕ, ◌%◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.record.specs.Baselines use
+    GivesUp, Hears, IsUnused, Link, LinkStep, Runs, Sends, SharePlace, StopsToAwait, TakesIn, gives_up, goes_on, hears,
+    sends, starts,
+    stops_to_await, takes_in
+from std.Path use ap, subst, sym, ◌∙◌
+
+some_same : {x y : ℕ} → Some x ≡ Some y → x ≡ y
+some_same same = grind only (same)
+
+none_some : {x : ℕ} → None ≡ Some x → ⊥
+none_some same = absurd (grind only (same))
+
+-- What holds of a frame that the server still waits for.
+record IsAwaited (link : Link) (it : ℕ) : Type 0 where
+  sent_before : it ≤ link.newest
+  -- What was sent since doesn't take its place, and isn't relative to it.
+  unshared : (frame : ℕ) (base : Option ℕ) → link.sent frame base → it < frame → SharePlace it frame → ⊥
+  unused : (frame : ℕ) → link.sent frame (Some it) → ⊥
+  kept : link.got it → link.in_history it
+  after_baseline : (base : ℕ) → link.baseline ≡ Some base → base < it
+
+-- What holds of the server's baseline. If the client only saved it, every update that it may still take in refers to it.
+record IsHeld (link : Link) (it : ℕ) : Type 0 where
+  held : link.has it
+  taken_in : it ≤ link.last
+  unshared : (frame : ℕ) (base : Option ℕ) → link.sent frame base → it < frame → (base ≡ Some it) ⊎ (SharePlace it frame → ⊥)
+  used_since : (frame later : ℕ) (base : Option ℕ) → link.sent frame (Some it) → link.sent later base → frame < later → base ≡ Some it
+  safe : link.in_history it ⊎ ((frame : ℕ) (base : Option ℕ) → link.sent frame base → link.last < frame → base ≡ Some it)
+
+record IsSound (link : Link) : Type 0 where
+  no_later : (frame : ℕ) (base : Option ℕ) → link.sent frame base → frame ≤ link.newest
+  to_earlier : (frame it : ℕ) → link.sent frame (Some it) → it < frame
+  got_before : (it : ℕ) → link.got it → it ≤ link.last
+  last_sent : link.last ≤ link.newest
+  history : (it : ℕ) → link.in_history it → link.has it
+  awaited : (it : ℕ) → link.awaited it → IsAwaited link it
+  baseline : (it : ℕ) → link.baseline ≡ Some it → IsHeld link it
+
+at_start : (link : Link) → IsUnused link → IsSound link
+at_start link (none, no_awaited, no_sent, no_got, no_history, same) = record {
+  no_later = λ frame base was. absurd (no_sent frame base was);
+  to_earlier = λ frame it was. absurd (no_sent frame (Some it) was);
+  got_before = λ it was. absurd (no_got it was);
+  last_sent = omega only (same);
+  history = λ it was. absurd (no_history it was);
+  awaited = λ it was. absurd (no_awaited it was);
+  baseline = λ it is. absurd (none_some (sym none ∙ is));
+}
+
+-- ---- Each step keeps it
+
+holds_of : {A : Type 0} {old new : A → Type 0} (same : new ≡ old) (it : A) → new it → old it
+holds_of same it = subst (λ holds. holds it) same
+
+was_sent : {old new : ℕ → Option ℕ → Type 0} (same : new ≡ old) (frame : ℕ) (base : Option ℕ) → new frame base → old frame base
+was_sent same frame base = subst (λ sent. sent frame base) same
+
+after_send : (old new : Link) (now : ℕ) → IsSound old → Sends old new now → IsSound new
+after_send old new now sound (later, newest, same_base, awaited, sent, (same_got, same_last, same_history, same_has)) =
+    let early : (frame : ℕ) (base : Option ℕ) → old.sent frame base → frame < now =
+          λ frame base was. omega only (sound.no_later frame base was, later) in
+    let base_early : (it : ℕ) → old.baseline ≡ Some it → it < now =
+          λ it is. omega only ((sound.baseline it is).taken_in, sound.last_sent, later) in
+    record {
+      no_later = λ frame base was. elim (sent frame base was) [
+        | inl before ↦ omega only (early frame base before, newest)
+        | inr (is, _) ↦ omega only (is, newest)
+        ];
+      to_earlier = λ frame it was. elim (sent frame (Some it) was) [
+        | inl before ↦ sound.to_earlier frame it before
+        | inr (is, relative) ↦ omega only (is, base_early it (sym relative))
+        ];
+      got_before = λ it was. omega only (sound.got_before it (holds_of same_got it was), same_last);
+      last_sent = omega only (sound.last_sent, same_last, newest, later);
+      history = λ it was. holds_of (sym same_has) it (sound.history it (holds_of same_history it was));
+      awaited = λ it waits. elim (awaited it waits) [
+        | inl is ↦ record {
+            sent_before = omega only (is, newest);
+            unshared = λ frame base was after _. elim (sent frame base was) [
+              | inl before ↦ absurd (omega only (early frame base before, after, is))
+              | inr (at, _) ↦ absurd (omega only (at, after, is))
+              ];
+            unused = λ frame was. elim (sent frame (Some it) was) [
+              | inl before ↦ absurd (omega only (sound.to_earlier frame it before, early frame (Some it) before, is))
+              | inr (_, relative) ↦ absurd (omega only (base_early it (sym relative), is))
+              ];
+            kept = λ was. absurd (omega only (sound.got_before it (holds_of same_got it was), sound.last_sent, later, is));
+            after_baseline = λ base is_base. omega only (base_early base (sym same_base ∙ is_base), is);
+          }
+        | inr (waited, apart) ↦
+            let known = sound.awaited it waited in
+            record {
+              sent_before = omega only (known.sent_before, later, newest);
+              unshared = λ frame base was after shared. elim (sent frame base was) [
+                | inl before ↦ known.unshared frame base before after shared
+                | inr (at, _) ↦ apart (shared ∙ ap (λ n. n % 64) at)
+                ];
+              unused = λ frame was. elim (sent frame (Some it) was) [
+                | inl before ↦ known.unused frame before
+                | inr (_, relative) ↦ absurd (omega only (known.after_baseline it (sym relative)))
+                ];
+              kept = λ was. holds_of (sym same_history) it (known.kept (holds_of same_got it was));
+              after_baseline = λ base is_base. known.after_baseline base (sym same_base ∙ is_base);
+            }
+        ];
+      baseline = λ it is_base.
+        let is = sym same_base ∙ is_base in
+        let known = sound.baseline it is in
+        record {
+          held = holds_of (sym same_has) it known.held;
+          taken_in = omega only (known.taken_in, same_last);
+          unshared = λ frame base was after. elim (sent frame base was) [
+            | inl before ↦ known.unshared frame base before after
+            | inr (_, relative) ↦ inl (relative ∙ is)
+            ];
+          used_since = λ frame later_one base was was_later after. elim (sent later_one base was_later) [
+            | inr (_, relative) ↦ relative ∙ is
+            | inl before ↦ elim (sent frame (Some it) was) [
+                | inl first ↦ known.used_since frame later_one base first before after
+                | inr (at, _) ↦ absurd (omega only (at, after, early later_one base before))
+                ]
+            ];
+          safe = elim known.safe [
+            | inl there ↦ inl (holds_of (sym same_history) it there)
+            | inr all ↦ inr (λ frame base was after. elim (sent frame base was) [
+                | inl before ↦ all frame base before (omega only (after, same_last))
+                | inr (_, relative) ↦ relative ∙ is
+                ])
+            ];
+        };
+    }
+
+-- What the server gives up or no longer waits for changes nothing else.
+fewer_awaited : (old new : Link) → IsSound old → ((it : ℕ) → new.awaited it → old.awaited it)
+    → ((it : ℕ) → new.baseline ≡ Some it → old.baseline ≡ Some it) → new.newest ≡ old.newest → new.sent ≡ old.sent
+    → new.got ≡ old.got → new.last ≡ old.last → new.in_history ≡ old.in_history → new.has ≡ old.has → IsSound new
+fewer_awaited old new sound awaited baseline newest sent same_got same_last same_history same_has = record {
+  no_later = λ frame base was. omega only (sound.no_later frame base (was_sent sent frame base was), newest);
+  to_earlier = λ frame it was. sound.to_earlier frame it (was_sent sent frame (Some it) was);
+  got_before = λ it was. omega only (sound.got_before it (holds_of same_got it was), same_last);
+  last_sent = omega only (sound.last_sent, same_last, newest);
+  history = λ it was. holds_of (sym same_has) it (sound.history it (holds_of same_history it was));
+  awaited = λ it waits.
+    let known = sound.awaited it (awaited it waits) in
+    record {
+      sent_before = omega only (known.sent_before, newest);
+      unshared = λ frame base was. known.unshared frame base (was_sent sent frame base was);
+      unused = λ frame was. known.unused frame (was_sent sent frame (Some it) was);
+      kept = λ was. holds_of (sym same_history) it (known.kept (holds_of same_got it was));
+      after_baseline = λ base is. known.after_baseline base (baseline base is);
+    };
+  baseline = λ it is.
+    let known = sound.baseline it (baseline it is) in
+    record {
+      held = holds_of (sym same_has) it known.held;
+      taken_in = omega only (known.taken_in, same_last);
+      unshared = λ frame base was. known.unshared frame base (was_sent sent frame base was);
+      used_since = λ frame later base was was_later.
+        known.used_since frame later base (was_sent sent frame (Some it) was) (was_sent sent later base was_later);
+      safe = elim known.safe [
+        | inl there ↦ inl (holds_of (sym same_history) it there)
+        | inr all ↦ inr (λ frame base was after. all frame base (was_sent sent frame base was) (omega only (after, same_last)))
+        ];
+    };
+}
+
+after_ack : (old new : Link) (now : ℕ) → IsSound old → Hears old new now → IsSound new
+after_ack old new now sound (got, waited, is_now, awaited, newest, sent, (same_got, same_last, same_history, same_has)) =
+    let known = sound.awaited now waited in
+    let there = known.kept got in
+    let is : (it : ℕ) → new.baseline ≡ Some it → now ≡ it = λ it is_base. some_same (sym is_now ∙ is_base) in
+    record {
+      no_later = λ frame base was. omega only (sound.no_later frame base (was_sent sent frame base was), newest);
+      to_earlier = λ frame it was. sound.to_earlier frame it (was_sent sent frame (Some it) was);
+      got_before = λ it was. omega only (sound.got_before it (holds_of same_got it was), same_last);
+      last_sent = omega only (sound.last_sent, same_last, newest);
+      history = λ it was. holds_of (sym same_has) it (sound.history it (holds_of same_history it was));
+      awaited = λ it waits.
+        let (waited_too, after) = awaited it waits in
+        let before = sound.awaited it waited_too in
+        record {
+          sent_before = omega only (before.sent_before, newest);
+          unshared = λ frame base was. before.unshared frame base (was_sent sent frame base was);
+          unused = λ frame was. before.unused frame (was_sent sent frame (Some it) was);
+          kept = λ was. holds_of (sym same_history) it (before.kept (holds_of same_got it was));
+          after_baseline = λ base is_base. omega only (is base is_base, after);
+        };
+      baseline = λ it is_base. subst (IsHeld new) (is it is_base) (record {
+        held = holds_of (sym same_has) now (sound.history now there);
+        taken_in = omega only (sound.got_before now got, same_last);
+        unshared = λ frame base was after. inr (known.unshared frame base (was_sent sent frame base was) after);
+        used_since = λ frame _ _ was _ _. absurd (known.unused frame (was_sent sent frame (Some now) was));
+        safe = inl (holds_of (sym same_history) now there);
+      });
+    }
+
+after_update : (old new : Link) (now : ℕ) (relative : Option ℕ) → IsSound old → TakesIn old new now relative → IsSound new
+after_update old new now relative sound
+    (was_now, newer, has_base, there, stays, history, last, got, (same_base, same_awaited, newest, sent)) = record {
+  no_later = λ frame base was. omega only (sound.no_later frame base (was_sent sent frame base was), newest);
+  to_earlier = λ frame it was. sound.to_earlier frame it (was_sent sent frame (Some it) was);
+  got_before = λ it was. elim (got it was) [
+    | inl before ↦ omega only (sound.got_before it before, newer, last)
+    | inr is ↦ omega only (is, last)
+    ];
+  last_sent = omega only (sound.no_later now relative was_now, last, newest);
+  history = history;
+  awaited = λ it waits.
+    let known = sound.awaited it (holds_of same_awaited it waits) in
+    record {
+      sent_before = omega only (known.sent_before, newest);
+      unshared = λ frame base was. known.unshared frame base (was_sent sent frame base was);
+      unused = λ frame was. known.unused frame (was_sent sent frame (Some it) was);
+      kept = λ was. elim (got it was) [
+        | inl before ↦
+            stays it (known.kept before) (known.unshared now relative was_now (omega only (sound.got_before it before, newer)))
+        | inr is ↦ subst new.in_history (sym is) there
+        ];
+      after_baseline = λ base is. known.after_baseline base (sym same_base ∙ is);
+    };
+  baseline = λ it is_base.
+    let known = sound.baseline it (sym same_base ∙ is_base) in
+    let before : it < now = omega only (known.taken_in, newer) in
+    let saved : relative ≡ Some it → IsHeld new it = λ refers. record {
+          held = (has_base it refers).1;
+          taken_in = omega only (before, last);
+          unshared = λ frame base was. known.unshared frame base (was_sent sent frame base was);
+          used_since = λ frame later base was was_later.
+            known.used_since frame later base (was_sent sent frame (Some it) was) (was_sent sent later base was_later);
+          safe = inr (λ frame base was after.
+            known.used_since now frame base (subst (old.sent now) refers was_now) (was_sent sent frame base was)
+              (omega only (after, last)));
+        } in
+    elim known.safe [
+      | inr all ↦ saved (all now relative was_now newer)
+      | inl was_there ↦ elim (known.unshared now relative was_now before) [
+          | inl refers ↦ saved refers
+          | inr apart ↦
+              let still = stays it was_there apart in
+              record {
+                held = history it still;
+                taken_in = omega only (before, last);
+                unshared = λ frame base was. known.unshared frame base (was_sent sent frame base was);
+                used_since = λ frame later base was was_later.
+                  known.used_since frame later base (was_sent sent frame (Some it) was) (was_sent sent later base was_later);
+                safe = inl still;
+              }
+          ]
+      ];
+}
+
+after_step : (old new : Link) → IsSound old → LinkStep old new → IsSound new
+after_step old new sound (sends frame step) = after_send old new frame sound step
+after_step old new sound (gives_up (none, no_awaited, newest, sent, (got, last, history, has))) =
+    fewer_awaited old new sound (λ it waits. absurd (no_awaited it waits)) (λ it is. absurd (none_some (sym none ∙ is)))
+      newest sent got last history has
+after_step old new sound (hears frame step) = after_ack old new frame sound step
+after_step old new sound (stops_to_await (same, fewer, newest, sent, (got, last, history, has))) =
+    fewer_awaited old new sound fewer (λ it is. sym same ∙ is) newest sent got last history has
+after_step old new sound (takes_in frame base step) = after_update old new frame base sound step
+
+is_sound : (link : Link) → Runs link → IsSound link
+is_sound _ (starts link unused) = at_start link unused
+is_sound _ (goes_on old new before step) = after_step old new (is_sound old before) step
+
+-- Whatever was lost, repeated, late or out of order in either direction: the client has the state that the server's next
+-- update is relative to, so it can read that update if it comes before a later one.
+pub client_has_the_baseline : (link : Link) → Runs link → (frame : ℕ) → link.baseline ≡ Some frame → link.has frame
+client_has_the_baseline link runs frame is = ((is_sound link runs).baseline frame is).held
+
+-- The next update is of a later frame than any that the client took in, so it isn't too old for it.
+pub nothing_later_was_taken_in : (link : Link) → Runs link → link.last ≤ link.newest
+nothing_later_was_taken_in link runs = (is_sound link runs).last_sent
+
+pub baseline_was_taken_in : (link : Link) → Runs link → (frame : ℕ) → link.baseline ≡ Some frame → frame ≤ link.last
+baseline_was_taken_in link runs frame is = ((is_sound link runs).baseline frame is).taken_in

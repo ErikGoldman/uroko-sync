@@ -2,11 +2,16 @@ use std::collections::VecDeque;
 
 use storage::Entity;
 
+use crate::network_ids::WireId;
+
+ghost { from native.List use drop, get_elem? };
+
 /// What a packet said of an entity.
 #[derive(Clone, Copy)]
 pub(crate) struct SentRecord {
     pub entity: Entity,
-    pub destroys: bool,
+    /// What the entity was called, if the packet says that it is gone. An entity that is replicated again has another name.
+    pub destroys: Option<WireId>,
 }
 
 #[derive(Drop)]
@@ -52,17 +57,30 @@ impl SentPackets {
     }
 
     /// Adds the packet that has the id `next_id`. Returns the one that is too old now to be waited for any longer.
-    pub fn add(&mut self, frame: u32, charged_bytes: usize, records: &[SentRecord]) -> Option<SentPacket> {
+    pub fn add(&mut self, frame: u32, charged_bytes: usize, records: &[SentRecord]) -> Option<SentPacket>
+        ensures added {
+            (packet : _) × specs.WaitsFor self.new self.old.next_id packet × (packet.frame ≡ frame) × (packet.records ≡ records.now)
+        }
+        ensures others {
+            (id : ℕ) (packet : _) → (id ≡ self.old.next_id → ⊥) → specs.WaitsFor self.new id packet → specs.WaitsFor self.old id packet
+        }
+    {
         self.forget_oldest_taken();
         let given_up = if self.window.len() >= self.max_pending { self.window.pop_front().flatten() } else { None };
         let mut copy = self.spare.pop().unwrap_or(Vec::new());
+        copy.clear();
         copy.extend_from_slice(records);
         self.window.push_back(Some(SentPacket { frame, charged_bytes, records: copy }));
         self.next_id = if self.next_id >= self.max_id { 1 } else { self.next_id + 1 };
         given_up
     }
 
-    pub fn take(&mut self, id: u32) -> Option<SentPacket> {
+    /// The last packet that had this id, if it is still waited for.
+    pub fn take(&mut self, id: u32) -> Option<SentPacket>
+        ensures waited_for { (packet : _) → result ≡ Some packet → specs.WaitsFor self.old id packet }
+        ensures once { (packet : _) → specs.WaitsFor self.new id packet → ⊥ }
+        ensures others { (other : ℕ) (packet : _) → specs.WaitsFor self.new other packet → specs.WaitsFor self.old other packet }
+    {
         let place = self.place_of(id)?;
         self.take_at(place)
     }
@@ -76,18 +94,28 @@ impl SentPackets {
         self.window.get(place)?.as_ref()
     }
 
-    pub fn take_at(&mut self, place: usize) -> Option<SentPacket> {
+    pub fn take_at(&mut self, place: usize) -> Option<SentPacket>
+        ensures was { (packet : _) → result ≡ Some packet → get_elem? self.old.window place ≡ Some (Some packet) }
+        ensures gone { (packet : _) → get_elem? self.new.window place ≡ Some (Some packet) → ⊥ }
+        ensures others { (other : ℕ) (packet : _) → get_elem? self.new.window other ≡ Some (Some packet) → get_elem? self.old.window other ≡ Some (Some packet) }
+        ensures same_ids {
+            (self.new.next_id ≡ self.old.next_id) × (self.new.max_id ≡ self.old.max_id)
+            × (length self.new.window ≡ length self.old.window)
+        }
+    {
         self.window.get_mut(place)?.take()
     }
 
     pub fn recycle(&mut self, packet: SentPacket) {
-        let mut records = packet.records;
-        records.clear();
-        self.spare.push(records);
+        self.spare.push(packet.records);
     }
 
     fn forget_oldest_taken(&mut self)
-        ensures { length self.new.window ≤ length self.old.window }
+        ensures suffix { (gone : ℕ) × (self.new.window ≡ drop gone self.old.window) }
+        ensures same_ids {
+            (self.new.next_id ≡ self.old.next_id) × (self.new.max_id ≡ self.old.max_id)
+            × (self.new.max_pending ≡ self.old.max_pending)
+        }
     {
         for _ in 0..self.window.len() {
             if !matches!(self.window.front(), Some(None)) {

@@ -1,0 +1,123 @@
+-- One entity between the server's `Tracked` and the client's `Received`. Each step's premises are what the contracts of the
+-- functions that it names say.
+
+pub mod Inputs
+
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, refl, true, ℕ, ◌%◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.client.specs use TakesInOver
+from Rattle.client.specs.Lemmas.Baselines use HasState, client_side, stores_takes_in
+from Rattle.client.types use replica-Received as Received
+from Rattle.component.types use frame-FrameData as FrameData
+from Rattle.record.specs.Baselines use IsUnused, Link, Runs, between, goes_on, starts
+from Rattle.record.specs.Lemmas.Baselines use
+    baseline_was_taken_in, client_has_the_baseline, nothing_later_was_taken_in
+from Rattle.server.specs.Frames use
+    BasedOnHeard, IsUnsent, IsUsable, SendsFrom, Settles, TakesPlace, WaitsForNoMore
+from Rattle.server.specs.Lemmas.Baselines use
+    WellNamed, acknowledge_hears, baseline_of, none_is_usable, record_sent_sends, server_side, waits_for_no_more,
+    with_update
+from Rattle.server.types use frames-FrameId as FrameId, tracked-Tracked as Tracked
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `frame_of` is the frame that each id of a pooled frame was made for.
+mod _ (frame_of : FrameId → ℕ) where
+  pub data Talks : Tracked → (newest : ℕ) → (sent : ℕ → Option ℕ → Type 0) → Received → (got : ℕ → Type 0) → Type 1 where
+    -- Neither has anything of the entity.
+    begins : (tracked : Tracked) (newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received) (got : ℕ → Type 0)
+        → WellNamed frame_of tracked
+        → IsUnused (between (server_side frame_of tracked newest sent) (client_side received got))
+        → Talks tracked newest sent received got
+    -- `Tracked::record_sent`, for an update that is relative to the baseline.
+    records_sent : (old new : Tracked) (id : FrameId) (frame newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received) (got : ℕ → Type 0)
+        → Talks old newest sent received got → newest < frame → frame_of id ≡ frame → new.baseline ≡ old.baseline
+        → TakesPlace old new id frame
+        → Talks new frame (with_update frame_of sent old frame) received got
+    -- `Tracked::acknowledge`, for any frame that the client got, however late.
+    hears : (old new : Tracked) (frame newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received) (got : ℕ → Type 0)
+        → Talks old newest sent received got → got frame → WaitsForNoMore old new ⊎ BasedOnHeard old new frame
+        → Talks new newest sent received got
+    -- `Tracked::decide`, and whatever else leaves the baseline alone.
+    decides : (old new : Tracked) (newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received) (got : ℕ → Type 0)
+        → Talks old newest sent received got → WaitsForNoMore old new → Talks new newest sent received got
+    -- `Tracked::give_up_baseline`, also from `decide` and before a whole update.
+    gives_up : (old new : Tracked) (newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received) (got : ℕ → Type 0)
+        → Talks old newest sent received got → ((id : FrameId) → IsUsable new id → ⊥)
+        → Talks new newest sent received got
+    -- `Client::take_whole` and `Client::take_changes`, for any update that was ever sent, as long as no later one came before it.
+    -- `over` is what the update is relative to, if it isn't whole.
+    takes_in : (tracked : Tracked) (newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (old now : Received) (got : ℕ → Type 0) (over frame : ℕ)
+        (state : FrameData) (base : Option ℕ) → Talks tracked newest sent old got → sent frame base → old.frame < frame
+        → TakesInOver over old now frame state
+        → ((it : ℕ) → base ≡ Some it → (over ≡ it) × it < frame × HasState old it)
+        → Talks tracked newest sent now (λ it. got it ⊎ (it ≡ frame))
+
+  as_link : (tracked : Tracked) (newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received) (got : ℕ → Type 0)
+      → Talks tracked newest sent received got
+      → WellNamed frame_of tracked × Runs (between (server_side frame_of tracked newest sent) (client_side received got))
+  as_link _ _ _ _ _ (begins tracked newest sent received got named unused) = (named, starts _ unused)
+  as_link _ _ _ _ _ (records_sent old new id frame newest sent received got talks later made same kept) =
+      let (named, runs) = as_link old newest sent received got talks in
+      let (named_after, step) =
+            record_sent_sends frame_of old new id frame newest sent (client_side received got) later made same kept named in
+      (named_after, goes_on _ _ runs step)
+  as_link _ _ _ _ _ (hears old new frame newest sent received got talks was_got heard) =
+      let (named, runs) = as_link old newest sent received got talks in
+      let (named_after, step) = acknowledge_hears frame_of old new frame newest sent (client_side received got) was_got heard named in
+      (named_after, goes_on _ _ runs step)
+  as_link _ _ _ _ _ (decides old new newest sent received got talks fewer) =
+      let (named, runs) = as_link old newest sent received got talks in
+      let (named_after, step) = waits_for_no_more frame_of old new newest sent (client_side received got) fewer named in
+      (named_after, goes_on _ _ runs step)
+  as_link _ _ _ _ _ (gives_up old new newest sent received got talks none) =
+      let (_, runs) = as_link old newest sent received got talks in
+      let (named_after, step) = none_is_usable frame_of old new newest sent (client_side received got) none in
+      (named_after, goes_on _ _ runs step)
+  as_link _ _ _ _ _ (takes_in tracked newest sent old now got over frame state base talks was newer takes based) =
+      let (named, runs) = as_link tracked newest sent old got talks in
+      (named, goes_on _ _ runs
+          (stores_takes_in old now over frame state base got (server_side frame_of tracked newest sent) was newer takes based))
+
+  -- What `Flush::add_update` does to the record of an entity is one of these steps, or two.
+  pub add_update_goes_on : (old new : Tracked) (id : FrameId) (frame newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received)
+      (got : ℕ → Type 0) → Talks old newest sent received got → newest < frame → frame_of id ≡ frame → SendsFrom old new id frame
+      → (from : Tracked) × Talks new frame (with_update frame_of sent from frame) received got
+  add_update_goes_on old new id frame newest sent received got talks later made (from, given, same, takes, _, _) =
+      let before : Talks from newest sent received got = elim given [
+            | inl is ↦ subst (λ it. Talks it newest sent received got) (sym is) talks
+            | inr none ↦ gives_up old from newest sent received got talks none
+            ] in
+      (from, records_sent from new id frame newest sent received got before later made same takes)
+
+  -- Whatever was lost, repeated, late or out of order in either direction, the client has the state that the server's next
+  -- update of the entity is relative to.
+  pub the_client_can_read_the_next_update : (tracked : Tracked) (newest : ℕ) (sent : ℕ → Option ℕ → Type 0) (received : Received)
+      (got : ℕ → Type 0) → Talks tracked newest sent received got
+      → (id : FrameId) → tracked.baseline ≡ Some id → HasState received (frame_of id)
+  the_client_can_read_the_next_update tracked newest sent received got talks id is =
+      client_has_the_baseline _ (as_link tracked newest sent received got talks).1 (frame_of id) (ap (baseline_of frame_of) is)
+
+  -- However much was lost before, one update and its acknowledgement that come through are enough. The client can take in the
+  -- update that the server sends next: it is later than all that the client has, and relative to a state that it has. Once the
+  -- server hears of it, it has nothing more to send, and the next update is relative to this one.
+  pub one_round_trip_is_enough : (old sent_now heard : Tracked) (id : FrameId) (frame newest : ℕ) (sent : ℕ → Option ℕ → Type 0)
+      (received : Received) (got : ℕ → Type 0) → Talks old newest sent received got → newest < frame → frame_of id ≡ frame
+      → SendsFrom old sent_now id frame → Settles sent_now heard frame
+      → (received.frame < frame)
+        × ((base : FrameId) → sent_now.baseline ≡ Some base → (frame_of base < frame) × HasState received (frame_of base))
+        × (IsUnsent heard → ⊥) × (heard.baseline ≡ Some id)
+  one_round_trip_is_enough old sent_now heard id frame newest sent received got talks later made sends settles =
+      let (from, after) = add_update_goes_on old sent_now id frame newest sent received got talks later made sends in
+      let (_, _, _, takes, awaited, dirty) = sends in
+      let ((it, (place, found), at, _, based, _), nothing_left) = settles awaited in
+      let runs = (as_link old newest sent received got talks).1 in
+      let is_new : received.frame < frame = omega only (nothing_later_was_taken_in _ runs, later) in
+      (is_new,
+        λ base is.
+          let now = (as_link sent_now frame _ received got after).1 in
+          (omega only (baseline_was_taken_in _ now (frame_of base) (ap (baseline_of frame_of) is), is_new),
+            the_client_can_read_the_next_update sent_now frame _ received got after base is),
+        nothing_left (omega only (dirty)),
+        based ∙ elim (takes place it found) [
+          | inl same ↦ ap (λ it. Some it.«data») same
+          | inr (_, apart) ↦ absurd (apart (ap (λ n. n % 64) at))
+          ])

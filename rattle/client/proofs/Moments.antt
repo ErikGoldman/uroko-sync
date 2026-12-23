@@ -1,0 +1,190 @@
+-- A moment is the whole part of the time to show, and the rest of it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Moments ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, None, Option, Some, false, inl, inr, not, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.client.specs use IsBetweenFrames, IsMoment
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleFloats.Support.Scale use round_same
+from RattleIeee.Arithmetic use sub, to_whole, toward_negative
+from RattleIeee.Compare use le
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, canonicalize, down, emax, fin, inf, is_nan, low, nan,
+    prec, up
+from RattleIeee.Round use round
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleSep.Proofs.Ieee.Class use NotNan, fits, fits→Proper, zero_exp
+from RattleSep.Proofs.Ieee.Exact use HasValue, round_exact, round_whole
+from RattleSep.Proofs.Ieee.Fits use down_pos, up_pos
+from RattleSep.Proofs.Ieee.Nan use is_nan-round
+from RattleSep.Proofs.Ieee.Order use round_mono
+from RattleTriples.Tests use T
+from RattleSep.Proofs.Ieee.Chain use le_out
+from RattleSep.Proofs.Ieee.Numbers use is_true, lt_of_pow-lt, pow_mono, pow_pos
+from native.Nat use mod-le, mod-lt, mul-div_cancel, mul-lt-mul_of_pos_right, pow-add, pow-suc, mod-add-div', mul-pos,
+    le_of_mul-le-mul_right, le_dest
+from native.Bool use ltb, ltb-eq-false_iff
+from std.Path use ap, subst, sym, ◌∙◌
+
+holds : {b : Bool} → b ≡ true → T b
+holds is = subst T (sym is) tt
+
+number_is_itself : (x result : Float) → is_nan x ≡ false → canonicalize result ≡ x → result ≡ x
+number_is_itself x (nan _ _ _) number same = absurd (grind (number, same))
+number_is_itself x (inf _) _ same = same
+number_is_itself x (fin _ _ _) _ same = same
+
+-- The difference of two values, each with the denominator c, where the first is the larger one.
+sub_values : (f : Format) (x y : Float) (a b c : ℕ) → 0 < c
+    → HasValue x false (a + b) c → HasValue y false a c → sub f x y ≡ round f false b c
+sub_values _ (nan _ _ _) _ _ _ _ _ never _ = absurd never
+sub_values _ (inf _) _ _ _ _ _ never _ = absurd never
+sub_values _ (fin _ _ _) (nan _ _ _) _ _ _ _ _ never = absurd never
+sub_values _ (fin _ _ _) (inf _) _ _ _ _ _ never = absurd never
+sub_values f (fin s m e) (fin t n d) a b c positive p q =
+    let first = ap (◌* down d) p.1 in
+    let second = ap (◌* down e) q.1 in
+    let ordered : n * up d * down e ≤ m * up e * down d =
+          le_of_mul-le-mul_right {k = c} (omega only (first, second)) positive in
+    let (more, total) = le_dest ordered in
+    let difference : m * up e * down d - n * up d * down e ≡ more = omega only total in
+    rw (p.0, q.0, (ltb-eq-false_iff _ _).1 ordered, difference)
+      (round_same f false more (down e * down d) b c (mul-pos (down_pos e) (down_pos d)) positive
+        (omega only (first, second, ap (◌* c) total)))
+
+-- What is left of m halves k times once the whole part is taken away has no more digits than m, so no format loses any.
+left_is_kept : (f : Format) (m k : ℕ) → m < 2 ^ prec f → 2 ^ k ≤ 2 ^ low f
+    → HasValue (round f false (m % 2 ^ k) (2 ^ k)) false (m % 2 ^ k) (2 ^ k)
+left_is_kept f m k short halves =
+    let fewer : k ≤ low f = omega only (lt_of_pow-lt k (low f + 1) (omega only (halves, pow-suc 2 (low f), pow_pos (low f)))) in
+    let (j, total) = le_dest fewer in
+    let split : 2 ^ low f ≡ 2 ^ k * 2 ^ j = ap (λ it. 2 ^ it) (sym total) ∙ pow-add 2 k j in
+    let below : m % 2 ^ k < 2 ^ k = mod-lt m (pow_pos k) in
+    let scaled : m % 2 ^ k * 2 ^ j < 2 ^ k * 2 ^ j = mul-lt-mul_of_pos_right below (pow_pos j) in
+    round_exact f false (m % 2 ^ k) (2 ^ k) (m % 2 ^ k) j (pow_pos k)
+      (omega only (short, mod-le m (2 ^ k)))
+      (omega only (scaled, split, pow_mono {i = low f} {j = low f + suc (emax f)} (omega)))
+      (omega only (ap (λ it. m % 2 ^ k * it) split))
+
+nothing_left : (f : Format) (den : ℕ) → 0 < den → HasValue (round f false 0 den) false 0 den
+nothing_left f den positive = round_exact f false 0 den 0 0 positive (pow_pos (prec f)) (pow_pos (low f + suc (emax f))) (omega)
+
+mod _ (m : ℕ) (e : ℤ) where
+  abbrev whole : ℕ
+  whole = m * up e / down e
+
+  abbrev rest : ℕ
+  rest = m * up e % down e
+
+  abbrev floored : Float
+  floored = round binary64 false whole 1
+
+  floored_is : whole < 2 ^ 32 → HasValue floored false whole 1
+  floored_is small = round_whole binary64 false whole (omega only small)
+
+  as_number : (x : Float) → whole < 2 ^ 32 → HasValue x false whole 1 → float_as_unsigned 32 x ≡ whole
+  as_number (nan _ _ _) _ never = absurd never
+  as_number (inf _) _ never = absurd never
+  as_number (fin t a b) small (plus, value) =
+      let exact : a * up b / down b ≡ whole =
+            ap (λ it. it / down b) (let it : a * up b ≡ whole * down b = omega only value in it) ∙ mul-div_cancel whole (down_pos b) in
+      grind only (plus, exact, small)
+
+  as_part : (x : Float) → HasValue x false whole 1 → HasValue x false (whole * down e) (down e)
+  as_part (nan _ _ _) never = absurd never
+  as_part (inf _) never = absurd never
+  as_part (fin t a b) (plus, value) = (plus, omega only (ap (λ it. it * down e) value))
+
+  -- Nothing is lost where the whole part is taken away.
+  difference : whole < 2 ^ 32 → sub binary64 (fin false m e) floored ≡ round binary64 false rest (down e)
+  difference small =
+      sub_values binary64 (fin false m e) floored (whole * down e) rest (down e) (down_pos e)
+        (refl, ap (λ it. it * down e) (let it : m * up e ≡ whole * down e + rest = omega only (mod-add-div' (m * up e) (down e)) in it))
+        (as_part floored (floored_is small))
+
+left : (m : ℕ) (e : ℤ) → T (fits binary64 (fin false m e))
+    → HasValue (round binary64 false (rest m e) (down e)) false (rest m e) (down e)
+left m (pos k) _ =
+    subst (λ it. HasValue (round binary64 false it 1) false it 1) {x = 0} {y = rest m (pos k)}
+      (let it : 0 ≡ rest m (pos k) = omega only in it) (nothing_left binary64 1 (omega))
+left zero (negsuc k) _ =
+    subst (λ it. HasValue (round binary64 false it (2 ^ suc k)) false it (2 ^ suc k)) {x = 0} {y = rest zero (negsuc k)}
+      (let it : 0 ≡ rest zero (negsuc k) = grind in it) (nothing_left binary64 (2 ^ suc k) (pow_pos (suc k)))
+left (suc m) (negsuc k) fitting =
+    let proper = fits→Proper binary64 false m (negsuc k) fitting in
+    subst (λ it. HasValue (round binary64 false (it % 2 ^ suc k) (2 ^ suc k)) false (it % 2 ^ suc k) (2 ^ suc k))
+      {x = suc m} {y = suc m * 1} (omega only) (left_is_kept binary64 (suc m) (suc k) proper.1 proper.2)
+
+to_single : (x : Float) (a c : ℕ) → 0 < c → HasValue x false a c → rounded binary32 x ≡ round binary32 false a c
+to_single (nan _ _ _) _ _ _ never = absurd never
+to_single (inf _) _ _ _ never = absurd never
+to_single (fin t m e) a c positive (plus, value) =
+    ap (λ it. round binary32 it (m * up e) (down e)) plus
+    ∙ round_same binary32 false (m * up e) (down e) a c (down_pos e) positive value
+
+mod _ (m : ℕ) (e : ℤ) (floor alpha : Float) (frame : ℕ) (fitting : T (fits binary64 (fin false m e)))
+    (below : le (fin false m e) (fin false 4294967295 (pos 0)) ≡ true) where
+  small : whole m e < 2 ^ 32
+  small =
+      let crossed : m * up e ≤ 4294967295 * down e = omega only (le_out false m e false 4294967295 (pos 0) (holds below)) in
+      let most : whole m e ≤ 4294967295 =
+            le_of_mul-le-mul_right {k = down e} (omega only (crossed, mod-add-div' (m * up e) (down e))) (down_pos e) in
+      omega only most
+
+  after_0 : canonicalize floor ≡ floored m e → frame ≡ float_as_unsigned 32 floor
+      → canonicalize alpha ≡ rounded binary32 (sub binary64 (fin false m e) floor)
+      → (frame ≡ whole m e) × (alpha ≡ round binary32 false (rest m e) (down e))
+  after_0 floor_is frame_is alpha_is =
+      let floor_same : floor ≡ floored m e = number_is_itself (floored m e) floor (is_nan-round binary64 false (whole m e) 1) floor_is in
+      (frame_is ∙ ap (float_as_unsigned 32) floor_same ∙ as_number m e (floored m e) small (floored_is m e small),
+        number_is_itself (round binary32 false (rest m e) (down e)) alpha (is_nan-round binary32 false (rest m e) (down e))
+          (alpha_is ∙ ap (λ it. rounded binary32 (sub binary64 (fin false m e) it)) floor_same
+            ∙ ap (rounded binary32) (difference m e small)
+            ∙ to_single (round binary64 false (rest m e) (down e)) (rest m e) (down e) (down_pos e) (left m e fitting)))
+
+-- A negative number that is at least 0 is the negative zero.
+is_zero : (m : ℕ) (e : ℤ) → le (fin false 0 (pos 0)) (fin true m e) ≡ true → m ≡ 0
+is_zero m e above =
+    let none : m * up e ≤ 0 = omega only (le_out false 0 (pos 0) true m e (holds above)) in
+    let small : m ≤ 0 = le_of_mul-le-mul_right {k = up e} (omega only none) (up_pos e) in
+    omega only small
+
+moment_is : (target floor alpha : Float) (frame : ℕ) → T (fits binary64 target)
+    → le (fin false 0 (pos 0)) target ≡ true → le target (fin false 4294967295 (pos 0)) ≡ true
+    → canonicalize floor ≡ to_whole toward_negative binary64 target → frame ≡ float_as_unsigned 32 floor
+    → canonicalize alpha ≡ rounded binary32 (sub binary64 target floor) → IsMoment target frame alpha
+moment_is (nan _ _ _) _ _ _ _ above _ _ _ _ = absurd (grind (above))
+moment_is (inf false) _ _ _ _ _ below _ _ _ = absurd (grind (below))
+moment_is (inf true) _ _ _ _ above _ _ _ _ = absurd (grind (above))
+moment_is (fin false m e) floor alpha frame fitting _ below floor_is frame_is alpha_is =
+    after_0 m e floor alpha frame fitting below floor_is frame_is alpha_is
+moment_is (fin true zero (pos zero)) floor alpha frame _ _ _ floor_is frame_is alpha_is =
+    let floor_same : floor ≡ fin true 0 (pos 0) = number_is_itself (fin true 0 (pos 0)) floor refl floor_is in
+    (frame_is ∙ ap (float_as_unsigned 32) floor_same,
+      number_is_itself (fin false 0 (pos 0)) alpha refl
+        (alpha_is ∙ ap (λ it. rounded binary32 (sub binary64 (fin true 0 (pos 0)) it)) floor_same))
+moment_is (fin true zero (pos (suc k))) _ _ _ fitting _ _ _ _ _ = absurd (grind (zero_exp binary64 true (pos (suc k)) fitting))
+moment_is (fin true zero (negsuc k)) _ _ _ fitting _ _ _ _ _ = absurd (grind (zero_exp binary64 true (negsuc k) fitting))
+moment_is (fin true (suc m) e) _ _ _ _ above _ _ _ _ = absurd (grind (is_zero (suc m) e above))
+
+moment_between : (target alpha : Float) (frame : ℕ) → IsMoment target frame alpha → IsBetweenFrames alpha
+moment_between (nan _ _ _) _ _ never = absurd never
+moment_between (inf _) _ _ never = absurd never
+moment_between (fin _ m e) alpha _ (_, is) =
+    let part = round binary32 false (rest m e) (down e) in
+    let low : T (le (round binary32 false 0 1) part) = round_mono binary32 0 1 (rest m e) (down e) (omega) (down_pos e) (omega) in
+    let high : T (le part (round binary32 false 1 1)) =
+          round_mono binary32 (rest m e) (down e) 1 1 (down_pos e) (omega) (omega only (mod-lt (m * up e) (down_pos e))) in
+    (ap (le (fin false 0 (pos 0))) is ∙ is_true (le (fin false 0 (pos 0)) part) low,
+      ap (λ it. le it (fin false 1 (pos 0))) is ∙ is_true (le part (fin false 1 (pos 0))) high)
+
+pub display-moment_at-returns {𝓁} : needs.display-moment_at-returns-goal {𝓁}
+display-moment_at-returns known =
+    let is = moment_is known.args.target known.floor-frame.result known.cast-3.result known.cast-2.result known.ranges.target.0
+          known.if-target-ge0.is known.if-target.is known.floor-frame.ensures.value known.cast-2.ensures.value
+          known.cast-3.ensures.value in
+    (is, moment_between known.args.target known.cast-3.result known.cast-2.result is)

@@ -5,7 +5,6 @@ from RattleGenerated.Prelude use List, length, take, ℕ, ◌++◌, ◌≡◌, �
 from Rattle.cue.crate.needs use queue-store-returns-goal
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.registry.contracts use registry-Registry-read-Hidden
 from native.List use take_left, take_of_length-le
 from std.Path use ap, sym, ◌∙◌
 
@@ -20,7 +19,7 @@ written_after old grown clones written new len longer is_grown is_new =
 
 pub queue-store-returns {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → queue-store-returns-goal {𝓁}
+ → queue-store-returns-goal {𝓁}
 queue-store-returns generics known =
     let old = known.args.words.old in
     let at_end : known.len-at.result ≡ length old = known.len-at.ensures.value in

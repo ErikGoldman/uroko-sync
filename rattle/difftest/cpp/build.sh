@@ -5,10 +5,10 @@
 #   rattle/difftest/cpp/build.sh OUT
 #
 # OUT/server_cpp, OUT/client_cpp, OUT/replay_cpp and OUT/replay_traced_cpp are the drivers for difftest/run.py and
-# difftest/replay/run.py, and OUT/build/benchmarks/ has the C++ benchmarks for bench/compare*.py. The client driver is
-# built from the library with fixes.patch, which mends the C++ bugs that the client difftest would otherwise trip on
-# (listed in rattle/README.md). The client driver and replay_traced_cpp have tracing compiled in, and print traced
-# events only when given `trace`.
+# difftest/replay/run.py, and OUT/build/benchmarks/ has the C++ benchmarks for bench/compare*.py. The server and
+# client drivers are built from the library with server_fixes.patch and fixes.patch, which mend the C++ bugs that their
+# difftests would otherwise trip on (listed in rattle/README.md). These two and replay_traced_cpp have tracing compiled
+# in, and print traced events only when given `trace`.
 set -euo pipefail
 
 CPP_COMMIT=5bddfeb
@@ -23,10 +23,15 @@ if [ ! -d "$OUT/library" ]; then
     mkdir -p "$OUT/library"
     git -C "$REPO" archive "$CPP_COMMIT" | tar -x -C "$OUT/library"
 fi
-if [ ! -d "$OUT/fixed" ]; then
-    cp -r "$OUT/library" "$OUT/fixed"
-    patch -s -d "$OUT/fixed" -p1 < "$HERE/fixes.patch"
-fi
+patched_copy() {
+    local name=$1 fixes=$2
+    if [ ! -d "$OUT/$name" ]; then
+        cp -r "$OUT/library" "$OUT/$name"
+        patch -s -d "$OUT/$name" -p1 < "$HERE/$fixes"
+    fi
+}
+patched_copy fixed fixes.patch
+patched_copy server_fixed server_fixes.patch
 
 # The library, its pinned dependencies and its benchmarks, as the project's own CMake builds them.
 cmake -S "$OUT/library" -B "$OUT/build" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DASHIATO_SYNC_BUILD_BENCHMARKS=ON \
@@ -39,10 +44,8 @@ COMMON="-std=c++17 -O1 -g -DASHIATO_SYNC_BASELINE_FRAME_DELTA_BITS=5 -DSPDLOG_CO
 LIBS="$B/src/libashiato_sync.a $B/_deps/ashiato-build/libashiato.a $B/_deps/spdlog-build/libspdlog.a"
 LIBS="$LIBS $B/_deps/google_benchmark-build/src/libbenchmark.a -lpthread"
 
-for side in server replay; do
-    c++ $COMMON -I "$OUT/library/include" -I "$OUT/library/benchmarks" $DEPS "$DIFFTEST/$side/cpp/driver.cpp" $LIBS \
-        -o "$OUT/${side}_cpp"
-done
+c++ $COMMON -I "$OUT/library/include" -I "$OUT/library/benchmarks" $DEPS "$DIFFTEST/replay/cpp/driver.cpp" $LIBS \
+    -o "$OUT/replay_cpp"
 
 # Compiles a library whole, with the tracing that the CMake build leaves out, into OUT/NAME-obj.
 TRACED="$COMMON -DASHIATO_SYNC_ENABLE_TRACING -DASHIATO_SYNC_TRACE_COMPONENT_DATA -DASHIATO_SYNC_TRACE_PACKET_LOGS"
@@ -58,6 +61,11 @@ compile_traced() {
 compile_traced fixed
 c++ $TRACED -I "$OUT/fixed/include" "$DIFFTEST/client/cpp/driver.cpp" "$OUT"/fixed-obj/*.o \
     "$B/_deps/spdlog-build/libspdlog.a" -lpthread -o "$OUT/client_cpp"
+
+compile_traced server_fixed
+c++ $TRACED -I "$OUT/server_fixed/include" -I "$OUT/server_fixed/benchmarks" "$DIFFTEST/server/cpp/driver.cpp" \
+    "$OUT"/server_fixed-obj/*.o \
+    "$B/_deps/spdlog-build/libspdlog.a" "$B/_deps/google_benchmark-build/src/libbenchmark.a" -lpthread -o "$OUT/server_cpp"
 
 # Records like replay_cpp, and with `trace` prints the events of the payloads that it writes.
 compile_traced library

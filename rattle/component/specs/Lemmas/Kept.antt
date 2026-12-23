@@ -1,14 +1,15 @@
 -- What the registry has of an entity after a change to something else.
 
-from RattleGenerated.Prelude use List, Option, Some, refl, ℕ, ◌≡◌
+from RattleGenerated.Prelude use List, Option, Some, inl, inr, refl, ℕ, ◌≡◌
 from Rattle.component.specs.Archetypes use Apart
-from Rattle.component.specs.Local use KeptOutside, ReadsOwn
+from Rattle.component.specs.Local use KeptOutside, ReadsOwn, SameBeside
 from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.registry.specs use World, contains
 from Rattle.storage.types use entity-Entity as Entity
 from RattleOwnership.Ends use Ends
 from native.List use get_elem?
-from std.Path use ◌∙◌
+from std.Path use subst, sym, ◌∙◌
 
 -- What decides whether an entity has a component is that component's storage and which entities are alive.
 pub contains_kept : (old new : World) (id entity : Entity) → new.components id.index ≡ old.components id.index
@@ -30,9 +31,23 @@ others_kept ids words_in local components apart id_of place changed at_place end
   local ends old new one.index one.id entity (id_of p one found) (storage one.id.index apart_ids) (grind (alive))
 
 pub kept_same : (components : List ArchetypeComponent) (world : World) → KeptOutside components world world
-kept_same components world = (λ _ _. refl, refl)
+kept_same components world = (λ _ _. refl, refl, λ _ is. is)
 
 pub kept_then : (components : List ArchetypeComponent) (first second third : World) → KeptOutside components first second
     → KeptOutside components second third → KeptOutside components first third
-kept_then components first second third (storage, alive) (storage', alive') =
-    (λ at outside. storage' at outside ∙ storage at outside, alive' ∙ alive)
+kept_then components first second third (storage, alive, users) (storage', alive', users') =
+    (λ at outside. storage' at outside ∙ storage at outside, alive' ∙ alive, λ one is. users' one (users one is))
+
+-- What changes the component at an index for one entity changes nothing that another has.
+pub same_beside : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → ReadsOwn ids words_in
+    → (ends : Ends) (entity : Entity) (old new : World) (index : ℕ) (id : Entity) → get_elem? ids index ≡ Some id
+    → ((at : ℕ) → (at ≡ id.index → ⊥) → new.components at ≡ old.components at) → new.entities ≡ old.entities
+    → ((other : Entity) → (other.index ≡ entity.index → ⊥) → words_in ends new index other ≡ words_in ends old index other)
+    → SameBeside ids (words_in ends) entity old new
+same_beside ids words_in local ends entity old new index id at_index storage alive beside apart other differs at one found =
+    elim (same_or_not at index) [
+      | inl same ↦ subst (λ it. words_in ends new it other ≡ words_in ends old it other) (sym same) (beside other differs)
+      | inr elsewhere ↦
+          local ends old new at one other found
+            (storage one.index (λ same. elsewhere (apart at index one id found at_index same))) (grind (alive))
+      ]

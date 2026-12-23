@@ -7,8 +7,9 @@ use storage::{Entity, SparseSet};
 
 ghost { from Rattle.component.specs use test_bit };
 ghost { from Rattle.component.types use archetype-ReplicateTag as ReplicateTag };
-ghost { from Rattle.registry.specs use Destroys, IsComponent, alive, contains, members_at };
+ghost { from Rattle.registry.specs use Destroys, IsComponent, IsUser, UsersKept, alive, contains, members_at };
 ghost { from native.List use get_elem? };
+ghost { from Rattle.storage.types use entity-Entity as EntityModel };
 
 #[partial]
 fn check(registry: &Registry, id: Entity)
@@ -79,7 +80,12 @@ pub fn tags_of(registry: &Registry, archetype: &Archetype, entity: Entity) -> u6
 pub fn set_tag(registry: &mut Registry, tag: Entity, entity: Entity, is_on: bool)
     ensures others { (at : ℕ) → (at ≡ tag.index → ⊥) → registry.new.components at ≡ registry.old.components at }
     ensures entities { registry.new.entities ≡ registry.old.entities }
+    ensures users { UsersKept registry.old registry.new }
     ensures sets { alive registry.old entity ≡ true → contains registry.new tag entity ≡ is_on }
+    ensures beside {
+        (other tag_id : EntityModel) → (other.index ≡ entity.index → ⊥)
+        → contains registry.new tag_id other ≡ contains registry.old tag_id other
+    }
 {
     assert!(registry.is_tag(tag), "the registry isn't the one that the schema was made for");
     registry.show_valid();
@@ -102,6 +108,11 @@ pub fn set_tags(registry: &mut Registry, archetype: &Archetype, entity: Entity, 
           → registry.new.components at ≡ registry.old.components at
     }
     ensures entities { registry.new.entities ≡ registry.old.entities }
+    ensures users { UsersKept registry.old registry.new }
+    ensures beside {
+        (other tag_id : EntityModel) → (other.index ≡ entity.index → ⊥)
+        → contains registry.new tag_id other ≡ contains registry.old tag_id other
+    }
 {
     let replicated = archetype.tags();
     for i in 0..replicated.len() {
@@ -113,6 +124,7 @@ pub fn set_tags(registry: &mut Registry, archetype: &Archetype, entity: Entity, 
 #[partial]
 pub fn destroy(registry: &mut Registry, entity: Entity)
     ensures { Destroys registry entity }
+    ensures users { (other : EntityModel) → (other ≡ entity → ⊥) → IsUser registry.old other → IsUser registry.new other }
 {
     assert!(!registry.is_component(entity), "a replicated entity is not a component");
     registry.destroy(entity);

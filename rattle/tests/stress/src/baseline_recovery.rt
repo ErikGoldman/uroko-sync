@@ -7,7 +7,8 @@ use fixture::{
     ClientHost, Health, NetworkedPosition, PlainClient, PlainServer, SECONDS_PER_FRAME, ServerHost, TestSchema, Update,
     UpdateRecord, World, define_networked_actor, define_networked_with_health, message_of, read_update,
 };
-use server::ServerOptions;
+use registry::Registry;
+use server::{Decision, PeerId, ServerOptions};
 use storage::Entity;
 use wire::{BASELINE_RETENTION, Message, Protocol};
 
@@ -34,7 +35,7 @@ impl Harness {
     fn new(define: fn(&World, &mut TestSchema) -> ArchetypeId) -> Harness {
         let (mut server_world, mut schema) = World::new();
         let archetype = define(&server_world, &mut schema);
-        let options = ServerOptions { bytes_per_tick: 64 * 1024, ..ServerOptions::new(Protocol::default()) };
+        let options = ServerOptions { bytes_per_tick: 64 * 1024, decision_interval_frames: 1, ..ServerOptions::new(Protocol::default()) };
         let mut server = PlainServer::new(&mut server_world.registry, schema, options);
         let mut server_host = ServerHost::default();
         assert!(server.add_client(CLIENT, &mut server_host));
@@ -79,6 +80,21 @@ impl Harness {
     fn tick(&mut self) -> BitBuffer {
         assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, &mut self.server_host));
         let mut sent = self.server_host.take_sent();
+        assert_eq!(sent.len(), 1);
+        sent.remove(0)
+    }
+
+    /// Holds the entity back until this frame, and returns the packet with its new position.
+    fn send_at(&mut self, frame: u32, x: f32, entity: Tracked, host: &mut PacingHost) -> BitBuffer {
+        self.set_position(entity.server, x);
+        host.priority = 0.0;
+        while self.server.frame() + 1 < frame {
+            assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, host));
+            assert!(host.inner.sent.is_empty());
+        }
+        host.priority = 1.0;
+        assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, host));
+        let mut sent = host.inner.take_sent();
         assert_eq!(sent.len(), 1);
         sent.remove(0)
     }
@@ -321,4 +337,134 @@ fn a_whole_state_that_was_sent_bars_deltas_from_older_baselines() {
     assert_eq!(harness.client_position(tracked), NetworkedPosition { x: 2.0, y: 2.0 });
     let local = harness.client.local_entity(tracked.id).unwrap();
     assert_eq!(harness.client_world.health(local), Some(Health { value: 75 }));
+}
+
+/// Holds every entity back while its priority is 0.
+#[derive(Default, Drop)]
+struct PacingHost {
+    inner: ServerHost,
+    priority: f32,
+}
+
+impl server::Host for PacingHost {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        self.inner.send(peer, packet);
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn decide(&mut self, _: u8, _: Entity) -> Decision {
+        Decision { priority: self.priority, ..Decision::ALWAYS }
+    }
+}
+
+/// The client keeps the states of two frames a history's length apart in the same place, so the later one takes the place
+/// of the earlier one, whose acknowledgement comes late. That of the later one is lost.
+#[test]
+fn a_late_ack_of_a_state_that_the_client_has_dropped_does_not_stop_its_entity() {
+    let mut harness = Harness::new(define_networked_actor);
+    let (_, entity) = harness.establish_one();
+    let mut host = PacingHost::default();
+
+    let first = harness.send_at(harness.server.frame() + 1, 1.0, entity, &mut host);
+    let first_frame = harness.read(&first).frame;
+    assert!(harness.receive(&first));
+    let late = harness.take_acks();
+
+    let second = harness.send_at(first_frame + BASELINE_RETENTION as u32, 2.0, entity, &mut host);
+    assert_eq!(harness.read(&second).frame, first_frame + BASELINE_RETENTION as u32);
+    assert!(harness.receive(&second));
+    harness.take_acks();
+
+    harness.forward_ack(&late[0]);
+    let next = harness.server.frame() + 1;
+    let third = harness.send_at(next, 3.0, entity, &mut host);
+    assert!(harness.receive(&third));
+    assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
+}
+
+/// What is sent between `skip_to` and `publish_frame` can't be of the new frame, as an acknowledgement of it would count
+/// for what `publish_frame` has yet to find.
+#[test]
+fn a_change_is_sent_although_its_frame_was_skipped_to_and_flushed_before() {
+    let mut harness = Harness::new(define_networked_actor);
+    let (_, entity) = harness.establish_one();
+    harness.set_position(entity.server, 1.0);
+    harness.tick();
+    let frame = harness.server.frame() + 1;
+
+    harness.set_position(entity.server, 2.0);
+    harness.server.skip_to(&mut harness.server_world.registry, frame);
+    harness.server.flush(&harness.server_world.registry, CLIENT, usize::MAX, &mut harness.server_host);
+    let early = harness.server_host.take_sent();
+    assert_eq!(early.len(), 1);
+    assert!(harness.receive(&early[0]));
+    let early_acks = harness.take_acks();
+
+    harness.set_position(entity.server, 3.0);
+    harness.server.publish_frame(&mut harness.server_world.registry, frame, &mut harness.server_host);
+    harness.server_host.take_sent();
+    for ack in early_acks.iter() {
+        assert!(harness.forward_ack(ack));
+    }
+    let packet = harness.tick();
+    assert!(harness.receive(&packet));
+    assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
+}
+
+/// Lets a client see only the first component of each entity, or all of them.
+#[derive(Default, Drop)]
+struct RevealingHost {
+    inner: ServerHost,
+    shows_all: bool,
+}
+
+impl server::Host for RevealingHost {
+    fn send(&mut self, peer: PeerId, packet: &BitBuffer) {
+        self.inner.send(peer, packet);
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn decide(&mut self, _: u8, _: Entity) -> Decision {
+        if self.shows_all { Decision::ALWAYS } else { Decision { components: 1, ..Decision::ALWAYS } }
+    }
+}
+
+/// Servers that share a budget may flush a client twice in a frame. Both updates of the entity are of the same frame, so
+/// the client only takes the first, while the server takes its acknowledgement for that of the second. Ignored until that
+/// is fixed, which needs a flush to leave out what was sent in its frame already.
+#[test]
+#[ignore]
+fn a_component_that_is_shown_between_two_flushes_of_a_frame_reaches_the_client() {
+    let mut harness = Harness::new(define_networked_with_health);
+    let mut host = RevealingHost::default();
+    let entity = harness.add_entity();
+    harness.server_world.set_health(entity, Health { value: 100 });
+
+    assert!(harness.server.tick(&mut harness.server_world.registry, SECONDS_PER_FRAME, &mut host));
+    for packet in host.inner.take_sent() {
+        assert!(harness.receive(&packet));
+    }
+    let first_acks = harness.take_acks();
+
+    host.shows_all = true;
+    harness.server.flush(&harness.server_world.registry, CLIENT, usize::MAX, &mut host);
+    for packet in host.inner.take_sent() {
+        harness.receive(&packet);
+    }
+    for ack in first_acks.iter() {
+        harness.forward_ack(ack);
+    }
+    for step in 0..5 {
+        harness.set_position(entity, step as f32);
+        assert!(harness.server.tick(&mut harness.server_world.registry, SECONDS_PER_FRAME, &mut host));
+        for packet in host.inner.take_sent() {
+            harness.receive(&packet);
+        }
+        harness.forward_all_acks();
+    }
+    let local = harness.client.local_entity(harness.server.network_id_of(CLIENT, entity)).unwrap();
+    assert_eq!(harness.client_world.networked(local), Some(NetworkedPosition { x: 4.0, y: 4.0 }));
+    assert_eq!(harness.client_world.health(local), Some(Health { value: 100 }));
 }

@@ -3,6 +3,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Ring ⦃this_target : ThisTarget⦄ where
 
+use Rattle.client.crate.needs as needs
 from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌<◌, ◌≡◌
 from Rattle.client.crate.needs use
     ring-impl-Ring-M-new-returns-clause-empty-goal, ring-impl-Ring-M-put-returns-clause-kept-goal,
@@ -16,7 +17,7 @@ from Rattle.client.crate.needs use
 from Rattle.client.crate.needs use
     ring-impl-Ring-M-put-known-9, ring-impl-Ring-M-put_nothing-known-2, ring-impl-Ring-M-rewrite-known-4,
     ring-impl-Ring-M-write-known-4
-from Rattle.client.specs use DisplacesOne, KeepsNear, KeptState, is_absent, kept_in
+from Rattle.client.specs use DisplacesOne, KeepsNear, KeptState, is_absent, kept_in, occupant
 from Rattle.client.types use ring-Entry as Entry, ring-Ring as Ring
 from Rattle.component.specs use row
 from Rattle.component.specs.Lemmas.Places use apart_when_near
@@ -218,6 +219,22 @@ ring-impl-Ring-M-write-returns-clause-others generics known other not_it after b
     ∙ near known.args.self.old (cleared generics known) known.args.frame (blank generics known)
         (blank_placed generics known) other not_it after before
 
+-- What isn't displaced where the entry is put stays as its words are lent.
+pub ring-impl-Ring-M-write-returns-clause-displaced {𝓁} : needs.ring-impl-Ring-M-write-returns-clause-displaced-goal {𝓁}
+unfolding blank cleared
+ring-impl-Ring-M-write-returns-clause-displaced generics known other not_it =
+    let old = known.args.self.old in
+    let mid = cleared generics known in
+    let inside : known.args.frame % old.capacity.frames < length old.entries = grind (known.place_of-place.ensures, known.ranges.self-invariant.sized) in
+    let occupied : occupant mid known.args.frame ≡ Some known.args.frame =
+          grind (here old mid known.args.frame (blank generics known) (blank_placed generics known) inside) in
+    let stays : kept_in known.args.self.new other ≡ kept_in mid other =
+          ap (λ it. kept_in it other) known.end-self ∙ known.rewrite.ensures.rest other occupied not_it in
+    elim (displaces old mid known.args.frame (blank generics known) (blank_placed generics known) refl inside other not_it) [
+      | inl same ↦ inl (stays ∙ same)
+      | inr (gone, place) ↦ inr (stays ∙ gone, place)
+      ]
+
 mod _ {𝓁} (generics : _) (known : ring-impl-Ring-M-rewrite-known-4 {𝓁} generics) where
   rewritten_placed : Placed known.args.self.old known.args.self.new known.args.frame known.borrow-entry.new
   rewritten_placed = record {
@@ -239,7 +256,8 @@ ring-impl-Ring-M-rewrite-returns-clause-lent generics known state kept =
           (lent_entry generics known) kept in
     (ap (λ it. it.tags) (sym is), ap (λ it. it.present) (sym is),
      known.row_mut-words.ensures.before ∙ ap (row known.args.self.old.words) known.place_of-place.ensures.value
-     ∙ ap (λ it. it.words) (sym is))
+     ∙ ap (λ it. it.words) (sym is),
+     ap (λ it. it.extra) (sym is))
 
 pub ring-impl-Ring-M-rewrite-returns-clause-kept {𝓁} : ring-impl-Ring-M-rewrite-returns-clause-kept-goal {𝓁}
 unfolding state_of
@@ -259,9 +277,9 @@ ring-impl-Ring-M-rewrite-returns-clause-others generics known =
 
 pub ring-impl-Ring-M-rewrite-returns-clause-rest {𝓁} : ring-impl-Ring-M-rewrite-returns-clause-rest-goal {𝓁}
 unfolding state_of
-ring-impl-Ring-M-rewrite-returns-clause-rest generics known state other kept not_it =
+ring-impl-Ring-M-rewrite-returns-clause-rest generics known other occupied not_it =
     let old = known.args.self.old in
-    let (_, same, _) = entry_of old known.args.frame known.element-value.value state (lent_entry generics known) kept in
+    let same : known.element-value.value.frame ≡ known.args.frame = grind (lent_entry generics known, occupied) in
     elim (displaces old known.args.self.new known.args.frame known.borrow-entry.new (rewritten_placed generics known)
         (ap (λ it. it.frame) known.end-entry ∙ same)
         (grind (known.place_of-place.ensures, known.ranges.self-invariant.sized)) other not_it) [

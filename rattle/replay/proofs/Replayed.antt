@@ -39,11 +39,11 @@ replayed-remove_absent-remove-requires generics known =
     at_bound sizes known.element-components.value.index (known.requires.unnamed-1 known.loop-i.i known.element-components.value found).0
 
 -- What `get` promises, once its result is known.
-gets_some : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} {it : A} → result ≡ Some it
+pub gets_some : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} {it : A} → result ≡ Some it
     → Gets Fits Picks result → Fits × Picks it
 gets_some {A} {Fits} {Picks} is gets = subst (Gets Fits Picks) is gets
 
-gets_none : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} → result ≡ None
+pub gets_none : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} → result ≡ None
     → Gets Fits Picks result → Fits → ⊥
 gets_none {A} {Fits} {Picks} is gets = subst (Gets Fits Picks) is gets
 

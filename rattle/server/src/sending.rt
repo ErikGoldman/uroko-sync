@@ -2,7 +2,7 @@
 
 use bandwidth::{Budget, Flushed, SharedBudget};
 use component::{ClientId, Components};
-use cue::Cues;
+use cue::PlayCues;
 use registry::Registry;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
@@ -35,7 +35,7 @@ fn stats_of(budget: &mut Budget) -> BandwidthStats {
     }
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     #[partial]
     pub(crate) fn flush_all<H: Host>(&mut self, registry: &Registry, host: &mut H) {
         for i in 0..self.clients.len() {
@@ -101,7 +101,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             host,
             tracer: &mut self.tracer,
             buffers: &mut self.buffers,
-            frame: self.frame,
+            frame: self.timeline.published(),
             input_ack,
             client_count,
             remaining,

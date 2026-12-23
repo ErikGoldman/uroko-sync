@@ -175,7 +175,7 @@ mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ
       ap (λ it. cond it (words_of frame.words.now (get_elem? components i)) None) there ∙ ap
           (words_of frame.words.now) found
 
-  unchanged : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+  pub unchanged : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
       → test_bit (bit_and current.present mask) i ≡ true → test_bit baseline.present i ≡ true → test_bit (slots / 2) i
           ≡ false
       → part baseline.words.now place ≡ part current.words.now place
@@ -185,14 +185,14 @@ mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ
                 i place found has) in
       equal_words _ _ alike
 
-  tags_there : test_bit slots 0 ≡ true → (0 < tag_count) × (current.tags < 2 ^ tag_count)
+  pub tags_there : test_bit slots 0 ≡ true → (0 < tag_count) × (current.tags < 2 ^ tag_count)
   tags_there is = (some tag_count tags_fit baseline_tags_fit, tags_fit)
     where
       some : (count : ℕ) → current.tags < 2 ^ count → baseline.tags < 2 ^ count → 0 < count
       some zero one other = absurd (grind only (is, changes.1, one, other))
       some (suc _) _ _ = omega
 
-  tags_same : test_bit slots 0 ≡ false → current.tags ≡ baseline.tags
+  pub tags_same : test_bit slots 0 ≡ false → current.tags ≡ baseline.tags
   tags_same is = grind only (is, changes.1)
 
   -- What is sent can be read.

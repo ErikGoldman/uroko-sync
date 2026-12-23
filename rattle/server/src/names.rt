@@ -1,0 +1,97 @@
+//! How one client knows the entities.
+
+use component::{ClientId, NetworkId};
+
+use crate::network_ids::{NetworkIds, WireId};
+
+#[derive(Clone, Copy, Default)]
+struct Name {
+    wire_id: Option<WireId>,
+    /// Another entity's update refers to this one since it was last sent, so the client should learn of it soon.
+    referred_to: bool,
+}
+
+/// The entities' names for one client, by slot. They are apart from `Tracked` so that writing an update, which can name
+/// other entities, can't change what the client is known to have of them.
+#[derive(Drop)]
+pub(crate) struct Names {
+    by_slot: Vec<Name>,
+    pub ids: NetworkIds,
+    /// The slots that got a wire id since this was last reported.
+    pub newly_named: Vec<u32>,
+}
+
+/// A slot that has no name, which a caller that grows the names with the slots never gives, is ignored.
+impl Names {
+    pub fn new() -> Names {
+        Names { by_slot: Vec::new(), ids: NetworkIds::new(), newly_named: Vec::new() }
+    }
+
+    pub fn grow(&mut self, slots: usize) {
+        for _ in self.by_slot.len()..slots {
+            self.by_slot.push(Name::default());
+        }
+    }
+
+    /// The entity's wire id, which it gets now if it has none. None if there are no more numbers.
+    pub fn wire_id_for(&mut self, slot: u32) -> Option<u32> {
+        let name = self.by_slot.get_mut(slot as usize)?;
+        if let Some(id) = name.wire_id {
+            return Some(id.number);
+        }
+        let id = self.ids.allocate()?;
+        name.wire_id = Some(id);
+        self.newly_named.push(slot);
+        Some(id.number)
+    }
+
+    pub fn network_id_of(&self, slot: u32, client: ClientId) -> NetworkId {
+        match self.by_slot.get(slot as usize) {
+            Some(Name { wire_id: Some(id), .. }) => NetworkId::new(client, id.number, id.version),
+            _ => NetworkId::NONE,
+        }
+    }
+
+    pub fn note_reference(&mut self, slot: u32)
+        ensures noted { slot < length self.old.by_slot → specs.is_referred_to self.new slot ≡ true }
+        ensures others {
+            (other : ℕ) → (other ≡ slot → ⊥) → specs.is_referred_to self.new other ≡ specs.is_referred_to self.old other
+        }
+    {
+        if let Some(name) = self.by_slot.get_mut(slot as usize) {
+            name.referred_to = true;
+        }
+    }
+
+    pub fn note_sent(&mut self, slot: u32)
+        ensures done { specs.is_referred_to self.new slot ≡ false }
+        ensures others {
+            (other : ℕ) → (other ≡ slot → ⊥) → specs.is_referred_to self.new other ≡ specs.is_referred_to self.old other
+        }
+    {
+        if let Some(name) = self.by_slot.get_mut(slot as usize) {
+            name.referred_to = false;
+        }
+    }
+
+    pub fn is_referred_to(&self, slot: u32) -> bool
+        ensures { result ≡ specs.is_referred_to self.now slot }
+    {
+        match self.by_slot.get(slot as usize) {
+            Some(name) => name.referred_to,
+            None => false,
+        }
+    }
+
+    /// Takes the entity's name away, and returns the wire id that it had. The id isn't free yet.
+    pub fn forget(&mut self, slot: u32) -> Option<WireId> {
+        let name = self.by_slot.get_mut(slot as usize)?;
+        std::mem::take(name).wire_id
+    }
+
+    pub fn forget_all(&mut self) {
+        for name in self.by_slot.iter_mut() {
+            *name = Name::default();
+        }
+    }
+}

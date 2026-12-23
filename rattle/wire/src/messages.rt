@@ -103,7 +103,8 @@ impl Protocol {
 
     /// How many bits come before the records of an update.
     pub fn update_header_bits(self) -> usize
-        ensures {
+        ensures size { result ≡ self.packet_id_bits + 83 }
+        ensures is {
             (message : _) (header : _)
             → result ≡ length (specs.message message ++ specs.update_header self.packet_id_bits header)
         }

@@ -97,7 +97,9 @@ impl<'a> NewEntity<'a> {
 
 /// The value that the words stand for. Panics if the codec's values haven't so many words.
 #[partial]
-pub(crate) fn load_value<S: SyncCodec>(codec: &S, words: &[u32]) -> S::Value {
+pub(crate) fn load_value<S: SyncCodec>(codec: &S, words: &[u32]) -> S::Value
+    ensures { result ≡ S-SyncCodec.restored codec.now (S-Quantized-Words.loaded words.now) }
+{
     let size = <S::Quantized as Words>::count();
     assert!(words.len() == size && size < usize::MAX, "the codec is that of the component");
     codec.dequantize(<S::Quantized as Words>::load(words))

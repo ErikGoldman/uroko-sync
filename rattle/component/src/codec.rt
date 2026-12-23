@@ -5,6 +5,8 @@ use codec::DecodeError;
 
 use crate::{References, Words};
 
+ghost { from RattleIeee.Float use Float };
+
 /// The frames that a value and its baseline are from, for codecs that extrapolate between them. `baseline` is 0 if
 /// there is no baseline.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +40,11 @@ pub trait SyncCodec: Drop {
     /// Which values mean the same on both sides, and so read back as they were written. A value that refers to an entity
     /// doesn't: its bits depend on what the receiver calls that entity, and it is read as the receiver's own.
     ghost portable: { Self → Self-Quantized → Bool };
+    /// Whether `interpolate` can make the last value of the two before it and of how far to go from one to the other. A
+    /// codec that says so knows it of what is displayed.
+    ghost interpolates: { Self → (from to : Self-Quantized) → (alpha : Float) → Self-Quantized → Bool } = {
+        λ _ _ _ _ _. true
+    };
 
     const HAS_REFERENCES: bool = false;
     const INTERPOLATES: bool = false;
@@ -81,7 +88,9 @@ pub trait SyncCodec: Drop {
         }
         ensures decoded_fits { specs.IfOk (Fits self.now) result };
 
-    fn interpolate(&self, from: Self::Quantized, to: Self::Quantized, alpha: f32) -> Self::Quantized {
+    fn interpolate(&self, from: Self::Quantized, to: Self::Quantized, alpha: f32) -> Self::Quantized
+        ensures { interpolates self.now from to alpha result ≡ true }
+    {
         let _ = (to, alpha);
         from
     }

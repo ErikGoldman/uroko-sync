@@ -17,6 +17,7 @@ pub fn read_full<C: Components, R: References>(
     out: &mut FrameData,
 ) -> Result<u64, DecodeError>
     requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    ensures fits { length out.new.words ≡ archetype.now.words }
     ensures reads_back {
         (as_mask : Bool) (slots tags : ℕ) (words : List ℕ) (rest : List Bool)
         → slots < 2 ^ (length archetype.now.components + 1)

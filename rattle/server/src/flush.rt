@@ -1,25 +1,31 @@
-use std::collections::BinaryHeap;
 use std::num::MaybeNan;
 
 use bandwidth::Flushed;
 use bit_buffer::BitBuffer;
 use component::Components;
 use cue::Cues;
-use record::{
-    Sent, StateKind, destroy_record_bits, write_cue, write_delta, write_destroy, write_full, write_no_more_cues,
-    write_update_start,
-};
+use record::{destroy_record_bits, write_cue, write_destroy, write_no_more_cues};
 use registry::Registry;
 use trace::Tracer;
-use wire::{BASELINE_RETENTION, Message, UpdateHeader, write_message, write_update_header};
+use wire::{Message, UpdateHeader, write_message, write_update_header};
 
 use crate::frames::{FrameId, FramePool};
 use crate::host::{Event, Host};
 use schema::{Schema, guarded};
 use crate::options::ServerOptions;
 use crate::packets::SentRecord;
+use crate::pending_cues::PendingCue;
 use crate::replication::{ClientReferences, Replication};
+use crate::send_queue::SendQueue;
+use crate::update::{About, baseline_for, write_state};
 use crate::world::World;
+
+ghost { from native.List use get_elem? };
+ghost { from std.List use Mem };
+ghost { from Rattle.server.types use Fits, NoBudget, OverBudget, OverMtu, TooBig, Written };
+
+/// A packet says how many records it has in 16 bits.
+const MOST_RECORDS: usize = u16::MAX as usize;
 
 /// How much longer an entity seems to have waited if another one refers to it.
 const REFERRED_TO_BOOST: f32 = f32::MAX / 2.0;
@@ -27,8 +33,8 @@ const REFERRED_TO_BOOST: f32 = f32::MAX / 2.0;
 /// The memory that flushes use, one after another.
 #[derive(Drop)]
 pub(crate) struct FlushBuffers {
-    /// The updates to send, as `rank` orders them.
-    candidates: Vec<u64>,
+    /// The updates to send, by their places in the client's queue.
+    candidates: SendQueue,
     destroy_order: Vec<u32>,
     records: BitBuffer,
     pub sent: Vec<SentRecord>,
@@ -41,7 +47,7 @@ pub(crate) struct FlushBuffers {
 impl FlushBuffers {
     pub fn new() -> FlushBuffers {
         FlushBuffers {
-            candidates: Vec::new(),
+            candidates: SendQueue::new(),
             destroy_order: Vec::new(),
             records: BitBuffer::new(),
             sent: Vec::new(),
@@ -78,9 +84,23 @@ enum Fit {
     OverMtu(usize),
 }
 
+/// What became of an entity that a flush came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// It is among the records that the flush sends.
+    Written,
+    /// The client may see nothing of it, or it is gone.
+    Unseen,
+    NoBudget,
+    /// It is bigger than a whole packet may be. That was reported.
+    TooBig,
+}
+
 impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     #[partial]
-    pub fn run(mut self, client: &mut Replication) -> Flushed {
+    pub fn run(mut self, client: &mut Replication) -> Flushed
+        ensures { specs.StaysUnsent self.frame client.old.entities.tracked client.new.entities.tracked }
+    {
         client.flushes = client.flushes.saturating_add(1);
         client.entities.expire_cues(self.frame);
         self.collect_updates(client);
@@ -104,7 +124,18 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
 
     /// Lets every entity that has an unsent change wait one tick longer, and collects those that may be sent.
     #[partial]
-    fn collect_updates(&mut self, client: &mut Replication) {
+    fn collect_updates(&mut self, client: &mut Replication)
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures offers {
+            specs.OffersUpTo client.new.entities.queue.listed client.new.entities.tracked
+              (specs.places_in self.new.buffers.old.candidates) (min (length client.old.entities.queue.listed) (2 ^ 32 - 1))
+        }
+        ensures unsent { specs.StaysUnsent self.old.frame client.old.entities.tracked client.new.entities.tracked }
+        ensures ranks {
+            specs.RankedByWaits client.new.entities.names client.new.entities.queue.listed client.new.entities.tracked self.new.buffers.old.candidates
+        }
+        ensures frame { self.new.frame ≡ self.old.frame }
+    {
         self.buffers.candidates.clear();
         // A slot is queued once, and there are fewer slots than this.
         for i in 0..client.entities.queue.listed.len().min(u32::MAX as usize) {
@@ -119,17 +150,37 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
                 continue;
             }
             let most = MaybeNan::<f32>::new(f32::MAX);
+            let is_referred_to = client.entities.names.is_referred_to(slot);
             let tracked = client.entities.tracked_mut(slot);
             tracked.waited = (tracked.waited + MaybeNan::<f32>::new(priority)).min(most);
-            let boost = MaybeNan::<f32>::new(if tracked.referred_to { REFERRED_TO_BOOST } else { 0.0 });
-            self.buffers.candidates.push(rank((tracked.waited + boost).min(most), i as u32));
+            self.buffers.candidates.add(wait_compared(tracked.waited, is_referred_to), i as u32);
         }
     }
 
     /// The last decision's priority, or a new one's if it is time for that. An entity that isn't sent is asked about at
     /// every tick.
     #[partial]
-    fn priority_of(&mut self, client: &mut Replication, slot: u32) -> f32 {
+    fn priority_of(&mut self, client: &mut Replication, slot: u32) -> f32
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+        }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures decided {
+            (tracked : _) → get_elem? client.old.entities.tracked slot ≡ Some tracked
+            → (now : _) × (get_elem? client.new.entities.tracked slot ≡ Some now) × (now.priority ≡ Some result)
+              × (specs.IsUnsent now → specs.IsUnsent tracked)
+        }
+        ensures others {
+            (other : ℕ) → (other ≡ slot → ⊥)
+            → get_elem? client.new.entities.tracked other ≡ get_elem? client.old.entities.tracked other
+        }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures names { client.new.entities.names ≡ client.old.entities.names }
+        ensures unsent { specs.StaysUnsent self.old.frame client.old.entities.tracked client.new.entities.tracked }
+    {
         let interval = self.options.decision_interval_frames;
         let is_due = interval == 0 || slot % interval == self.frame % interval;
         let tracked = client.entities.tracked_mut(slot);
@@ -140,17 +191,19 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         }
         let decision = self.host.decide(client.client, self.world.slots.get(slot).entity);
         assert!(!decision.priority.is_nan());
-        let has_new_components = decision.components & !tracked.component_mask != 0;
-        tracked.priority = Some(decision.priority);
-        tracked.component_mask = decision.components;
-        if has_new_components {
-            tracked.give_up_baseline(&mut self.world.frames);
-        }
+        tracked.decide(decision.priority, decision.components, &mut self.world.frames);
         decision.priority
     }
 
     #[partial]
-    fn write_destroys(&mut self, client: &mut Replication, flushed: &mut Flushed) {
+    fn write_destroys(&mut self, client: &mut Replication, flushed: &mut Flushed)
+        requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
+        ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
+        ensures options { self.new.options ≡ self.old.options }
+        ensures same_run {
+            (self.new.frame ≡ self.old.frame) × (client.new.entities.tracked ≡ client.old.entities.tracked)
+        }
+    {
         let width = self.options.protocol.network_ids();
         for i in 0..self.buffers.destroy_order.len() {
             let Some(&place) = self.buffers.destroy_order.get(i) else {
@@ -158,7 +211,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             };
             let place = place as usize;
             let destroy = *client.destroys.pending.get(place).expect("the order is of the pending destroys");
-            match self.make_room(client, destroy_record_bits(destroy.network_id, width)) {
+            match self.make_room(client, destroy_record_bits(destroy.id.number, width)) {
                 Fit::Fits => {}
                 Fit::OverBudget => {
                     flushed.stopped_for_budget = true;
@@ -166,50 +219,101 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
                 }
                 Fit::OverMtu(_) => continue,
             }
-            let destroy = client.destroys.pending.get_mut(place).expect("the order is of the pending destroys");
-            destroy.frame = self.frame;
-            destroy.sent_in = client.flushes;
-            let destroy = *destroy;
-            write_destroy(&mut self.buffers.records, destroy.network_id, width);
-            self.buffers.sent.push(SentRecord { entity: destroy.entity, destroys: true });
+            let sent = client.destroys.pending.get_mut(place).expect("the order is of the pending destroys");
+            sent.sent_in = client.flushes;
+            write_destroy(&mut self.buffers.records, destroy.id.number, width);
+            self.buffers.sent.push(SentRecord { entity: destroy.entity, destroys: Some(destroy.id) });
             self.trace_destroy(client.client, destroy);
         }
     }
 
     #[partial]
-    fn write_updates(&mut self, client: &mut Replication, flushed: &mut Flushed) {
-        let mut heap = BinaryHeap::from(std::mem::take(&mut self.buffers.candidates));
+    fn write_updates(&mut self, client: &mut Replication, flushed: &mut Flushed)
+        requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
+        ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
+        ensures options { self.new.options ≡ self.old.options }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures longest_first { specs.TookFirst self.old.buffers.old.candidates self.new.buffers.old.candidates }
+        ensures finishes {
+            (flushed.new.stopped_for_budget ≡ true)
+            ⊎ ((place : ℕ) → Mem place (specs.places_in self.new.buffers.old.candidates) → ⊥)
+        }
+        ensures unsent { specs.StaysUnsent self.old.frame client.old.entities.tracked client.new.entities.tracked }
+    {
         let mut refusals: usize = 0;
-        while let Some(ranked) = heap.pop() {
-            let slot = *client.entities.queue.listed.get(place_in(ranked)).expect("candidates are queued");
-            let Some(data) = self.serialize(client, slot) else {
-                continue;
-            };
-            self.trace_newly_named(client);
-            match self.make_room(client, self.buffers.update.bit_size()) {
-                Fit::Fits => {
-                    self.trace_update(client, slot, data);
-                    self.add_update(client, slot, data);
-                }
-                Fit::OverBudget => {
-                    self.world.frames.release(data);
-                    flushed.stopped_for_budget = true;
-                    refusals = refusals.saturating_add(1);
-                    if refusals >= self.options.max_budget_refusals {
-                        break;
-                    }
-                }
-                Fit::OverMtu(packet_bytes) => {
-                    self.world.frames.release(data);
-                    self.report_too_big(client, slot, packet_bytes);
+        // Each place comes out once and the queue stays as it is, so no entity is written twice.
+        while let Some(place) = self.buffers.candidates.pop() {
+            let slot = *client.entities.queue.listed.get(place).expect("candidates are queued");
+            if self.write_entity(client, slot) == Outcome::NoBudget {
+                flushed.stopped_for_budget = true;
+                refusals = refusals.saturating_add(1);
+                if refusals >= self.options.max_budget_refusals {
+                    break;
                 }
             }
         }
-        self.buffers.candidates = heap.into_vec();
+    }
+
+    /// Adds the entity's update to the records, unless it doesn't fit or there is nothing to say of it.
+    #[partial]
+    fn write_entity(&mut self, client: &mut Replication, slot: u32) -> Outcome
+        requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
+        ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
+        ensures options { self.new.options ≡ self.old.options }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures unsent { specs.StaysUnsent self.old.frame client.old.entities.tracked client.new.entities.tracked }
+        ensures written {
+            (tracked : _) → result ≡ Written → get_elem? client.old.entities.tracked slot ≡ Some tracked
+            → (now : _) × (id : _) × (before : _) × (get_elem? client.new.entities.tracked slot ≡ Some now)
+              × specs.SendsFrom tracked now id self.old.frame
+              × (self.new.buffers.old.records ≡ specs.append before self.new.buffers.old.update.bits)
+        }
+        ensures over_budget {
+            result ≡ NoBudget
+            → specs.Fits self.new.options.now self.new.remaining
+                (length self.new.buffers.old.records.bits + length self.new.buffers.old.update.bits) → ⊥
+        }
+        ensures too_big {
+            result ≡ TooBig
+            → self.old.options.now.mtu_bytes < specs.packet_size self.old.options.now (length self.new.buffers.old.update.bits)
+        }
+    {
+        let Some(data) = self.serialize(client, slot) else {
+            return Outcome::Unseen;
+        };
+        self.trace_newly_named(client);
+        match self.make_room(client, self.buffers.update.bit_size()) {
+            Fit::Fits => {
+                self.trace_update(client, slot, data);
+                self.add_update(client, slot, data);
+                Outcome::Written
+            }
+            Fit::OverBudget => {
+                self.world.frames.release(data);
+                Outcome::NoBudget
+            }
+            Fit::OverMtu(packet_bytes) => {
+                self.world.frames.release(data);
+                self.report_too_big(client, slot, packet_bytes);
+                Outcome::TooBig
+            }
+        }
     }
 
     #[partial]
-    fn report_too_big(&mut self, client: &Replication, slot: u32, packet_bytes: usize) {
+    fn report_too_big(&mut self, client: &Replication, slot: u32, packet_bytes: usize)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+        }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         self.log_too_big(client.client, slot, packet_bytes);
         let entry = self.world.slots.get(slot);
         self.host.event(Event::UpdateExceedsMtu {
@@ -221,64 +325,118 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     }
 
     #[partial]
-    fn add_update(&mut self, client: &mut Replication, slot: u32, data: FrameId) {
+    fn add_update(&mut self, client: &mut Replication, slot: u32, id: FrameId)
+        requires room {
+            specs.Fits self.old.options.now self.old.remaining
+              (length self.old.buffers.old.records.bits + length self.old.buffers.old.update.bits)
+        }
+        ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
+        ensures options { self.new.options ≡ self.old.options }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures appends {
+            (self.new.buffers.old.records ≡ specs.append self.old.buffers.old.records self.old.buffers.old.update.bits)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+        }
+        ensures sends {
+            (tracked : _) → get_elem? client.old.entities.tracked slot ≡ Some tracked
+            → (now : _) × (get_elem? client.new.entities.tracked slot ≡ Some now) × specs.SendsFrom tracked now id self.old.frame
+        }
+        ensures records {
+            (tracked : _) → get_elem? client.old.entities.tracked slot ≡ Some tracked
+            → (now : _) × (get_elem? client.new.entities.tracked slot ≡ Some now) × (now.component_mask ≡ tracked.component_mask)
+              × ((other : _) → specs.IsUsable now other → specs.IsUsable tracked other ⊎ (other ≡ id))
+        }
+        ensures frames { specs.KeepsOrDrops self.old.world.old.frames self.new.world.old.frames }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures unsent { specs.StaysUnsent self.old.frame client.old.entities.tracked client.new.entities.tracked }
+    {
         let buffers = &mut *self.buffers;
         buffers.records.write_buffer_bits(&buffers.update);
-        buffers.sent.push(SentRecord { entity: self.world.slots.get(slot).entity, destroys: false });
+        buffers.sent.push(SentRecord { entity: self.world.slots.get(slot).entity, destroys: None });
         let frames = &mut self.world.frames;
         let tracked = client.entities.tracked_mut(slot);
-        if tracked.baseline.is_some() && !can_be_delta(tracked.baseline, data, frames) {
-            tracked.give_up_baseline(frames);
-        }
-        tracked.record_sent(data, self.frame, BASELINE_RETENTION, frames);
+        let is_whole = match frames.view(id) {
+            Some(state) => baseline_for(frames, tracked.baseline(), state).is_none(),
+            None => true,
+        };
+        tracked.record_update(id, is_whole, self.frame, frames);
+        client.entities.names.note_sent(slot);
     }
 
     /// Writes the entity's update to `update`, and returns the frame that it says. None if the client may see nothing
     /// of the entity, or if it is gone since the last tick.
     #[partial]
-    fn serialize(&mut self, client: &mut Replication, slot: u32) -> Option<FrameId> {
+    fn serialize(&mut self, client: &mut Replication, slot: u32) -> Option<FrameId>
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+        }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures says {
+            (id tracked : _) → result ≡ Some id → get_elem? client.old.entities.tracked slot ≡ Some tracked
+            → specs.Serializes (C-Components.portable self.old.schema.now.components)
+                (specs.encoded_at (C-Components.encoded self.old.schema.now.components)) self.new.world.old.frames tracked
+                self.old.frame id self.new.buffers.old.update
+        }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures tracked { client.new.entities.tracked ≡ client.old.entities.tracked }
+    {
         if !guarded::has(self.registry, self.schema.replicated.id(), self.world.slots.get(slot).entity) {
             return None;
         }
-        let baseline = client.entities.tracked(slot).baseline;
+        let tracked = client.entities.tracked(slot);
+        let (baseline, mask) = (tracked.baseline(), tracked.component_mask);
         let data = self.world.frame_for(self.registry, self.schema, client.client, slot, self.frame, baseline)?;
-        let number = client.entities.wire_id_for(slot).expect("no more entities are replicated than there are wire ids");
-        let mask = client.entities.tracked(slot).component_mask;
+        let number = client.entities.names.wire_id_for(slot).expect("no more entities are replicated than there are wire ids");
         let id = self.world.slots.get(slot).archetype;
         let archetype = self.schema.archetype(id).expect("a slot's archetype is the schema's");
         let width = self.options.protocol.network_ids();
-        let current = Sent { frame: self.frame, data: self.world.frames.view(data).expect("the frame was just made") };
-        assert!(current.data.words.len() == archetype.words(), "a frame has its archetype's words");
+        let state = self.world.frames.view(data).expect("the frame was just made");
+        assert!(state.words.len() == archetype.words(), "a frame has its archetype's words");
+        let known = baseline_for(&self.world.frames, baseline, state);
+        if let Some(known) = known {
+            assert!(known.data.words.len() == archetype.words(), "a frame has its archetype's words");
+        }
+        let about = About { wire_id: number, width, archetype_id: id, archetype, frame: self.frame, mask };
         let mut references =
-            ClientReferences { slots: &self.world.slots, entities: &mut client.entities, width, source: slot };
+            ClientReferences { slots: &self.world.slots, names: &mut client.entities.names, width, source: slot };
         let out = &mut self.buffers.update;
-        let components = &self.schema.components;
         out.clear();
-        match baseline {
-            Some(baseline) if can_be_delta(Some(baseline), data, &self.world.frames) => {
-                let known = self.world.frames.get(baseline).expect("a baseline is kept");
-                assert!(known.data.words.len() == archetype.words(), "a frame has its archetype's words");
-                write_update_start(out, number, width, self.frame, StateKind::DeltaFrom(known.frame));
-                let before = Sent { frame: known.frame, data: known.data.view() };
-                write_delta(out, components, archetype, current, before, mask, &mut references);
-            }
-            _ => {
-                write_update_start(out, number, width, self.frame, StateKind::Full(id));
-                write_full(out, components, archetype, current, mask, &mut references);
-            }
-        }
-        let cues = &client.entities.tracked(slot).cues.as_slice();
-        for i in 0..cues.len() {
-            write_cue(out, self.frame, cues[i].frame, cues[i].kind as usize, &cues[i].value);
-        }
-        write_no_more_cues(out);
+        write_state(out, &self.schema.components, about, state, known, &mut references);
+        write_cues(out, self.frame, client.entities.tracked(slot).cues.as_slice());
         Some(data)
     }
 
     /// Sends the records so far if the packet has no room for so many more bits, and says whether there is room then.
     #[partial]
-    fn make_room(&mut self, client: &mut Replication, bits: usize) -> Fit {
-        if !self.buffers.records.is_empty() && self.packet_bytes_with(bits) > self.options.mtu_bytes {
+    fn make_room(&mut self, client: &mut Replication, bits: usize) -> Fit
+        requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
+        ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
+        ensures options { self.new.options ≡ self.old.options }
+        ensures fits {
+            result ≡ Fits
+            → specs.Fits self.new.options.now self.new.remaining (length self.new.buffers.old.records.bits + bits)
+        }
+        ensures over_budget {
+            result ≡ OverBudget
+            → specs.Fits self.new.options.now self.new.remaining (length self.new.buffers.old.records.bits + bits) → ⊥
+        }
+        ensures too_big {
+            (size : ℕ) → result ≡ OverMtu size → self.old.options.now.mtu_bytes < specs.packet_size self.old.options.now bits
+        }
+        ensures update { self.new.buffers.old.update ≡ self.old.buffers.old.update }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures tracked { client.new.entities.tracked ≡ client.old.entities.tracked }
+    {
+        let is_full = self.buffers.sent.len() >= MOST_RECORDS || self.packet_bytes_with(bits) > self.options.mtu_bytes;
+        if !self.buffers.records.is_empty() && is_full {
             self.send_records(client);
         }
         let packet_bytes = self.packet_bytes_with(bits);
@@ -291,14 +449,31 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         }
     }
 
-    fn packet_bytes_with(&self, bits: usize) -> usize {
+    fn packet_bytes_with(&self, bits: usize) -> usize
+        ensures { result ≡ specs.packet_size self.now.options.now (length self.now.buffers.old.records.bits + bits) }
+    {
         let header_bits = self.options.protocol.update_header_bits();
         header_bits.saturating_add(self.buffers.records.bit_size()).saturating_add(bits).div_ceil(8)
     }
 
     /// Sends the records as one packet, for which `make_room` has left enough of the budget.
     #[partial]
-    fn send_records(&mut self, client: &mut Replication) {
+    fn send_records(&mut self, client: &mut Replication)
+        requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
+        ensures sent { length self.new.buffers.old.records.bits ≡ 0 }
+        ensures spends {
+            (length self.old.buffers.old.records.bits ≡ 0 → ⊥)
+            → self.new.remaining
+                + specs.charge self.old.options.now (specs.packet_size self.old.options.now (length self.old.buffers.old.records.bits))
+              ≡ self.old.remaining
+        }
+        ensures same { (self.new.options ≡ self.old.options) × (self.new.buffers.old.update ≡ self.old.buffers.old.update) }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures same_run {
+            (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures tracked { client.new.entities.tracked ≡ client.old.entities.tracked }
+    {
         if self.buffers.records.is_empty() {
             return;
         }
@@ -317,7 +492,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         write_update_header(&mut buffers.packet, self.options.protocol, header);
         buffers.packet.write_buffer_bits(&buffers.records);
 
-        let charged_bytes = self.options.charged_bytes(buffers.packet.byte_size());
+        let charged_bytes = self.options.charged_bytes(buffers.packet.bit_size().div_ceil(8));
         if let Some(given_up) = client.packets.add(self.frame, charged_bytes, &buffers.sent) {
             client.count_as_lost(given_up, self.frame, self.options);
         }
@@ -332,23 +507,19 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     }
 }
 
-/// Whether the client's baseline has the same components as the data.
-fn can_be_delta(baseline: Option<FrameId>, data: FrameId, frames: &FramePool) -> bool {
-    match baseline {
-        Some(baseline) => match (frames.view(baseline), frames.view(data)) {
-            (Some(known), Some(new)) => known.present == new.present,
-            _ => false,
-        },
-        None => false,
+fn write_cues(out: &mut BitBuffer, frame: u32, cues: &[PendingCue])
+    ensures { (bits : _) × (out.new ≡ specs.append out.old bits) }
+{
+    for i in 0..cues.len() {
+        write_cue(out, frame, cues[i].frame, cues[i].kind as usize, &cues[i].value);
     }
+    write_no_more_cues(out);
 }
 
-/// Orders by how long updates have waited, and those that have waited as long by their place in the queue. The bits of
-/// positive floats are in the order of the floats.
-fn rank(waited: MaybeNan<f32>, place: u32) -> u64 {
-    (waited.to_bits() as u64) << 32 | (u32::MAX - place) as u64
-}
-
-fn place_in(ranked: u64) -> usize {
-    (u32::MAX - (ranked % (1 << 32)) as u32) as usize
+/// How long an entity has waited as the send queue sees it.
+fn wait_compared(waited: MaybeNan<f32>, is_referred_to: bool) -> MaybeNan<f32>
+    ensures { result ≡ specs.wait_compared waited is_referred_to }
+{
+    let boost = MaybeNan::<f32>::new(if is_referred_to { REFERRED_TO_BOOST } else { 0.0 });
+    (waited + boost).min(MaybeNan::<f32>::new(f32::MAX))
 }

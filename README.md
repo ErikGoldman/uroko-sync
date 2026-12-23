@@ -26,8 +26,9 @@ What sets it apart:
 - **Codecs with laws.** A component's codec states which bits it writes, with a baseline or without, and proves that
   reading them gives the value back. The library relies on that law rather than on tests of each codec.
 - **Wire compatible with the C++ library, bit for bit.** Packets, `.ktrace` trace files and replay recordings are the
-  same, so a C++ client can play against a Rattle server. Differential tests
-  run both libraries on thousands of seeded sessions and compare every packet.
+  same, so a C++ client can play against a Rattle server if both are set to the same widths of ids (see
+  [below](#wire-compatibility-with-c)). Differential tests run both libraries on seeded sessions and compare every
+  packet.
 - **Bandwidth-aware.** Each client has a byte budget, which can adapt to loss and latency. Changed entities are sent by
   priority, as deltas against the last state that the client acknowledged, and a host can decide for each client and
   entity whether to send it, how much weight it gets, and which of its components go.
@@ -228,7 +229,7 @@ The example is proved the same way the library is, and it shows what that takes:
 ## What is formally proved
 
 These library crates are proved when they build: `quantize`, `wire`, `component`, `cue`, `schema`, `record`,
-`bandwidth`, `clock`, `trace`, `server`, `client`, `replay` and `link`. Each is `#![total]`, and none is built with
+`bandwidth`, `clock`, `trace`, `server`, `client`, `replay`, `link` and `agreement`. Each is `#![total]`, and none is built with
 `proved = False`, `unproved` or `axioms`, or has a module in Rattle's unchecked Rust dialect.
 
 - **Safety and termination.** No undefined behaviour, overflow or out-of-bounds access. Every function ends and
@@ -246,26 +247,172 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   append, for a whole state (as a mask or as a list) and for a delta. Its readers, given those bits, are proved to
   return the same slots, the sender's tags and the sender's words for every component sent, and to leave the bits that
   follow. A component left out of a delta because it hadn't changed is the sender's too. This assumes that each value
-  can be sent by its codec (`portable`), that the client has the baseline that the server encoded against, and that
-  no bit of `present` is past the archetype's components. The contracts of `server` and `client` don't prove those.
+  can be sent by its codec (`portable`) and that no bit of `present` is past the archetype's components.
+- **Lost packets can't corrupt an entity.** `client_has_what_was_sent` (`server/specs/Lemmas/Exchange.antt`): whatever
+  the link loses, repeats, delays or reorders, and whichever packets the client says that it got, a state that the
+  client has of an entity in a frame is what the server sent of it in that frame, for the components that the client
+  may see. Its steps are what the contracts of the code say:
+  - The server writes just the bits of the update, whole or relative to the client's own baseline (`Flush::serialize`),
+    and records it (`add_update`). An acknowledgement can only choose a baseline among the updates that were sent. A
+    baseline is still what was sent, since the id of a pooled frame names that frame or nothing, for good.
+  - The client keeps the state that it reads under the frame of the packet, and what it has of other entities and frames
+    stays or is forgotten (`take_whole`, `take_changes`). A delta whose baseline it lacks is refused and changes nothing.
+
+  That the server and the client only ever do these steps, and that an entity is sent at most once in a frame, is by
+  their code and not by a theorem about a whole run. Nor is there one of progress: that a client that hears enough
+  catches up is only tested.
+- **What is shown in the registry.** When the client shows a state, the local entity has just that state's tags and
+  components, as the codecs restore them. This is so for each entity at the moment when it is shown, if nobody but the
+  client wrote its replicated components since the last one; a cue that is played later in the tick may change them.
+- **Simulating again.** After a misprediction, each entity starts from the server's state for its own frame, or else
+  from what is known of the frame that all go back to. The host's `resimulate` then runs once for each later frame, in
+  order, with that frame in the registry, and what is kept as the prediction of a frame is what the registry had. What
+  `resimulate` does is the host's to say, with the ghost `Resimulates`.
+- **What the display shows** (`update_display`, `client/specs/Display.antt`). The whole display stays as it was if there is
+  a buffered entity that can't be shown at all. Otherwise every sample is of an entity that the client knows, and its
+  words are those of the states that its `source` names:
+  - `Buffered`: the state of the frame before the time to show and, if there is one, that of the very next frame.
+    `frame` is the whole part of the time, and `alpha` the single float that is nearest to the rest of it, from 0 to 1.
+  - `Predicted`: what was displayed of the last two predicted frames, which is what is predicted for them unless it
+    leads there from what was shown before a correction.
+  - `Live`: what the registry has.
+  - `Previous` and `LatestBuffered` are old on purpose, and only used if nothing is known of the moment.
+
+  A component that both states have, and that is interpolated, is what the codec's `interpolate` makes of the two, of
+  which the codec can say more with the ghost `interpolates`. An error that is still fading out is added to it.
 - **What the client keeps.**
   - Its names for entities agree: a wire id, a local entity or the id of an entity that outlived its wire id leads
     either nowhere or to the entity that has it, no free index is in use, and there is a replica for each name.
   - A state that the server may still use as a baseline outlasts the frames that come after it.
   - After a buffered entity's state arrives, every frame since the last one is known, as far back as the buffer goes
     (for states of the archetype's size, which a decoded state has).
-  - A prediction that is kept, and that the server's state doesn't roll back, had its tags and components. Whether each value was near enough is the
-    codec's `should_roll_back`.
+  - A prediction that is kept, and that the server's state doesn't roll back, had its tags and components. Whether each
+    value was near enough is the codec's `should_roll_back`.
   - A rollback goes back at least as far as each mispredicted entity needs, and leaves none on the list.
   - An answer from a server that comes late can't undo a ready connection.
+- **Cues.** On the server, a cue is sent with its entity's updates until an update from its frame or later is
+  acknowledged, or it expires: neither takes away another cue, and nothing that should go is kept. On the client, a cue
+  is only played if its codec's `same` tells it apart from every cue of its frame that the entity is remembered to have
+  played. A codec can say more of such cues with the ghost `differ`. Unless it is refused, as there is no entity to play
+  it on or its codec's `play` says no, a cue that came is among the played ones afterwards, and confirmed if it came
+  from the server. When an update for a buffered entity is taken in, those of its cues whose frames weren't shown yet
+  join the ones that wait, in order, and none that waited is lost. Once a frame is shown, exactly the cues of later
+  frames still wait, in order. Every other cue that waited, and every cue of an update that doesn't have to wait,
+  however late it is, was given to its codec's `play`, in order, unless one that is the same was played before or its
+  entity isn't there (`play_due_cues`, `play_decoded_cues`, `play_cues_through`). What a codec's `play` does is the
+  codec's to say, with the ghost `Plays`. Whether a frame is shown at all isn't part of this.
+- **The client has the server's baseline** (`client_has_the_baseline`, `record/specs/Lemmas/Baselines.antt`). Whatever
+  is lost, repeated, late or out of order in either direction, the client has the state that the server's next update of
+  an entity is relative to. So it can read that update if it comes before a later one, and no entity is stuck for want
+  of a baseline. `rattle/agreement/specs/Lib.antt` states it of the server's `Tracked` and the client's `Received`
+  themselves, for any run of the steps that their functions' contracts allow. Only those functions can change that
+  state, as its fields are private to them. The server's frame never goes back (`Timeline`): it only goes on by one, or
+  to a frame that a caller gives, and `publish_frame` and `skip_to` panic if that is an earlier one. The client can only
+  acknowledge a `TakenIn`, which only `Client::take_records` makes, once it has taken in every record of the update.
+  Each frame that is published is later than the last one (`Timeline::publish`), and what a flush sends is of the last
+  one published. But a caller may call `flush` twice for one client in a frame, as servers that share a budget do. That
+  is known to fail if the client may see more of an entity at the second one than at the first (an ignored test in
+  `rattle/tests/stress/src/baseline_recovery.rt`). Nor can it be proved that the link delivers an acknowledgement before
+  its packet's id is used again.
+- **An acknowledgement counts for one packet, once** (`SentPackets`). It counts for the last packet that had its id, with
+  the frame and the records that were sent in it. Once it was taken, or the server gave the packet up, another
+  acknowledgement of that id counts for nothing until a new packet has it.
+- **One round trip that comes through is enough** (`one_round_trip_is_enough`, `agreement/specs/Lib.antt`). However much
+  was lost before, the next update that the server sends of an entity is later than all that the client has of it, and
+  is relative to a state that the client has, so the client can take it in. Once the server hears of that, it has no
+  change up to that frame left to send, and its next update is relative to this one. That the link ever lets an update
+  and its acknowledgement through isn't part of it, of course, nor that the codecs can read the update back, which is
+  the codec's own promise.
+- **A change is offered until it is heard** (`Tracked::mark_dirty`, `record_sent`, `acknowledge`, `Flush::run`). An
+  entity's change stays unsent, however often it is sent, until the client acknowledges a state from its frame or
+  later. In particular, a whole flush leaves every change up to its frame unsent, whether it was written, had no room
+  or was too big. Each flush offers every such change of the entities in the client's queue, unless the host's last
+  priority for the entity isn't above 0, and it stops before it has come to all of them only if the budget ran out
+  (`Flush::collect_updates`, `write_updates`). An entity
+  with an unsent change is always in the client's queue (`Replication`, its invariant `all_queued`). It isn't part of
+  this that the budget is ever enough. An update that is bigger than a packet may be is
+  reported and not sent.
+- **A number names one entity at a time** (`NetworkIds`, `Destroys::acknowledge`). A client's number for an entity is
+  only given to another once it isn't in use, and an acknowledged destroy takes back the destroy of that very name and
+  frees its number, and no other. That the client has taken in what it acknowledges is what the point on baselines above
+  rests on. Between two entities with the same number, the client can still take one's destroy for the other's, see
+  "Known problems" in [`rattle/README.md`](rattle/README.md).
+- **A peer is one client** (`Clients`). No two clients have the same id or the same peer, and at most one plays on the
+  server itself, however they come and go.
+- **An update packet fits** (`Flush::make_room`, `send_records`). Every update packet that a flush sends is no bigger
+  than the MTU and costs no more than the budget has left, and just its cost, with the transport's overhead, is taken
+  from that. What several senders are lent of a shared budget is never more than there is (`Sharing::run`).
+- **An entity that a flush comes to is sent if it fits** (`Flush::write_entity`, `make_room`). Its update is added to the
+  records that the flush sends, unless the client may see nothing of it. It is only left out if it alone is bigger than
+  a packet may be, or if the budget that is left isn't enough for a packet with it and the records that aren't sent yet.
+  When the current packet is full, that is sent first and the update gets a new one. That a host then hands the packet
+  on isn't part of it.
+- **A flush comes to each entity at most once** (`SendQueue`, `Flush::write_updates`). The queue of a flush can't hold
+  the same place of a client's list twice, a place that comes out isn't in it any more, the list has no entity twice,
+  and it doesn't change while updates are written. So no entity is in two updates of a frame to the same client.
+- **A flush goes by how long entities have waited** (`SendQueue::pop`, `Flush::write_updates`). Of the entities that a
+  flush collects, the one that has waited longest is written first, and the earlier one in the client's list if two have
+  waited as long. So if the budget runs out, no entity that was left has waited longer than one that the flush came to.
+  What is compared is the bits of the entity's `waited`, with a boost if it is marked as referred to
+  (`Flush::collect_updates`). `Names::note_reference` sets that mark and `note_sent` clears it, for that entity only.
+  That they are called for every reference and every update is tested (`an_entity_that_another_refers_to_is_sent_next`),
+  not proved. That these bits are in the order of the floats, as they are positive, isn't proved here: Rattle's library
+  has a proof of it, `in_order`, but keeps it to itself.
+- **An entity never goes back** (`Client::process_record`). Nothing that a record says takes an entity that the client
+  goes on to know to an earlier frame.
+- **The server applies what the player did** (`the_server_applies_what_the_player_did`, `agreement/specs/Inputs.antt`).
+  Whatever input packets and updates are lost, repeated, late or out of order, the input that the server applies is the
+  one that the client recorded for the frame it was meant for. `Inputs::write_packet` writes a packet of recorded
+  inputs, `Inputs::read` takes each of them in as it was recorded, and `Inputs::record` never changes one. It is proved
+  for inputs that the codec can carry and frames below 2^32 - 1. The packet's acknowledgements, which come first, are
+  read back as they were written too (`wire::write_acks`, `read_acks`). Which frame's input is used if the one that is
+  due hasn't come isn't part of it.
+- **A recorder records what changed** (`Recorder::record`, `Subscribers`). What the server notes for a recorder stays
+  noted until the recorder takes it, and taking it gives all of it and starts again with none. A frame that has only
+  changes comes after the last recorded one, and within the interval of the last full one. A full frame goes through
+  every slot.
+- **A recorded frame is what is in its slots** (`Recorder::record`, `write_records`, `write_entity`). If the codec can
+  read back the words of every entity, a frame's payload starts with how many records it has, then has one for each slot
+  whose entity is gone, and then one for each changed slot that has an entity, in order. That one has the entity's id
+  and archetype, a bit for each tag and component that says whether the entity has it, and the words of just the
+  components that it has. That is what `ReplayedEntities::apply_state` asks for to give the played entity the same tags,
+  and each component as its codec restores it.
+- **A recorded frame has every cue** (`Recorder::record`, `note_cues`, `write_cues`, `read_cue_head`). After the records
+  comes each cue that the server gave the recorder since the last recorded frame, in order, and then the mark that there
+  are no more. Each has the frame, kind, relevance and value that it was emitted with, if its value is one that its
+  codec can read back, and names its owner by its slot, or by 0 if it has none. What is before a cue's value reads back
+  as it was written.
+- **Played entities are playback's own** (`ReplayedEntities`, `show`, `play`). As long as only playback destroys them,
+  each entity that stands for a recorded one is alive and is no component of the registry, and none stands for two
+  recorded ones. That stays so through every frame, even one that can't be read. When playback has matched its entities
+  to a full frame, it has none but those that the frame has the state of (`match_entities`). An entity that playback
+  replaces or destroys is no longer alive, unless it is one that the registry refuses to destroy, such as the holder of
+  singletons.
+- **A state is only its own entity's** (`ReplayedEntities::apply_state`). Reading one entity's state changes none of the
+  components that any other entity has, if no component is listed twice and none of the archetype's tags is a component.
+- **Playing a frame gives each entity a copy** (`Recorder::record`, `ReplayedEntities::show`, the lemma `plays_back` in
+  `replay/specs/Lemmas/Mirrored.antt`). What the recorder promises of a frame's payload is what playback asks for, and
+  then the frame is read, and every entity that it has the state of is stood for by one with the same tags and the same
+  components, each as its codec restores it, and without those that the entity lacked. This takes the same schema on both
+  sides, words that the codecs can read back, no component listed twice or also a tag, a frame after the first, and
+  slots below 2^20 - 1.
+- **Cues are emitted as they were recorded** (`ReplayedEntities::emit_cues`, the lemma `noted_said` in
+  `replay/specs/Lemmas/Said.antt`). If playback reads a frame's cues without an error, the queue that the server sends
+  from ends with each of them, once and in order, with the frame, relevance and value that it was recorded with and
+  what stands for its owner as the entity. A cue whose owner nothing stands for is left out. Each cue that a
+  recorder keeps fits its fields, so playback can read it if its codec can read its value back. That reading the
+  entities' states before the cues leaves the queue alone is tested, not proved, since Uroko's `create` doesn't promise
+  enough (see the suggestions in [`rattle/README.md`](rattle/README.md)).
+- **A recording stays in order** (`Recording`). Its frames are ever later ones, so what a playback takes is of the
+  frames it asked for, and it starts at a full frame that is early enough. If a playback is paused for so long that the
+  recording has dropped frames it didn't take, it goes on from the next full frame, and is over if there is none.
 - **Other contracts.** For example: an archetype that a schema defines names only the schema's components, at their
   sizes; the clock keeps its lags below its buffers' capacities and its time dilation within its limits, whatever
   times it is given; the link's queue stays in the order of delivery.
 
-Only tested, for the server and the client: which entities and cues are sent when, what a tick writes to the registry,
-that simulating again after a rollback gives the right state, and what the display shows. The first needs a model of
-both ends and of lost packets. The others need contracts for what the registry holds after a write and for the host's
-simulation.
+Only tested, for the server and the client: that a client catches up in the end over a link that keeps losing packets,
+and that a destroyed entity and the next one with its wire id aren't taken for each other. The last is known to fail
+when a destroy overtakes the whole state of its entity (see "Known problems" in [`rattle/README.md`](rattle/README.md)).
 
 Only checked at run time, by panics in `#[partial]` functions:
 
@@ -273,8 +420,8 @@ Only checked at run time, by panics in `#[partial]` functions:
   assert that it has the components that the schema was made with.
 - **Misuse of the API.** For example: an input when the schema has no input component, a host that asks to predict an
   entity with a component that can't roll back, a priority that is NaN, a time between frames that isn't positive.
-- **Some bookkeeping.** A few of the server's internal tables, such as which baselines are kept and the order of the
-  pending destroys, are checked with `expect` where they are used rather than proved to agree.
+- **Some bookkeeping.** A few of the server's internal tables, such as that a baseline is kept for as long as it is
+  used and the order of the pending destroys, are checked with `expect` where they are used rather than proved to agree.
 
 What the proofs rely on, and what they leave out:
 
@@ -291,7 +438,8 @@ What the proofs rely on, and what they leave out:
 ## Wire compatibility with C++
 
 Packets and `.ktrace` files are bit for bit those of the C++ library, so either end of a connection can be either
-library. Replay recordings are byte for byte the C++ writer's. The C++ player fails on some recordings, its own
+library, as long as both have the same widths of network and packet ids. Those of packet ids differ by default: give a C++
+end a `max_pending_packet_acks_per_client` of 4095, or a Rattle one a `Protocol` with 8 bits. Replay recordings are byte for byte the C++ writer's. The C++ player fails on some recordings, its own
 included, because of bugs listed in [`rattle/README.md`](rattle/README.md); the Rattle player reads them all.
 
 `rattle/difftest` checks this. For each seed, a Rattle driver and a C++ driver run the same session over the same lossy
@@ -317,6 +465,7 @@ The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, a
 | `trace` | The events of a server or a client, the `.ktrace` format, `DirectoryWriter`, and histories for the viewer | — |
 | `server` | `Server`: fixed frames, connections, inputs, what changed, priorities, and the packets for each client | `bandwidth`, `component`, `cue`, `record`, `schema`, `trace`, `wire` |
 | `client` | `Client`: updates, the three modes, inputs, prediction and rollback, cues, and the display | `clock`, `component`, `cue`, `record`, `schema`, `trace`, `wire` |
+| `agreement` | No code: what holds of a server and a client together, for entities and for inputs | `client`, `component`, `record`, `schema`, `server` |
 | `replay` | `Recorder`, `Recording` and `Playback`: a server's frames, kept and played back through another server | `component`, `cue`, `schema`, `server`, `trace`, `wire` |
 | `link` | `SimulatedLink`: latency, jitter and loss by a seed, as the C++ link has them | — |
 | `sample` | The components of the C++ benchmarks, for `bench` and `difftest`. Unproved. | `component`, `cue`, `schema` |

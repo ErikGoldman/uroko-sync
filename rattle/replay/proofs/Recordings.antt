@@ -1,0 +1,184 @@
+-- The frames of a recording stay in order, so that those around a frame can be found from the end.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Recordings ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, same_or_not
+from Rattle.core.specs.Sequences.Slice use Gets, HasAt
+from Rattle.replay.crate.needs use
+    recording-impl-Recording-first_after-loop-place-init-goal, recording-impl-Recording-push-invariant_of-self-goal,
+    recording-impl-Recording-last_pushed-returns-clause-frames-goal,
+    recording-impl-Recording-share_between-loop-place-preserved-goal
+from Rattle.replay.specs use AreAllAfter, AreInOrder
+from Rattle.replay.types use recording-RecordedFrame as RecordedFrame
+from native.List use drop, get_elem?, length-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+some_same : {A : Type 0} {one other : A} → Some one ≡ Some other → one ≡ other
+some_same is = grind only is
+
+abbrev AreAllBefore : List RecordedFrame → (frame : ℕ) → Type 0
+AreAllBefore frames frame = (place : ℕ) (it : RecordedFrame) → get_elem? frames place ≡ Some it → it.frame < frame
+
+pushed : (frames : List RecordedFrame) (more : RecordedFrame) (place : ℕ) (it : RecordedFrame)
+    → get_elem? (frames ++ (more ∷ [])) place ≡ Some it
+    → (get_elem? frames place ≡ Some it) ⊎ ((place ≡ length frames) × (it ≡ more))
+pushed frames more place it found = elim (same_or_not place (length frames)) [
+  | inl last ↦ inr (last, grind (found, last, at_end frames more))
+  | inr earlier ↦
+      let front : place < length frames =
+            omega only (at_bound (frames ++ (more ∷ [])) place found, length-append frames (more ∷ []), earlier) in
+      inl (sym (at_front frames (more ∷ []) place front) ∙ found)
+  ]
+
+after_first : (frames : List RecordedFrame) (place : ℕ) → get_elem? (drop 1 frames) place ≡ get_elem? frames (suc place)
+after_first [] _ = refl
+after_first (_ ∷ _) _ = refl
+
+in_order_with : (frames : List RecordedFrame) (more : RecordedFrame) → AreInOrder frames → AreAllBefore frames more.frame
+    → AreInOrder (frames ++ (more ∷ []))
+in_order_with frames more ordered before place later one other earlier at_one at_other =
+    elim (pushed frames more later other at_other) [
+      | inl was ↦ elim (pushed frames more place one at_one) [
+          | inl too ↦ ordered place later one other earlier too was
+          | inr (last, _) ↦ absurd (omega only (last, earlier, at_bound frames later was))
+          ]
+      | inr (last, is) ↦ elim (pushed frames more place one at_one) [
+          | inl was ↦ subst (λ it. one.frame < it.frame) (sym is) (before place one was)
+          | inr (too, _) ↦ absurd (omega only (last, too, earlier))
+          ]
+      ]
+
+without_first : (frames : List RecordedFrame) (frame : ℕ) → AreInOrder frames × AreAllBefore frames frame
+    → AreInOrder (drop 1 frames) × AreAllBefore (drop 1 frames) frame
+without_first frames frame (ordered, before) =
+    (λ place later one other earlier at_one at_other.
+        ordered (suc place) (suc later) one other (omega only earlier) (sym (after_first frames place) ∙ at_one)
+          (sym (after_first frames later) ∙ at_other),
+      λ place it found. before (suc place) it (sym (after_first frames place) ∙ found))
+
+none_there : (frame : ℕ) → AreInOrder [] × AreAllBefore [] frame
+none_there _ = (λ _ _ _ _ _ at_one _. absurd (grind only at_one), λ _ _ found. absurd (grind only found))
+
+up_to_last : (frames : List RecordedFrame) (last : RecordedFrame) → AreInOrder frames → get_elem? frames (length frames - 1) ≡ Some last
+    → (place : ℕ) (it : RecordedFrame) → get_elem? frames place ≡ Some it → it.frame ≤ last.frame
+up_to_last frames last ordered at_last place it found = elim (same_or_not place (length frames - 1)) [
+  | inl same ↦ grind (same, found, at_last)
+  | inr apart ↦
+      omega only (ordered place (length frames - 1) it last (omega only (at_bound frames place found, apart)) found at_last)
+  ]
+
+pub recording-impl-Recording-last_pushed-returns-clause-frames {𝓁} : recording-impl-Recording-last_pushed-returns-clause-frames-goal {𝓁}
+recording-impl-Recording-last_pushed-returns-clause-frames known last is place it found =
+    let frames = known.args.self.now.frames in
+    elim known.match-back.branch [
+      | inl way ↦
+          let (_, at_last) = subst (Gets (0 < length frames) (λ it. HasAt frames (length frames - 1) it.now)) way.in-Some.is known.back.ensures.value in
+          subst (λ n. it.frame ≤ n) (ap (λ it. it.frame) (sym way.deref-last.ensures.value) ∙ some_same (sym way.value-is ∙ is))
+            (up_to_last frames way.in-Some.field-0.now known.ranges.self-invariant.ordered at_last place it found)
+      | inr way ↦
+          let empty = subst (Gets (0 < length frames) (λ it. HasAt frames (length frames - 1) it.now)) way.in-None.is known.back.ensures.value in
+          absurd (empty (omega only (at_bound frames place found)))
+      ]
+
+nothing_after_first : (frames : List RecordedFrame) → get_elem? frames 0 ≡ None → drop 1 frames ≡ frames
+nothing_after_first [] _ = refl
+nothing_after_first (_ ∷ _) never = absurd (grind only never)
+
+-- The frames that are kept while one is pushed: all earlier than it, and later than what was dropped.
+abbrev Room : (frame : ℕ) → Option ℕ → List RecordedFrame → Type 0
+Room frame dropped frames = AreInOrder frames × AreAllBefore frames frame × AreAllAfter dropped frames
+    × ((last : ℕ) → dropped ≡ Some last → last < frame)
+
+all_room : (frame : ℕ) → Room frame None []
+all_room frame = ((none_there frame).0, (none_there frame).1, (λ _ _ _ never _. absurd (grind only never)), λ _ never. absurd (grind only never))
+
+same_room : {frame : ℕ} {dropped then : Option ℕ} {frames after : List RecordedFrame} → then ≡ dropped → after ≡ frames
+    → Room frame dropped frames → Room frame then after
+same_room {frame} {dropped} {after = after} same_dropped same_frames room =
+    subst (λ it. Room frame it after) (sym same_dropped) (subst (Room frame dropped) (sym same_frames) room)
+
+room_without_first : (frames : List RecordedFrame) (first : RecordedFrame) (frame : ℕ) (dropped : Option ℕ) → get_elem? frames 0 ≡ Some first
+    → Room frame dropped frames → Room frame (Some first.frame) (drop 1 frames)
+room_without_first frames first frame _ at_first (ordered, before, _, _) =
+    let (rest_ordered, rest_before) = without_first frames frame (ordered, before) in
+    (rest_ordered, rest_before,
+      (λ last place it is found.
+        subst (λ n. n < it.frame) (some_same is) (ordered 0 (suc place) first it (omega only refl) at_first (sym (after_first frames place) ∙ found))),
+      λ last is. subst (λ n. n < frame) (some_same is) (before 0 first at_first))
+
+pushed_after : (frames : List RecordedFrame) (more : RecordedFrame) (dropped : Option ℕ) → Room more.frame dropped frames
+    → AreAllAfter dropped (frames ++ (more ∷ []))
+pushed_after frames more dropped (_, _, after, earlier) last place it is found = elim (pushed frames more place it found) [
+  | inl was ↦ after last place it is was
+  | inr (_, same) ↦ subst (λ it. last < it.frame) (sym same) (earlier last is)
+  ]
+
+pub recording-impl-Recording-push-invariant_of-self {𝓁} : recording-impl-Recording-push-invariant_of-self-goal {𝓁}
+recording-impl-Recording-push-invariant_of-self known =
+    let old = known.args.self.old.frames in
+    let was_dropped = known.args.self.old.dropped_until in
+    let frame = known.args.frame in
+    let ordered = known.ranges.self-invariant.ordered in
+    let after = known.ranges.self-invariant.kept in
+    let started : Room frame.frame known.after-match-last_pushed.self-dropped_until known.after-match-last_pushed.self-frames =
+        elim known.after-match-last_pushed.branch [
+          | inl way ↦ elim way.if-frame-last.branch [
+              | inl again ↦ same_room (way.self-dropped_until-is ∙ again.self-dropped_until-is) (way.self-frames-is ∙ again.self-frames-is ∙ again.clear.ensures.value) (all_room frame.frame)
+              | inr later ↦ same_room (way.self-dropped_until-is ∙ later.self-dropped_until-is) (way.self-frames-is ∙ later.self-frames-is)
+                    (ordered,
+                      (λ place it found. grind (known.last_pushed.ensures.frames way.in-Some.field-0 way.in-Some.is place it found, later.if-frame-last.is)),
+                      after,
+                      λ last is. grind (known.last_pushed.ensures.dropped way.in-Some.field-0 last way.in-Some.is is, later.if-frame-last.is))
+              ]
+          | inr way ↦
+              let (empty, none_dropped) = known.last_pushed.ensures.none way.in-None.is in
+              same_room way.self-dropped_until-is way.self-frames-is
+                (ordered, (λ place it found. absurd (omega only (at_bound old place found, empty))), after,
+                  λ last is. absurd (grind only (none_dropped, is)))
+          ] in
+    let room : Room frame.frame known.after-if-max_frames-ne0.self-dropped_until known.after-if-max_frames-ne0.self-frames =
+        elim known.after-if-max_frames-ne0.branch [
+          | inl way ↦ elim way.after-match-pop_front.branch [
+              | inl popped ↦
+                  same_room (way.self-dropped_until-is ∙ popped.self-dropped_until-is) (way.self-frames-is ∙ way.pop_front.ensures.rest)
+                    (subst (λ it. Room frame.frame (Some it.frame) (drop 1 known.after-match-last_pushed.self-frames)) (sym popped.deref-dropped.ensures.value)
+                      (room_without_first known.after-match-last_pushed.self-frames popped.in-Some-pop_front.field-0 frame.frame
+                        known.after-match-last_pushed.self-dropped_until
+                        (grind (way.pop_front.ensures.first, popped.in-Some-pop_front.is)) started))
+              | inr none_there ↦
+                  same_room (way.self-dropped_until-is ∙ none_there.self-dropped_until-is) (way.self-frames-is ∙ way.pop_front.ensures.rest)
+                    (same_room refl (nothing_after_first known.after-match-last_pushed.self-frames
+                        (grind (way.pop_front.ensures.first, none_there.in-None-pop_front.is))) started)
+              ]
+          | inr way ↦ same_room way.self-dropped_until-is way.self-frames-is started
+          ] in
+    record {
+      ordered = subst AreInOrder
+          (sym (known.push_back.ensures.value ∙ ap (λ it. known.after-if-max_frames-ne0.self-frames ++ (it ∷ [])) known.new.ensures.value))
+          (in_order_with known.after-if-max_frames-ne0.self-frames frame room.0 room.1);
+      kept = subst (AreAllAfter known.after-if-max_frames-ne0.self-dropped_until)
+          (sym (known.push_back.ensures.value ∙ ap (λ it. known.after-if-max_frames-ne0.self-frames ++ (it ∷ [])) known.new.ensures.value))
+          (pushed_after known.after-if-max_frames-ne0.self-frames frame known.after-if-max_frames-ne0.self-dropped_until room);
+    }
+
+pub recording-impl-Recording-first_after-loop-place-init {𝓁} : recording-impl-Recording-first_after-loop-place-init-goal {𝓁}
+recording-impl-Recording-first_after-loop-place-init known =
+    (omega (known.len-place.ensures.value),
+      λ place it past found. absurd (omega (at_bound known.args.self.now.frames place found, past, known.len-place.ensures.value)))
+
+pub recording-impl-Recording-share_between-loop-place-preserved {𝓁} : recording-impl-Recording-share_between-loop-place-preserved-goal {𝓁}
+recording-impl-Recording-share_between-loop-place-preserved known place it found =
+    let shared = known.clone.result in
+    let at : get_elem? known.args.self.now.frames known.loop-place.place ≡ Some shared =
+          grind (known.index-frames.ensures.value, known.clone.ensures.value) in
+    elim (pushed known.loop-place.out shared place it (sym (ap (λ list. get_elem? list place) known.push_back.ensures.value) ∙ found)) [
+      | inl was ↦ known.loop-place.invariant place it was
+      | inr (_, is) ↦
+          inr (subst (λ it. known.args.after < it.frame × it.frame ≤ known.args.until) (sym is)
+            (known.first_after-place.ensures.after known.loop-place.place shared known.loop-place.is-between.0 at,
+              known.first_after.ensures.before known.loop-place.place shared known.loop-place-test.is at))
+      ]

@@ -97,6 +97,10 @@ impl<V: Drop> Entities<V> {
         ensures { self.new.to_correct ≡ self.old.to_correct }
         ensures names { self.new.names ≡ self.old.names }
         ensures there { specs.is_some result ≡ specs.is_some (specs.replica_at self.old index) }
+        ensures others { specs.ChangesOnly index self.old self.new }
+        ensures nothing {
+            result ≡ None → (other : ℕ) → specs.replica_at self.new other ≡ specs.replica_at self.old other
+        }
         ensures borrows {
             (replica : _) → result ≡ Some replica
             → (specs.replica_at self.old index ≡ Some replica.old) × (specs.replica_at self.new index ≡ Some replica.new)
@@ -114,7 +118,13 @@ impl<V: Drop> Entities<V> {
 
     /// The index of an entity that has come. None, with the replica dropped, if its wire id stands for another one, or if
     /// there are too many.
-    pub fn add(&mut self, id: NetworkId, replica: Replica<V>) -> Option<u32> {
+    pub fn add(&mut self, id: NetworkId, replica: Replica<V>) -> Option<u32>
+        ensures added {
+            (index : ℕ) → result ≡ Some index
+            → (specs.replica_at self.old index ≡ None) × (specs.replica_at self.new index ≡ Some replica)
+        }
+        ensures keeps { specs.KeepsKnown self.old self.new }
+    {
         let index = self.names.add(id)?;
         if index as usize == self.replicas.len() {
             self.replicas.push(Some(replica));
@@ -127,7 +137,9 @@ impl<V: Drop> Entities<V> {
     }
 
     /// Puts the entity into the lists that its mode and state say.
-    pub fn list(&mut self, index: u32) {
+    pub fn list(&mut self, index: u32)
+        ensures { (self.new.names ≡ self.old.names) × (self.new.replicas ≡ self.old.replicas) }
+    {
         let Some(replica) = self.get(index) else {
             return;
         };
@@ -152,7 +164,9 @@ impl<V: Drop> Entities<V> {
         }
     }
 
-    pub fn note_rollback(&mut self, index: u32) {
+    pub fn note_rollback(&mut self, index: u32)
+        ensures received { specs.SameReceived self.old self.new }
+    {
         if let Some(Replica { following: Following::Predicted(predicted), .. }) = self.get(index) {
             let to_correct = predicted.rollback != 0;
             set(&mut self.to_correct, index, to_correct);
@@ -205,6 +219,7 @@ impl<V: Drop> Entities<V> {
     #[partial]
     pub fn remove(&mut self, registry: &mut Registry, index: u32)
         ensures nameless { specs.replica_at self.new index ≡ None }
+        ensures received { specs.SameReceivedBut index self.old self.new }
         ensures destroys {
             (entity : _) → specs.shown_in self.old registry.old index ≡ Some entity
             → specs.destroys registry.old entity ≡ true → alive registry.new entity ≡ false
@@ -222,7 +237,8 @@ impl<V: Drop> Entities<V> {
     }
 
     fn forget(&mut self, index: u32)
-        ensures { specs.replica_at self.new index ≡ None }
+        ensures nameless { specs.replica_at self.new index ≡ None }
+        ensures received { specs.SameReceivedBut index self.old self.new }
     {
         self.names.remove(index);
         self.all.remove(index);
@@ -252,6 +268,8 @@ impl<V: Drop> Entities<V> {
             specs.AreOf (C-Components.ids available.now) C-Components.sizes C-Components.error_sizes
               archetype.now.components
         }
+        ensures received { specs.SameReceived self.old self.new }
+        ensures waiting { specs.SameWaiting index self.old self.new }
         ensures shows {
             (replica : specs.Replica V) (given : _) → specs.replica_at self.old index ≡ Some replica
             → specs.state_in replica.received replica.following state ≡ Some given
@@ -299,6 +317,7 @@ impl<V: Drop> Entities<V> {
     /// Makes a local entity, which has nothing yet, for the one with this index.
     #[partial]
     fn create_local(&mut self, registry: &mut Registry, index: u32) -> Entity
+        ensures received { specs.SameReceived self.old self.new }
         ensures creates { specs.Creates registry.old.entities result registry.new.entities }
         ensures components { registry.new.components ≡ registry.old.components }
         ensures valid { specs.IsRegistry registry.old }
@@ -325,12 +344,16 @@ impl<V: Drop> Entities<V> {
     }
 
     /// See `Names::retire_wire`.
-    pub fn retire_wire(&mut self, wire_id: u32, frame: u32) {
+    pub fn retire_wire(&mut self, wire_id: u32, frame: u32)
+        ensures received { self.new.replicas ≡ self.old.replicas }
+    {
         self.names.retire_wire(wire_id, frame);
     }
 
     /// See `Names::forget_destroyed`.
-    pub fn forget_destroyed(&mut self, wire_id: u32) {
+    pub fn forget_destroyed(&mut self, wire_id: u32)
+        ensures received { self.new.replicas ≡ self.old.replicas }
+    {
         self.names.forget_destroyed(wire_id);
     }
 }

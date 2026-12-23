@@ -5,11 +5,9 @@ from RattleGenerated.Prelude use length, ◌+◌, ◌≡◌, ◌≤◌
 from Rattle.cue.crate.given use queue-impl-CueQueue-drain_into-given
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.registry.contracts use registry-Registry-read-Hidden
 
 abbrev pub queue-impl-CueQueue-drain_into {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → (generics : _) → queue-impl-CueQueue-drain_into-given {𝓁, _} generics
 queue-impl-CueQueue-drain_into generics = record {
   loop-i = λ now. (now.at ≤ length now.self.old.words) × (now.self.old ≡ now.args.self.old)

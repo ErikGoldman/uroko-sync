@@ -65,7 +65,9 @@ impl ServerOptions {
             && self.max_budget_refusals > 0
     }
 
-    pub(crate) fn charged_bytes(&self, packet_bytes: usize) -> usize {
+    pub(crate) fn charged_bytes(&self, packet_bytes: usize) -> usize
+        ensures { result ≡ specs.charge self.now packet_bytes }
+    {
         match &self.bandwidth {
             Some(bandwidth) => packet_bytes.saturating_add(bandwidth.transport_overhead_bytes_per_packet),
             None => packet_bytes,

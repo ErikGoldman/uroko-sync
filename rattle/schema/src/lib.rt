@@ -21,7 +21,7 @@ use storage::Entity;
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.component.specs use now_of };
-ghost { from Rattle.registry.specs use value_at_index };
+ghost { from Rattle.registry.specs use UsersKept, value_at_index };
 
 /// The frame that is simulated, for jobs to read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
@@ -209,7 +209,10 @@ impl<C: Components, Q: Cues> Schema<C, Q> {
 
     /// False if the entity isn't alive.
     #[partial]
-    pub fn replicate(&self, registry: &mut Registry, entity: Entity, archetype: ArchetypeId) -> bool {
+    pub fn replicate(&self, registry: &mut Registry, entity: Entity, archetype: ArchetypeId) -> bool
+        ensures users { UsersKept registry.old registry.new }
+        ensures entities { registry.new.entities ≡ registry.old.entities }
+    {
         assert!(registry.owns(&self.replicated));
         registry.add(&self.replicated, entity, Replicated { archetype }).is_ok()
     }

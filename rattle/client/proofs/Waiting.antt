@@ -1,0 +1,121 @@
+-- Which cues wait, and that none does once its frame was shown.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Waiting ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.crate.proofs.Names use from_take
+from Rattle.client.specs use NoneDue, Replica, replica_at, waiting_at
+from Rattle.client.types use Buffered, Predicted, Snap, replica-Following as Following
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.record.types use cues-ReceivedCue as ReceivedCue
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_set_same
+from native.List use drop, get_elem?, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `waiting_at` makes of the replica with the index.
+abbrev waits : {V : Type 0} → Option (Replica V) → List (ReceivedCue V)
+waits replica = elim replica [
+  | Some it ↦ elim it.following [ | Snap ↦ [] | Buffered here ↦ here.cues | Predicted _ ↦ [] ]
+  | None ↦ []
+  ]
+
+with_following : {V : Type 0} (replica : Replica V) {following : Following V} → replica.following ≡ following
+    → replica ≡ record {
+        archetype = replica.archetype; applied = replica.applied; received = replica.received; following = following;
+        errors = replica.errors; played = replica.played
+      }
+with_following replica same = ap (λ it. record {
+        archetype = replica.archetype; applied = replica.applied; received = replica.received; following = it;
+        errors = replica.errors; played = replica.played
+      }) same
+
+pub update-first_due-returns-clause-none {𝓁} : needs.update-first_due-returns-clause-none-goal {𝓁}
+update-first_due-returns-clause-none generics known _ place cue found =
+    known.loop-i.invariant place cue
+      (omega (at_bound known.args.waiting.now place found, known.len.ensures.value, known.loop-i-test.is)) found
+
+pub update-first_due-returns-then-frame-frame-clause-due {𝓁} : needs.update-first_due-returns-then-frame-frame-clause-due-goal {𝓁}
+update-first_due-returns-then-frame-frame-clause-due generics known place is =
+    (known.element-waiting.value,
+      ap (get_elem? known.args.waiting.now) (sym (some_same is)) ∙ known.element-waiting.is, known.if-frame-frame.is)
+
+pub update-first_due-returns-then-frame-frame-clause-first {𝓁} : needs.update-first_due-returns-then-frame-frame-clause-first-goal {𝓁}
+update-first_due-returns-then-frame-frame-clause-first generics known place is =
+    subst (λ it. NoneDue (take it known.args.waiting.now) known.args.frame) (some_same is)
+      (λ before cue found.
+        let (early, there) = from_take known.args.waiting.now known.loop-i.i before found in
+        known.loop-i.invariant before cue early there)
+
+pub update-impl-Client-C-Q-T-take_due_cue-returns-clause-takes {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.update-impl-Client-C-Q-T-take_due_cue-returns-clause-takes-goal {𝓁}
+update-impl-Client-C-Q-T-take_due_cue-returns-clause-takes generics known cue is =
+    let entities = known.args.self.old.entities in
+    let index = known.args.index in
+    let taken = known.in_ok-place.field-0 in
+    let (was, now) = known.get_mut-buffered.ensures.borrows known.in-Some.field-0 known.in-Some.is in
+    let old_waits : waiting_at entities index ≡ known.in-Buffered.field-0.cues =
+          ap waits (was ∙ ap Some (with_following known.in-Some.field-0.old known.in-Buffered.is)) in
+    let new_waits : waiting_at known.args.self.new.entities index ≡ known.borrow-remove.new =
+          ap (λ it. waiting_at it.entities index) known.end-self
+          ∙ ap waits (now ∙ ap Some known.end-value-field-0) ∙ ap (λ it. it.cues) known.end-buffered in
+    let same : known.remove.result ≡ cue = some_same is in
+    let (due, there, early) = known.first_due-place.ensures.due taken known.in_ok-place.is in
+    let is_due : due ≡ cue =
+          some_same (sym there ∙ ap (λ it. get_elem? it taken) known.deref.ensures.value ∙ known.remove.ensures.value) ∙ same in
+    (taken, ap (λ it. get_elem? it taken) old_waits ∙ known.remove.ensures.value ∙ ap Some same,
+        new_waits ∙ known.remove.ensures.rest ∙ ap (λ it. take taken it ++ drop (taken + 1) it) (sym old_waits),
+        ap length old_waits ∙ known.remove.ensures.len ∙ ap (λ it. length it + 1) (sym new_waits),
+      subst (λ it. it.frame ≤ known.args.frame) is_due early,
+      subst (λ it. NoneDue (take taken it) known.args.frame) (known.deref.ensures.value ∙ sym old_waits)
+        (known.first_due-place.ensures.first taken known.in_ok-place.is))
+
+pub replica-impl-Replica-V-play_cue-returns-clause-heard {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replica-impl-Replica-V-play_cue-returns-clause-heard-goal {𝓁}
+replica-impl-Replica-V-play_cue-returns-clause-heard generics known _ =
+    let old = known.args.self.old.played in
+    (length old, _,
+      ap (λ it. get_elem? it.played (length old)) known.end-self ∙ ap (λ it. get_elem? it (length old)) known.push.ensures.value
+      ∙ at_end old _, refl, λ is. is)
+
+pub replica-impl-Replica-V-play_cue-returns-in-Some-clause-heard {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replica-impl-Replica-V-play_cue-returns-in-Some-clause-heard-goal {𝓁}
+replica-impl-Replica-V-play_cue-returns-in-Some-clause-heard generics known _ =
+    let old = known.args.self.old.played in
+    let place = known.in-Some.field-0 in
+    let (was, there, at_frame) = known.place_of_cue.ensures.there place known.in-Some.is in
+    let before = known.deref_mut-played.ensures.before in
+    let same : was ≡ known.element-value.value =
+          some_same (sym there ∙ ap (λ it. get_elem? it place) (sym before) ∙ known.element-value.is) in
+    (place, known.borrow-played.new,
+      ap (λ it. get_elem? it.played place) known.end-self
+      ∙ ap (λ it. get_elem? it place) (sym known.deref_mut-played.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it place known.borrow-played.new) before)
+      ∙ at_set_same old place known.borrow-played.new (at_bound old place there),
+      ap (λ it. it.frame) known.end-played ∙ ap (λ it. it.frame) (sym same) ∙ at_frame,
+      λ is. grind (known.end-played, known.after-if-is_confirmed-in-Some.branch, is))
+
+pub replica-impl-Replica-V-place_of_cue-returns-then-same-clause-there {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → needs.replica-impl-Replica-V-place_of_cue-returns-then-same-clause-there-goal {𝓁}
+replica-impl-Replica-V-place_of_cue-returns-then-same-clause-there generics known place is =
+    (known.element-value.value,
+      ap (get_elem? known.args.self.now.played) (sym (some_same is)) ∙ ap (λ it. get_elem? it known.loop-i.i) (sym known.deref-played.ensures.value)
+      ∙ known.element-value.is, known.if-frame-frame.is)

@@ -4,7 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod Shown ⦃this_target : ThisTarget⦄ where
 
 use Rattle.client.crate.needs as needs
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, inl, inr, length, refl, true, ℕ, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌⊎◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.component.contracts use index_map-IndexMap-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
@@ -12,7 +13,8 @@ from Rattle.std.contracts use
     collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
 from Rattle.client.crate.proofs.Buffered use some_same
 from Rattle.client.specs use
-    CoversChanges, CoversSince, IsShownAs, NeedsOnly, Replica, data_of, existing_of, kept_in, kept_of, now_of, part, received_at, replica_at, shown_frame_of, shown_in, state_in
+    CoversChanges, CoversSince, IsShownAs, NeedsOnly, Replica, data_in, data_of, existing_of, kept_in, kept_of, now_of,
+    part, received_at, replica_at, shown_frame_of, shown_in, state_in
 from Rattle.client.types use These, replica-Following as Following, replica-StateOf as StateOf
 from Rattle.component.specs use Entity, test_bit
 from Rattle.component.specs.Lemmas.Slots use every_bit
@@ -187,9 +189,17 @@ update-impl-Client-C-Q-T-show_received-returns-clause-shows generics known repli
     let words : World → Entity → ℕ → Option (List ℕ) = λ world entity at.
           generics.C-Components.words_in known.args.self.old.schema.components known.this-call.ends world at entity in
     let covered : CoversSince archetype (received_at replica.received replica.received.frame) state mask =
+          let previous_is : data_in known.latest.result ≡ received_at replica.received replica.received.frame =
+                known.latest.ensures.value ∙ ap (λ it. received_at it.received it.received.frame) is in
+          let state_is : data_of known.view-state.result ≡ state = ap data_of known.view-state.ensures.value in
+          let read_for = known.in-Some-sized_archetype.field-0.now in
           subst (λ it. CoversSince it (received_at replica.received replica.received.frame) state mask) is_archetype
-            (grind (known.mask-mask.ensures.covers, known.latest.ensures.value, known.view-state.ensures.value, is, is_archetype,
-              known.requires.covers replica archetype)) in
+            (subst (λ it. CoversSince read_for it state mask) previous_is
+              (subst (λ it. CoversSince read_for (data_in known.latest.result) it mask) state_is
+                (known.mask-mask.ensures.covers (λ before components had these.
+                  subst (λ it. CoversChanges read_for before it components) (sym state_is)
+                    (subst (λ it. CoversChanges it before state components) (sym is_archetype)
+                      (known.requires.covers replica archetype before components found at these (sym previous_is ∙ had))))))) in
     let needs_only : NeedsOnly requantized (words known.args.registry.old) archetype state mask mid known.args.registry.old
             known.args.index =
           λ it entity is_it is_shown i place at_place.
@@ -207,7 +217,7 @@ update-impl-Client-C-Q-T-show_received-returns-clause-shows generics known repli
     (known.show.ensures.shows now archetype state there_now same_archetype kept fits needs_only,
      (after, there, given_all, grind (same_received, kept, known.end-replica, known.put.ensures.latest)))
 
-pub update-impl-Client-C-Q-T-process_record-take_state-in-DeltaFrom-requires-clause-covers {𝓁} :
+pub update-impl-Client-C-Q-T-take_changes-take_state-requires-clause-covers {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
     ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
@@ -215,30 +225,31 @@ pub update-impl-Client-C-Q-T-process_record-take_state-in-DeltaFrom-requires-cla
     ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
-    → needs.update-impl-Client-C-Q-T-process_record-take_state-in-DeltaFrom-requires-clause-covers-goal {𝓁}
-update-impl-Client-C-Q-T-process_record-take_state-in-DeltaFrom-requires-clause-covers generics known replica archetype before
-    components found at these last =
-    let borrowed = known.in-Some-get_mut.field-0 in
-    let (was, now_there) = known.get_mut-replica.ensures.borrows borrowed known.in-Some-get_mut.is in
-    let traced = known.trace_received-in-DeltaFrom.ensures.value in
-    let is : replica ≡ borrowed.new = some_same (sym found ∙ grind (traced.0, now_there)) in
+    → needs.update-impl-Client-C-Q-T-take_changes-take_state-requires-clause-covers-goal {𝓁}
+update-impl-Client-C-Q-T-take_changes-take_state-requires-clause-covers generics known replica archetype before components
+    found at these last =
+    let slots = known.in_ok-slots.field-0 in
+    let mid = known.args.self.old.entities in
+    let read = known.read_changes-slots.ensures in
+    let traced = known.trace_received.ensures.value in
+    let (was, now, was_there, now_there, same_archetype, same_frame, _, _, same_received, is_last) =
+          known.refer_to-is_relative_to_last.ensures.refers known.in-Some.field-0 known.in-Some.is in
+    let is : now ≡ replica = some_same (sym now_there ∙ ap (λ it. replica_at it known.args.index) (sym traced.0) ∙ found) in
     elim known.if-is_relative_to_last.branch [
       | inr unknown ↦ absurd (grind (unknown, these))
       | inl way ↦
-          let slots = known.in_ok-slots-2.field-0 in
-          let last_is : borrowed.old.received.frame ≡ known.in-DeltaFrom.field-0 = grind (way, known) in
-          let (last_was, same) = known.refer_to.ensures.value in
-          let was_received : received_at borrowed.old.received known.in-DeltaFrom.field-0 ≡ Some before =
-                let received_is : replica.received ≡ known.borrow-refer_to.new =
-                      grind (is, known.end-replica, known.forget_cues_before.ensures.value) in
-                let frame_is : replica.received.frame ≡ known.in-DeltaFrom.field-0 = grind (received_is, last_was, last_is) in
-                sym (same known.in-DeltaFrom.field-0) ∙ ap (λ it. received_at it known.in-DeltaFrom.field-0) (sym received_is)
-                ∙ ap (received_at replica.received) (sym frame_is) ∙ last in
-          let read = known.read_changes-slots.ensures.covers slots borrowed.old archetype before known.in_ok-slots-2.is
-                (grind (was, known.read_changes-slots.ensures.same))
-                (grind (at, traced, known.read_changes-slots.ensures.same, is, known.end-replica, known.forget_cues_before.ensures.value))
-                was_received in
+          let last_is : was.received.frame ≡ known.args.baseline = grind (way.if-is_relative_to_last.is, is_last) in
+          let was_received : received_at was.received known.args.baseline ≡ Some before =
+                sym (same_received known.args.baseline) ∙ ap (received_at now.received) (sym (same_frame ∙ last_is))
+                ∙ ap (λ it. received_at it.received it.received.frame) is ∙ last in
           let halved : components ≡ slots / 2 = grind (way, these) in
-          subst (λ it. CoversChanges archetype before it components) (sym traced.2)
-            (subst (CoversChanges archetype before known.borrow-read_changes-in-DeltaFrom.new.decoded) (sym halved) read)
+          let changed = read.covers slots was archetype before known.in_ok-slots.is
+                (ap (λ it. replica_at it known.args.index) (sym read.same.0) ∙ was_there)
+                (ap (λ it. get_elem? it.archetypes was.archetype.field-0) (sym (traced.1 ∙ known.refer_to-is_relative_to_last.ensures.same.0 ∙ read.same.1))
+                  ∙ ap (λ it. get_elem? known.borrow-trace_received.new.schema.archetypes it.field-0) (sym same_archetype ∙ ap (λ it. it.archetype) is)
+                  ∙ at)
+                was_received in
+          subst (λ it. CoversChanges archetype before it components)
+            (sym (traced.2 ∙ known.refer_to-is_relative_to_last.ensures.same.1))
+            (subst (CoversChanges archetype before known.borrow-read_changes-2.new.decoded) (sym halved) changed)
       ]

@@ -44,6 +44,11 @@ impl Pair {
         entity
     }
 
+    fn stop_replicating(&mut self, entity: Entity) {
+        let replicated = self.server.schema().replicated.clone();
+        assert!(self.server_world.registry.remove(&replicated, entity).is_some());
+    }
+
     fn tick_one_packet(&mut self) -> BitBuffer {
         assert!(self.server.tick(&mut self.server_world.registry, SECONDS_PER_FRAME, &mut self.server_host));
         let mut sent = self.server_host.take_sent();
@@ -168,4 +173,44 @@ fn an_acknowledgement_of_a_packet_that_the_server_has_given_up_is_ignored() {
     pair.server_world.set_position(entity, Position { x: 300.0, y: 0.0 });
     let next = pair.tick_one_packet();
     assert!(pair.receive(&next));
+}
+
+/// A destroy is sent in every frame until it is acknowledged, so more than one packet has it. If the entity is replicated
+/// again and gone again by the time that the last of those is acknowledged, that says nothing of its second destroy.
+#[test]
+fn a_late_ack_of_a_destroy_says_nothing_of_the_next_destroy_of_the_same_entity() {
+    let mut pair = Pair::new(Protocol::default());
+    let entity = pair.spawn(Position { x: 1.0, y: 0.0 });
+    let other = pair.spawn(Position { x: 1.0, y: 0.0 });
+    let full = pair.tick_one_packet();
+    assert!(pair.receive(&full));
+    pair.acknowledge();
+
+    pair.stop_replicating(entity);
+    let mut late = Vec::new();
+    for x in 0..2 {
+        pair.server_world.set_position(other, Position { x: 5.0 + x as f32, y: 0.0 });
+        let destroy = pair.tick_one_packet();
+        pair.receive(&destroy);
+        late.push(pair.take_acks());
+    }
+    pair.deliver_acks(&late[0]);
+
+    assert!(pair.server.schema().replicate(&mut pair.server_world.registry, entity, pair.archetype));
+    let again = pair.tick_one_packet();
+    assert!(pair.receive(&again));
+    let id = pair.server.network_id_of(CLIENT, entity);
+    assert!(pair.client.local_entity(id).is_some());
+
+    pair.stop_replicating(entity);
+    let _lost = pair.tick_one_packet();
+    for ack in late[1].iter() {
+        pair.server.process(CLIENT as u64, &mut ack.clone(), &mut pair.server_host);
+    }
+
+    assert!(pair.server.tick(&mut pair.server_world.registry, SECONDS_PER_FRAME, &mut pair.server_host));
+    for destroy in pair.server_host.take_sent() {
+        pair.receive(&destroy);
+    }
+    assert!(pair.client.local_entity(id).is_none(), "the client has a ghost");
 }

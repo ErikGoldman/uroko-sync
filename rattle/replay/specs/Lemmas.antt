@@ -1,0 +1,6 @@
+-- The entries of the components whose bits are set: there is one for each, in order, and no other.
+
+pub mod Recorded
+pub mod Words
+pub mod Mirrored
+pub mod Said

@@ -3,7 +3,7 @@
 pub mod Lemmas
 
 from RattleGenerated.Prelude use
-    Bool, List, Ok, Result, cond, drop, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+    Bool, List, Ok, [], Result, cond, drop, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
 pub from Rattle.bit_buffer.specs use Buffer, append, low_bits
 from Rattle.bit_buffer.specs use bits_of
 from Rattle.wire.types use
@@ -86,3 +86,15 @@ text bytes = low_bits 16 (length bytes) ++ bits_of bytes
 
 abbrev pub TextFits : List ℕ → Type 0
 TextFits bytes = (length bytes < 2 ^ 16) × ((i : ℕ) → get_or bytes i 0 < 2 ^ 8)
+
+abbrev pub packet_ids : (id_bits : ℕ) → List ℕ → List Bool
+packet_ids _ [] = []
+packet_ids id_bits (id ∷ rest) = low_bits id_bits id ++ packet_ids id_bits rest
+
+-- The packets that a client says that it got: how many, and their ids.
+abbrev pub acks : (id_bits : ℕ) → List ℕ → List Bool
+acks id_bits ids = low_bits 5 (length ids) ++ packet_ids id_bits ids
+
+abbrev pub AllBelow : (end : ℕ) → List ℕ → Type 0
+AllBelow _ [] = record {}
+AllBelow end (one ∷ rest) = one < end × AllBelow end rest

@@ -1,5 +1,5 @@
---- a/src/client/entity.cpp	2026-12-21 23:54:06.760117860 -0500
-+++ b/src/client/entity.cpp	2026-12-21 23:54:06.807735418 -0500
+--- a/src/client/entity.cpp	2026-12-23 01:02:08.863776909 -0500
++++ b/src/client/entity.cpp	2026-12-23 01:02:08.957372987 -0500
 @@ -78,6 +78,8 @@
          }
      }
@@ -9,9 +9,17 @@
      buffered_runtime_->reset_entity(entity_index);
      prediction_->reset_entity(entity_index);
      cue_runtime_->erase_for_entity(entity_index);
---- a/src/client/runtime/buffered_runtime.cpp	2026-12-21 23:54:06.760882882 -0500
-+++ b/src/client/runtime/buffered_runtime.cpp	2026-12-21 23:54:06.804993978 -0500
-@@ -138,4 +138,22 @@
+--- a/src/client/runtime/buffered_runtime.cpp	2026-12-23 01:02:08.865316188 -0500
++++ b/src/client/runtime/buffered_runtime.cpp	2026-12-23 01:02:08.950812915 -0500
+@@ -130,7 +130,6 @@
+     for (const std::uint32_t entity_index : applied_destroys) {
+         client.erase_entity_state(registry, entity_index, false);
+     }
+-    client.cue_runtime_->discard_applied_buffered(client, buffered_frame);
+ 
+ #ifdef ASHIATO_SYNC_ENABLE_INTERPOLATION_DIAGNOSTICS
+     client.record_interpolation_frame(interpolation_checks, interpolation_starvations);
+@@ -138,4 +137,22 @@
      return all_valid;
  }
  
@@ -34,8 +42,8 @@
 +}
 +
  }  // namespace ashiato::sync::client_detail
---- a/src/client/runtime/buffered_runtime.hpp	2026-12-21 23:54:06.760976951 -0500
-+++ b/src/client/runtime/buffered_runtime.hpp	2026-12-21 23:54:06.805092297 -0500
+--- a/src/client/runtime/buffered_runtime.hpp	2026-12-23 01:02:08.865715212 -0500
++++ b/src/client/runtime/buffered_runtime.hpp	2026-12-23 01:02:08.951108785 -0500
 @@ -53,6 +53,7 @@
          ashiato::Registry& registry,
          SyncFrame buffered_frame,
@@ -44,18 +52,90 @@
  
  private:
      ClientFrameRingStore buffered_frames_;
---- a/src/client/runtime/prediction_runtime.cpp	2026-12-21 23:54:06.761374777 -0500
-+++ b/src/client/runtime/prediction_runtime.cpp	2026-12-21 23:54:06.805504342 -0500
-@@ -490,7 +490,7 @@
+--- a/src/client/runtime/cue_runtime.cpp	2026-12-23 01:02:08.865964797 -0500
++++ b/src/client/runtime/cue_runtime.cpp	2026-12-23 01:02:08.951401246 -0500
+@@ -323,10 +323,15 @@
+     std::size_t write_index = 0;
+     for (std::size_t read_index = 0; read_index < store_.played.size(); ++read_index) {
+         EntityPlayedCue& cue = store_.played[read_index];
++        const bool only_affected = client.options_.prediction.rollback_policy == ReplicationRollbackPolicy::OnlyAffected &&
++            cue.entity_index < client.entity_store_->entity_count();
++        const SyncFrame resimulated_from = only_affected
++            ? client.entity_store_->state_unchecked(cue.entity_index).prediction.rollback_frame
++            : begin_frame;
+         const bool keep = cue.confirmed || cue.seen_resim_generation == store_.resim_generation ||
+             !cue_was_touched_in_resimulation(
+                 cue,
+-                begin_frame,
++                resimulated_from,
+                 current_frame,
+                 resimulated_entity_indices);
+         if (keep) {
+@@ -355,7 +360,7 @@
+     EntityState& state,
+     SyncFrame buffered_frame) {
+     for (auto cue_record = store_.buffered.begin(); cue_record != store_.buffered.end();) {
+-        if (cue_record->entity_index != entity_index || cue_record->cue.frame != buffered_frame) {
++        if (cue_record->entity_index != entity_index || cue_record->cue.frame > buffered_frame) {
+             ++cue_record;
+             continue;
+         }
+--- a/src/client/runtime/prediction_runtime.cpp	2026-12-23 01:02:08.867084919 -0500
++++ b/src/client/runtime/prediction_runtime.cpp	2026-12-23 01:02:08.951738897 -0500
+@@ -479,7 +479,7 @@
+         notify_rollback_prepared(client, registry, begin_frame, current_frame);
+     }
+     if (current_frame <= begin_frame) {
+-        return quantize_resimulated(client, registry, settings, current_frame, scope);
++        return quantize_not_resimulated(client, registry, settings, begin_frame, current_frame, scope);
+     }
+ 
+     for (SyncFrame frame = begin_frame + 1U; frame <= current_frame; ++frame) {
+@@ -490,7 +490,10 @@
              break;
          }
      }
 -    return true;
++    if (!quantize_not_resimulated(client, registry, settings, begin_frame, current_frame, scope)) {
++        return false;
++    }
 +    return scope != ResimScope::All || apply_present_surroundings(client, registry, settings);
  }
  
  bool ClientPredictionRuntime::prepare_resimulation(
-@@ -585,11 +585,7 @@
+@@ -504,6 +507,7 @@
+     rollback_event_entities_scratch_.clear();
+     if (scope == ResimScope::Affected) {
+         rollback_affected_entities_scratch_.clear();
++        rollback_affected_frames_scratch_.clear();
+         rollback_affected_entities_scratch_.reserve(client.entity_store_->prediction_rollback_entity_indices().size());
+     }
+ 
+@@ -521,14 +525,11 @@
+         }
+         const SyncFrame reset_frame = affected_scope ? state.prediction.rollback_frame : begin_frame;
+         const QuantizedFrameData* baseline = client.find_baseline(state, reset_frame);
+-        if (affected_scope && baseline == nullptr) {
+-            baseline = client.find_baseline(state, begin_frame);
+-        }
+         if (baseline != nullptr) {
+             if (!client.apply_frame_data(registry, settings, state, reset_frame, true, *baseline)) {
+                 return false;
+             }
+-        } else if (scope == ResimScope::All) {
++        } else {
+             EntityFrameView predicted;
+             if (predicted_frames_.view(entity_index, reset_frame, predicted) &&
+                 !client.apply_buffered_sample(registry, settings, state, predicted)) {
+@@ -539,6 +540,7 @@
+             rollback_event_entities_scratch_.push_back(state.identity.local);
+             if (affected_scope) {
+                 rollback_affected_entities_scratch_.push_back(state.identity.local);
++                rollback_affected_frames_scratch_.push_back(reset_frame);
+             }
+         }
+     }
+@@ -585,11 +587,7 @@
          const SyncFrame buffered_frame = buffered_resimulation_frame(client, frame);
          {
              ASHIATO_SYNC_PROFILE_SCOPE("AshiatoSync_ClientResimApplyBuffered");
@@ -68,7 +148,22 @@
                  return false;
              }
          }
-@@ -664,6 +660,24 @@
+@@ -601,7 +599,13 @@
+     {
+         ASHIATO_SYNC_PROFILE_SCOPE("AshiatoSync_ClientResimJobGraph");
+         if (scope == ResimScope::Affected) {
+-            client.resim_job_graph(registry).tick_for_entities(registry, rollback_affected_entities_scratch_, options);
++            std::vector<ashiato::Entity> joined;
++            for (std::size_t place = 0; place < rollback_affected_entities_scratch_.size(); ++place) {
++                if (rollback_affected_frames_scratch_[place] < frame) {
++                    joined.push_back(rollback_affected_entities_scratch_[place]);
++                }
++            }
++            client.resim_job_graph(registry).tick_for_entities(registry, joined, options);
+         } else {
+             client.resim_job_graph(registry).tick(registry, options);
+         }
+@@ -664,6 +668,24 @@
      return true;
  }
  
@@ -93,8 +188,57 @@
  bool ClientPredictionRuntime::quantize_resimulated(
      ReplicationClient& client,
      ashiato::Registry& registry,
---- a/src/client/runtime/prediction_runtime.hpp	2026-12-21 23:54:06.761487416 -0500
-+++ b/src/client/runtime/prediction_runtime.hpp	2026-12-21 23:54:06.804908759 -0500
+@@ -678,7 +700,7 @@
+         if (state.mode.current != ReplicationClientMode::Predict) {
+             continue;
+         }
+-        if (scope == ResimScope::Affected && !state.prediction.rollback_pending) {
++        if (scope == ResimScope::Affected && (!state.prediction.rollback_pending || state.prediction.rollback_frame >= frame)) {
+             continue;
+         }
+         if (!client.quantize_predicted_entity(
+@@ -689,6 +711,39 @@
+                 FrameWriteSource::ResimulatedFrame)) {
+             return false;
+         }
++    }
++    return true;
++}
++
++bool ClientPredictionRuntime::quantize_not_resimulated(
++    ReplicationClient& client,
++    ashiato::Registry& registry,
++    const SyncSettings& settings,
++    SyncFrame begin_frame,
++    SyncFrame last_frame,
++    ResimScope scope) {
++    for (std::uint32_t entity_index : client.entity_store_->active_entity_indices()) {
++        if (entity_index >= client.entity_store_->entity_count()) {
++            continue;
++        }
++        EntityState& state = client.entity_store_->state_unchecked(entity_index);
++        if (state.mode.current != ReplicationClientMode::Predict) {
++            continue;
++        }
++        if (scope == ResimScope::Affected && !state.prediction.rollback_pending) {
++            continue;
++        }
++        if ((scope == ResimScope::Affected ? state.prediction.rollback_frame : begin_frame) < last_frame) {
++            continue;
++        }
++        if (!client.quantize_predicted_entity(
++                registry,
++                settings,
++                state,
++                last_frame,
++                FrameWriteSource::ResimulatedFrame)) {
++            return false;
++        }
+     }
+     return true;
+ }
+--- a/src/client/runtime/prediction_runtime.hpp	2026-12-23 01:02:08.867356704 -0500
++++ b/src/client/runtime/prediction_runtime.hpp	2026-12-23 01:02:08.952541009 -0500
 @@ -17,6 +17,7 @@
  
  class ClientPredictionRuntime {
@@ -123,8 +267,30 @@
      bool apply_snap_resimulation_frame(
          ReplicationClient& client,
          ashiato::Registry& registry,
---- a/src/client/store/entity_store.cpp	2026-12-21 23:54:06.762662223 -0500
-+++ b/src/client/store/entity_store.cpp	2026-12-21 23:54:06.806367573 -0500
+@@ -186,6 +191,13 @@
+         const SyncSettings& settings,
+         SyncFrame frame,
+         ResimScope scope);
++    bool quantize_not_resimulated(
++        ReplicationClient& client,
++        ashiato::Registry& registry,
++        const SyncSettings& settings,
++        SyncFrame begin_frame,
++        SyncFrame last_frame,
++        ResimScope scope);
+     void collect_resimulated_entities(ReplicationClient& client, std::vector<std::uint32_t>& out) const;
+     void capture_original_current(
+         ReplicationClient& client,
+@@ -201,6 +213,7 @@
+ 
+     std::vector<std::uint32_t> rollback_entity_indices_scratch_;
+     std::vector<ashiato::Entity> rollback_affected_entities_scratch_;
++    std::vector<SyncFrame> rollback_affected_frames_scratch_;
+     std::vector<ashiato::Entity> rollback_event_entities_scratch_;
+     std::vector<OriginalPredictionCapture> rollback_original_current_scratch_;
+     ClientFrameRingStore predicted_frames_;
+--- a/src/client/store/entity_store.cpp	2026-12-23 01:02:08.870323398 -0500
++++ b/src/client/store/entity_store.cpp	2026-12-23 01:02:08.953879917 -0500
 @@ -283,6 +283,15 @@
          : std::max(state.prediction.rollback_frame, frame);
  }
@@ -150,8 +316,8 @@
      } else {
          ++state.version;
          if (state.version == 0U) {
---- a/src/client/store/entity_store.hpp	2026-12-21 23:54:06.762745582 -0500
-+++ b/src/client/store/entity_store.hpp	2026-12-21 23:54:06.806761198 -0500
+--- a/src/client/store/entity_store.hpp	2026-12-23 01:02:08.870616290 -0500
++++ b/src/client/store/entity_store.hpp	2026-12-23 01:02:08.955011237 -0500
 @@ -68,6 +68,7 @@
      void set_predicted_membership(std::uint32_t entity_index, bool active);
      void set_prediction_rollback_membership(std::uint32_t entity_index, bool active);
@@ -160,8 +326,8 @@
      void clear_prediction_rollback_memberships();
  
      const std::vector<std::uint32_t>& active_entity_indices() const noexcept { return active_entities_; }
---- a/src/client/store/input_buffer.cpp	2026-12-21 23:54:06.763059769 -0500
-+++ b/src/client/store/input_buffer.cpp	2026-12-21 23:54:06.806841187 -0500
+--- a/src/client/store/input_buffer.cpp	2026-12-23 01:02:08.871629941 -0500
++++ b/src/client/store/input_buffer.cpp	2026-12-23 01:02:08.955361386 -0500
 @@ -96,7 +96,7 @@
      }
  
@@ -179,6 +345,15 @@
      has_latest_ = true;
      apply_latest_to_owned_entities(registry, settings);
      return true;
+@@ -128,7 +127,7 @@
+     if (!has_latest_ || !ready_for(settings)) {
+         return true;
+     }
+-    if (frame <= acked_frame_) {
++    if (frame <= std::max(acked_frame_, last_recorded_frame_)) {
+         if (recorded != nullptr) {
+             recorded->frame = frame;
+             recorded->component = component_;
 @@ -528,6 +527,9 @@
      }
  
@@ -189,8 +364,19 @@
  #ifdef ASHIATO_SYNC_ENABLE_TRACING
      ScopedSerializationTraceCapture serialization_capture(
          serialization_tracer,
---- a/src/client/transport.cpp	2026-12-21 23:54:06.763614722 -0500
-+++ b/src/client/transport.cpp	2026-12-21 23:54:06.807652409 -0500
+--- a/src/client/tracing.cpp	2026-12-23 01:02:08.872997394 -0500
++++ b/src/client/tracing.cpp	2026-12-23 01:02:08.956850828 -0500
+@@ -244,7 +244,7 @@
+             state.identity.archetype.value >= settings.archetypes.size()) {
+             continue;
+         }
+-        if (only_pending_rollback && !state.prediction.rollback_pending) {
++        if (only_pending_rollback && (!state.prediction.rollback_pending || state.prediction.rollback_frame >= frame)) {
+             continue;
+         }
+         if (scope == TraceFrameComponentScope::Predicted && state.mode.current != ReplicationClientMode::Predict) {
+--- a/src/client/transport.cpp	2026-12-23 01:02:08.873786498 -0500
++++ b/src/client/transport.cpp	2026-12-23 01:02:08.956331699 -0500
 @@ -175,6 +175,9 @@
          if (!protocol::read_string(packet, error)) {
              return false;
@@ -221,8 +407,8 @@
      session_transport_->connect_error.clear();
      session_transport_->connect_resend_accumulator_seconds = options_.session.connect_resend_interval_seconds;
      SyncSettings& settings = registry.write<SyncSettings>();
---- a/src/client.cpp	2026-12-21 23:54:06.759568646 -0500
-+++ b/src/client.cpp	2026-12-21 23:54:06.807815837 -0500
+--- a/src/client.cpp	2026-12-23 01:02:08.863065894 -0500
++++ b/src/client.cpp	2026-12-23 01:02:08.957761478 -0500
 @@ -502,6 +502,10 @@
      if (mode == ReplicationClientMode::Predict) {
          (void)validate_predicted_archetype(settings, state->identity.archetype);
@@ -278,8 +464,8 @@
      if (state.replication.frame != 0) {
          if (!apply_frame_data(
                  registry,
---- a/src/server/dirty_slots.hpp	2026-12-21 23:54:06.766299033 -0500
-+++ b/src/server/dirty_slots.hpp	2026-12-21 23:54:06.809824185 -0500
+--- a/src/server/dirty_slots.hpp	2026-12-23 01:02:08.880142880 -0500
++++ b/src/server/dirty_slots.hpp	2026-12-23 01:02:08.961999513 -0500
 @@ -47,10 +47,8 @@
                  mark_entity_index(ashiato::Registry::entity_index(removal.entity));
              });
@@ -301,8 +487,8 @@
  
      frame.dirty.each_dirty<NetworkOwner>([&](ashiato::Entity entity, const void*) {
          mark_entity(entity);
---- a/src/server.cpp	2026-12-21 23:54:06.765373383 -0500
-+++ b/src/server.cpp	2026-12-21 23:54:06.811076632 -0500
+--- a/src/server.cpp	2026-12-23 01:02:08.878229276 -0500
++++ b/src/server.cpp	2026-12-23 01:02:08.966567361 -0500
 @@ -736,7 +736,6 @@
      if (client.replication != nullptr &&
          found_replicated != entity_to_replicated_index_.end()) {

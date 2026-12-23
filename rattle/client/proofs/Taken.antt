@@ -4,7 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod Taken ⦃this_target : ThisTarget⦄ where
 
 use Rattle.client.crate.needs as needs
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, bit_or, cond, eqb, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌, ◌≡◌, ◌||◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, bit_or, cond, eqb, false, inl, inr, length, refl,
+    true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌, ◌≡◌, ◌||◌, ◌⊎◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.client.specs use HasTaken, part
 from Rattle.component.specs use Reads
@@ -23,7 +24,7 @@ from native.List use get_elem?
 from native.Nat use mod-eq_of_lt
 from std.Path use ap, subst, sym, ◌∙◌
 
-no_bits : (i : ℕ) → test_bit 0 i ≡ false
+pub no_bits : (i : ℕ) → test_bit 0 i ≡ false
 unfolding test_bit
 no_bits i = grind
 

@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, length, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.wire.crate.given use acks-read_acks-given, acks-write_acks-given
+from Rattle.wire.specs use AllBelow, acks, append, low_bits, packet_ids, unread
+from native.List use drop, take
+
+abbrev pub acks-write_acks {𝓁} : acks-write_acks-given {𝓁, _}
+acks-write_acks = record {
+  loop-i = λ now.
+    now.out.old
+    ≡ append (append now.args.out.old (low_bits 5 now.count)) (packet_ids now.id_bits (take now.i now.ids.now));
+}
+
+abbrev pub acks-read_acks {𝓁} : acks-read_acks-given {𝓁, _}
+acks-read_acks = record {
+  loop-input = λ now. (written : List ℕ) (rest : List Bool) → length written < 32 → AllBelow (2 ^ now.id_bits) written
+    → unread now.args.input.old ≡ acks now.id_bits written ++ rest
+    → (now.for-end ≡ length written) × (now.ids.old ≡ take now.for-counter written)
+      × (unread now.input.old ≡ packet_ids now.id_bits (drop now.for-counter written) ++ rest);
+}

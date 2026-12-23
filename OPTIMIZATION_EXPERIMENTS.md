@@ -1662,3 +1662,120 @@ $(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmar
 
 Conclusion: accepted for the proofs. Most of the 7% with 8 clients was there before the proofs, after
 Experiment 36 and the refactoring that followed it, and its cause isn't known.
+
+## Experiment 38: What the Proofs of the Display and of Lost Packets Cost
+
+Rationale: to prove what the display shows and that lost packets can't corrupt an entity, some state changed its form.
+Displayed samples go through an archetype's components once instead of from set bit to set bit. A displayed copy of a
+predicted state is marked when the frame is predicted again, instead of comparing version numbers. The id of a pooled
+frame on the server also says how many frames had its place before. A sent frame says whether it can be a baseline,
+instead of the number of its epoch, and acknowledged ones are forgotten in one loop instead of two.
+
+Commands, for commit `0dfa846` and for the tree with the proofs, alternating, best of 3 runs, one at a time:
+
+```sh
+cd rattle && bazel build //bench:sync_benchmark //bench:memory_benchmark
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) NAMES
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:memory_benchmark)
+```
+
+- Faster: `BM_ClientSampleFractionalTickSteadyState` 1–6%; `BM_ClientReceivePredict/4096/16` 10%, though it was the
+  same for fewer entities.
+- Slower: `BM_ClientReceiveDestroySnap` 9–10% (`145.0 us` to `158.8 us` for 4096), and with it
+  `BM_ClientReceiveSpawnDestroyChurn` 5–7%; `BM_ServerProcessAckPacket` 4–8%; `BM_ServerTickAckedCues/64/8/64` 4%. The
+  code that destroys an entity is as it was, so the first may be how `process_record` is inlined now that it is in parts;
+  that wasn't looked into.
+- Within 3% either way: `BM_ServerTickFullBudget`, `SerializedDelta`, `ArchetypeDiversity`, `MutatingAckedDelta`,
+  `BM_ClientReceiveSnap`, `ReceiveMixedEntityModes`, `ReceiveDestroyBuffered` and `ReceiveBufferedInterpolation`.
+- Memory: a predicted entity takes `7157` bytes instead of `8181`, as versions are gone;
+  `BM_MemoryServerSteadyState/16384/8` has `2108` bytes per entity instead of `2020`, for the longer ids. The number of
+  allocations is the same.
+
+Conclusion: accepted.
+
+## Experiment 39: Sent Frames That Mirror the Client's History, and Proved Cues
+
+Rationale: the server now gives up a sent frame when a later one takes its place in the client's history, instead of
+when 64 later ones were sent (a bug fix, see "Differences from C++" in `rattle/README.md`). Sent frames are in a `Vec`
+instead of a `VecDeque`, and they and pending cues are filtered by one proved function, `move_kept_to_front`.
+
+Command, for commit `0dfa846` and for the tree with this and Experiment 38, alternating, best of 5 runs, one at a time:
+
+```sh
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) ProcessAckPacket \
+    MutatingAckedDelta/1024 MutatingAckedDelta/16384 AckedCues/64 ReceivePredict/1024
+```
+
+- `BM_ServerProcessAckPacket` is 1–3% slower than the commit, where Experiment 38 had it 4–8% slower.
+- `BM_ServerTickMutatingAckedDelta` is within 2%.
+- `BM_ServerTickAckedCues` is slower: `64/1/64` 7%, `64/8/64` 8%, `64/1/1024` 18% (`38.8 ms` to `45.9 ms`). The same
+  binary against itself is within 0.1%.
+- Inlining `move_kept_to_front` changes nothing.
+
+An entity is listed in `with_cues` again for each cue that finds it without one, so this benchmark filters the same few
+cues ever more often, and its time per item grows with the number of ticks. By that count the difference is about 0.2 ns
+for each of 33 million calls in `64/1/1024`. That is an estimate, not a profile.
+
+Conclusion: accepted for the bug fix and the proofs. Listing each entity once in `with_cues` should win back far more.
+
+## Experiment 40: A Send Queue That Is Proved to Hold Each Entity Once
+
+Rationale: `SendQueue` keeps the ranks of a flush in a `BinaryHeap` that each is pushed to, so that its type can say that
+no place is in it twice. Before, they were collected in a `Vec` that was made a heap at once.
+
+Command, for the trees before and after, alternating, best of 4 runs, one at a time; the machine was not quite idle:
+
+```sh
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) TickSerializedDelta/1024 \
+    TickSerializedDelta/16384 TickFullBudget/16384 BudgetLimited/1024 BudgetLimited/16384 MutatingAckedDelta/16384
+```
+
+- `BM_ServerTickFullBudget/16384/1` 4.5% slower (`540 us` to `565 us`), and `/8` 2.5%.
+- `BM_ServerTickMutatingAckedDelta/16384` about 2% slower.
+- `BM_ServerTickSerializedDelta` and `BM_ServerTickBudgetLimited` within 2%, `SerializedBudgetLimited` within 2.2%.
+- `BM_ServerTickPendingDestroysBudgetLimited/16384/64`, which takes under a microsecond, 4%.
+
+Conclusion: accepted for the proof.
+
+## Experiment 41: Names Apart from What the Client Has
+
+Rationale: `Tracked` had the entity's wire id and whether others refer to it, so writing an update borrowed every
+`Tracked` to name entities, and no contract could say that the rest of them stayed as it was. `Names` now has both, in a
+list of its own by slot. `Entities::expire_cues` also expires the cues and then drops the entities without any, in two
+passes over `with_cues` instead of one, as `Vec::retain` doesn't say what a closure leaves of what it borrows.
+
+Command, for the trees before and after, alternating, best of 5 runs, one at a time; the machine was not quite idle:
+
+```sh
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) \
+    BM_ServerTickSerializedFullBudget BM_ServerTickSerializedDelta BM_ServerTickFullBudget \
+    BM_ServerTickSerializedBudgetLimitedBounded/16384 BM_ServerTickAckedCues/64 BM_ServerTickPackedAckedDeltaShared
+```
+
+- `BM_ServerTickSerializedDelta` 5–13% faster, `BM_ServerTickSerializedFullBudget` 1–9%.
+- `BM_ServerTickAckedCues/64` 4–15% faster, `BM_ServerTickFullBudget` up to 6%.
+- `BM_ServerTickPackedAckedDeltaShared/65536/8` 2% slower, which is within the noise of these runs.
+
+Conclusion: accepted for the proof. Nothing measured became clearly slower.
+
+## Experiment 42: A Slot Is Listed Once for Its Cues
+
+Rationale: every cue that an entity emitted listed its slot in `with_cues` again, and the slot only left once the entity
+had no cues. So the list grew with every cue that was emitted before the last was acknowledged, and each tick expired
+the cues of the same entity once for each time it was listed. `with_cues` is now a `SlotSet`, which has a slot once.
+
+Command, for the trees before and after, alternating, best of 5 runs, one at a time. Another program was using the
+machine, so differences of less than about 15% say nothing:
+
+```sh
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) \
+    BM_ServerTickAckedCues/64 BM_ServerTickSerializedDelta BM_ClientReceivePredict BM_ClientPredictTick
+```
+
+- `BM_ServerTickAckedCues/64/1/1024` 4.6x faster (42.5 to 9.2 us), `/64/1/64` 12% and `/64/8/64` 19%.
+- `BM_ServerTickSerializedDelta` first looked up to 21% slower. In three more rounds, best of 8 each, it was between
+  13% faster and 6% slower, so that was noise.
+- The client's cases are within 6%. The tree after also simulates each entity only from its own frame with
+  `RollbackScope::Affected`, which none of these cases measure.
+
+Conclusion: accepted.

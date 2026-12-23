@@ -7,7 +7,7 @@ use crate::host::PeerId;
 use crate::inputs::{InputStats, Inputs};
 use crate::replication::Replication;
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, length };
 
 /// More than there are ids.
 const IDS: usize = 256;
@@ -80,6 +80,7 @@ pub(crate) struct Clients<C: Components> {
     ghost paired: { length identities ≡ length all },
     ghost few: { length all ≤ 2 ^ 8 },
     ghost placed: { specs.ArePlaced identities places },
+    ghost one_each: { specs.HaveOwnPeers identities },
 }
 
 impl<C: Components> Clients<C> {
@@ -126,13 +127,31 @@ impl<C: Components> Clients<C> {
         }
     }
 
-    pub fn place_of_peer(&self, peer: PeerId) -> Option<usize> {
-        self.identities.iter().position(|who| who.peer == Some(peer))
+    pub fn place_of_peer(&self, peer: PeerId) -> Option<usize>
+        ensures none { result ≡ None → specs.IsNobody self.now.identities (Some peer) }
+        ensures some { (place : _) → result ≡ Some place → specs.IsPeerAt self.now.identities place (Some peer) }
+    {
+        self.place_with(Some(peer))
+    }
+
+    /// The client that has this peer, or the one that plays on the server itself for none.
+    fn place_with(&self, peer: Option<PeerId>) -> Option<usize>
+        ensures none { result ≡ None → specs.IsNobody self.now.identities peer }
+        ensures some { (place : _) → result ≡ Some place → specs.IsPeerAt self.now.identities place peer }
+        ensures within { (place : _) → result ≡ Some place → place < length self.now.identities }
+    {
+        for i in 0..self.identities.len() {
+            if self.identities[i].peer == peer {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// False if there are as many clients as places can tell apart, which there never are, since ids are fewer.
     pub fn add(&mut self, who: Identity, client: Client<C>) -> bool
-        requires { specs.IsFree self.old.places who.id }
+        requires free { specs.IsFree self.old.places who.id }
+        requires new { specs.IsNobody self.old.identities who.peer }
     {
         let count = self.all.len();
         if count > u8::MAX as usize {
@@ -183,8 +202,10 @@ impl<C: Components> Clients<C> {
         }
     }
 
-    pub fn local(&self) -> Option<ClientId> {
-        let place = self.identities.iter().position(|who| who.peer.is_none())?;
+    pub fn local(&self) -> Option<ClientId>
+        ensures { result ≡ None → specs.IsNobody self.now.identities None }
+    {
+        let place = self.place_with(None)?;
         Some(self.identities[place].id)
     }
 

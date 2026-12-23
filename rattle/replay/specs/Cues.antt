@@ -1,0 +1,97 @@
+-- The bits of a recorded cue, up to its value.
+
+mod Cues where
+
+from RattleGenerated.Prelude use Bool, List, Option, Some, [], length, true, ℕ, ◌%◌, ◌+◌, ◌≡◌, ◌⊎◌, ◌++◌, ◌<◌, ◌≤◌,
+    ◌∷◌, ◌^◌
+from Rattle.component.specs use IsF32, f32_to_bits
+from Rattle.replay.types use format-CueHead as CueHead, recorder-PendingCue as PendingCue, replayed-Replayed as Replayed
+from Rattle.cue.specs use Emits, counted
+from Rattle.cue.types use queue-CueQueue as CueQueue, queue-Emitted as Emitted
+from RattleOwnership.Ends use Ends
+from Rattle.registry.specs use KeyValue, World, value_at_index
+from Rattle.replay.specs.Standing use IsNone
+from Rattle.server.specs use replica
+from Rattle.server.types use slots-Slots as Slots
+from Rattle.storage.types use entity-Entity as Entity
+from native.List use get_elem?
+from Rattle.wire.specs use Buffer, earlier_frame, low_bits
+
+abbrev pub cue_bits : (recorded_frame : ℕ) → CueHead → List Bool
+cue_bits recorded_frame cue =
+    low_bits 32 cue.owner ++ (earlier_frame 7 recorded_frame cue.frame ++ (low_bits 16 cue.kind
+      ++ (low_bits 32 (f32_to_bits cue.relevance_seconds) ++ ((cue.only_to_owner ∷ []) ++ low_bits 16 cue.value_bits))))
+
+abbrev pub CueFits : CueHead → Type 0
+CueFits cue =
+    (cue.owner < 2 ^ 32) × (cue.frame < 2 ^ 32) × (cue.kind < 2 ^ 16) × IsF32 cue.relevance_seconds
+    × (f32_to_bits cue.relevance_seconds < 2 ^ 32) × (cue.value_bits ≤ 512)
+
+-- Its numbers fit their fields.
+abbrev pub CueIsShort : CueHead → (value : Buffer) → Type 0
+CueIsShort head value = CueFits head × (head.value_bits ≡ length value.bits)
+
+-- Each cue after a set flag, and its value after it.
+abbrev pub cues_bits : (recorded_frame : ℕ) → List PendingCue → List Bool
+cues_bits _ [] = []
+cues_bits recorded_frame (cue ∷ rest) =
+    (true ∷ cue_bits recorded_frame cue.head ++ cue.value.bits) ++ cues_bits recorded_frame rest
+
+-- One more than the slot that the entity has, or 0 if it was found to have none.
+abbrev pub IsIdOf : Slots → Entity → ℕ → Type 0
+IsIdOf slots entity id =
+    (id ≡ 0) ⊎ ((slot : ℕ) × (id ≡ (slot + 1) % 2 ^ 32) × (replica slots.slots slots.by_entity_index entity.index ≡ Some (slot, entity)))
+
+-- The cue is recorded as it was emitted, except that its owner is named by its slot.
+abbrev pub SaysCue : {Value : Type 0} (encoded : Value → List Bool) (portable : Value → Bool) (kind_of : Value → ℕ) → Slots
+    → Emitted Value → PendingCue → Type 0
+SaysCue encoded portable kind_of slots emitted cue =
+    IsIdOf slots emitted.entity cue.head.owner × (cue.head.frame ≡ emitted.frame) × (cue.head.kind ≡ kind_of emitted.value)
+    × (cue.head.relevance_seconds ≡ emitted.relevance_seconds) × (cue.head.only_to_owner ≡ emitted.only_to_owner)
+    × (portable emitted.value ≡ true → cue.value.bits ≡ encoded emitted.value)
+
+-- One for each that was emitted, in order.
+abbrev pub AreNoted : {Value : Type 0} (encoded : Value → List Bool) (portable : Value → Bool) (kind_of : Value → ℕ) → Slots
+    → List (Emitted Value) → List PendingCue → Type 0
+AreNoted {Value} encoded portable kind_of slots emitted noted =
+    (length noted ≡ length emitted)
+    × ((k : ℕ) (one : Emitted Value) → get_elem? emitted k ≡ Some one
+        → (cue : PendingCue) × (get_elem? noted k ≡ Some cue) × SaysCue encoded portable kind_of slots one cue)
+
+-- ---- What playback emits
+
+-- The queue that jobs emit to, as the registry holds it.
+abbrev pub queue_in : KeyValue CueQueue → Ends → World → Option CueQueue
+queue_in key ends world = value_at_index key ends world world.holder.index
+
+-- A cue and the value that it was recorded with.
+abbrev pub Said : (Value : Type 0) → Type 0
+Said Value = PendingCue × Value
+
+-- Playback can read it.
+abbrev pub CanBeSaid : {Value : Type 0} (encoded : Value → List Bool) (portable : Value → Bool) (kind_of : Value → ℕ)
+    → Said Value → Type 0
+CanBeSaid encoded portable kind_of said =
+    CueFits said.0.head × (said.0.head.value_bits ≡ length said.0.value.bits) × (said.0.value.bits ≡ encoded said.1)
+    × (portable said.1 ≡ true) × (kind_of said.1 ≡ said.0.head.kind)
+
+abbrev pub said_bits : {Value : Type 0} (recorded_frame : ℕ) → List (Said Value) → List Bool
+said_bits _ [] = []
+said_bits recorded_frame (said ∷ rest) =
+    (true ∷ cue_bits recorded_frame said.0.head ++ said.0.value.bits) ++ said_bits recorded_frame rest
+
+-- It is emitted as it was recorded, by what stands for its owner. If nothing does, it is left out.
+abbrev pub IsEmitted : {Value : Type 0} (kind_of : Value → ℕ) (stored : Value → List ℕ) → List Replayed → Said Value
+    → (old new : CueQueue) → Type 0
+IsEmitted kind_of stored entities said old new =
+    ((one : Replayed) × (get_elem? entities said.0.head.owner ≡ Some one) × (IsNone one.entity → ⊥)
+      × Emits old new one.entity said.0.head.frame said.0.head.relevance_seconds said.0.head.only_to_owner
+          (counted (kind_of said.1)) (stored said.1))
+    ⊎ (((one : Replayed) → get_elem? entities said.0.head.owner ≡ Some one → IsNone one.entity) × (new ≡ old))
+
+abbrev pub AreEmitted : {Value : Type 0} (kind_of : Value → ℕ) (stored : Value → List ℕ) → List Replayed → List (Said Value)
+    → (old new : CueQueue) → Type 0
+AreEmitted _ _ _ [] old new = new ≡ old
+AreEmitted kind_of stored entities (said ∷ rest) old new =
+    (between : CueQueue) × IsEmitted kind_of stored entities said old between
+    × AreEmitted kind_of stored entities rest between new

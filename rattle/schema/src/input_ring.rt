@@ -62,6 +62,10 @@ impl InputRing {
             (other : ℕ) → (other ≡ frame → ⊥) → other < frame + self.old.capacity.frames → frame < other + self.old.capacity.frames
             → specs.input_of self.new other ≡ specs.input_of self.old other
         }
+        ensures none_new {
+            (other : ℕ) → (other ≡ frame → ⊥)
+            → (specs.input_of self.new other ≡ specs.input_of self.old other) ⊎ (specs.input_of self.new other ≡ None)
+        }
     {
         let place = self.capacity.place_of(frame);
         self.frames[place] = frame;

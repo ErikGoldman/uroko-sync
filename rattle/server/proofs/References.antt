@@ -1,0 +1,60 @@
+-- Which entities another one refers to.
+
+from RattleGenerated.Prelude use ThisTarget
+mod References ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use None, Some, false, inl, inr, length, refl, true, ◌≡◌, ◌≤◌
+from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
+from Rattle.server.specs use has_reference
+from native.List use get_elem?, get_elem?-eq-none
+from std.Path use ap, sym, ◌∙◌
+
+pub names-impl-Names-is_referred_to-returns {𝓁} : needs.names-impl-Names-is_referred_to-returns-goal {𝓁}
+names-impl-Names-is_referred_to-returns known = elim known.match-get.branch [
+  | inl way ↦
+      let there : get_elem? known.args.self.now.by_slot known.args.slot ≡ Some way.in-Some.field-0.now =
+            grind (known.get.ensures.value, way.in-Some.is) in
+      way.value-is ∙ sym (ap has_reference there)
+  | inr way ↦
+      let past : length known.args.self.now.by_slot ≤ known.args.slot = grind (known.get.ensures.value, way.in-None.is) in
+      way.value-is ∙ sym (ap has_reference (get_elem?-eq-none known.args.self.now.by_slot past))
+  ]
+
+pub names-impl-Names-note_reference-returns-clause-noted {𝓁} : needs.names-impl-Names-note_reference-returns-clause-noted-goal {𝓁}
+names-impl-Names-note_reference-returns-clause-noted known inside = elim known.after-match-get_mut.branch [
+  | inl way ↦
+      let (_, now) = lent_at _ known.args.slot known.get_mut.result way.in-Some.field-0 known.get_mut.ensures.value way.in-Some.is in
+      ap (λ it. has_reference (get_elem? it.by_slot known.args.slot)) known.end-self
+        ∙ ap (λ it. has_reference (get_elem? it known.args.slot)) (sym known.deref_mut.ensures.after)
+        ∙ ap has_reference now ∙ ap (λ it. it.referred_to) way.end-name
+  | inr way ↦ absurd (grind (known.get_mut.ensures.value, way.in-None.is, ap length known.deref_mut.ensures.before, inside))
+  ]
+
+pub names-impl-Names-note_reference-returns-clause-others {𝓁} : needs.names-impl-Names-note_reference-returns-clause-others-goal {𝓁}
+names-impl-Names-note_reference-returns-clause-others known other apart =
+    ap (λ it. has_reference (get_elem? it.by_slot other)) known.end-self
+      ∙ ap (λ it. has_reference (get_elem? it other)) (sym known.deref_mut.ensures.after)
+      ∙ ap has_reference (kept_elsewhere _ known.args.slot other known.get_mut.result known.get_mut.ensures.value apart)
+      ∙ ap (λ it. has_reference (get_elem? it other)) known.deref_mut.ensures.before
+
+pub names-impl-Names-note_sent-returns-clause-done {𝓁} : needs.names-impl-Names-note_sent-returns-clause-done-goal {𝓁}
+names-impl-Names-note_sent-returns-clause-done known = elim known.after-match-get_mut.branch [
+  | inl way ↦
+      let (_, now) = lent_at _ known.args.slot known.get_mut.result way.in-Some.field-0 known.get_mut.ensures.value way.in-Some.is in
+      ap (λ it. has_reference (get_elem? it.by_slot known.args.slot)) known.end-self
+        ∙ ap (λ it. has_reference (get_elem? it known.args.slot)) (sym known.deref_mut.ensures.after)
+        ∙ ap has_reference now ∙ ap (λ it. it.referred_to) way.end-name
+  | inr way ↦
+      let past : length known.deref_mut.result.new ≤ known.args.slot = grind (known.get_mut.ensures.value, way.in-None.is) in
+      ap (λ it. has_reference (get_elem? it.by_slot known.args.slot)) known.end-self
+        ∙ ap (λ it. has_reference (get_elem? it known.args.slot)) (sym known.deref_mut.ensures.after)
+        ∙ ap has_reference (get_elem?-eq-none known.deref_mut.result.new past)
+  ]
+
+pub names-impl-Names-note_sent-returns-clause-others {𝓁} : needs.names-impl-Names-note_sent-returns-clause-others-goal {𝓁}
+names-impl-Names-note_sent-returns-clause-others known other apart =
+    ap (λ it. has_reference (get_elem? it.by_slot other)) known.end-self
+      ∙ ap (λ it. has_reference (get_elem? it other)) (sym known.deref_mut.ensures.after)
+      ∙ ap has_reference (kept_elsewhere _ known.args.slot other known.get_mut.result known.get_mut.ensures.value apart)
+      ∙ ap (λ it. has_reference (get_elem? it other)) known.deref_mut.ensures.before

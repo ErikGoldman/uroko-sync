@@ -231,9 +231,9 @@ fn a_rollback_leaves_the_buffered_entities_where_they_are() {
     assert_eq!(buffered_rock(true), buffered_rock(false));
 }
 
-/// With `Affected`, each entity starts from its own frame, but all are simulated from the earliest one, as in C++.
+/// With `Affected`, each entity starts from its own frame, and is simulated in the frames after that. In C++ all are
+/// simulated from the earliest one.
 #[test]
-#[ignore]
 fn an_entity_that_goes_back_less_far_than_another_is_not_simulated_too_often() {
     let mut game = predicting(RollbackScope::Affected);
     let first = game.spawn_walking(0, 1);

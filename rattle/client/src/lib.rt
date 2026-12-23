@@ -4,6 +4,7 @@
 #![targets("x86_64-linux")]
 #![total]
 
+mod acks;
 mod apply;
 mod client;
 mod display;
@@ -17,9 +18,11 @@ mod link;
 mod members;
 mod names;
 mod options;
+mod predicted;
 mod prediction;
 mod replica;
 mod ring;
+mod sampling;
 mod session;
 mod stats;
 #[cfg(test)]

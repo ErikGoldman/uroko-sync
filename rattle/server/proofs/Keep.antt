@@ -1,0 +1,125 @@
+-- The elements that pass, and no others, are moved to the front.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Keep ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.server.crate.proofs.Frames use some_same
+from RattleLanguage.Target use address_space
+from native.List use get_elem?, length-set, set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- After the first `i` elements of `old`, those that are kept are the first `kept` of `all`, and the rest of `all` wasn't touched.
+mod _ {ℓ} {A : Type 0} (Says : A → Bool → Type ℓ) (old : List A) where
+  abbrev Sorted : (all : List A) (kept i : ℕ) → Type ℓ
+  Sorted all kept i =
+      ((at : ℕ) → i ≤ at → get_elem? all at ≡ get_elem? old at)
+      × ((at : ℕ) (one : A) → at < i → get_elem? old at ≡ Some one
+        → ((place : ℕ) × place < kept × (get_elem? all place ≡ Some one)) ⊎ Says one false)
+      × ((place : ℕ) (one : A) → place < kept → get_elem? all place ≡ Some one
+        → ((at : ℕ) × at < i × (get_elem? old at ≡ Some one)) × Says one true)
+
+  one_dropped : (all : List A) (kept i : ℕ) (one : A) → Sorted all kept i → get_elem? all i ≡ Some one
+      → Says one false → Sorted all kept (i + 1)
+  one_dropped all kept i one (rest, keeps, drops) found refused =
+      (λ at after. rest at (omega only after),
+        λ at it below was. elim (same_or_not at i) [
+          | inl last ↦
+              inr (subst (λ it. Says it false) (some_same (sym (sym (rest i omega) ∙ found) ∙ ap (get_elem? old) (sym last) ∙ was)) refused)
+          | inr before ↦ keeps at it (omega only (below, before)) was
+          ],
+        λ place it below there.
+          let ((at, before, was), said) = drops place it below there in ((at, omega only before, was), said))
+
+  one_kept : (all after : List A) (kept i : ℕ) (one : A) → Sorted all kept i → kept ≤ i → get_elem? all i ≡ Some one
+      → Says one true → get_elem? after kept ≡ Some one
+      → ((place : ℕ) → place < kept → get_elem? after place ≡ get_elem? all place)
+      → ((place : ℕ) → i < place → get_elem? after place ≡ get_elem? all place) → Sorted after (kept + 1) (i + 1)
+  one_kept all after kept i one (rest, keeps, drops) order found said here before beyond =
+      let was_cue : get_elem? old i ≡ Some one = sym (rest i omega) ∙ found in
+      (λ at later. beyond at (omega only later) ∙ rest at (omega only later),
+        λ at it below was. elim (same_or_not at i) [
+          | inl last ↦ inl (kept, omega, here ∙ sym was_cue ∙ ap (get_elem? old) (sym last) ∙ was)
+          | inr earlier ↦ elim (keeps at it (omega only (below, earlier)) was) [
+              | inl (place, inside, there) ↦ inl (place, omega only inside, before place inside ∙ there)
+              | inr refused ↦ inr refused
+              ]
+          ],
+        λ place it below there. elim (same_or_not place kept) [
+          | inl last ↦
+              let is : one ≡ it = some_same (sym here ∙ ap (get_elem? after) (sym last) ∙ there) in
+              ((i, omega, was_cue ∙ ap Some is), subst (λ it. Says it true) is said)
+          | inr earlier ↦
+              let inside : place < kept = omega only (below, earlier) in
+              let ((at, at_before, was), it_said) = drops place it inside (sym (before place inside) ∙ there) in
+              ((at, omega only at_before, was), it_said)
+          ])
+
+-- The one at `i` is at `kept` now, and what is before that or after `i` stays.
+abbrev Moved : {A : Type 0} (all : List A) → A → (kept i : ℕ) → (after : List A) → Type 0
+Moved all one kept i after =
+    (length after ≡ length all) × (get_elem? after kept ≡ Some one)
+    × ((place : ℕ) → place < kept → get_elem? after place ≡ get_elem? all place)
+    × ((place : ℕ) → i < place → get_elem? after place ≡ get_elem? all place)
+
+swapped_moves : {A : Type 0} (all : List A) (one other : A) (kept i : ℕ) → kept ≤ i → (kept ≡ i → ⊥) → get_elem? all i ≡ Some one
+    → Moved all one kept i (set (set all kept one) i other)
+swapped_moves all one other kept i order apart found =
+    let elsewhere : (place : ℕ) → (place ≡ kept → ⊥) → (place ≡ i → ⊥)
+            → get_elem? (set (set all kept one) i other) place ≡ get_elem? all place =
+          λ place not_kept not_i. at_set_other (set all kept one) i place other not_i ∙ at_set_other all kept place one not_kept in
+    (length-set (set all kept one) i other ∙ length-set all kept one,
+      at_set_other (set all kept one) i kept other apart ∙ at_set_same all kept one (omega only (order, at_bound all i found)),
+      (λ place below. elsewhere place (λ same. absurd (omega only (same, below))) (λ same. absurd (omega only (same, below, order)))),
+      (λ place above. elsewhere place (λ same. absurd (omega only (same, above, order))) (λ same. absurd (omega only (same, above)))))
+
+pub keep-move_kept_to_front-loop-i-preserved {𝓁} : needs.keep-move_kept_to_front-loop-i-preserved-goal {𝓁}
+keep-move_kept_to_front-loop-i-preserved generics known =
+    let old = known.args.all.old in
+    let all = known.loop-i.all in
+    let i = known.loop-i.i in
+    let kept = known.loop-i.kept in
+    let one = known.element-all.value in
+    let Says : generics.T.Value → Bool → Type _ = λ one it. generics.F-Fn.post known.args.keep (record { now = one }) it in
+    let (order, long, rest, keeps, drops) = known.loop-i.invariant in
+    let sorted : Sorted Says old all kept i = (rest, keeps, drops) in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+          mod-eq_of_lt (omega (known.loop-i-test.is, known.ranges.count)) in
+    let found : get_elem? all i ≡ Some one = known.element-all.is in
+    let said = known.keep.ensures.value in
+    let (order_after, long_after, (rest_after, keeps_after, drops_after)) :
+            (known.if-keep.kept ≤ (i + 1) % address_space known.target) × (length known.if-keep.all ≡ length old)
+              × Sorted Says old known.if-keep.all known.if-keep.kept ((i + 1) % address_space known.target) =
+        elim known.if-keep.branch [
+          | inr way ↦
+              let all_is = way.all-is in
+              subst (λ at. (known.if-keep.kept ≤ at) × (length known.if-keep.all ≡ length old) × Sorted Says old known.if-keep.all known.if-keep.kept at)
+                (sym next)
+                (omega only (way.kept-is, order), ap length all_is ∙ long,
+                  subst (λ it. Sorted Says old it known.if-keep.kept (i + 1)) (sym all_is)
+                    (subst (λ n. Sorted Says old all n (i + 1)) (sym way.kept-is)
+                      (one_dropped Says old all kept i one sorted found (subst (Says one) way.if-keep.is said))))
+          | inl way ↦
+              let after = known.if-keep.all in
+              let (after_long, here, before, beyond) = subst (Moved all one kept i) (sym way.all-is)
+                    (elim way.if-kept-i.branch [
+                      | inl swapped ↦
+                          let (x, y, at_kept, at_i, is) = swapped.swap.ensures.value in
+                                                    let is_one : y ≡ one = some_same (sym at_i ∙ found) in
+                          subst (Moved all one kept i)
+                            (sym (swapped.all-is ∙ is ∙ (λ j. set (set all kept (is_one j)) i x)))
+                            (swapped_moves all one x kept i order swapped.if-kept-i.is found)
+                      | inr there ↦
+                          subst (Moved all one kept i) (sym there.all-is)
+                            (refl, ap (get_elem? all) there.if-kept-i.is ∙ found, (λ _ _. refl), (λ _ _. refl))
+                      ]) in
+              subst (λ at. (known.if-keep.kept ≤ at) × (length after ≡ length old) × Sorted Says old after known.if-keep.kept at) (sym next)
+                (omega only (way.kept-is, way.kept.is, order), after_long ∙ long,
+                  subst (λ n. Sorted Says old after n (i + 1)) (sym (way.kept-is ∙ way.kept.is))
+                    (one_kept Says old all after kept i one sorted order found (subst (Says one) way.if-keep.is said) here before beyond))
+          ] in
+    (order_after, long_after, rest_after, keeps_after, drops_after)
