@@ -33,8 +33,8 @@ mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
     ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
-  pub flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3 : needs.flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3-goal {𝓁}
-  flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3 generics known =
+  pub flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-2 : needs.flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-2-goal {𝓁}
+  flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-2 generics known =
       let room = known.borrow-make_room.new in
       let after = known.borrow-trace_destroy.new in
       let (same_options, same_remaining, same_records, _, _, _) = known.trace_destroy.ensures.room in

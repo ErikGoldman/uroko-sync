@@ -118,7 +118,7 @@ pub from Names use
     names-impl-Names-note_destroy_sent-invariant_of-self,
     names-impl-Names-acknowledge_destroy-remove-requires
 pub from Budget use
-    flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3,
+    flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-2,
     flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends
 pub mod References
 pub from References use names-impl-Names-is_referred_to-returns, names-impl-Names-note_reference-returns-clause-noted,

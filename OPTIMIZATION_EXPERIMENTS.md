@@ -1803,3 +1803,41 @@ for each, or 0.16% of a frame at 60 ticks a second. These have one component. Th
 components that are sent.
 
 Conclusion: rejected. There is too little to gain.
+
+## Experiment 44: A Client That Never Acknowledges Destroys
+
+Rationale: a client may leave up to `ServerOptions::max_pending_destroys` destroys unacknowledged, 65536 by default, and
+the server looks at all of them in each tick. `BM_ServerTickPendingDestroysBudgetLimited` was meant to measure that, but
+its client only knows the few entities that one tick has room for, so few destroys are ever pending. In the new case the
+client has acknowledged every entity, all of them are destroyed, and it acknowledges nothing more. The budget is 1024
+bytes a tick.
+
+Most of the time went into offering every destroy to a packet that was full already. Now the first that doesn't fit the
+budget ends that. What is left is putting them in the order in which they were last sent.
+
+Command, for the trees before and after, alternating, best of 5 runs, one at a time; another program was using the
+machine:
+
+```sh
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) \
+    BM_ServerTickDestroysNever BM_ServerTickDestroyBurst BM_ServerTickSerializedBudgetLimitedBounded \
+    BM_ServerTickPendingDestroys
+```
+
+| Destroys pending | Before | After |
+|---|---|---|
+| 1024 | 11.9 us | 11.2 us |
+| 4096 | 44.3 us | 30.8 us |
+| 16384 | 197 us | 108 us |
+| 65536 | 642 us | 201 us |
+
+- The other cases are within 4%.
+- For comparison, a client that does its part takes 74 us a tick for 16384 entities that all wait to be sent, and 620 us
+  for 65536 (`BM_ServerTickSerializedBudgetLimitedBounded/16384/1` and an eighth of `/65536/8`).
+- Destroys go before updates. Once those that are pending fill the budget, the client is told of no more entities, so
+  few more become pending than the entities that it knew of at once and what one tick has room for.
+
+Conclusion: accepted, and the default limit stays. A client that acknowledges no destroys costs about as much as one that
+does its part in a world of the same size. A lower limit would remove clients that do nothing wrong when a server
+destroys a whole level at once, since it holds from the tick of the destroys on. Keeping the order from tick to tick
+would make the cost that of what is sent, and is worth it only if a server has many such clients.

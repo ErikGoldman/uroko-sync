@@ -100,6 +100,9 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   million, are refused when they are replicated.
 - The counts of warnings about each peer start again once there are 1024 peers, since anyone can send packets.
 - Acknowledging a destroy takes the same time however many are pending.
+- Once a destroy doesn't fit the budget, those after it wait for the next tick. C++ goes on through all that are pending,
+  for one with a shorter network id that may still fit, so a client that acknowledges none made every tick slower
+  (Experiment 44 in `OPTIMIZATION_EXPERIMENTS.md`). The difftests don't get to a case where it differs.
 - A baseline is given up once nothing sent of its entity since was acknowledged for 64 frames ("Bugs found on the way").
   A client whose round trip takes longer than that is always sent whole states.
 - Clients are flushed in another order. Entities that change in the same frame and have the same priority are sent in

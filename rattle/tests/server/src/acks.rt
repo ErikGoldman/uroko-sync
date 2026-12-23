@@ -79,6 +79,39 @@ fn a_destroy_is_sent_again_until_it_is_acknowledged() {
 }
 
 #[test]
+fn unacknowledged_destroys_take_turns_when_the_budget_has_no_room_for_all() {
+    const ENTITIES: usize = 20;
+    let (mut world, mut server, moving) = moving_server(one_record_per_tick());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let shown: Vec<Entity> = (0..ENTITIES).map(|i| world.spawn(server.schema(), moving, i as i32, 1)).collect();
+    for _ in 0..ENTITIES {
+        step(&mut server, &mut world, &mut net);
+        let update = net.update(server.schema());
+        assert!(server.receive_now(1, &mut update.ack(protocol), &mut net));
+    }
+
+    for entity in shown {
+        assert!(world.registry.destroy(entity));
+    }
+    let mut waited = [0; ENTITIES];
+    for _ in 0..3 * ENTITIES {
+        step(&mut server, &mut world, &mut net);
+        let sent = net.update(server.schema()).network_ids();
+        assert!(sent.len() < ENTITIES);
+        for ticks in waited.iter_mut() {
+            *ticks += 1;
+        }
+        for id in sent.iter() {
+            waited[*id as usize - 1] = 0;
+        }
+        let ticks_for_all = ENTITIES.div_ceil(sent.len());
+        assert!(waited.iter().all(|ticks| *ticks <= ticks_for_all), "{waited:?}");
+    }
+}
+
+#[test]
 fn a_network_id_is_not_given_again_before_the_client_acknowledges_its_destroy() {
     let (mut world, mut server, moving) = moving_server(options());
     let mut net = Net::new();

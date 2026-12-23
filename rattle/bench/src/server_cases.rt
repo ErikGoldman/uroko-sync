@@ -43,6 +43,18 @@ fn acknowledged(mut fixture: Fixture) -> Fixture {
     fixture
 }
 
+/// The same, in as many ticks as the budget needs.
+#[unconfined]
+fn acknowledged_in_time(mut fixture: Fixture) -> Fixture {
+    loop {
+        fixture.tick();
+        if fixture.host.packets.is_empty() {
+            return fixture;
+        }
+        fixture.acknowledge_all();
+    }
+}
+
 #[unconfined]
 fn move_all(fixture: &mut Fixture, step: i32) {
     move_first(fixture, fixture.entities.len(), step);
@@ -177,6 +189,7 @@ pub fn run(filter: &Filter) {
             },
         );
     }
+    // As in C++, the client has only been told of the few entities that one tick has room for, so few destroys are pending.
     for entities in [1024, 16384, 65536] {
         filter.measure(
             &format!("BM_ServerTickPendingDestroysBudgetLimited/{entities}/64"),
@@ -186,6 +199,20 @@ pub fn run(filter: &Filter) {
                 fixture.tick();
                 destroy_all(&mut fixture);
                 fixture.tick();
+                fixture
+            },
+            |fixture, _| fixture.tick(),
+        );
+    }
+    // The most that a client can cost that acknowledges everything but destroys, up to `max_pending_destroys`.
+    for entities in [1024, 4096, 16384, 65536] {
+        filter.measure(
+            &format!("BM_ServerTickDestroysNeverAcknowledged/{entities}"),
+            entities,
+            || {
+                let mut fixture = acknowledged_in_time(fixture(Kind::Delta, entities, 1, options(1024), true));
+                destroy_all(&mut fixture);
+                fixture.host.keeps = false;
                 fixture
             },
             |fixture, _| fixture.tick(),

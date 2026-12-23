@@ -220,7 +220,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
                 Fit::Fits => {}
                 Fit::OverBudget => {
                     flushed.stopped_for_budget = true;
-                    continue;
+                    break;
                 }
                 Fit::OverMtu(_) => continue,
             }
