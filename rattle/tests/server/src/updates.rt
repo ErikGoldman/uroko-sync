@@ -18,7 +18,7 @@ fn a_value_is_sent_whole_and_then_as_a_step_from_the_frame_that_was_acknowledged
     let (mut client_world, mut client_schema) = World::new(SECONDS_PER_FRAME);
     define_moving(&client_world, &mut client_schema);
     let mut client =
-        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(protocol, 1)).ok().unwrap();
+        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(protocol, 1, 0)).ok().unwrap();
     let mut player = Player::new();
     let mut net = Net::new();
     assert!(server.add_client(1, &mut net));
@@ -29,9 +29,9 @@ fn a_value_is_sent_whole_and_then_as_a_step_from_the_frame_that_was_acknowledged
     let read = net.decoder.read(server.schema(), 1, &whole);
     assert!(read.records[0].is_full());
     assert_eq!(read.records[0].delta(server.schema()), (10, 20));
-    client.receive(whole);
+    client.receive_at_tick(whole);
     assert!(client.tick(&mut client_world.registry, 0.0, &mut player));
-    assert!(server.process(1, &mut read.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut read.ack(protocol), &mut net));
 
     world.move_to(entity, 20, 30);
     step(&mut server, &mut world, &mut net);
@@ -39,7 +39,7 @@ fn a_value_is_sent_whole_and_then_as_a_step_from_the_frame_that_was_acknowledged
     let read_delta = net.decoder.read(server.schema(), 1, &delta);
     assert_eq!(read_delta.records[0].baseline(), Some(read.frame));
     assert_eq!(read_delta.records[0].delta(server.schema()), (20, 30));
-    client.receive(delta);
+    client.receive_at_tick(delta);
     assert!(client.tick(&mut client_world.registry, 0.0, &mut player));
 
     let expected = [
@@ -120,7 +120,7 @@ fn each_client_is_sent_the_tags_that_it_may_see() {
     for (client, update) in net.updates(server.schema()) {
         let record = &update.records[0];
         seen.push((client, record.is_full(), record.slots, record.state.tags, record.delta(server.schema())));
-        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+        assert!(server.receive_now(client, &mut update.ack(protocol), &mut net));
     }
     assert_eq!(seen, [(1, true, 0b11, 0b11, (1, 2)), (2, true, 0b11, 0b01, (1, 2))]);
 
@@ -143,7 +143,7 @@ fn an_entity_that_loses_a_component_is_sent_whole_and_older_baselines_are_given_
     step(&mut server, &mut world, &mut net);
     let first = net.update(server.schema());
     assert!(first.records[0].is_full());
-    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut first.ack(protocol), &mut net));
 
     world.move_to(entity, 2, 2);
     step(&mut server, &mut world, &mut net);
@@ -156,12 +156,12 @@ fn an_entity_that_loses_a_component_is_sent_whole_and_older_baselines_are_given_
     assert!(without_health.records[0].is_full());
     assert_eq!(without_health.records[0].sent_components(server.schema()), [DELTA]);
 
-    assert!(server.process(1, &mut delayed.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut delayed.ack(protocol), &mut net));
     world.move_to(entity, 3, 2);
     step(&mut server, &mut world, &mut net);
     let recovery = net.update(server.schema());
     assert!(recovery.records[0].is_full());
-    assert!(server.process(1, &mut recovery.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut recovery.ack(protocol), &mut net));
 
     world.move_to(entity, 4, 2);
     step(&mut server, &mut world, &mut net);
@@ -231,7 +231,7 @@ fn a_server_and_client_with_a_narrow_network_id_width_understand_each_other() {
     let (mut client_world, mut client_schema) = World::new(SECONDS_PER_FRAME);
     define_moving(&client_world, &mut client_schema);
     let mut client =
-        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(protocol, 1)).ok().unwrap();
+        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(protocol, 1, 0)).ok().unwrap();
     let mut net = Net::with_protocol(protocol);
     assert!(server.add_client(1, &mut net));
     for i in 1..=20 {
@@ -242,7 +242,7 @@ fn a_server_and_client_with_a_narrow_network_id_width_understand_each_other() {
     let (_, packet) = net.sent[0].clone();
     let update = net.update(server.schema());
     assert_eq!(update.network_ids(), (1..=20).collect::<Vec<u32>>());
-    client.receive(packet);
+    client.receive_at_tick(packet);
     assert!(client.tick(&mut client_world.registry, 0.0, &mut Player::new()));
     for wire_id in [1, 15, 16, 20] {
         let shown = client.local_entity(client.network_id_of_wire(wire_id)).unwrap();

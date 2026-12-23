@@ -30,7 +30,7 @@ fn the_newest_input_is_sent_whatever_the_server_has_not_heard() {
         let (mut world, mut schema) = World::new();
         define_networked_actor(&world, &mut schema);
         schema.set_input(NETWORKED);
-        let options = ClientOptions { mtu_bytes: MTU_BYTES, ..ClientOptions::connected(Protocol::default(), CLIENT) };
+        let options = ClientOptions { mtu_bytes: MTU_BYTES, ..ClientOptions::connected(Protocol::default(), CLIENT, 0) };
         let mut client = PlainClient::new(&mut world.registry, schema, options).ok().unwrap();
         let owned = world.registry.create();
         assert!(client.schema().set_owner(&mut world.registry, owned, CLIENT));

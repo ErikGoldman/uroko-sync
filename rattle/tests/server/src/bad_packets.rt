@@ -21,7 +21,7 @@ fn bad_packets_are_refused_and_reported_with_their_problem() {
     let (_world, mut server, _) = moving_server(options());
     let mut net = Net::new();
     assert!(server.add_client(1, &mut net));
-    assert!(server.process(30, &mut connect_request(b"token"), &mut net));
+    assert!(server.receive_now(30, &mut connect_request(b"token"), &mut net));
     net.events.clear();
 
     let cases: [(PeerId, BitBuffer, Option<Message>, PacketProblem); 9] = [
@@ -47,7 +47,7 @@ fn bad_packets_are_refused_and_reported_with_their_problem() {
     ];
     let count = cases.len() as u64;
     for (peer, mut packet, message, problem) in cases {
-        assert!(!server.process(peer, &mut packet, &mut net));
+        assert!(!server.receive_now(peer, &mut packet, &mut net));
         assert_eq!(net.take_events(), [Event::BadPacket { peer, message, problem }]);
     }
     assert_eq!(server.stats().bad_packets, count);
@@ -60,7 +60,7 @@ fn an_acknowledgement_of_a_packet_that_was_not_sent_is_not_awaited_but_not_bad()
     assert!(server.add_client(1, &mut net));
     net.events.clear();
 
-    assert!(!server.process(1, &mut ack(&[42], server.options().protocol), &mut net));
+    assert!(!server.receive_now(1, &mut ack(&[42], server.options().protocol), &mut net));
     assert!(net.events.is_empty());
     assert_eq!(server.stats().bad_packets, 0);
 }
@@ -70,9 +70,9 @@ fn only_so_many_bad_packets_of_a_peer_are_reported() {
     let (_world, mut server, _) = moving_server(ServerOptions { max_warnings_per_peer: 1, ..options() });
     let mut net = Net::new();
     for _ in 0..3 {
-        assert!(!server.process(99, &mut ack(&[1], server.options().protocol), &mut net));
+        assert!(!server.receive_now(99, &mut ack(&[1], server.options().protocol), &mut net));
     }
-    assert!(!server.process(98, &mut BitBuffer::new(), &mut net));
+    assert!(!server.receive_now(98, &mut BitBuffer::new(), &mut net));
 
     let problem = PacketProblem::UnknownPeer;
     assert_eq!(

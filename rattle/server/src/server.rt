@@ -205,9 +205,11 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Sends the registry as it is as the state of this frame. Panics for frame 0, for one from before the
-    /// server's, and for one that was published already.
+    /// server's, for one that was published already, and if packets wait for a tick, since a server that publishes its
+    /// frames has none: they have to go to `receive_now`.
     #[partial]
     pub fn publish_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, host: &mut H) {
+        assert!(self.received.is_empty(), "no packets wait for a tick");
         self.skip_to(registry, frame);
         self.publish_changes(registry, host);
         let batch = FrameBatch { seconds: self.schema.seconds_per_frame(), frames: 1 };

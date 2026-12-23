@@ -137,7 +137,7 @@ fn sent_with_a_narrower_mask() -> (World, GameServer, Net, Entity, Update) {
     let whole = net.update(server.schema());
     assert!(whole.records[0].is_full());
     assert_eq!(whole.records[0].sent_components(server.schema()), [DELTA, HEALTH]);
-    assert!(server.process(1, &mut whole.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut whole.ack(protocol), &mut net));
 
     world.move_to(entity, 4, 6);
     world.registry.add(&world.keys.health, entity, Health { value: 75 }).ok().unwrap();
@@ -154,7 +154,7 @@ fn sent_with_a_narrower_mask() -> (World, GameServer, Net, Entity, Update) {
 fn letting_a_component_through_again_sends_the_entity_whole() {
     let (mut world, mut server, mut net, entity, masked) = sent_with_a_narrower_mask();
     let protocol = server.options().protocol;
-    assert!(server.process(1, &mut masked.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut masked.ack(protocol), &mut net));
     net.decider.usual.components = u64::MAX;
     world.move_to(entity, 7, 8);
     step(&mut server, &mut world, &mut net);
@@ -162,7 +162,7 @@ fn letting_a_component_through_again_sends_the_entity_whole() {
     let whole = net.update(server.schema());
     assert!(whole.records[0].is_full());
     assert_eq!(whole.records[0].sent_components(server.schema()), [DELTA, HEALTH]);
-    assert!(server.process(1, &mut whole.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut whole.ack(protocol), &mut net));
     assert_eq!(server.retained_frames(), 1);
     assert!(server.remove_client(1, &mut net));
     assert_eq!(server.retained_frames(), 0);
@@ -177,7 +177,7 @@ fn a_late_acknowledgement_of_a_masked_update_does_not_make_it_a_baseline_again()
     step(&mut server, &mut world, &mut net);
     assert!(net.update(server.schema()).records[0].is_full());
 
-    assert!(server.process(1, &mut masked.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut masked.ack(protocol), &mut net));
     world.move_to(entity, 9, 10);
     step(&mut server, &mut world, &mut net);
     assert!(net.update(server.schema()).records[0].is_full());
@@ -192,7 +192,7 @@ fn a_mask_holds_until_the_decision_is_asked_for_again() {
     step(&mut server, &mut world, &mut net);
     let first = net.update(server.schema());
     assert_eq!(first.records[0].sent_components(server.schema()), [DELTA]);
-    assert!(server.process(1, &mut first.ack(server.options().protocol), &mut net));
+    assert!(server.receive_now(1, &mut first.ack(server.options().protocol), &mut net));
 
     world.registry.add(&world.keys.health, entity, Health { value: 99 }).ok().unwrap();
     step(&mut server, &mut world, &mut net);

@@ -20,7 +20,7 @@ fn places_sent(net: &mut Net, server: &mut GameServer) -> Vec<(u64, Vec<(i32, i3
     let mut sent = Vec::new();
     for (client, update) in net.updates(server.schema()) {
         sent.push((client, update.records.iter().map(|record| record.delta(server.schema())).collect()));
-        assert!(server.process(client, &mut update.ack(protocol), net));
+        assert!(server.receive_now(client, &mut update.ack(protocol), net));
     }
     sent
 }
@@ -146,7 +146,7 @@ fn acknowledge_all((_, server, net): &mut (World, GameServer, Net)) -> usize {
     let protocol = server.options().protocol;
     let charged = net.sent.iter().map(|(_, packet)| packet.byte_size() + 28).sum();
     for (client, update) in net.updates(server.schema()) {
-        assert!(server.process(client, &mut update.ack(protocol), net));
+        assert!(server.receive_now(client, &mut update.ack(protocol), net));
     }
     charged
 }
@@ -198,7 +198,7 @@ fn servers_that_share_a_budget_split_it_and_count_what_either_has_delivered() {
 
     let replay = &mut shared.replay;
     let update = replay.2.update(replay.1.schema());
-    assert!(replay.1.process(1, &mut update.ack(replay.1.options().protocol), &mut replay.2));
+    assert!(replay.1.receive_now(1, &mut update.ack(replay.1.options().protocol), &mut replay.2));
     assert_eq!(shared.live.1.bandwidth_stats(1).delivered_bytes, charged as u64);
 }
 

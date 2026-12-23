@@ -33,7 +33,7 @@ impl Pair {
         assert!(server.add_client(CLIENT, &mut server_host));
         let (mut client_world, mut schema) = World::new();
         define_position_actor(&client_world, &mut schema);
-        let options = ClientOptions::connected(protocol, CLIENT);
+        let options = ClientOptions::connected(protocol, CLIENT, 0);
         let client = PlainClient::new(&mut client_world.registry, schema, options).ok().unwrap();
         Pair { server_world, server, server_host, client_world, client, client_host: ClientHost::default(), archetype }
     }
@@ -57,7 +57,7 @@ impl Pair {
     }
 
     fn receive(&mut self, packet: &BitBuffer) -> bool {
-        self.client.process(&mut self.client_world.registry, &mut packet.clone(), &mut self.client_host)
+        self.client.receive_now(&mut self.client_world.registry, &mut packet.clone(), &mut self.client_host)
     }
 
     /// Sends the server what the client acknowledges, and returns how many packets that took.
@@ -74,7 +74,7 @@ impl Pair {
 
     fn deliver_acks(&mut self, acks: &[BitBuffer]) -> usize {
         for ack in acks.iter() {
-            assert!(self.server.process(CLIENT as u64, &mut ack.clone(), &mut self.server_host));
+            assert!(self.server.receive_now(CLIENT as u64, &mut ack.clone(), &mut self.server_host));
         }
         acks.len()
     }
@@ -165,7 +165,7 @@ fn an_acknowledgement_of_a_packet_that_the_server_has_given_up_is_ignored() {
         pair.tick_one_packet();
     }
     for ack in late.iter() {
-        assert!(!pair.server.process(CLIENT as u64, &mut ack.clone(), &mut pair.server_host));
+        assert!(!pair.server.receive_now(CLIENT as u64, &mut ack.clone(), &mut pair.server_host));
     }
 
     pair.server_world.set_position(entity, Position { x: 300.0, y: 0.0 });
@@ -203,7 +203,7 @@ fn a_late_ack_of_a_destroy_says_nothing_of_the_next_destroy_of_the_same_entity()
     pair.stop_replicating(entity);
     let _lost = pair.tick_one_packet();
     for ack in late[1].iter() {
-        pair.server.process(CLIENT as u64, &mut ack.clone(), &mut pair.server_host);
+        pair.server.receive_now(CLIENT as u64, &mut ack.clone(), &mut pair.server_host);
     }
 
     assert!(pair.server.tick(&mut pair.server_world.registry, SECONDS_PER_FRAME, &mut pair.server_host));

@@ -115,7 +115,7 @@ impl Follower {
     }
 
     fn receive(&mut self, packet: &mut BitBuffer) {
-        self.client.process(&mut self.registry, packet, &mut self.outbox);
+        self.client.receive_now(&mut self.registry, packet, &mut self.outbox);
     }
 
     /// Shows the buffered frames that are due, at the pace that the client's clock asks for.
@@ -142,7 +142,7 @@ impl Follower {
 }
 
 fn client_options(config: &Config, id: ClientId) -> ClientOptions {
-    let mut options = ClientOptions::connected(Protocol::default(), id);
+    let mut options = ClientOptions::connected(Protocol::default(), id, 0);
     options.mtu_bytes = config.mtu;
     options.default_mode = config.client_mode;
     options.ping_seconds = config.ping_interval_seconds;
@@ -234,7 +234,7 @@ impl Session {
     /// Gives the server what has come for it by now.
     fn deliver_up(&mut self, now: f64) {
         while let Some((client, mut packet)) = self.upstream.receive(now) {
-            self.server.process(client as PeerId, &mut packet, &mut self.downstream);
+            self.server.receive_now(client as PeerId, &mut packet, &mut self.downstream);
         }
     }
 }

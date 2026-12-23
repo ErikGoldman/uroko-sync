@@ -2,7 +2,7 @@ use std::num::MaybeNan;
 
 use bit_buffer::BitBuffer;
 use clock::{ClockConfig, ClockStats, OffsetConfig};
-use client::{ClientOptions, Mode};
+use client::{ClientOptions, Connection, Mode};
 use wire::{Message, Moment, Pong, read_message, read_number, write_message, write_number, write_pong};
 
 use crate::fixtures::{Match, Player, ROCK, SECONDS_PER_FRAME, connected_options, input_packets};
@@ -20,7 +20,7 @@ struct Ping {
 
 impl Pinged {
     fn new<F: Fn(&mut ClientOptions) + Drop>(change: F) -> Pinged {
-        let mut options = connected_options(1);
+        let mut options = connected_options(1, 0);
         change(&mut options);
         Pinged { player: Player::new(options) }
     }
@@ -131,6 +131,28 @@ fn after_an_update_the_client_knows_how_far_it_is_from_the_server() {
     assert_eq!(player.last_server_frame(), Some(1));
     assert!((plain(player.clock().estimated_server_frame()) - 10.0).abs() < 1e-9);
     assert_eq!(player.frames_ahead(), 0.0, "a client that the server added starts predicting at the server's frame");
+    assert!((player.frames_behind() - 2.0).abs() < 1e-9, "{}", player.frames_behind());
+}
+
+#[test]
+fn a_client_that_is_added_late_starts_at_the_servers_frame() {
+    let mut game = Match::new(0);
+    game.spawn_walking(1, 1);
+    for _ in 0..100 {
+        game.server_frame();
+    }
+    game.join();
+
+    let player = &game.player(1).client;
+    assert_eq!(player.connection(), Connection::Ready);
+    assert_eq!(player.clock().predicted_frame(), 100);
+    assert_eq!(plain(player.clock().estimated_server_frame()), 100.0);
+
+    for _ in 0..10 {
+        game.frame();
+    }
+    let player = &game.player(1).client;
+    assert_eq!(player.last_server_frame(), Some(110));
     assert!((player.frames_behind() - 2.0).abs() < 1e-9, "{}", player.frames_behind());
 }
 

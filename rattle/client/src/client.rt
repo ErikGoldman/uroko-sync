@@ -17,7 +17,7 @@ use crate::host::{Connection, Host};
 use crate::inputs::Inputs;
 use crate::layout::sized_archetype;
 use crate::link::Link;
-use crate::options::{ClientOptions, Limits, Mode};
+use crate::options::{ClientOptions, Joining, Limits, Mode};
 use crate::prediction::Prediction;
 use crate::predicted::Predicted;
 use crate::replica::{Buffered, CueOutcome, Following, StateOf};
@@ -93,18 +93,21 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         let mut options = options;
         options.clock.fixed_dt_seconds = schema.seconds_per_frame().into();
         let mut clock = ClientClock::new(options.clock).map_err(ClientError::Clock)?;
-        let is_connected = options.connect_token.is_none();
-        if is_connected {
-            clock.bootstrap(0, false, true);
-        }
-        schema.set_frame(registry, FrameInfo { frame: 0, authoritative: false });
+        let (link, frame) = match &options.joining {
+            Joining::Asks { .. } => (Link::connecting(), 0),
+            Joining::Added { client, server_frame } => {
+                clock.bootstrap(*server_frame, false, true);
+                (Link::ready(*client), *server_frame)
+            }
+        };
+        schema.set_frame(registry, FrameInfo { frame, authoritative: false });
         let inputs = match schema.input() {
             Some(input) => Some(Inputs::new(input, limits.input_capacity)),
             None => None,
         };
         Ok(Client {
             packet_loss: PacketLoss::new(options.protocol.max_packet_id()),
-            session: Session::new(if is_connected { Link::ready(options.client) } else { Link::connecting() }),
+            session: Session::new(link),
             schema,
             options,
             limits,

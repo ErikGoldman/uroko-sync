@@ -21,7 +21,7 @@ fn client_with_input(options: ClientOptions, traced: Traced) -> (ClientSide, Ent
 }
 
 fn connected_client_with_input(traced: Traced) -> (ClientSide, Entity) {
-    client_with_input(ClientOptions::connected(Protocol::default(), CLIENT), traced)
+    client_with_input(ClientOptions::connected(Protocol::default(), CLIENT, 0), traced)
 }
 
 /// A server with an entity of client 1, which isn't replicated.
@@ -53,7 +53,7 @@ fn the_clock_traces_why_it_fills_in_inputs() {
     server.world.set_networked(entity, NetworkedPosition { x: 1.0, y: 2.0 });
     let update = server.tick().remove(0);
 
-    let mut options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let mut options = ClientOptions::connected(Protocol::default(), CLIENT, 0);
     options.clock.prediction_lead.capacity = 32;
     let (mut client, _) = client_with_input(options, tracer(NOTHING_MORE));
     for _ in 0..8 {

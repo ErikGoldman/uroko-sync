@@ -11,8 +11,8 @@ use super::*;
 
 /// Options for a client that the server adds itself, with fixed timing so that tests can count frames.
 #[unconfined]
-pub fn connected_options(client: ClientId) -> ClientOptions {
-    with_fixed_timing(ClientOptions::connected(Protocol::default(), client))
+pub fn connected_options(client: ClientId, server_frame: u32) -> ClientOptions {
+    with_fixed_timing(ClientOptions::connected(Protocol::default(), client, server_frame))
 }
 
 pub fn with_fixed_timing(options: ClientOptions) -> ClientOptions {
@@ -50,7 +50,7 @@ impl Match {
         let hosting = Hosting { rules, sent: Vec::new(), decisions: Vec::new() };
         let mut game = Match { server, world, hosting, players: Vec::new() };
         for _ in 0..players {
-            let mut options = connected_options(game.players.len() as ClientId + 1);
+            let mut options = connected_options(game.players.len() as ClientId + 1, 0);
             change(&mut options);
             game.join_with(options);
         }
@@ -86,7 +86,7 @@ impl Match {
     /// Adds a client whose id is the next one.
     #[unconfined]
     pub fn join(&mut self) {
-        self.join_with(connected_options(self.players.len() as ClientId + 1));
+        self.join_with(connected_options(self.players.len() as ClientId + 1, self.server.frame()));
     }
 
     #[unconfined]
@@ -164,7 +164,7 @@ impl Match {
         let player = &mut self.players[client as usize - 1];
         player.take_mail_and_tick();
         for packet in player.side.sent.iter() {
-            assert!(self.server.process(client as PeerId, &mut packet.clone(), &mut self.hosting));
+            assert!(self.server.receive_now(client as PeerId, &mut packet.clone(), &mut self.hosting));
         }
     }
 
@@ -187,7 +187,7 @@ impl Match {
         for id in ids {
             write_number(&mut ack, id, Protocol::default().packet_id_bits());
         }
-        assert!(self.server.process(client as PeerId, &mut ack, &mut self.hosting));
+        assert!(self.server.receive_now(client as PeerId, &mut ack, &mut self.hosting));
     }
 
     /// Runs the server for a frame, has the client take it in, and returns the frame.
@@ -204,7 +204,7 @@ impl Match {
         let player = &mut self.players[client as usize - 1];
         player.tick(SECONDS_PER_FRAME);
         for mut packet in std::mem::take(&mut player.side.sent) {
-            assert!(self.server.process(client as PeerId, &mut packet, &mut self.hosting));
+            assert!(self.server.receive_now(client as PeerId, &mut packet, &mut self.hosting));
         }
     }
 

@@ -39,7 +39,7 @@ impl Sequence {
         let mut server = ServerSide::fresh(options);
         assert!(server.server.add_client(PEER, &mut server.host));
         server.spawn(Position { x: 0.0, y: 0.0 });
-        let client_options = client::ClientOptions { mtu_bytes: BYTES, ..client::ClientOptions::connected(protocol, PEER) };
+        let client_options = client::ClientOptions { mtu_bytes: BYTES, ..client::ClientOptions::connected(protocol, PEER, 0) };
         let client = ClientSide::new(client_options);
         Sequence { server, client, to_client: Vec::new(), to_server: Vec::new(), forges_state }
     }

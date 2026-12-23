@@ -170,7 +170,7 @@ fn acknowledgement_cases(filter: &Filter) {
                 let acks = drain(&mut follower);
                 timer.resume();
                 for mut ack in acks {
-                    black_box(fixture.server.process(1, &mut ack, &mut fixture.host));
+                    black_box(fixture.server.receive_now(1, &mut ack, &mut fixture.host));
                 }
             },
         );
@@ -197,7 +197,7 @@ fn acknowledgement_cases(filter: &Filter) {
                 deliver(fixture, followers);
                 for client in 0..followers.len() {
                     for mut ack in drain(&mut followers[client]) {
-                        black_box(fixture.server.process(client as PeerId + 1, &mut ack, &mut fixture.host));
+                        black_box(fixture.server.receive_now(client as PeerId + 1, &mut ack, &mut fixture.host));
                     }
                 }
             },
@@ -211,7 +211,7 @@ fn input_cases(filter: &Filter) {
         let packets = input_packets(frames);
         assert!(!packets.is_empty(), "the client sent no inputs");
         let (_registry, mut server, mut host) = input_server(0);
-        assert!(server.process(1, &mut packets[0].clone(), &mut host), "the server refused the inputs");
+        assert!(server.receive_now(1, &mut packets[0].clone(), &mut host), "the server refused the inputs");
         filter.measure(
             &format!("BM_ServerProcessInputPacket/{frames}"),
             frames as usize,
@@ -221,7 +221,7 @@ fn input_cases(filter: &Filter) {
                 let (_registry, mut server, mut host) = input_server(0);
                 let mut packet = packets[0].clone();
                 timer.resume();
-                black_box(server.process(1, &mut packet, &mut host));
+                black_box(server.receive_now(1, &mut packet, &mut host));
             },
         );
     }
@@ -232,7 +232,7 @@ fn input_cases(filter: &Filter) {
             || {
                 let (registry, mut server, mut host) = input_server(entities);
                 for mut packet in input_packets(1) {
-                    assert!(server.process(1, &mut packet, &mut host), "the server refused the inputs");
+                    assert!(server.receive_now(1, &mut packet, &mut host), "the server refused the inputs");
                 }
                 (registry, server, host)
             },

@@ -323,30 +323,30 @@ fn main() {
             }
             14 => {
                 let packet = input_packet(&mut steps, server.frame());
-                server.receive(3, packet);
+                server.receive_at_tick(3, packet);
             }
             15 => {
                 let token = if value % 2 == 0 { "hello" } else { "" };
-                server.receive(30 + (value % 3) as u64, connect_packet(token));
+                server.receive_at_tick(30 + (value % 3) as u64, connect_packet(token));
             }
             16 => {
                 let mut packet = BitBuffer::new();
                 packet.write_unsigned_bits(4, 3);
                 packet.write_unsigned_bits(4 + (value % 3) as u64, 8);
-                server.receive(30 + steps.below(3), packet);
+                server.receive_at_tick(30 + steps.below(3), packet);
             }
             17 => {
                 let mut packet = BitBuffer::new();
                 packet.write_unsigned_bits(5, 3);
                 packet.write_unsigned_bits(value as u64, 32);
-                server.receive(1 + steps.below(2), packet);
+                server.receive_at_tick(1 + steps.below(2), packet);
             }
             18 => {
                 let mut packet = BitBuffer::new();
                 for _ in 0..steps.below(12) {
                     packet.write_unsigned_bits(steps.below(256), 8);
                 }
-                server.receive(1 + steps.below(3), packet);
+                server.receive_at_tick(1 + steps.below(3), packet);
             }
             19 => {
                 if value % 20 == 0 {
@@ -366,9 +366,9 @@ fn main() {
                     } else if fate != LOST {
                         if let Some(mut ack) = ack_of(&packet, protocol) {
                             if steps.below(4) == 0 {
-                                server.receive(peer, ack);
+                                server.receive_at_tick(peer, ack);
                             } else {
-                                server.process(peer, &mut ack, &mut host);
+                                server.receive_now(peer, &mut ack, &mut host);
                             }
                         }
                     }

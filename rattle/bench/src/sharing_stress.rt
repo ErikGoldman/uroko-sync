@@ -141,7 +141,7 @@ impl Session {
         }
         self.viewer.tick(0.0);
         for mut packet in std::mem::take(&mut self.viewer.host.sent) {
-            self.live.server.process(CLIENT as u64, &mut packet, &mut self.live.host);
+            self.live.server.receive_now(CLIENT as u64, &mut packet, &mut self.live.host);
         }
     }
 

@@ -180,7 +180,7 @@ pub fn run(config: &Config) -> Report {
     let mut server: Server<Components, ()> = Server::new(&mut server_registry, server_schema, server_options);
     server.add_client(CLIENT, &mut downstream);
 
-    let mut client_options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let mut client_options = ClientOptions::connected(Protocol::default(), CLIENT, 0);
     client_options.default_mode = Mode::Predicted;
     client_options.rollback_scope = config.rollback_scope;
     let Ok(mut client) = Client::new(&mut client_registry, client_schema, client_options) else {
@@ -197,7 +197,7 @@ pub fn run(config: &Config) -> Report {
         let slot = tick as usize % downstream.due.len();
         let mut due = std::mem::take(&mut downstream.due[slot]);
         for packet in due.iter_mut() {
-            if client.process(&mut client_registry, packet, &mut predicting) {
+            if client.receive_now(&mut client_registry, packet, &mut predicting) {
                 downstream.counters.delivered_server_packets += 1;
             }
         }
@@ -213,7 +213,7 @@ pub fn run(config: &Config) -> Report {
         for mut packet in std::mem::take(&mut predicting.sent) {
             downstream.counters.client_packets += 1;
             downstream.counters.client_bytes += packet.byte_size() as u64;
-            server.process(CLIENT as PeerId, &mut packet, &mut downstream);
+            server.receive_now(CLIENT as PeerId, &mut packet, &mut downstream);
         }
         add_since(&mut timing.ack_processing, started);
 

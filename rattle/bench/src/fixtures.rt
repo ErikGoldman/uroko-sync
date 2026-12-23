@@ -106,7 +106,7 @@ impl<T: Tracer> Fixture<T> {
             ack.write_unsigned_bits(1, 3);
             ack.write_unsigned_bits(1, 5);
             ack.write_unsigned_bits(id, bits);
-            black_box(self.server.process(peer, &mut ack, &mut self.host));
+            black_box(self.server.receive_now(peer, &mut ack, &mut self.host));
         }
     }
 }

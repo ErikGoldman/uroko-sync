@@ -448,7 +448,7 @@ fn main() {
     let mut client_options = if connects {
         ClientOptions::connecting(protocol, b"hello")
     } else {
-        ClientOptions::connected(protocol, 1)
+        ClientOptions::connected(protocol, 1, 0)
     };
     client_options.mtu_bytes = [20, 60, 1200][steps.below(3) as usize];
     client_options.rollback_scope = if steps.below(2) == 0 { RollbackScope::All } else { RollbackScope::Affected };
@@ -517,7 +517,7 @@ fn main() {
         }
 
         for packet in up.receive(now) {
-            sides.server.receive(PEER, packet);
+            sides.server.receive_at_tick(PEER, packet);
         }
         let frames = [1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 2.25][steps.below(7) as usize];
         sides.server.tick(&mut sides.server_registry, SECONDS_PER_FRAME * frames, &mut sides.playing);
@@ -528,10 +528,10 @@ fn main() {
 
         let arrived = down.receive(now);
         if steps.below(30) == 0 {
-            sides.client.receive(bad_packet(&mut steps, &arrived));
+            sides.client.receive_at_tick(bad_packet(&mut steps, &arrived));
         }
         for packet in arrived {
-            sides.client.receive(packet);
+            sides.client.receive_at_tick(packet);
         }
         let hitch = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.5, 4.0][steps.below(9) as usize];
         let Sides { client, client_registry, following, .. } = &mut sides;

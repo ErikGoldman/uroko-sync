@@ -108,6 +108,8 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - The server's frame never goes back, and each is published once: `publish_frame` panics if it is given an earlier frame
   than the server's, or one that was published. C++ takes both. But an acknowledgement names only the frame, so that of
   a frame's first state would count for its second, and the client would keep the first for good.
+- `receive_at_tick` keeps a packet for the next tick and `receive_now` handles it at once. `publish_frame` panics if
+  packets wait for a tick, since a server that only publishes frames would never look at them.
 - What `flush` sends between `skip_to` and `publish_frame` is of the last frame that was published, for the same reason.
 - A client is flushed once in a frame: `flush` does nothing if it is called again. C++ sends once more, but the client
   takes one state of an entity for each frame, so an acknowledgement of the first would count for the second.
@@ -124,6 +126,8 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   frames and interpolates with `Server::frame_fraction`.
 
 **Client**
+- `ClientOptions::connected`, for a client that the server's program adds without a handshake, takes the frame that the
+  server is at. In C++ such a client starts at frame 0, and one that is added later stays that far behind.
 - A component that the server took away is always removed. C++ can leave it behind if it wasn't what changed.
 - Predictions, pending rollbacks and displayed frames don't outlive a change of mode or the entity. In C++ they do, and
   cause rollbacks to a frame of another life.

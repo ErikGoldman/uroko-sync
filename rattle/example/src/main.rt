@@ -508,7 +508,7 @@ fn main() {
     if !server.add_client(CLIENT, &mut serving) {
         panic!("the client is there already");
     }
-    let options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let options = ClientOptions::connected(Protocol::default(), CLIENT, server.frame());
     let Ok(mut client) = Client::new(&mut client_world, client_schema, options) else { panic!("bad options") };
     let mut playing = Side::new(client_keys.clone(), 2);
 
@@ -536,12 +536,12 @@ fn main() {
         playing.now = now;
         server.tick(&mut server_world, SECONDS_PER_FRAME, &mut serving);
         while let Some(packet) = serving.link.receive(now) {
-            client.receive(packet);
+            client.receive_at_tick(packet);
         }
         client.set_input(&mut client_world, &WalkCodec, &input_at(frame));
         client.tick(&mut client_world, SECONDS_PER_FRAME, &mut playing);
         while let Some(packet) = playing.link.receive(now) {
-            server.receive(CLIENT as PeerId, packet);
+            server.receive_at_tick(CLIENT as PeerId, packet);
         }
 
         if frame % 30 == 0 {

@@ -39,7 +39,7 @@ fn player_server() -> (World, GameServer, Net, Entity) {
 
 fn send(server: &mut GameServer, net: &mut Net, inputs: Inputs) -> bool {
     let mut packet = inputs.packet(server.options().protocol);
-    server.process(PEER, &mut packet, net)
+    server.receive_now(PEER, &mut packet, net)
 }
 
 fn whole_from(first: u32, values: &[(i32, i32)]) -> Inputs {
@@ -56,7 +56,7 @@ fn a_clients_input_moves_its_entity_and_the_moved_state_is_sent_back_with_the_in
     let (mut server_world, mut server, mut net, owned) = player_server();
     let (mut client_world, client_schema, _) = player_schema();
     let mut client =
-        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(Protocol::default(), OWNER))
+        Client::new(&mut client_world.registry, client_schema, ClientOptions::connected(Protocol::default(), OWNER, 0))
             .ok()
             .unwrap();
     let mut player = Player::new();
@@ -66,7 +66,7 @@ fn a_clients_input_moves_its_entity_and_the_moved_state_is_sent_back_with_the_in
     let mut sent = player.take_sent();
     assert!(sent.iter().any(|packet| message_of(packet) == Message::Input));
     for packet in sent.iter_mut() {
-        assert!(server.process(PEER, packet, &mut net));
+        assert!(server.receive_now(PEER, packet, &mut net));
     }
     step(&mut server, &mut server_world, &mut net);
 
@@ -80,7 +80,7 @@ fn a_clients_input_moves_its_entity_and_the_moved_state_is_sent_back_with_the_in
     let read = net.decoder.read(server.schema(), PEER, &update);
     assert_eq!(read.frame, 1);
     assert_eq!(read.input_ack, 1);
-    client.receive(update);
+    client.receive_at_tick(update);
     assert!(client.tick(&mut client_world.registry, 0.0, &mut player));
     assert_eq!(client.last_server_frame(), Some(1));
     let shown = client.local_entity(client.network_id_of_wire(1)).unwrap();
@@ -200,7 +200,7 @@ fn input_packets_are_read_by_their_baseline_and_count() {
         let (mut world, mut server, mut net, _) = player_server();
         let mut packet = case.inputs.packet(server.options().protocol);
         packet.write_unsigned_bits(0, case.trailing_bits);
-        assert!(server.process(PEER, &mut packet, &mut net), "{}", case.name);
+        assert!(server.receive_now(PEER, &mut packet, &mut net), "{}", case.name);
         assert_eq!(server.input_stats(OWNER).latest_received, case.latest_received, "{}", case.name);
         step(&mut server, &mut world, &mut net);
         assert_eq!(net.update(server.schema()).input_ack, case.input_ack, "{}", case.name);
@@ -216,7 +216,7 @@ fn an_input_packet_cut_short_is_malformed() {
     cut.truncate_bits(whole.bit_size() - 8);
     net.events.clear();
 
-    assert!(!server.process(PEER, &mut cut, &mut net));
+    assert!(!server.receive_now(PEER, &mut cut, &mut net));
     assert_eq!(
         net.events,
         [Event::BadPacket { peer: PEER, message: Some(Message::Input), problem: PacketProblem::Malformed }]
@@ -246,7 +246,7 @@ impl Connecting {
         }
         assert!(self.client.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.player));
         for mut packet in self.player.take_sent() {
-            assert!(server.process(self.peer, &mut packet, net));
+            assert!(server.receive_now(self.peer, &mut packet, net));
         }
     }
 
@@ -254,7 +254,7 @@ impl Connecting {
         let sent = std::mem::take(&mut net.sent);
         for (peer, packet) in sent {
             if peer == self.peer {
-                self.client.receive(packet);
+                self.client.receive_at_tick(packet);
             } else {
                 net.sent.push((peer, packet));
             }

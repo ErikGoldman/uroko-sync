@@ -154,7 +154,7 @@ fn malformed_connect_responses_are_refused_and_the_client_keeps_connecting() {
 #[test]
 fn received_packets_wait_for_the_next_tick() {
     let mut player = connecting_player();
-    player.client.receive(accepted_as(1));
+    player.client.receive_at_tick(accepted_as(1));
     assert_eq!(player.client.connection(), Connection::Connecting);
     assert!(player.tick(SECONDS_PER_FRAME * 0.5));
     assert_eq!(player.client.connection(), Connection::Accepted);
@@ -172,7 +172,7 @@ fn a_stale_packet_in_the_queue_is_reported_and_not_acknowledged_and_the_tick_goe
     assert_eq!(acks_in(&player.side.sent).len(), 1);
 
     player.side.sent.clear();
-    player.client.receive(update);
+    player.client.receive_at_tick(update);
     assert!(player.tick(SECONDS_PER_FRAME));
     assert_eq!(acks_in(&player.side.sent), vec![]);
     assert_eq!(problems(&player.take_events()), vec![PacketProblem::Stale]);
@@ -180,7 +180,7 @@ fn a_stale_packet_in_the_queue_is_reported_and_not_acknowledged_and_the_tick_goe
 
 #[test]
 fn bad_packets_are_reported_until_there_are_too_many_of_a_kind() {
-    let mut player = Player::new(ClientOptions { max_warnings_per_message: 2, ..connected_options(1) });
+    let mut player = Player::new(ClientOptions { max_warnings_per_message: 2, ..connected_options(1, 0) });
     let mut wrong = BitBuffer::new();
     write_message(&mut wrong, Message::Ping);
     for _ in 0..4 {
@@ -215,7 +215,7 @@ fn packet_loss_counts_the_ids_of_updates() {
     game.server_frame();
     let update = game.player(1).inbox.remove(0);
     for (ids, counts, loss) in cases {
-        let mut player = Player::new(connected_options(1));
+        let mut player = Player::new(connected_options(1, 0));
         for (i, id) in ids.iter().enumerate() {
             assert!(player.process(&restamped(&update, i as u32 + 1, *id)), "{ids:?}");
         }
@@ -235,7 +235,7 @@ fn acknowledgements_are_split_into_packets_that_fit_the_mtu() {
     game.spawn(ROCK, 1);
     game.server_frame();
     let update = game.player(1).inbox.remove(0);
-    let mut player = Player::new(ClientOptions { mtu_bytes, ..connected_options(1) });
+    let mut player = Player::new(ClientOptions { mtu_bytes, ..connected_options(1, 0) });
     for id in 1..=5 {
         assert!(player.process(&restamped(&update, id, id)));
     }

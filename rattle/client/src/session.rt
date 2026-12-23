@@ -18,6 +18,7 @@ use crate::client::Client;
 use crate::float::{plain, plain_single, sum};
 use crate::host::{Connection, Event, Host, PacketProblem};
 use crate::link::Link;
+use crate::options::Joining;
 
 const FIRST_PING: u32 = 1;
 const SEQUENCE_BITS: usize = 32;
@@ -114,8 +115,8 @@ impl Pings {
 }
 
 impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
-    /// Keeps a packet for the next tick.
-    pub fn receive(&mut self, packet: BitBuffer) {
+    /// Keeps a packet for the next `tick` or `advance`.
+    pub fn receive_at_tick(&mut self, packet: BitBuffer) {
         self.session.received.push(packet);
     }
 
@@ -126,7 +127,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
             let Some(packet) = received.get_mut(i) else {
                 break;
             };
-            self.process(registry, packet, host);
+            self.receive_now(registry, packet, host);
         }
         received.clear();
         self.session.received = received;
@@ -134,7 +135,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
 
     /// Handles a packet right away. False if it was refused, though the first part of an update may have been taken in.
     #[partial]
-    pub fn process<H: Host>(&mut self, registry: &mut Registry, packet: &mut BitBuffer, host: &mut H) -> bool {
+    pub fn receive_now<H: Host>(&mut self, registry: &mut Registry, packet: &mut BitBuffer, host: &mut H) -> bool {
         let times = ReceiveTimes {
             local_seconds: self.clock.local_time_seconds(),
             server_frame: self.clock.estimated_server_frame(),
@@ -287,7 +288,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         out.clear();
         match self.session.link.connection() {
             Connection::Connecting if is_due || !self.session.has_asked => {
-                let Some(token) = &self.options.connect_token else {
+                let Joining::Asks { token } = &self.options.joining else {
                     return;
                 };
                 write_message(out, Message::ConnectRequest);

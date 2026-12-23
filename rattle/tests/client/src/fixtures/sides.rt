@@ -160,7 +160,7 @@ impl Player {
     #[unconfined]
     pub fn take_mail_and_tick(&mut self) {
         for packet in std::mem::take(&mut self.inbox) {
-            self.client.receive(packet);
+            self.client.receive_at_tick(packet);
         }
         self.tick(SECONDS_PER_FRAME);
     }
@@ -168,7 +168,7 @@ impl Player {
     #[unconfined]
     pub fn process(&mut self, packet: &BitBuffer) -> bool {
         let mut copy = packet.clone();
-        self.client.process(&mut self.world.registry, &mut copy, &mut self.side)
+        self.client.receive_now(&mut self.world.registry, &mut copy, &mut self.side)
     }
 
     pub fn set_walk(&mut self, dx: i32) {

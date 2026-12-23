@@ -42,7 +42,7 @@ impl Harness {
 
         let (mut client_world, mut schema) = World::new();
         define(&client_world, &mut schema);
-        let options = ClientOptions::connected(Protocol::default(), CLIENT);
+        let options = ClientOptions::connected(Protocol::default(), CLIENT, 0);
         let client = PlainClient::new(&mut client_world.registry, schema, options).ok().unwrap();
         Harness { server_world, server, server_host, archetype, client_world, client, client_host: ClientHost::default() }
     }
@@ -140,7 +140,7 @@ impl Harness {
     }
 
     fn receive(&mut self, packet: &BitBuffer) -> bool {
-        self.client.process(&mut self.client_world.registry, &mut packet.clone(), &mut self.client_host)
+        self.client.receive_now(&mut self.client_world.registry, &mut packet.clone(), &mut self.client_host)
     }
 
     /// The acknowledgements of what the client took in since it last sent them.
@@ -151,7 +151,7 @@ impl Harness {
     }
 
     fn forward_ack(&mut self, packet: &BitBuffer) -> bool {
-        self.server.process(CLIENT as u64, &mut packet.clone(), &mut self.server_host)
+        self.server.receive_now(CLIENT as u64, &mut packet.clone(), &mut self.server_host)
     }
 
     fn forward_all_acks(&mut self) {

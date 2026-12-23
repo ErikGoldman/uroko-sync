@@ -129,7 +129,7 @@ pub struct Player {
 impl Player {
     pub fn new() -> Player {
         Player {
-            live: View::new(true, ClientOptions::connected(Protocol::default(), PLAYER)),
+            live: View::new(true, ClientOptions::connected(Protocol::default(), PLAYER, 0)),
             kill_cam: None,
             last_self: None,
             killer: None,
@@ -150,8 +150,8 @@ impl Player {
 
     pub fn receive(&mut self, stream: Stream, packet: BitBuffer) {
         match (stream, &mut self.kill_cam) {
-            (Stream::Live, _) => self.live.client.receive(packet),
-            (Stream::KillCam, Some(view)) => view.client.receive(packet),
+            (Stream::Live, _) => self.live.client.receive_at_tick(packet),
+            (Stream::KillCam, Some(view)) => view.client.receive_at_tick(packet),
             // It comes after the kill cam, or before the player knows of being dead, and then what it said is sent again.
             (Stream::KillCam, None) => {}
         }

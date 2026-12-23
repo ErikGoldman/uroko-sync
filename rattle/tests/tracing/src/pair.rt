@@ -79,7 +79,7 @@ impl ServerSide {
     }
 
     pub fn process(&mut self, packet: &BitBuffer) -> bool {
-        self.server.process(CLIENT as u64, &mut packet.clone(), &mut self.host)
+        self.server.receive_now(CLIENT as u64, &mut packet.clone(), &mut self.host)
     }
 
     pub fn trace(&mut self) -> &mut MemoryTrace {
@@ -100,11 +100,11 @@ impl ClientSide {
 
     /// A client that the server has added as client 1.
     pub fn connected(define: Define, traced: Traced) -> ClientSide {
-        ClientSide::new(define, None, ClientOptions::connected(Protocol::default(), CLIENT), traced)
+        ClientSide::new(define, None, ClientOptions::connected(Protocol::default(), CLIENT, 0), traced)
     }
 
     pub fn process(&mut self, packet: &BitBuffer) -> bool {
-        self.client.process(&mut self.world.registry, &mut packet.clone(), &mut self.host)
+        self.client.receive_now(&mut self.world.registry, &mut packet.clone(), &mut self.host)
     }
 
     /// Lets time pass, and returns what was sent.

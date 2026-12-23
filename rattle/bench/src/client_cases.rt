@@ -74,7 +74,7 @@ pub const PLAIN: Setup = Setup {
 const SMOOTH: Setup = Setup { interpolation: Interpolation::Interpolate, ..PLAIN };
 
 pub fn options(mode: Mode) -> ClientOptions {
-    let mut options = ClientOptions::connected(Protocol::default(), 1);
+    let mut options = ClientOptions::connected(Protocol::default(), 1, 0);
     options.mtu_bytes = MTU;
     options.default_mode = mode;
     options.clock.buffered_lag.frames = 2;
@@ -111,7 +111,7 @@ impl Follower {
 
     #[unconfined]
     pub fn receive(&mut self, packet: &BitBuffer) {
-        black_box(self.client.process(&mut self.registry, &mut packet.clone(), &mut self.host));
+        black_box(self.client.receive_now(&mut self.registry, &mut packet.clone(), &mut self.host));
     }
 
     #[unconfined]
@@ -168,7 +168,7 @@ fn churn(entities: usize) -> Churn {
 fn receive_cases(filter: &Filter) {
     let mixed = Setup { mixes_modes: true, ..SMOOTH };
     let mut predicted = options(Mode::Predicted);
-    predicted.clock.buffered_lag = ClientOptions::connected(Protocol::default(), 1).clock.buffered_lag;
+    predicted.clock.buffered_lag = ClientOptions::connected(Protocol::default(), 1, 0).clock.buffered_lag;
     let cases = [
         ("BM_ClientReceiveSnap", PLAIN, options(Mode::Snap)),
         ("BM_ClientReceiveBufferedInterpolation", SMOOTH, options(Mode::Buffered)),

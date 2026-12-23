@@ -31,23 +31,23 @@ impl From<DecodeError> for PacketProblem {
 }
 
 impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
-    /// Keeps a packet for the next `tick`. A server that only publishes frames, as a replay's does, never takes it: use
-    /// `process` there.
-    pub fn receive(&mut self, peer: PeerId, packet: BitBuffer) {
+    /// Keeps a packet for the next `tick`, which answers it at the right time. A server that only publishes frames, as a
+    /// replay's does, never ticks: use `receive_now` there.
+    pub fn receive_at_tick(&mut self, peer: PeerId, packet: BitBuffer) {
         self.received.push((peer, packet));
     }
 
     pub(crate) fn process_queued<H: Host>(&mut self, host: &mut H) {
         let mut received = std::mem::take(&mut self.received);
         for (peer, packet) in received.iter_mut() {
-            self.process(*peer, packet, host);
+            self.receive_now(*peer, packet, host);
         }
         received.clear();
         self.received = received;
     }
 
     /// Handles a packet right away. False if it was refused, or if it acknowledges what isn't waited for.
-    pub fn process<H: Host>(&mut self, peer: PeerId, packet: &mut BitBuffer, host: &mut H) -> bool {
+    pub fn receive_now<H: Host>(&mut self, peer: PeerId, packet: &mut BitBuffer, host: &mut H) -> bool {
         let Ok(message) = read_message(packet) else {
             self.report_bad_packet(peer, None, PacketProblem::NoMessage, host);
             return false;

@@ -48,7 +48,7 @@ fn a_predicted_entity_is_traced_once_and_in_its_mode() {
     let entity = server.spawn();
     server.world.set_position(entity, Position { x: 1.0, y: 2.0 });
     let update = server.tick().remove(0);
-    let mut options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let mut options = ClientOptions::connected(Protocol::default(), CLIENT, 0);
     options.default_mode = Mode::Predicted;
     let mut client = ClientSide::new(define_position_actor, None, options, tracer(FRAME_DATA));
     client.host = ClientHost::moving(&client.world.keys);

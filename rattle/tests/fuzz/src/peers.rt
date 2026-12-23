@@ -63,7 +63,7 @@ impl ServerSide {
     }
 
     pub fn process(&mut self, packet: &BitBuffer) -> bool {
-        self.server.process(PEER as u64, &mut packet.clone(), &mut self.host)
+        self.server.receive_now(PEER as u64, &mut packet.clone(), &mut self.host)
     }
 }
 
@@ -77,7 +77,7 @@ impl ClientSide {
     }
 
     pub fn connected() -> ClientSide {
-        ClientSide::new(ClientOptions::connected(Protocol::default(), PEER))
+        ClientSide::new(ClientOptions::connected(Protocol::default(), PEER, 0))
     }
 
     pub fn connecting() -> ClientSide {
@@ -94,7 +94,7 @@ impl ClientSide {
     }
 
     pub fn process(&mut self, packet: &BitBuffer) -> bool {
-        self.client.process(&mut self.world.registry, &mut packet.clone(), &mut self.host)
+        self.client.receive_now(&mut self.world.registry, &mut packet.clone(), &mut self.host)
     }
 
     pub fn tick(&mut self, seconds: f64) -> Vec<BitBuffer> {

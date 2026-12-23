@@ -123,13 +123,13 @@ fn a_client_sees_the_recorded_movement_and_cues_in_their_frames() {
     for _ in 0..420 {
         client.tick(&mut watched.registry, SECONDS_PER_FRAME, &mut watching);
         for mut packet in std::mem::take(&mut watching.sent) {
-            assert!(server.process(PEER, &mut packet, &mut host));
+            assert!(server.receive_now(PEER, &mut packet, &mut host));
         }
         if host.is_ready {
             playback.tick(&recorded.recording, &mut shown.registry, &mut server, &mut host).unwrap();
         }
         for packet in std::mem::take(&mut host.sent) {
-            client.receive(packet);
+            client.receive_at_tick(packet);
         }
         client.tick(&mut watched.registry, 0.0, &mut watching);
         if let Some(frame) = client.last_server_frame() {

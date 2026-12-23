@@ -44,7 +44,7 @@ fn packet_logs_are_only_recorded_when_wanted() {
 fn acknowledgements_without_inputs_are_logged_as_client_acks() {
     let mut server = server_with_entity(None);
     let update = server.tick().remove(0);
-    let options = client::ClientOptions::connected(Protocol::default(), CLIENT);
+    let options = client::ClientOptions::connected(Protocol::default(), CLIENT, 0);
     let mut client = ClientSide::new(define_networked_actor, Some(NETWORKED), options, tracer(PACKET_LOGS));
     assert!(client.process(&update));
     let sent = client.tick(0.0);

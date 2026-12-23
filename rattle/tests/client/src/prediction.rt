@@ -177,7 +177,7 @@ fn server_frames_that_arrive_early_dont_move_the_predicted_frame() {
     }
     let player = game.player(1);
     for packet in std::mem::take(&mut player.inbox) {
-        player.client.receive(packet);
+        player.client.receive_at_tick(packet);
     }
     assert!(player.tick(SECONDS_PER_FRAME * 0.5));
     assert_eq!(player.client.predicted_frame(), Some(predicted));

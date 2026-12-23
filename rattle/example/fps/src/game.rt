@@ -251,9 +251,9 @@ impl Game {
     /// Takes in a packet of the player's. One for a kill cam may come after its end.
     pub fn receive(&mut self, stream: Stream, mut packet: BitBuffer) {
         match (stream, &mut self.kill_cam) {
-            (Stream::Live, _) => self.server.receive(PLAYER as PeerId, packet),
+            (Stream::Live, _) => self.server.receive_at_tick(PLAYER as PeerId, packet),
             (Stream::KillCam, Some(kill_cam)) => {
-                let _ = kill_cam.server.process(PLAYER as PeerId, &mut packet, &mut kill_cam.host);
+                let _ = kill_cam.server.receive_now(PLAYER as PeerId, &mut packet, &mut kill_cam.host);
             }
             (Stream::KillCam, None) => {}
         }

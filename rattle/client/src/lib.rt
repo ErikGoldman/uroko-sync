@@ -33,5 +33,5 @@ mod update;
 pub use client::{Client, ClientError, ModeError};
 pub use display::{Display, Sample, SampleSource};
 pub use host::{Connection, Event, Host, NewEntity, PacketProblem, Rollback};
-pub use options::{ClientOptions, Mode, RollbackScope};
+pub use options::{ClientOptions, Joining, Mode, RollbackScope};
 pub use stats::ClientStats;

@@ -325,7 +325,7 @@ impl KillCam {
 
     #[partial]
     fn process(&mut self, packet: &mut BitBuffer) {
-        let _ = self.server.process(PLAYER as PeerId, packet, &mut self.host);
+        let _ = self.server.receive_now(PLAYER as PeerId, packet, &mut self.host);
     }
 
     /// Whether the player has seen the last frame, or can't any more.
@@ -359,7 +359,7 @@ fn main() {
     let budget = server.budget(PLAYER).unwrap();
     assert!(server.share_budget(PLAYER, budget.clone()));
 
-    let mut view = View::new(ClientOptions::connected(Protocol::default(), PLAYER));
+    let mut view = View::new(ClientOptions::connected(Protocol::default(), PLAYER, server.frame()));
     let mut sharing = Sharing::new();
     let mut down = new_link(1);
     let mut up = new_link(2);
@@ -399,8 +399,8 @@ fn main() {
         // The player hands each packet to the client that it is for. A replay's packet may come after the replay.
         while let Some((stream, packet)) = down.receive(now) {
             match (stream, &mut kill_cam) {
-                (Stream::Live, _) => view.client.receive(packet),
-                (Stream::Replay, Some(kill_cam)) => kill_cam.view.client.receive(packet),
+                (Stream::Live, _) => view.client.receive_at_tick(packet),
+                (Stream::Replay, Some(kill_cam)) => kill_cam.view.client.receive_at_tick(packet),
                 (Stream::Replay, None) => {}
             }
         }
@@ -412,7 +412,7 @@ fn main() {
         }
         while let Some((stream, mut packet)) = up.receive(now) {
             match (stream, &mut kill_cam) {
-                (Stream::Live, _) => server.receive(PLAYER as PeerId, packet),
+                (Stream::Live, _) => server.receive_at_tick(PLAYER as PeerId, packet),
                 (Stream::Replay, Some(kill_cam)) => kill_cam.process(&mut packet),
                 (Stream::Replay, None) => {}
             }

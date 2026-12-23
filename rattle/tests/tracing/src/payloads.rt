@@ -49,7 +49,7 @@ fn acknowledgements_have_payload_scopes() {
 /// Rattle doesn't look into what a codec writes, so the inputs are one scope rather than one for each frame.
 #[test]
 fn input_packets_have_payload_scopes_and_the_input_component() {
-    let options = ClientOptions::connected(Protocol::default(), CLIENT);
+    let options = ClientOptions::connected(Protocol::default(), CLIENT, 0);
     let mut client = ClientSide::new(define_networked_actor, Some(NETWORKED), options, tracer(PAYLOADS));
     let owned = client.world.registry.create();
     assert!(client.client.schema().set_owner(&mut client.world.registry, owned, CLIENT));

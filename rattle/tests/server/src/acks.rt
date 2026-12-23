@@ -27,7 +27,7 @@ fn a_destroy_goes_before_updates_that_the_budget_has_no_room_for() {
     step(&mut server, &mut world, &mut net);
     for (client, update) in net.updates(server.schema()) {
         assert_eq!(update.network_ids(), [1]);
-        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+        assert!(server.receive_now(client, &mut update.ack(protocol), &mut net));
     }
 
     assert!(world.registry.destroy(destroyed));
@@ -39,7 +39,7 @@ fn a_destroy_goes_before_updates_that_the_budget_has_no_room_for() {
         assert_eq!(update.records.len(), 1);
         assert!(update.records[0].destroys);
         assert_eq!(update.records[0].network_id, 1);
-        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+        assert!(server.receive_now(client, &mut update.ack(protocol), &mut net));
     }
 
     step(&mut server, &mut world, &mut net);
@@ -73,7 +73,7 @@ fn a_destroy_is_sent_again_until_it_is_acknowledged() {
     }
     assert!(again.frame > first.frame);
 
-    assert!(server.process(1, &mut again.ack(server.options().protocol), &mut net));
+    assert!(server.receive_now(1, &mut again.ack(server.options().protocol), &mut net));
     step(&mut server, &mut world, &mut net);
     assert!(net.sent.is_empty());
 }
@@ -114,7 +114,7 @@ fn each_client_gets_a_network_id_again_once_it_has_acknowledged_its_destroy() {
     let updates = net.updates(server.schema());
     let destroy = Net::update_to(&updates, 1);
     assert!(destroy.records[0].destroys);
-    assert!(server.process(1, &mut destroy.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut destroy.ack(protocol), &mut net));
 
     world.spawn(server.schema(), moving, 2, 2);
     step(&mut server, &mut world, &mut net);
@@ -123,7 +123,7 @@ fn each_client_gets_a_network_id_again_once_it_has_acknowledged_its_destroy() {
     assert_eq!(Net::update_to(&updates, 2).network_ids(), [1, 2]);
 
     for (client, update) in updates.iter() {
-        assert!(server.process(*client, &mut update.ack(protocol), &mut net));
+        assert!(server.receive_now(*client, &mut update.ack(protocol), &mut net));
     }
     world.spawn(server.schema(), moving, 3, 3);
     step(&mut server, &mut world, &mut net);
@@ -160,10 +160,10 @@ fn a_late_acknowledgement_still_makes_its_frame_a_baseline() {
     let second = net.update(server.schema());
     assert!(second.records[0].is_full());
 
-    assert!(server.process(1, &mut first.ack(protocol), &mut net));
-    assert!(!server.process(1, &mut first.ack(protocol), &mut net));
-    assert!(server.process(1, &mut second.ack(protocol), &mut net));
-    assert!(!server.process(1, &mut second.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut first.ack(protocol), &mut net));
+    assert!(!server.receive_now(1, &mut first.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut second.ack(protocol), &mut net));
+    assert!(!server.receive_now(1, &mut second.ack(protocol), &mut net));
 
     world.move_to(entity, 3, 4);
     step(&mut server, &mut world, &mut net);
@@ -185,7 +185,7 @@ fn clients_share_the_frame_that_they_acknowledged_until_both_are_gone() {
     assert_eq!(server.retained_frame_bytes(), 8);
 
     for (client, update) in net.updates(server.schema()) {
-        assert!(server.process(client, &mut update.ack(protocol), &mut net));
+        assert!(server.receive_now(client, &mut update.ack(protocol), &mut net));
     }
     assert_eq!(server.retained_frames(), 1);
     assert!(server.remove_client(1, &mut net));
@@ -222,7 +222,7 @@ fn a_client_can_still_acknowledge_after_another_is_removed() {
     assert!(server.remove_client(1, &mut net));
     assert!(server.has_client(2));
     let mut acknowledgement = Net::update_to(&updates, 2).ack(server.options().protocol);
-    assert!(server.process(2, &mut acknowledgement, &mut net));
+    assert!(server.receive_now(2, &mut acknowledgement, &mut net));
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn an_acknowledged_state_makes_the_next_update_a_small_delta() {
     step(&mut server, &mut world, &mut net);
     let first = net.update(server.schema());
     assert_eq!(first.bytes, one_moving_bytes());
-    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut first.ack(protocol), &mut net));
 
     world.move_to(entity, 105, 100);
     step(&mut server, &mut world, &mut net);
@@ -266,7 +266,7 @@ fn a_frame_that_one_client_sent_is_kept_when_another_refuses_it_for_budget() {
         .collect();
     assert_eq!(sent, [(1, 1, (1, 1)), (2, 1, (2, 2))]);
     assert_eq!(server.retained_frames(), 2);
-    assert!(server.process(1, &mut Net::update_to(&updates, 1).ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut Net::update_to(&updates, 1).ack(protocol), &mut net));
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn an_acknowledged_packet_id_means_the_last_packet_that_had_it() {
         step(&mut server, &mut world, &mut net);
     }
     assert_eq!(net.updates(server.schema()).last().unwrap().1.frame, 4);
-    assert!(server.process(1, &mut ack(&[1], server.options().protocol), &mut net));
+    assert!(server.receive_now(1, &mut ack(&[1], server.options().protocol), &mut net));
 
     world.move_to(entity, 9, 9);
     step(&mut server, &mut world, &mut net);
@@ -332,8 +332,8 @@ fn only_the_newest_packets_that_a_client_may_leave_unacknowledged_can_be_acknowl
         step(&mut server, &mut world, &mut net);
     }
     let protocol = server.options().protocol;
-    assert!(!server.process(1, &mut ack(&[2], protocol), &mut net));
-    assert!(server.process(1, &mut ack(&[3], protocol), &mut net));
+    assert!(!server.receive_now(1, &mut ack(&[2], protocol), &mut net));
+    assert!(server.receive_now(1, &mut ack(&[3], protocol), &mut net));
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn sends_until_quiet(ticks_to_acknowledge: usize) -> usize {
         acknowledgements.push(updates.iter().map(|(_, update)| update.ack(protocol)).collect());
         if tick >= ticks_to_acknowledge {
             for acknowledgement in acknowledgements[tick - ticks_to_acknowledge].iter_mut() {
-                server.process(1, acknowledgement, &mut net);
+                server.receive_now(1, acknowledgement, &mut net);
             }
         }
     }
@@ -389,7 +389,7 @@ fn an_update_lost_after_the_last_change_was_acknowledged_does_not_cost_the_basel
     let first = net.update(server.schema());
     step(&mut server, &mut world, &mut net);
     let _lost = net.update(server.schema());
-    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut first.ack(protocol), &mut net));
     assert_eq!(server.retained_frames(), 1);
 
     for _ in 0..2 * BASELINE_RETENTION {
@@ -416,7 +416,7 @@ fn updates_that_come_after_the_last_change_was_acknowledged_do_not_count_as_lost
         updates.push(net.update(server.schema()));
     }
     for update in updates.iter() {
-        assert!(server.process(1, &mut update.ack(protocol), &mut net));
+        assert!(server.receive_now(1, &mut update.ack(protocol), &mut net));
     }
     let stats = server.bandwidth_stats(1);
     assert_eq!(stats.loss_rate, 0.0);
@@ -429,7 +429,7 @@ fn updates_that_come_after_the_last_change_was_acknowledged_do_not_count_as_lost
     world.move_to(entity, 3, 2);
     step(&mut server, &mut world, &mut net);
     let update = net.update(server.schema());
-    assert!(server.process(1, &mut update.ack(protocol), &mut net));
+    assert!(server.receive_now(1, &mut update.ack(protocol), &mut net));
     let stats = server.bandwidth_stats(1);
     assert!(stats.loss_rate > 0.0);
     assert_eq!(stats.in_flight_bytes, 0);

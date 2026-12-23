@@ -204,7 +204,7 @@ fn buffered_entities_repopulate_after_all_are_destroyed_and_made_again() {
 
 #[test]
 fn states_that_the_buffer_has_no_room_for_any_more_are_never_shown() {
-    let mut options = connected_options(1);
+    let mut options = connected_options(1, 0);
     options.default_mode = Mode::Buffered;
     options.clock.buffered_lag.capacity = 4;
     let mut game = Match::new(0);
@@ -225,7 +225,7 @@ fn states_that_the_buffer_has_no_room_for_any_more_are_never_shown() {
 
 #[test]
 fn the_buffered_lag_can_be_set_within_the_capacity() {
-    let mut options = connected_options(1);
+    let mut options = connected_options(1, 0);
     options.clock.buffered_lag.capacity = 4;
     let mut game = Match::new(0);
     game.join_with(options);

@@ -47,7 +47,7 @@ fn a_client_that_acknowledges_destroys_stays() {
     for _ in 0..5 {
         show_and_destroy(&mut world, &mut server, &mut net, moving, MOST_PENDING);
         for (peer, update) in net.updates(server.schema()) {
-            server.process(peer, &mut update.ack(protocol), &mut net);
+            server.receive_now(peer, &mut update.ack(protocol), &mut net);
         }
     }
     assert!(server.has_client(1));
@@ -61,7 +61,7 @@ fn warnings_about_many_peers_do_not_stop() {
     let mut net = Net::new();
     let peers = 5000;
     for peer in 0..peers {
-        assert!(!server.process(peer, &mut ack(&[1], protocol), &mut net));
+        assert!(!server.receive_now(peer, &mut ack(&[1], protocol), &mut net));
     }
     assert_eq!(net.events.len() as u64, peers);
     assert_eq!(server.stats().bad_packets, peers);

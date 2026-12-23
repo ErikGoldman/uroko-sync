@@ -123,7 +123,7 @@ impl Chaos {
     fn add_node(&mut self, id: u8) {
         let (mut world, mut schema) = World::new();
         define_networked_with_health(&world, &mut schema);
-        let client = PlainClient::new(&mut world.registry, schema, ClientOptions::connected(Protocol::default(), id));
+        let client = PlainClient::new(&mut world.registry, schema, ClientOptions::connected(Protocol::default(), id, self.server.frame()));
         self.nodes.push(Node { id, world, client: client.ok().unwrap(), host: ClientHost::default() });
         assert!(self.server.add_client(id, &mut self.downstream));
     }
@@ -171,7 +171,7 @@ impl Chaos {
     fn deliver_downstream(&mut self) {
         for arrived in self.downstream.link.arrived(self.downstream.tick) {
             let node = self.node(arrived.endpoint);
-            node.client.process(&mut node.world.registry, &mut arrived.packet.clone(), &mut node.host);
+            node.client.receive_now(&mut node.world.registry, &mut arrived.packet.clone(), &mut node.host);
         }
     }
 
@@ -189,7 +189,7 @@ impl Chaos {
 
     fn deliver_upstream(&mut self) {
         for arrived in self.upstream.arrived(self.downstream.tick) {
-            self.server.process(arrived.endpoint as u64, &mut arrived.packet.clone(), &mut self.downstream);
+            self.server.receive_now(arrived.endpoint as u64, &mut arrived.packet.clone(), &mut self.downstream);
         }
     }
 

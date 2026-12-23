@@ -153,7 +153,7 @@ let mut serving = Side::new(server_keys.clone(), 1);
 if !server.add_client(CLIENT, &mut serving) {
     panic!("the client is there already");
 }
-let options = ClientOptions::connected(Protocol::default(), CLIENT);
+let options = ClientOptions::connected(Protocol::default(), CLIENT, server.frame());
 let Ok(mut client) = Client::new(&mut client_world, client_schema, options) else { panic!("bad options") };
 // ... the server's player and ball get their positions and walks ...
 let schema = server.schema();
@@ -171,12 +171,12 @@ input:
 ```rust
 server.tick(&mut server_world, SECONDS_PER_FRAME, &mut serving);
 while let Some(packet) = serving.link.receive(now) {
-    client.receive(packet);
+    client.receive_at_tick(packet);
 }
 client.set_input(&mut client_world, &WalkCodec, &input_at(frame));
 client.tick(&mut client_world, SECONDS_PER_FRAME, &mut playing);
 while let Some(packet) = playing.link.receive(now) {
-    server.receive(CLIENT as PeerId, packet);
+    server.receive_at_tick(CLIENT as PeerId, packet);
 }
 ```
 
@@ -214,8 +214,8 @@ plays the last two seconds to that player again while the live game goes on. Run
 - Both servers send from one budget. `Sharing` gives the replay three bytes of four, and either gets what the other
   leaves.
 - The second client asks to connect with `ClientOptions::connecting`, by which it learns what frame its server is at.
-  `connected` is only for a client that is there from the server's first frame.
-- The replay's server only publishes frames and never ticks, so its packets go to `process`, not `receive`.
+  `connected` is for a client that the server's own program adds, and takes the frame that the server is at.
+- The replay's server only publishes frames and never ticks, so its packets go to `receive_now`, not `receive_at_tick`.
 
 ### A shooter with a kill cam
 
@@ -266,8 +266,8 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
 - **Safety and termination.** No undefined behaviour, overflow or out-of-bounds access. Every function ends and
   doesn't panic, except those marked `#[partial]`.
 - **Peers' bytes.** The decoders of packets, trace records and replay frames return a `Result` for bits that they
-  can't read, and are total: no input makes them panic. The server's `process`, which handles a client's packet, is
-  total, so no packet can make the server panic. The client's `process` and `tick` and replay's playback are
+  can't read, and are total: no input makes them panic. The server's `receive_now`, which handles a client's packet, is
+  total, so no packet can make the server panic. The client's `receive_now` and `tick` and replay's playback are
   `#[partial]` for the run-time checks listed below, which are about the registry and the host, not the bytes.
   Reading a trace file from disk is `#[partial]` because the file system calls are.
 - **Round trips.** Each field of `wire`, `quantize` and `record` says which bits it writes, and reading those bits

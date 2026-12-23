@@ -192,6 +192,16 @@ fn a_frame_is_not_published_twice() {
 }
 
 #[test]
+#[should_panic]
+fn a_frame_is_not_published_over_packets_that_wait_for_a_tick() {
+    let (mut world, mut server, _) = moving_server(options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    server.receive_at_tick(1, ping(7));
+    server.publish_frame(&mut world.registry, 9, &mut net);
+}
+
+#[test]
 fn the_local_client_plays_cues_at_once_with_the_entities_they_refer_to() {
     let (mut world, mut server, moving) = moving_server(options());
     let shooter = world.spawn(server.schema(), moving, 1, 2);
@@ -218,7 +228,7 @@ fn a_queued_ping_is_answered_at_the_time_of_the_tick_that_takes_it() {
     let mut net = Net::new();
     assert!(server.add_client(1, &mut net));
 
-    server.receive(1, ping(7));
+    server.receive_at_tick(1, ping(7));
     assert!(server.tick(&mut world.registry, 0.5, &mut net));
 
     assert_eq!(net.sent.len(), 1);

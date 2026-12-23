@@ -37,7 +37,7 @@ impl Network {
     fn frame(&mut self) {
         let now: MaybeNan<f64> = self.now.into();
         while let Some((peer, packet)) = self.down.receive(now) {
-            self.game.players[peer as usize - 1].client.receive(packet);
+            self.game.players[peer as usize - 1].client.receive_at_tick(packet);
         }
         for i in 0..self.game.players.len() {
             let player = &mut self.game.players[i];
@@ -47,7 +47,7 @@ impl Network {
             }
         }
         while let Some((peer, mut packet)) = self.up.receive(now) {
-            self.game.server.process(peer, &mut packet, &mut self.game.hosting);
+            self.game.server.receive_now(peer, &mut packet, &mut self.game.hosting);
         }
         assert!(self.game.server.tick(&mut self.game.world.registry, SECONDS_PER_FRAME, &mut self.game.hosting));
         for sent in std::mem::take(&mut self.game.hosting.sent) {

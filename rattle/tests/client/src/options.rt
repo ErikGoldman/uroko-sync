@@ -10,7 +10,7 @@ fn error_of(options: ClientOptions) -> Option<ClientError> {
 }
 
 fn connected_with<F: FnOnce(&mut ClientOptions) + Drop>(change: F) -> ClientOptions {
-    let mut options = connected_options(1);
+    let mut options = connected_options(1, 0);
     change(&mut options);
     options
 }
@@ -21,7 +21,7 @@ fn options_that_cant_work_are_refused() {
     let long_token = ClientOptions::connecting(Protocol::default(), b"a token that is too long");
     let bad = Some(ClientError::BadOptions);
     let cases: [(&str, ClientOptions, Option<ClientError>); 14] = [
-        ("good", connected_options(1), None),
+        ("good", connected_options(1, 0), None),
         ("no mtu", connected_with(|options| options.mtu_bytes = 0), bad),
         (
             "mtu without room for an acknowledgement",

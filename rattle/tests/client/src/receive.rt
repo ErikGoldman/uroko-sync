@@ -79,7 +79,7 @@ fn deltas_against_whichever_frame_was_acknowledged_give_the_servers_values() {
         let sent = std::mem::take(&mut player.side.sent);
         if frame % 3 == 0 {
             for mut packet in sent {
-                assert!(game.server.process(1, &mut packet, &mut game.hosting));
+                assert!(game.server.receive_now(1, &mut packet, &mut game.hosting));
             }
         }
         assert_eq!(game.pos_on(1, slow), game.world.pos(slow));
@@ -196,7 +196,7 @@ fn a_client_whose_acknowledgements_are_lost_still_gets_the_servers_values() {
         player.take_mail_and_tick();
         if frame >= 20 {
             for mut packet in std::mem::take(&mut player.side.sent) {
-                assert!(game.server.process(1, &mut packet, &mut game.hosting));
+                assert!(game.server.receive_now(1, &mut packet, &mut game.hosting));
             }
         } else {
             player.side.sent.clear();

@@ -1,5 +1,5 @@
 use clock::ClockConfig;
-use component::{Capacity, ClientId, NO_CLIENT};
+use component::{Capacity, ClientId};
 use wire::{MAX_ACK_COUNT, Protocol};
 
 use crate::session::ACK_HEADER_BITS;
@@ -23,6 +23,17 @@ pub enum RollbackScope {
     Affected,
 }
 
+/// How the server comes to know the client.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub enum Joining {
+    /// The client asks with this until the server answers. It learns from the answer who it is, and from the first update
+    /// what frame the server is at.
+    Asks { token: Vec<u8> },
+    /// The server has added the client by itself, as this one, and was at this frame then. A client that is told an
+    /// earlier frame stays as far behind.
+    Added { client: ClientId, server_frame: u32 },
+}
+
 /// How a client receives. The time between frames is the schema's.
 #[derive(Clone, Drop)]
 pub struct ClientOptions {
@@ -36,10 +47,7 @@ pub struct ClientOptions {
     /// For how many frames predictions are kept, to compare them with what comes from the server. A power of two.
     pub predicted_capacity: usize,
     pub rollback_scope: RollbackScope,
-    /// What the server is asked with to accept this client. Without it, the client counts as connected from the start,
-    /// as `client`.
-    pub connect_token: Option<Vec<u8>>,
-    pub client: ClientId,
+    pub joining: Joining,
     pub connect_resend_seconds: f64,
     pub ping_seconds: f64,
     /// Pings are sent as often as this until the latency is known, and again when it jumps.
@@ -55,12 +63,15 @@ pub struct ClientOptions {
 impl ClientOptions {
     /// Asks the server to be accepted.
     pub fn connecting(protocol: Protocol, token: &[u8]) -> ClientOptions {
-        ClientOptions { connect_token: Some(token.to_vec()), ..ClientOptions::connected(protocol, NO_CLIENT) }
+        ClientOptions::joining(protocol, Joining::Asks { token: token.to_vec() })
     }
 
-    /// For a client that the server has added by itself, before its first frame: the clock starts at frame 0. One that
-    /// comes later has to ask, with `connecting`, or it stays as far behind as it came late.
-    pub fn connected(protocol: Protocol, client: ClientId) -> ClientOptions {
+    /// For a client that the server has added by itself, with `Server::add_client`, when it was at `server_frame`.
+    pub fn connected(protocol: Protocol, client: ClientId, server_frame: u32) -> ClientOptions {
+        ClientOptions::joining(protocol, Joining::Added { client, server_frame })
+    }
+
+    fn joining(protocol: Protocol, joining: Joining) -> ClientOptions {
         ClientOptions {
             mtu_bytes: 1200,
             protocol,
@@ -68,8 +79,7 @@ impl ClientOptions {
             clock: ClockConfig::default(),
             predicted_capacity: 64,
             rollback_scope: RollbackScope::All,
-            connect_token: None,
-            client,
+            joining,
             connect_resend_seconds: 0.25,
             ping_seconds: 3.0,
             fast_ping_seconds: 0.25,
@@ -97,9 +107,9 @@ impl ClientOptions {
     fn has_room_for_requests(&self) -> bool
         ensures { result ≡ true → specs.HasRoomForAcks self.now }
     {
-        let token_bytes = match &self.connect_token {
-            Some(token) => token.len(),
-            None => 0,
+        let token_bytes = match &self.joining {
+            Joining::Asks { token } => token.len(),
+            Joining::Added { .. } => 0,
         };
         self.mtu_bytes >= token_bytes + TOKEN_HEADER_BYTES
             && mtu_bits(self.mtu_bytes) >= ACK_HEADER_BITS + self.protocol.packet_id_bits()
