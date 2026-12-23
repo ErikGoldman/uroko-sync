@@ -1,6 +1,6 @@
 -- Bytes as floats, and sums over samples and turns.
 
-from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌≤◌
 from Rattle.bandwidth.types use sharing-Flushed, sharing-Turn, window-Sample
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from RattleIeee.Compare use le
@@ -8,7 +8,7 @@ from RattleIeee.Convert use of_int
 from RattleIeee.Float use Float, binary64, fin
 from RattleIntegers.Integer use pos
 from std.Bool use cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Logic use Lift
 from std.Path use ◌≡◌
 
@@ -60,11 +60,6 @@ lent_in loan = loan.allowance
 abbrev pub used_in : Loan → ℕ
 used_in loan = min loan.flushed.charged_bytes loan.allowance
 
--- Each loan is no more than those before it have left.
-abbrev pub FitsWithin : ℕ → List Loan → Type 0
-FitsWithin _ [] = Unit
-FitsWithin bytes (loan ∷ rest) = lent_in loan ≤ bytes × FitsWithin (bytes - used_in loan) rest
-
 mod _ {𝓁} {State : Type 0} (flushes : State → ℕ × ℕ → sharing-Flushed → State → Type 𝓁) where
   -- The closure is called for these loans, one after another, and for nothing else.
   abbrev pub Runs : (before : State) → List Loan → (after : State) → Type 𝓁
@@ -72,13 +67,11 @@ mod _ {𝓁} {State : Type 0} (flushes : State → ℕ × ℕ → sharing-Flushe
   Runs before (loan ∷ rest) after =
       (next : State) × flushes before (loan.sender, loan.allowance) loan.flushed next × Runs next rest after
 
-  -- These are all the loans until the closure is dropped, and all that is charged. The first ones together are no more
-  -- than there is, and each later one is no more than is left of it.
+  -- These are all the loans until the closure is dropped, and all that is charged. Together they are no more than there is.
   abbrev pub IsSplit : (dropped : State → Type 𝓁) (before : State) (total_bytes charged_bytes : ℕ) → Type 𝓁
   IsSplit dropped before total_bytes charged_bytes =
-      (first second : List Loan) × (last : State)
-      × Runs before (first ++ second) last
+      (loans : List Loan) × (last : State)
+      × Runs before loans last
       × dropped last
-      × (charged_bytes ≡ sum_of used_in (first ++ second))
-      × sum_of lent_in first ≤ total_bytes
-      × FitsWithin (total_bytes - sum_of used_in first) second
+      × (charged_bytes ≡ sum_of used_in loans)
+      × sum_of lent_in loans ≤ total_bytes

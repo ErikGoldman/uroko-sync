@@ -309,10 +309,11 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   to a frame that a caller gives, and `publish_frame` and `skip_to` panic if that is an earlier one. The client can only
   acknowledge a `TakenIn`, which only `Client::take_records` makes, once it has taken in every record of the update.
   Each frame that is published is later than the last one (`Timeline::publish`), and what a flush sends is of the last
-  one published. But a caller may call `flush` twice for one client in a frame, as servers that share a budget do. That
-  is known to fail if the client may see more of an entity at the second one than at the first (an ignored test in
-  `rattle/tests/stress/src/baseline_recovery.rt`). Nor can it be proved that the link delivers an acknowledgement before
-  its packet's id is used again.
+  one published. It can't be proved that the link delivers an acknowledgement before its packet's id is used again.
+- **A client is flushed at most once in a frame** (`Replication::begin_flush`, `Flush::run`). An acknowledgement names
+  only the frame, so that of one state of an entity would count for another that was sent in the same frame. A flush may
+  only begin for a later frame than the client's last one, and nothing else sets which that was, as the field is
+  private. `Server::flush` does nothing if it is called again before the next frame is published.
 - **An acknowledgement counts for one packet, once** (`SentPackets`). It counts for the last packet that had its id, with
   the frame and the records that were sent in it. Once it was taken, or the server gave the packet up, another
   acknowledgement of that id counts for nothing until a new packet has it.
@@ -353,7 +354,8 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   on isn't part of it.
 - **A flush comes to each entity at most once** (`SendQueue`, `Flush::write_updates`). The queue of a flush can't hold
   the same place of a client's list twice, a place that comes out isn't in it any more, the list has no entity twice,
-  and it doesn't change while updates are written. So no entity is in two updates of a frame to the same client.
+  and it doesn't change while updates are written. So, with one flush in a frame, no entity
+  is in two updates of a frame to the same client.
 - **A flush goes by how long entities have waited** (`SendQueue::pop`, `Flush::write_updates`). Of the entities that a
   flush collects, the one that has waited longest is written first, and the earlier one in the client's list if two have
   waited as long. So if the budget runs out, no entity that was left has waited longer than one that the flush came to.

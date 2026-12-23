@@ -79,7 +79,8 @@ mod _ {𝓁}
   flush-impl-Flush-a-C-Q-H-T-run-returns generics known =
       let frame = known.args.self.frame in
       let frame_then = known.write_destroys.ensures.same_run.0 ∙ known.collect_updates.ensures.frame in
-      let expired = known.expire_cues.ensures.unsent frame in
+      let expired = subst (λ it. StaysUnsent frame it.entities.tracked known.borrow-expire_cues.new.tracked) known.begin_flush.ensures.value
+            (known.expire_cues.ensures.unsent frame) in
       let collected = known.collect_updates.ensures.unsent in
       let told = known.write_destroys.ensures.same_run.1 in
       let start = known.args.client.old.entities.tracked in

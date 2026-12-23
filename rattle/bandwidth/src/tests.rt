@@ -156,14 +156,14 @@ fn share(weight: usize, priority: i32) -> Share {
 
 #[test]
 #[partial]
-fn shared_budget_splits_by_weight_before_redistributing() {
-    assert!(turns_for(&[share(1, 0), share(3, 0)], &[10, 500]) == [(0, 25), (1, 75), (1, 15)]);
+fn shared_budget_splits_by_weight() {
+    assert!(turns_for(&[share(1, 0), share(3, 0)], &[10, 500]) == [(0, 25), (1, 75)]);
 }
 
 #[test]
 #[partial]
-fn shared_budget_lends_everything_that_others_do_not_use() {
-    assert!(turns_for(&[share(1, 1), share(1, 0)], &[0, 500]) == [(0, 50), (1, 50), (1, 50)]);
+fn shared_budget_gives_each_sender_one_turn_whatever_the_others_leave() {
+    assert!(turns_for(&[share(1, 1), share(1, 0)], &[0, 500]) == [(0, 50), (1, 50)]);
 }
 
 #[test]

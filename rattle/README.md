@@ -94,7 +94,12 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   than the server's, or one that was published. C++ takes both. But an acknowledgement names only the frame, so that of
   a frame's first state would count for its second, and the client would keep the first for good.
 - What `flush` sends between `skip_to` and `publish_frame` is of the last frame that was published, for the same reason.
-- Sharing bandwidth: a weight of 0 gets no turn.
+- A client is flushed once in a frame: `flush` does nothing if it is called again. C++ sends once more, but the client
+  takes one state of an entity for each frame, so an acknowledgement of the first would count for the second.
+- Sharing bandwidth: a weight of 0 gets no turn, and each server has one turn in a frame. In C++ those that want more get
+  another one, with what others left. Here that stays in the budget for the next frame, up to `max_burst_bytes`. With
+  `bytes_per_tick` it isn't kept, and a server never gets more than its share. `bench/src/sharing_stress.rt` measures
+  how long a server takes to use what a quiet one leaves (Experiment 13 in `BANDWIDTH_EXPERIMENTS.md`).
 - `server::Display` replaces `FractionalTickSampler` for a server: fed from `Host::simulated`, it keeps the last two
   frames and interpolates with `Server::frame_fraction`.
 
@@ -166,22 +171,14 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - References to entities that come later in the same frame are found; C++ loses them until the entity's next record.
 - An unknown component index, an undecodable cue, id 0 or one over 20 bits, frame 0 and a bad relevance are errors.
 - A playback that was paused for so long that the recording dropped frames it hadn't taken goes on from the next full
-  frame. C++ plays the changes of the frames that are left, without those of the ones that are gone.
+  frame. C++ plays the changes of the frames that are left, without those of the ones that are gone. The replay
+  difftest reports the few seeds that get there as different when played (13 at 400 steps, 18 at 200).
 - Pushing a frame that isn't later than the last one starts a new recording. The end frame saturates.
 - A component over 65535 bits, or a frame of more than 65535 records, asserts. C++ cuts the frame off there. Changes to a
   component that the archetype doesn't send aren't recorded.
 - The recorder subscribes to the server's changes as a client does: the server keeps adding up what changed for it until
   it takes them with `SimulatedFrame::take_changes`, so the frame that it records after a pause has what changed while
   it was paused. Cues that come while it is paused are left out.
-
-## Known problem
-
-It has a test that is ignored until it is fixed. C++ has it too.
-
-- If a client is flushed twice in a frame, as when servers share a budget, and may see more of an entity at the second
-  flush than at the first, it doesn't get what was added until that changes again. It refuses the second state for being
-  of a frame that it has, and the acknowledgement of the first counts for the second (in `tests/stress`,
-  `a_component_that_is_shown_between_two_flushes_of_a_frame_reaches_the_client`).
 
 ## Bugs found on the way
 

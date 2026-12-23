@@ -99,9 +99,10 @@ enum Outcome {
 impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     #[partial]
     pub fn run(mut self, client: &mut Replication) -> Flushed
+        requires once { client.old.flushed_in < self.frame }
         ensures { specs.StaysUnsent self.frame client.old.entities.tracked client.new.entities.tracked }
     {
-        client.flushes = client.flushes.saturating_add(1);
+        client.begin_flush(self.frame);
         client.entities.expire_cues(self.frame);
         self.collect_updates(client);
         client.destroys.order_into(&mut self.buffers.destroy_order);
@@ -220,7 +221,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
                 Fit::OverMtu(_) => continue,
             }
             let sent = client.destroys.pending.get_mut(place).expect("the order is of the pending destroys");
-            sent.sent_in = client.flushes;
+            sent.sent_in = self.frame;
             write_destroy(&mut self.buffers.records, destroy.id.number, destroy.id.version, width);
             self.buffers.sent.push(SentRecord { entity: destroy.entity, destroys: Some(destroy.id) });
             self.trace_destroy(client.client, destroy);

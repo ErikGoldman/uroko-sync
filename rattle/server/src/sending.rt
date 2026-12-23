@@ -67,7 +67,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Sends one client what it may have of what it lacks, up to `allowance` bytes. Does nothing if there is no such
-    /// client, or if it isn't ready.
+    /// client, if it isn't ready, or if it was flushed since the last frame was published.
     #[partial]
     pub fn flush<H: Host>(
         &mut self,
@@ -92,6 +92,10 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         let Some(replication) = &mut client.replication else {
             return Flushed::default();
         };
+        let frame = self.timeline.published();
+        if !replication.is_due(frame) {
+            return Flushed::default();
+        }
         let remaining = replication.budget.with(|budget| budget.sendable_bytes()).unwrap_or(0).min(allowance);
         let flush = Flush {
             registry,
@@ -101,7 +105,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             host,
             tracer: &mut self.tracer,
             buffers: &mut self.buffers,
-            frame: self.timeline.published(),
+            frame,
             input_ack,
             client_count,
             remaining,
@@ -133,7 +137,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Lets the client share a budget with others, such as its replay from another server. `tick` doesn't send to it
-    /// from then on: call `begin_bandwidth_tick` for one of them, and then `flush` for all, with what
+    /// from then on: call `begin_bandwidth_tick` for one of them, and then `flush` once for each, with what
     /// `bandwidth::Sharing::run` allots to each. Give each of them the same budget. False if there is no such client, or
     /// if it isn't ready.
     pub fn share_budget(&mut self, client: ClientId, budget: SharedBudget) -> bool {

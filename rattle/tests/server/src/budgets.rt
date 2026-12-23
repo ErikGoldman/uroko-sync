@@ -193,12 +193,37 @@ fn servers_that_share_a_budget_split_it_and_count_what_either_has_delivered() {
 }
 
 #[test]
-fn a_server_may_use_the_whole_shared_budget_when_the_other_has_nothing_to_send() {
+fn a_server_gets_its_share_of_the_budget_when_the_other_has_nothing_to_send() {
     let charged = one_moving_bytes() + 28;
-    let mut shared = Shared::new(charged, 0);
+    let mut shared = Shared::new(2 * charged, 0);
     shared.tick();
     assert!(shared.replay.2.sent.is_empty());
     assert_eq!(shared.live.2.sent.len(), 1);
+}
+
+#[test]
+fn a_client_is_flushed_once_in_a_frame() {
+    let charged = one_moving_bytes() + 28;
+    let options = ServerOptions { bandwidth: Some(bandwidth(1, 100 * charged)), ..options() };
+    let (mut world, mut server, moving) = moving_server(options);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let budget = server.budget(1).unwrap();
+    assert!(server.share_budget(1, budget));
+    for i in 1..=2 {
+        world.spawn(server.schema(), moving, i, i);
+    }
+    step(&mut server, &mut world, &mut net);
+
+    let first = server.flush(&world.registry, 1, charged, &mut net);
+    assert_eq!(first, Flushed { charged_bytes: charged, had_pending_data: true, stopped_for_budget: true });
+    assert_eq!(places_sent(&mut net, &mut server), [(1, vec![(1, 1)])]);
+    assert_eq!(server.flush(&world.registry, 1, usize::MAX, &mut net), Flushed::default());
+    assert!(net.sent.is_empty());
+
+    step(&mut server, &mut world, &mut net);
+    server.flush(&world.registry, 1, usize::MAX, &mut net);
+    assert_eq!(places_sent(&mut net, &mut server), [(1, vec![(2, 2)])]);
 }
 
 const LARGE_ENTITIES: usize = 64;

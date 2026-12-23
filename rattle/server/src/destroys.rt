@@ -9,8 +9,8 @@ ghost { from native.List use get_elem? };
 pub(crate) struct Destroy {
     pub entity: Entity,
     pub id: WireId,
-    /// How many flushes the client had had when it was last sent, or 0. The longest unsent ones go first.
-    pub sent_in: u64,
+    /// The frame that it was last sent in, or 0. The longest unsent ones go first.
+    pub sent_in: u32,
 }
 
 #[derive(Drop)]
@@ -81,7 +81,7 @@ impl Destroys {
     }
 }
 
-fn sent_in_at(pending: &[Destroy], place: u32) -> u64 {
+fn sent_in_at(pending: &[Destroy], place: u32) -> u32 {
     match pending.get(place as usize) {
         Some(destroy) => destroy.sent_in,
         None => 0,

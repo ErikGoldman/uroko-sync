@@ -5,7 +5,7 @@ use std::marker::Unconditional;
 pub struct Share {
     /// Its part of the bytes, relative to the others'. A sender with 0 never gets a turn.
     pub weight: usize,
-    /// Those with a higher one send first, and are first to use what others leave.
+    /// Those with a higher one send first, and get the odd bytes that the split leaves over.
     pub priority: i32,
 }
 
@@ -42,7 +42,6 @@ struct Turn {
     sender: usize,
     share: Share,
     allowance: usize,
-    wants_more: bool,
 }
 
 /// Shares a budget between senders. Keep one and use it again, so that it doesn't allocate each time.
@@ -57,8 +56,10 @@ impl Sharing {
         Sharing { turns: Vec::new() }
     }
 
-    /// Splits `total_bytes` between the senders by their shares. `flush(i, allowance)` is to send for `shares[i]` no
-    /// more than the allowance. What a sender leaves of it then goes to those that stopped for want of more.
+    /// Splits `total_bytes` between the senders by their shares, and gives each one turn. `flush(i, allowance)` is to send
+    /// for `shares[i]` no more than the allowance. What it leaves of that is for the next frame, if the budget keeps it.
+    ///
+    /// A sender's part of the most that the budget keeps has to be enough for a packet, or it never sends one.
     ///
     /// A sender that says it was charged more than its allowance counts as having used just that.
     pub fn run<F>(&mut self, total_bytes: usize, shares: &[Share], mut flush: F) -> Flushed
@@ -75,8 +76,7 @@ impl Sharing {
             return Flushed::default();
         }
         self.allot(total_bytes, total_weight);
-        let (first, leftover) = self.run_first_turns(total_bytes, &mut flush);
-        first.and(self.run_second_turns(leftover, &mut flush))
+        self.run_turns(total_bytes, &mut flush)
     }
 
     /// Puts the senders in order, and returns the sum of their weights.
@@ -89,7 +89,7 @@ impl Sharing {
             let share = shares[sender];
             if share.weight != 0 {
                 let place = self.place_for(share.priority);
-                self.turns.insert(place, Turn { sender, share, allowance: 0, wants_more: false });
+                self.turns.insert(place, Turn { sender, share, allowance: 0 });
                 total_weight += share.weight as u128;
             }
         }
@@ -127,49 +127,21 @@ impl Sharing {
         }
     }
 
-    /// Also returns how many bytes the senders left.
-    fn run_first_turns<F>(&mut self, total_bytes: usize, flush: &mut F) -> (Flushed, usize)
+    fn run_turns<F>(&self, total_bytes: usize, flush: &mut F) -> Flushed
     where
         F: FnMut(usize, usize) -> Flushed + Unconditional,
-        requires { specs.sum_of specs.allowance_of self.old.turns ≤ total_bytes }
+        requires { specs.sum_of specs.allowance_of self.now.turns ≤ total_bytes }
         ensures {
-            (first : _) × specs.Runs F-FnMut.post flush.old first flush.new
-              × specs.sum_of specs.lent_in first ≤ total_bytes
-              × (result.0.charged_bytes ≡ specs.sum_of specs.used_in first)
-              × (result.1 ≡ specs.sum_of specs.lent_in first - result.0.charged_bytes)
-              × result.0.charged_bytes ≤ specs.sum_of specs.lent_in first
+            (loans : _) × specs.Runs F-FnMut.post flush.old loans flush.new
+              × specs.sum_of specs.lent_in loans ≤ total_bytes
+              × (result.charged_bytes ≡ specs.sum_of specs.used_in loans)
+              × result.charged_bytes ≤ total_bytes
         }
     {
         let mut all = Flushed::default();
-        let mut leftover = 0;
         for i in 0..self.turns.len() {
             let Turn { sender, allowance, .. } = self.turns[i];
-            let flushed = lend(sender, allowance, flush);
-            self.turns[i].wants_more = flushed.stopped_for_budget;
-            leftover += allowance - flushed.charged_bytes;
-            all = all.and(flushed);
-        }
-        (all, leftover)
-    }
-
-    fn run_second_turns<F>(&self, mut leftover: usize, flush: &mut F) -> Flushed
-    where
-        F: FnMut(usize, usize) -> Flushed + Unconditional,
-        ensures {
-            (second : _) × specs.Runs F-FnMut.post flush.old second flush.new
-              × (result.charged_bytes ≡ specs.sum_of specs.used_in second)
-              × specs.FitsWithin leftover second
-        }
-        ensures charged { result.charged_bytes ≤ leftover }
-    {
-        let mut all = Flushed::default();
-        for i in 0..self.turns.len() {
-            let Turn { sender, wants_more, .. } = self.turns[i];
-            if wants_more && leftover > 0 {
-                let flushed = lend(sender, leftover, flush);
-                leftover -= flushed.charged_bytes;
-                all = all.and(flushed);
-            }
+            all = all.and(lend(sender, allowance, flush));
         }
         all
     }

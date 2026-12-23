@@ -29,8 +29,8 @@ pub(crate) struct Replication {
     pub budget: SharedBudget,
     /// Whether the budget is shared, so that the caller says when to send and how much.
     pub shares_budget: bool,
-    /// How often this client was flushed.
-    pub flushes: u64,
+    /// The last frame that this client was flushed in, or 0.
+    flushed_in: u32,
     ghost all_queued: { specs.AllQueued entities },
 }
 
@@ -64,7 +64,7 @@ impl Replication {
             packets: SentPackets::new(options.protocol.max_packet_id(), options.max_pending_acks),
             budget,
             shares_budget: false,
-            flushes: 0,
+            flushed_in: 0,
         };
         replication.entities.grow(world.slots.len());
         for slot in 0..world.slots.len() as u32 {
@@ -73,6 +73,23 @@ impl Replication {
             }
         }
         replication
+    }
+
+    /// Whether what this frame has for the client may still be sent. It may be only once: an acknowledgement names only the
+    /// frame, so that of one state of an entity would count for another that was sent in the same frame.
+    pub fn is_due(&self, frame: u32) -> bool
+        ensures yes { result ≡ true → self.now.flushed_in < frame }
+        ensures no { result ≡ false → frame ≤ self.now.flushed_in }
+    {
+        self.flushed_in < frame
+    }
+
+    /// Nothing else changes when the client was flushed, so no frame is flushed to it twice.
+    pub fn begin_flush(&mut self, frame: u32)
+        requires once { self.old.flushed_in < frame }
+        ensures { self.new ≡ record self.old { flushed_in = frame } }
+    {
+        self.flushed_in = frame;
     }
 
     /// The entity is gone. If the client may know of it, it is told until it acknowledges that.

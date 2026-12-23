@@ -441,3 +441,36 @@ Result of the benchmark, best of 3 alternating runs:
   With the archetype written in 32 bits again, the same code is as fast as before.
 
 Conclusion: accepted.
+
+## Experiment 13: One Turn for Each Server That Shares a Budget
+
+Rationale: `Sharing::run` gave a server that wanted more a second turn in the same frame, with what the others left. So a
+client was flushed twice in a frame, and an acknowledgement of the first state of an entity counted for the second. Now
+each server has one turn. What it leaves stays in the budget for the next frame, up to `max_burst_bytes`.
+
+This measures what that costs when a replay goes quiet and the live server has to grow into what it leaves.
+
+Command, from `rattle/`, with `BIN` the binary that
+`$(bazel info execution_root)/$(bazel cquery --output=files //bench:sharing_stress)` names. It prints the same each time:
+
+```sh
+BIN
+```
+
+1024 live entities move in every frame, at 64 KiB/s and 60 frames a second. The ideal is a split that gives live all of
+it at once, as the second turn nearly did. The ages are the mean of what the player sees in the first 100 ms:
+
+| Live's share, and the most that the budget keeps | Grown to 95% after | Settles at | Mean age, ideal |
+|---|---|---|---|
+| 1/2, 6 frames' worth (the default) | 4 frames (67 ms) | 100% | 52 ms, 39 ms |
+| 1/4, 6 frames | 10 frames (167 ms) | 100% | 227 ms, 106 ms |
+| 1/10, 6 frames | never | 60% | 969 ms, 427 ms |
+| 1/10, 30 frames | 28 frames (467 ms) | 100% | 936 ms, 422 ms |
+| 1/2, 1 frame | never | 50% | 75 ms, 40 ms |
+| 1/2, fixed `bytes_per_tick` | never | 50% | 70 ms, 38 ms |
+
+A server settles at its share times the frames that the budget keeps, if that is less than 1. So it uses everything only
+if the budget keeps at least 1 / share frames' worth.
+
+Conclusion: accepted, as it makes one flush in a frame provable. Small shares, small caps and fixed budgets are still to
+be improved.

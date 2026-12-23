@@ -47,6 +47,12 @@ impl Harness {
         Harness { server_world, server, server_host, archetype, client_world, client, client_host: ClientHost::default() }
     }
 
+    /// Leaves it to the test to flush the client.
+    fn flush_by_hand(&mut self) {
+        let budget = self.server.budget(CLIENT).unwrap();
+        assert!(self.server.share_budget(CLIENT, budget));
+    }
+
     fn add_entity(&mut self) -> Entity {
         let entity = self.server_world.spawn(self.server.schema(), self.archetype);
         self.server_world.set_networked(entity, NetworkedPosition { x: 0.0, y: 0.0 });
@@ -389,8 +395,9 @@ fn a_late_ack_of_a_state_that_the_client_has_dropped_does_not_stop_its_entity() 
 fn a_change_is_sent_although_its_frame_was_skipped_to_and_flushed_before() {
     let mut harness = Harness::new(define_networked_actor);
     let (_, entity) = harness.establish_one();
+    harness.flush_by_hand();
     harness.set_position(entity.server, 1.0);
-    harness.tick();
+    assert!(harness.server.tick(&mut harness.server_world.registry, SECONDS_PER_FRAME, &mut harness.server_host));
     let frame = harness.server.frame() + 1;
 
     harness.set_position(entity.server, 2.0);
@@ -403,12 +410,13 @@ fn a_change_is_sent_although_its_frame_was_skipped_to_and_flushed_before() {
 
     harness.set_position(entity.server, 3.0);
     harness.server.publish_frame(&mut harness.server_world.registry, frame, &mut harness.server_host);
-    harness.server_host.take_sent();
     for ack in early_acks.iter() {
         assert!(harness.forward_ack(ack));
     }
-    let packet = harness.tick();
-    assert!(harness.receive(&packet));
+    harness.server.flush(&harness.server_world.registry, CLIENT, usize::MAX, &mut harness.server_host);
+    let packets = harness.server_host.take_sent();
+    assert_eq!(packets.len(), 1);
+    assert!(harness.receive(&packets[0]));
     assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
 }
 
@@ -431,11 +439,8 @@ impl server::Host for RevealingHost {
     }
 }
 
-/// Servers that share a budget may flush a client twice in a frame. Both updates of the entity are of the same frame, so
-/// the client only takes the first, while the server takes its acknowledgement for that of the second. Ignored until that
-/// is fixed, which needs a flush to leave out what was sent in its frame already.
+/// The client takes one state of an entity for each frame, so what a second flush could say has to wait for the next one.
 #[test]
-#[ignore]
 fn a_component_that_is_shown_between_two_flushes_of_a_frame_reaches_the_client() {
     let mut harness = Harness::new(define_networked_with_health);
     let mut host = RevealingHost::default();
@@ -450,9 +455,7 @@ fn a_component_that_is_shown_between_two_flushes_of_a_frame_reaches_the_client()
 
     host.shows_all = true;
     harness.server.flush(&harness.server_world.registry, CLIENT, usize::MAX, &mut host);
-    for packet in host.inner.take_sent() {
-        harness.receive(&packet);
-    }
+    assert!(host.inner.sent.is_empty());
     for ack in first_acks.iter() {
         harness.forward_ack(ack);
     }
