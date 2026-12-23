@@ -1,3 +1,4 @@
+use std::marker::Unconditional;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
@@ -14,6 +15,14 @@ use wire::{
 use crate::clients::{Client, Identity};
 use crate::host::{Event, Host, PacketProblem, PeerId};
 use crate::server::Server;
+use crate::warnings::Warning;
+
+/// Why the server removes a client by itself.
+#[derive(Clone, Copy)]
+enum Removal {
+    TimedOut,
+    FellBehind,
+}
 
 impl From<DecodeError> for PacketProblem {
     fn from(_: DecodeError) -> PacketProblem {
@@ -92,16 +101,13 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         host: &mut H,
     ) {
         self.stats.bad_packets = self.stats.bad_packets.saturating_add(1);
-        let limit = self.options.max_warnings_per_peer;
-        let count = self.bad_packets_by_peer.entry(peer).or_insert(0);
-        if limit == 0 || *count < limit {
-            *count = count.saturating_add(1);
+        let warning = self.warnings.count(peer, self.options.max_warnings_per_peer);
+        if warning == Warning::Reported {
             host.event(Event::BadPacket { peer, message, problem });
             return;
         }
         self.stats.silenced_bad_packets = self.stats.silenced_bad_packets.saturating_add(1);
-        if *count == limit {
-            *count = count.saturating_add(1);
+        if warning == Warning::FirstSilenced {
             host.event(Event::BadPacketsSilenced { peer });
         }
     }
@@ -259,6 +265,25 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             return;
         }
         let limit = MaybeNan::new(limit);
+        self.remove_clients(host, |client| {
+            if client.silent_seconds < limit { None } else { Some(Removal::TimedOut) }
+        });
+    }
+
+    /// Removes the clients that leave too many destroys unacknowledged. Each of those keeps a network id from being used
+    /// again, of which there are only so many.
+    pub(crate) fn remove_clients_behind<H: Host>(&mut self, host: &mut H) {
+        let limit = self.options.max_pending_destroys;
+        self.remove_clients(host, |client| {
+            if client.pending_destroys() <= limit { None } else { Some(Removal::FellBehind) }
+        });
+    }
+
+    /// Removes the remote clients that there is a reason for.
+    fn remove_clients<H: Host, F>(&mut self, host: &mut H, reason_for: F)
+    where
+        F: Fn(&Client<C>) -> Option<Removal> + Unconditional + Drop,
+    {
         let mut place = 0;
         // Each turn either passes a client or removes one, so there are no more turns than clients.
         for _ in 0..self.clients.len() {
@@ -269,13 +294,25 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
                 place += 1;
                 continue;
             };
-            if client.silent_seconds < limit {
+            let Some(reason) = reason_for(client) else {
                 place += 1;
                 continue;
-            }
-            self.stats.timed_out = self.stats.timed_out.saturating_add(1);
-            host.event(Event::TimedOut { peer, client: id });
+            };
+            self.report_removal(peer, id, reason, host);
             self.remove_client(id, host);
+        }
+    }
+
+    fn report_removal<H: Host>(&mut self, peer: PeerId, client: ClientId, reason: Removal, host: &mut H) {
+        match reason {
+            Removal::TimedOut => {
+                self.stats.timed_out = self.stats.timed_out.saturating_add(1);
+                host.event(Event::TimedOut { peer, client });
+            }
+            Removal::FellBehind => {
+                self.stats.fell_behind = self.stats.fell_behind.saturating_add(1);
+                host.event(Event::FellBehind { peer, client });
+            }
         }
     }
 }

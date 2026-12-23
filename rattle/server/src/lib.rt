@@ -34,6 +34,7 @@ mod timeline;
 mod tracing;
 mod tracked;
 mod update;
+mod warnings;
 mod world;
 
 pub use slot_set::SlotSet;

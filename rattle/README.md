@@ -87,6 +87,12 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Dirty marks are cleared only for the components that some archetype sends.
 - No empty update when a component changes that the entity's archetype doesn't send.
 - An ack, input or ping from a client that isn't ready is always reported as a bad packet.
+- A client that leaves the destruction of more than `ServerOptions::max_pending_destroys` entities unacknowledged is
+  removed, with `Event::FellBehind`. In C++ it kept their network ids for ever, and when those ran out the server went
+  down for everyone. An entity that a client has no id left for waits for one. More entities than there are ids, about a
+  million, are refused when they are replicated.
+- The counts of warnings about each peer start again once there are 1024 peers, since anyone can send packets.
+- Acknowledging a destroy takes the same time however many are pending.
 - Clients are flushed in another order. Entities that change in the same frame and have the same priority are sent in
   the order of the archetypes' components, where C++ has that of a hash map.
 - No `rediscover_all_replicated_entities`: every change of `Replicated` is seen at the next tick.

@@ -1,0 +1,68 @@
+//! Peers that don't do their part.
+
+#![dialect(Rust)]
+
+use server::{Event, ServerOptions};
+use storage::Entity;
+
+use crate::fixtures::{GameServer, Net, World, moving_server, options, step};
+use crate::packets::ack;
+
+const MOST_PENDING: usize = 3;
+
+fn patient_options() -> ServerOptions {
+    ServerOptions { max_pending_destroys: MOST_PENDING, ..options() }
+}
+
+fn show_and_destroy(world: &mut World, server: &mut GameServer, net: &mut Net, archetype: component::ArchetypeId, count: usize) {
+    let shown: Vec<Entity> = (0..count).map(|i| world.spawn(server.schema(), archetype, i as i32, 1)).collect();
+    step(server, world, net);
+    for entity in shown {
+        assert!(world.registry.destroy(entity));
+    }
+    step(server, world, net);
+}
+
+#[test]
+fn a_client_that_never_acknowledges_destroys_is_removed() {
+    let (mut world, mut server, moving) = moving_server(patient_options());
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+
+    show_and_destroy(&mut world, &mut server, &mut net, moving, MOST_PENDING);
+    assert!(server.has_client(1));
+    net.events.clear();
+    show_and_destroy(&mut world, &mut server, &mut net, moving, 1);
+    assert!(!server.has_client(1));
+    assert_eq!(net.take_events(), [Event::FellBehind { peer: 1, client: 1 }, Event::Removed { peer: 1, client: 1 }]);
+    assert_eq!(server.stats().fell_behind, 1);
+}
+
+#[test]
+fn a_client_that_acknowledges_destroys_stays() {
+    let (mut world, mut server, moving) = moving_server(patient_options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    for _ in 0..5 {
+        show_and_destroy(&mut world, &mut server, &mut net, moving, MOST_PENDING);
+        for (peer, update) in net.updates(server.schema()) {
+            server.process(peer, &mut update.ack(protocol), &mut net);
+        }
+    }
+    assert!(server.has_client(1));
+    assert_eq!(server.stats().fell_behind, 0);
+}
+
+#[test]
+fn warnings_about_many_peers_do_not_stop() {
+    let (_world, mut server, _) = moving_server(ServerOptions { max_warnings_per_peer: 1, ..options() });
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    let peers = 5000;
+    for peer in 0..peers {
+        assert!(!server.process(peer, &mut ack(&[1], protocol), &mut net));
+    }
+    assert_eq!(net.events.len() as u64, peers);
+    assert_eq!(server.stats().bad_packets, peers);
+}

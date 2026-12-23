@@ -5,7 +5,9 @@ use component::{Capacity, Entry, OwnerCodec};
 use schema::Input;
 use storage::Entity;
 
+use crate::destroys::Destroys;
 use crate::inputs::Inputs;
+use crate::network_ids::{NetworkIds, WireId};
 use crate::packets::{SentPackets, SentRecord};
 use crate::pending_cues::PendingCues;
 
@@ -92,4 +94,48 @@ fn pending_cues_keep_their_order_and_values_when_some_are_gone_and_buffers_are_u
     assert!(frames_and_values(&cues) == vec![(3, cue_value(3)), (5, cue_value(5)), (6, cue_value(6))]);
     cues.clear();
     assert!(cues.is_empty() && cues.as_slice().is_empty());
+}
+
+/// Three destroys that wait to be acknowledged, by the ids that they are always given.
+#[partial]
+fn three_destroys() -> (NetworkIds, Destroys, WireId, WireId, WireId) {
+    let mut ids = NetworkIds::new();
+    let mut destroys = Destroys::new();
+    let (first, second, third) = (ids.allocate().unwrap(), ids.allocate().unwrap(), ids.allocate().unwrap());
+    for id in [first, second, third] {
+        destroys.add(Entity::default(), id);
+    }
+    (ids, destroys, first, second, third)
+}
+
+/// The one that is acknowledged leaves its place to another, which has to be found there.
+#[test]
+#[partial]
+fn destroys_are_acknowledged_in_any_order() {
+    let (_, _, a, b, c) = three_destroys();
+    for (first, second, third) in [(a, b, c), (a, c, b), (b, a, c), (b, c, a), (c, a, b), (c, b, a)] {
+        let (mut ids, mut destroys, ..) = three_destroys();
+        assert!(destroys.acknowledge(first, &mut ids) && !destroys.awaits(first));
+        assert!(destroys.awaits(second) && destroys.awaits(third));
+        assert!(destroys.acknowledge(second, &mut ids) && !destroys.awaits(second));
+        assert!(destroys.awaits(third) && !destroys.acknowledge(first, &mut ids));
+        assert!(destroys.acknowledge(third, &mut ids) && destroys.pending.is_empty());
+    }
+}
+
+/// The places change as others are acknowledged, and the order must not.
+#[test]
+#[partial]
+fn destroys_of_one_frame_are_sent_in_the_order_that_they_were_added_in() {
+    let (mut ids, mut destroys, first, second, third) = three_destroys();
+    let fourth = ids.allocate().unwrap();
+    destroys.add(Entity::default(), fourth);
+    assert!(destroys.acknowledge(first, &mut ids));
+    let mut order = Vec::new();
+    destroys.order_into(&mut order);
+    let mut ordered = Vec::new();
+    for &place in &order {
+        ordered.push(destroys.pending.get(place as usize).map(|destroy| destroy.id));
+    }
+    assert!(ordered == [Some(second), Some(third), Some(fourth)]);
 }

@@ -47,6 +47,8 @@ pub enum Event {
     Rejected { peer: PeerId, reason: Vec<u8> },
     Removed { peer: PeerId, client: ClientId },
     TimedOut { peer: PeerId, client: ClientId },
+    /// The client left more than `ServerOptions::max_pending_destroys` unacknowledged. It is removed next.
+    FellBehind { peer: PeerId, client: ClientId },
     /// `peer` is what the packet came from, which may be anyone.
     BadPacket { peer: PeerId, message: Option<Message>, problem: PacketProblem },
     /// No more bad packets of this peer are reported.

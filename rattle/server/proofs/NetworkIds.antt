@@ -3,6 +3,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod NetworkIds ⦃this_target : ThisTarget⦄ where
 
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.server.crate.proofs.Clients use last_moves, others_keep_place
 use Rattle.server.crate.needs as needs
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, List, None, Some, [], eqb, false, inl, inr, length, not, refl, true, ℕ, ◌&&◌,
@@ -96,16 +98,16 @@ pushed_elsewhere [] _ (suc _) _ = refl
 pushed_elsewhere (_ ∷ _) _ zero _ = refl
 pushed_elsewhere (_ ∷ rest) more (suc at) apart = pushed_elsewhere rest more at (λ same. apart (ap suc same))
 
-still_there : {A : Type 0} (list : List A) (taken at : ℕ) (it : A) → (at ≡ taken → ⊥) → get_elem? list at ≡ Some it
-    → Holds (take taken list ++ drop (taken + 1) list) it
-still_there [] _ _ _ _ found = absurd (grind only found)
-still_there (_ ∷ _) zero zero _ apart _ = absurd (apart refl)
-still_there (_ ∷ rest) zero (suc at) it _ found = (at, found)
-still_there (_ ∷ _) (suc _) zero it _ found = (zero, found)
-still_there (first ∷ rest) (suc taken) (suc at) it apart found =
-    let (place, there) = still_there rest taken at it (λ same. apart (ap suc same)) found in
-    (suc place,
-      ap (λ n. get_elem? (take (suc taken) (first ∷ rest) ++ drop n (first ∷ rest)) (suc place)) {y = suc (taken + 1)} omega ∙ there)
+-- Taking one out of a list, whose place the last one takes, leaves the others in it.
+others_stay : {A : Type 0} (list new : List A) (taken at : ℕ) (gone it : A) → new ≡ swap_remove list taken gone
+    → length list ≡ length new + 1 → taken < length list → (at ≡ taken → ⊥) → get_elem? list at ≡ Some it → Holds new it
+others_stay list new taken at gone it is sized inside apart found = elim (same_or_not at (length new)) [
+  | inl last ↦
+      let not_last : taken ≡ length new → ⊥ = λ same. apart (last ∙ sym same) in
+      (taken, last_moves list new taken gone is sized inside (omega only (inside, sized, not_last)) ∙ ap (get_elem? list) (sym last) ∙ found)
+  | inr earlier ↦
+      (at, others_keep_place list new taken gone is sized inside at (omega only (at_bound list at found, sized, earlier)) apart ∙ found)
+  ]
 
 -- ---- Allocating
 
@@ -279,15 +281,24 @@ network_ids-impl-NetworkIds-is_in_use-returns known =
           ] in
     sym (ap (λ it. it && is_used_at numbers (number - 1)) some ∙ ap (λ list. is_used_at list (number - 1)) (sym known.deref.ensures.value) ∙ found)
 
+pub destroys-impl-Destroys-remove-returns-clause-others {𝓁} : needs.destroys-impl-Destroys-remove-returns-clause-others-goal {𝓁}
+destroys-impl-Destroys-remove-returns-clause-others known at destroy found apart =
+    let old = known.args.self.old.pending in
+    let removed = known.swap_remove.ensures in
+    let left : known.args.self.new.pending ≡ known.borrow-swap_remove.new = elim known.after-match-get.branch [
+          | inl way ↦ ap (λ it. it.pending) way.note_place.ensures.value
+          | inr way ↦ ap (λ it. it.pending) way.end-self
+          ] in
+    subst (λ list. Holds list destroy) (sym left)
+      (others_stay old _ known.args.place at _ destroy removed.rest removed.len known.requires apart found)
+
 pub destroys-impl-Destroys-acknowledge-returns-clause-others {𝓁} : needs.destroys-impl-Destroys-acknowledge-returns-clause-others-goal {𝓁}
-destroys-impl-Destroys-acknowledge-returns-clause-others known destroy (at, found) apart =
-    subst (λ it. Holds it.pending destroy) (sym known.end-self) (elim known.match-place_of.branch [
-      | inl way ↦
-          let taken = way.in-Some.field-0 in
-          let (it, there, is) = known.place_of.ensures.there taken way.in-Some.is in
-          let elsewhere : at ≡ taken → ⊥ =
-                λ same. apart (ap (λ it. it.id) (some_same (sym found ∙ ap (get_elem? known.args.self.old.pending) same ∙ there)) ∙ is) in
-          subst (λ list. Holds list destroy) (sym (way.self-pending-is ∙ way.remove.ensures.rest))
-            (still_there known.args.self.old.pending taken at destroy elsewhere found)
-      | inr way ↦ (at, ap (λ list. get_elem? list at) way.self-pending-is ∙ found)
-      ])
+destroys-impl-Destroys-acknowledge-returns-clause-others known destroy (at, found) apart = elim known.match-place_of.branch [
+  | inl way ↦
+      let taken = way.in-Some.field-0 in
+      let (it, there, is) = known.place_of.ensures.there taken way.in-Some.is in
+      let elsewhere : at ≡ taken → ⊥ =
+            λ same. apart (ap (λ it. it.id) (some_same (sym found ∙ ap (get_elem? known.args.self.old.pending) same ∙ there)) ∙ is) in
+      way.remove.ensures.others at destroy found elsewhere
+  | inr way ↦ (at, ap (λ it. get_elem? it.pending at) way.end-self ∙ found)
+  ]

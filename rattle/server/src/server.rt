@@ -3,7 +3,6 @@ use component::{Capacity, ClientId, Components, NO_CLIENT, NetworkId};
 use cue::{Cues, Emitted, PlayCues};
 use registry::Registry;
 use schema::{FrameInfo, Schema, guarded};
-use std::collections::HashMap;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 use storage::Entity;
@@ -19,10 +18,14 @@ use crate::replication::Replication;
 use crate::slot_set::SlotSet;
 use crate::subscribers::{SubscriberId, Subscribers};
 use crate::timeline::Timeline;
+use crate::warnings::Warnings;
 use crate::world::{World, entity_at};
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.storage.specs.Lists use is_some };
+
+/// There has to be a network id for each.
+const MOST_ENTITIES: usize = NetworkId::MAX_WIRE_ID as usize;
 
 /// Counts since the server was made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -35,6 +38,7 @@ pub struct ServerStats {
     pub ready: u64,
     pub removed: u64,
     pub timed_out: u64,
+    pub fell_behind: u64,
     /// The frames that were never simulated because a tick was too long.
     pub dropped_frames: u64,
     pub long_ticks: u64,
@@ -51,8 +55,7 @@ pub struct Server<C: Components, Q: PlayCues, T: Tracer = NoTrace> {
     pub(crate) clients: Clients<C>,
     pub(crate) timeline: Timeline,
     pub(crate) stats: ServerStats,
-    /// How many bad packets each peer has sent.
-    pub(crate) bad_packets_by_peer: HashMap<PeerId, u32>,
+    pub(crate) warnings: Warnings,
     pub(crate) received: Vec<(PeerId, BitBuffer)>,
     /// The packets that the packet in hand acknowledges.
     pub(crate) acks: Vec<u32>,
@@ -101,7 +104,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             clients: Clients::new(),
             timeline: Timeline::new(),
             stats: ServerStats::default(),
-            bad_packets_by_peer: HashMap::new(),
+            warnings: Warnings::new(),
             received: Vec::new(),
             acks: Vec::new(),
             watch,
@@ -213,6 +216,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
 
     #[partial]
     fn complete_frames<H: Host>(&mut self, registry: &mut Registry, batch: FrameBatch, host: &mut H) {
+        self.remove_clients_behind(host);
         self.flush_all(registry, host);
         host.frames_completed(registry, batch);
     }
@@ -358,6 +362,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
                 }
                 None => {
                     self.stop_replicating(entity.index());
+                    assert!(self.world.slots.active() < MOST_ENTITIES, "too many entities are replicated");
                     let archetype = self.schema.archetype(replicated.archetype).unwrap();
                     let slot = self.world.slots.add(entity, replicated.archetype, archetype);
                     self.clients.grow(self.world.slots.len());
