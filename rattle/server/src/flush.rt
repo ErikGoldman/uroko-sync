@@ -282,6 +282,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             → self.old.options.now.mtu_bytes < specs.packet_size self.old.options.now (length self.new.buffers.old.update.bits)
         }
     {
+        client.entities.tracked_mut(slot).give_up_unanswered_baseline(self.frame, &mut self.world.frames);
         let Some(data) = self.serialize(client, slot) else {
             return Outcome::Unseen;
         };

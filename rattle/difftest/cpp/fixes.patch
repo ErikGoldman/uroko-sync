@@ -1,5 +1,6 @@
---- a/src/client/entity.cpp	2026-12-22 19:44:22.137227780 -0500
-+++ b/src/client/entity.cpp	2026-12-23 10:14:40.060483431 -0500
+diff -ru a/src/client/entity.cpp b/src/client/entity.cpp
+--- a/src/client/entity.cpp	2026-12-23 12:30:03.476841676 -0500
++++ b/src/client/entity.cpp	2026-12-23 12:30:03.517827955 -0500
 @@ -78,6 +78,8 @@
          }
      }
@@ -9,8 +10,9 @@
      buffered_runtime_->reset_entity(entity_index);
      prediction_->reset_entity(entity_index);
      cue_runtime_->erase_for_entity(entity_index);
---- a/src/client/runtime/buffered_runtime.cpp	2026-12-22 19:44:22.138101518 -0500
-+++ b/src/client/runtime/buffered_runtime.cpp	2026-12-23 10:14:40.060642508 -0500
+diff -ru a/src/client/runtime/buffered_runtime.cpp b/src/client/runtime/buffered_runtime.cpp
+--- a/src/client/runtime/buffered_runtime.cpp	2026-12-23 12:30:03.477669692 -0500
++++ b/src/client/runtime/buffered_runtime.cpp	2026-12-23 12:30:03.514759900 -0500
 @@ -130,7 +130,6 @@
      for (const std::uint32_t entity_index : applied_destroys) {
          client.erase_entity_state(registry, entity_index, false);
@@ -42,8 +44,9 @@
 +}
 +
  }  // namespace ashiato::sync::client_detail
---- a/src/client/runtime/buffered_runtime.hpp	2026-12-22 19:44:22.138493101 -0500
-+++ b/src/client/runtime/buffered_runtime.hpp	2026-12-23 10:14:40.060715713 -0500
+diff -ru a/src/client/runtime/buffered_runtime.hpp b/src/client/runtime/buffered_runtime.hpp
+--- a/src/client/runtime/buffered_runtime.hpp	2026-12-23 12:30:03.477760842 -0500
++++ b/src/client/runtime/buffered_runtime.hpp	2026-12-23 12:30:03.514858186 -0500
 @@ -53,6 +53,7 @@
          ashiato::Registry& registry,
          SyncFrame buffered_frame,
@@ -52,8 +55,9 @@
  
  private:
      ClientFrameRingStore buffered_frames_;
---- a/src/client/runtime/cue_runtime.cpp	2026-12-22 19:44:22.138780437 -0500
-+++ b/src/client/runtime/cue_runtime.cpp	2026-12-23 10:14:40.060784685 -0500
+diff -ru a/src/client/runtime/cue_runtime.cpp b/src/client/runtime/cue_runtime.cpp
+--- a/src/client/runtime/cue_runtime.cpp	2026-12-23 12:30:03.477873940 -0500
++++ b/src/client/runtime/cue_runtime.cpp	2026-12-23 12:30:03.514935687 -0500
 @@ -323,10 +323,15 @@
      std::size_t write_index = 0;
      for (std::size_t read_index = 0; read_index < store_.played.size(); ++read_index) {
@@ -80,8 +84,9 @@
              ++cue_record;
              continue;
          }
---- a/src/client/runtime/prediction_runtime.cpp	2026-12-22 19:44:22.139439026 -0500
-+++ b/src/client/runtime/prediction_runtime.cpp	2026-12-23 10:14:40.060873157 -0500
+diff -ru a/src/client/runtime/prediction_runtime.cpp b/src/client/runtime/prediction_runtime.cpp
+--- a/src/client/runtime/prediction_runtime.cpp	2026-12-23 12:30:03.478321870 -0500
++++ b/src/client/runtime/prediction_runtime.cpp	2026-12-23 12:30:03.515105615 -0500
 @@ -479,7 +479,7 @@
          notify_rollback_prepared(client, registry, begin_frame, current_frame);
      }
@@ -237,8 +242,9 @@
      }
      return true;
  }
---- a/src/client/runtime/prediction_runtime.hpp	2026-12-22 19:44:22.139695934 -0500
-+++ b/src/client/runtime/prediction_runtime.hpp	2026-12-23 10:14:40.061017712 -0500
+diff -ru a/src/client/runtime/prediction_runtime.hpp b/src/client/runtime/prediction_runtime.hpp
+--- a/src/client/runtime/prediction_runtime.hpp	2026-12-23 12:30:03.478408814 -0500
++++ b/src/client/runtime/prediction_runtime.hpp	2026-12-23 12:30:03.515452707 -0500
 @@ -17,6 +17,7 @@
  
  class ClientPredictionRuntime {
@@ -289,8 +295,9 @@
      std::vector<ashiato::Entity> rollback_event_entities_scratch_;
      std::vector<OriginalPredictionCapture> rollback_original_current_scratch_;
      ClientFrameRingStore predicted_frames_;
---- a/src/client/runtime/update_runtime.cpp	2026-12-22 19:44:22.139990272 -0500
-+++ b/src/client/runtime/update_runtime.cpp	2026-12-23 10:14:40.065948770 -0500
+diff -ru a/src/client/runtime/update_runtime.cpp b/src/client/runtime/update_runtime.cpp
+--- a/src/client/runtime/update_runtime.cpp	2026-12-23 12:30:03.478519829 -0500
++++ b/src/client/runtime/update_runtime.cpp	2026-12-23 12:30:03.515576524 -0500
 @@ -63,8 +63,12 @@
              return fail_apply("zero_wire_network_id");
          }
@@ -332,8 +339,9 @@
              client.advance_wire_network_id_version(wire_network_id);
          }
          return true;
---- a/src/client/runtime/update_runtime.hpp	2026-12-22 19:44:22.140240988 -0500
-+++ b/src/client/runtime/update_runtime.hpp	2026-12-23 10:14:40.066160171 -0500
+diff -ru a/src/client/runtime/update_runtime.hpp b/src/client/runtime/update_runtime.hpp
+--- a/src/client/runtime/update_runtime.hpp	2026-12-23 12:30:03.478646964 -0500
++++ b/src/client/runtime/update_runtime.hpp	2026-12-23 12:30:03.515672533 -0500
 @@ -144,7 +144,8 @@
          ReplicationClient& client,
          ashiato::Registry& registry,
@@ -344,8 +352,9 @@
      bool apply_destroy_for_mode(
          ReplicationClient& client,
          ashiato::Registry& registry,
---- a/src/client/store/entity_store.cpp	2026-12-22 19:44:22.141839491 -0500
-+++ b/src/client/store/entity_store.cpp	2026-12-23 10:14:40.061108452 -0500
+diff -ru a/src/client/store/entity_store.cpp b/src/client/store/entity_store.cpp
+--- a/src/client/store/entity_store.cpp	2026-12-23 12:30:03.479718386 -0500
++++ b/src/client/store/entity_store.cpp	2026-12-23 12:30:03.516419873 -0500
 @@ -283,6 +283,15 @@
          : std::max(state.prediction.rollback_frame, frame);
  }
@@ -371,8 +380,9 @@
      } else {
          ++state.version;
          if (state.version == 0U) {
---- a/src/client/store/entity_store.hpp	2026-12-22 19:44:22.142079627 -0500
-+++ b/src/client/store/entity_store.hpp	2026-12-23 10:14:40.061316809 -0500
+diff -ru a/src/client/store/entity_store.hpp b/src/client/store/entity_store.hpp
+--- a/src/client/store/entity_store.hpp	2026-12-23 12:30:03.479830831 -0500
++++ b/src/client/store/entity_store.hpp	2026-12-23 12:30:03.516839250 -0500
 @@ -68,6 +68,7 @@
      void set_predicted_membership(std::uint32_t entity_index, bool active);
      void set_prediction_rollback_membership(std::uint32_t entity_index, bool active);
@@ -381,8 +391,9 @@
      void clear_prediction_rollback_memberships();
  
      const std::vector<std::uint32_t>& active_entity_indices() const noexcept { return active_entities_; }
---- a/src/client/store/input_buffer.cpp	2026-12-22 19:44:22.142939499 -0500
-+++ b/src/client/store/input_buffer.cpp	2026-12-23 10:14:40.061478768 -0500
+diff -ru a/src/client/store/input_buffer.cpp b/src/client/store/input_buffer.cpp
+--- a/src/client/store/input_buffer.cpp	2026-12-23 12:30:03.480199534 -0500
++++ b/src/client/store/input_buffer.cpp	2026-12-23 12:30:03.516920467 -0500
 @@ -96,7 +96,7 @@
      }
  
@@ -419,8 +430,9 @@
  #ifdef ASHIATO_SYNC_ENABLE_TRACING
      ScopedSerializationTraceCapture serialization_capture(
          serialization_tracer,
---- a/src/client/tracing.cpp	2026-12-22 19:44:22.143752011 -0500
-+++ b/src/client/tracing.cpp	2026-12-23 10:14:40.061619826 -0500
+diff -ru a/src/client/tracing.cpp b/src/client/tracing.cpp
+--- a/src/client/tracing.cpp	2026-12-23 12:30:03.480682704 -0500
++++ b/src/client/tracing.cpp	2026-12-23 12:30:03.517416917 -0500
 @@ -244,7 +244,7 @@
              state.identity.archetype.value >= settings.archetypes.size()) {
              continue;
@@ -430,8 +442,9 @@
              continue;
          }
          if (scope == TraceFrameComponentScope::Predicted && state.mode.current != ReplicationClientMode::Predict) {
---- a/src/client/transport.cpp	2026-12-22 19:44:22.144078951 -0500
-+++ b/src/client/transport.cpp	2026-12-23 10:14:40.061765319 -0500
+diff -ru a/src/client/transport.cpp b/src/client/transport.cpp
+--- a/src/client/transport.cpp	2026-12-23 12:30:03.480913605 -0500
++++ b/src/client/transport.cpp	2026-12-23 12:30:03.517664601 -0500
 @@ -175,6 +175,9 @@
          if (!protocol::read_string(packet, error)) {
              return false;
@@ -462,8 +475,9 @@
      session_transport_->connect_error.clear();
      session_transport_->connect_resend_accumulator_seconds = options_.session.connect_resend_interval_seconds;
      SyncSettings& settings = registry.write<SyncSettings>();
---- a/src/client.cpp	2026-12-22 19:44:22.136696222 -0500
-+++ b/src/client.cpp	2026-12-23 10:14:40.061907888 -0500
+diff -ru a/src/client.cpp b/src/client.cpp
+--- a/src/client.cpp	2026-12-23 12:30:03.476200646 -0500
++++ b/src/client.cpp	2026-12-23 12:30:03.517953895 -0500
 @@ -502,6 +502,10 @@
      if (mode == ReplicationClientMode::Predict) {
          (void)validate_predicted_archetype(settings, state->identity.archetype);
@@ -519,8 +533,9 @@
      if (state.replication.frame != 0) {
          if (!apply_frame_data(
                  registry,
---- a/src/server/client_update_scheduler.cpp	2026-12-22 19:44:22.148314769 -0500
-+++ b/src/server/client_update_scheduler.cpp	2026-12-23 10:14:40.066311297 -0500
+diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_scheduler.cpp
+--- a/src/server/client_update_scheduler.cpp	2026-12-23 12:30:03.483456974 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-23 12:30:03.520363106 -0500
 @@ -202,6 +202,7 @@
                  records_,
                  destroy.network_id,
@@ -529,8 +544,21 @@
  #ifdef ASHIATO_SYNC_ENABLE_TRACING
              replication_server.trace_entity_destroyed(replication.id, destroy.entity, destroy.network_id, destroy.network_version);
  #endif
---- a/src/server/dirty_slots.hpp	2026-12-22 19:44:22.149049463 -0500
-+++ b/src/server/dirty_slots.hpp	2026-12-23 10:14:40.062422468 -0500
+@@ -221,6 +222,11 @@
+ #ifdef ASHIATO_SYNC_ENABLE_TRACING
+         serialized_.deferred_trace_events.clear();
+ #endif
++        if (ClientEntityState* waiting = replication.entities.try_get(slot);
++            waiting != nullptr && waiting->baseline != server_detail::invalid_quantized_frame_id && !waiting->pending.empty() &&
++            replication_server.frame() - waiting->pending.front().frame >= protocol::baseline_retention_count) {
++            replication.invalidate_entity_baseline(replication_server, *waiting);
++        }
+         if (!writer_.serialize_entity(
+                 replication_server,
+                 registry,
+diff -ru a/src/server/dirty_slots.hpp b/src/server/dirty_slots.hpp
+--- a/src/server/dirty_slots.hpp	2026-12-23 12:30:03.483693184 -0500
++++ b/src/server/dirty_slots.hpp	2026-12-23 12:30:03.520536688 -0500
 @@ -47,10 +47,8 @@
                  mark_entity_index(ashiato::Registry::entity_index(removal.entity));
              });
@@ -552,8 +580,9 @@
  
      frame.dirty.each_dirty<NetworkOwner>([&](ashiato::Entity entity, const void*) {
          mark_entity(entity);
---- a/src/server/packet.cpp	2026-12-22 19:44:22.149814675 -0500
-+++ b/src/server/packet.cpp	2026-12-23 10:14:40.066453161 -0500
+diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
+--- a/src/server/packet.cpp	2026-12-23 12:30:03.483954547 -0500
++++ b/src/server/packet.cpp	2026-12-23 12:30:03.520839507 -0500
 @@ -11,7 +11,7 @@
  }
  
@@ -563,8 +592,9 @@
  }
  
  ServerPacketIdAllocator::ServerPacketIdAllocator(std::size_t max_pending_packet_acks_per_client) noexcept
---- a/src/server.cpp	2026-12-22 19:44:22.147205253 -0500
-+++ b/src/server.cpp	2026-12-23 10:14:40.066640275 -0500
+diff -ru a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp	2026-12-23 12:30:03.482724651 -0500
++++ b/src/server.cpp	2026-12-23 12:30:03.521773066 -0500
 @@ -736,7 +736,6 @@
      if (client.replication != nullptr &&
          found_replicated != entity_to_replicated_index_.end()) {

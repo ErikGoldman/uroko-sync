@@ -93,6 +93,8 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   million, are refused when they are replicated.
 - The counts of warnings about each peer start again once there are 1024 peers, since anyone can send packets.
 - Acknowledging a destroy takes the same time however many are pending.
+- A baseline is given up once nothing sent of its entity since was acknowledged for 64 frames ("Bugs found on the way").
+  A client whose round trip takes longer than that is always sent whole states.
 - Clients are flushed in another order. Entities that change in the same frame and have the same priority are sent in
   the order of the archetypes' components, where C++ has that of a hash map.
 - No `rediscover_all_replicated_entities`: every change of `Replicated` is seen at the next tick.
@@ -213,10 +215,14 @@ components are watched showed it; `add` now only grows the list.
 In both, made much rarer here: packet ids repeat, and an acknowledgement names a packet only by its id. In C++ the ids
 start again after as many packets as the server waits for, 255 by default, so an acknowledgement that comes later than
 that counts for a later packet. If the client never got that one, the server encodes against a state the client lacks,
-the client refuses every update of the entity, and nothing recovers it. The fuzzer found it. Ids now have 12 bits by
+the client refuses every update of the entity, and nothing recovers it. The fuzzer found it. Now something does: if
+nothing that was sent of an entity is acknowledged for 64 frames, the server gives up its baseline and sends it whole.
+The C++ server does so in the difftests too. Ids now have 12 bits by
 default, whatever `ServerOptions::max_pending_acks` is, and an acknowledgement of a packet before the last
 `max_pending_acks` is ignored. It is still taken for another's if it comes 4095 packets late or more, which is 8.5
-seconds at 8 packets a tick and 60 ticks a second. A game that sends less can choose fewer bits with `Protocol::new`.
+seconds at 8 packets a tick and 60 ticks a second. If the entity doesn't change any more after such an acknowledgement,
+the server can't know that the client lacks its last state, which is then missing until it changes. A game that sends
+less can choose fewer bits with `Protocol::new`.
 
 ## Toolchain issues
 

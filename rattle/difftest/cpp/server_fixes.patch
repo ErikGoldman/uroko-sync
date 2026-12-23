@@ -1,5 +1,6 @@
---- a/src/server/client_update_scheduler.cpp	2026-12-22 19:44:22.148314769 -0500
-+++ b/src/server/client_update_scheduler.cpp	2026-12-23 10:12:39.460960970 -0500
+diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_scheduler.cpp
+--- a/src/server/client_update_scheduler.cpp	2026-12-23 12:29:09.849454740 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-23 12:29:09.888620007 -0500
 @@ -202,6 +202,7 @@
                  records_,
                  destroy.network_id,
@@ -8,7 +9,19 @@
  #ifdef ASHIATO_SYNC_ENABLE_TRACING
              replication_server.trace_entity_destroyed(replication.id, destroy.entity, destroy.network_id, destroy.network_version);
  #endif
-@@ -322,16 +323,20 @@
+@@ -221,6 +222,11 @@
+ #ifdef ASHIATO_SYNC_ENABLE_TRACING
+         serialized_.deferred_trace_events.clear();
+ #endif
++        if (ClientEntityState* waiting = replication.entities.try_get(slot);
++            waiting != nullptr && waiting->baseline != server_detail::invalid_quantized_frame_id && !waiting->pending.empty() &&
++            replication_server.frame() - waiting->pending.front().frame >= protocol::baseline_retention_count) {
++            replication.invalidate_entity_baseline(replication_server, *waiting);
++        }
+         if (!writer_.serialize_entity(
+                 replication_server,
+                 registry,
+@@ -322,16 +328,20 @@
              replication.invalidate_entity_baseline(replication_server, entity_state);
          }
          entity_state.reference_priority_boost_pending = false;
@@ -33,8 +46,9 @@
      }
  
      if (!records_.empty()) {
---- a/src/server/packet.cpp	2026-12-22 19:44:22.149814675 -0500
-+++ b/src/server/packet.cpp	2026-12-23 10:12:39.460765834 -0500
+diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
+--- a/src/server/packet.cpp	2026-12-23 12:29:09.850097073 -0500
++++ b/src/server/packet.cpp	2026-12-23 12:29:09.887340064 -0500
 @@ -11,7 +11,7 @@
  }
  
@@ -44,8 +58,9 @@
  }
  
  ServerPacketIdAllocator::ServerPacketIdAllocator(std::size_t max_pending_packet_acks_per_client) noexcept
---- a/src/server.cpp	2026-12-22 19:44:22.147205253 -0500
-+++ b/src/server.cpp	2026-12-23 10:12:39.459878150 -0500
+diff -ru a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp	2026-12-23 12:29:09.848692090 -0500
++++ b/src/server.cpp	2026-12-23 12:29:09.888743844 -0500
 @@ -2936,7 +2936,7 @@
          }
          ASHIATO_SERIALIZE_BOOL_TRACE_WITH_CONTEXT(serialization_capture, out, !delta, "full_state");

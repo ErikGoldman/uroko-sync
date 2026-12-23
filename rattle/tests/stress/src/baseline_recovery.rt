@@ -10,7 +10,7 @@ use fixture::{
 use registry::Registry;
 use server::{Decision, PeerId, ServerOptions};
 use storage::Entity;
-use wire::{BASELINE_RETENTION, Message, Protocol};
+use wire::{BASELINE_RETENTION, Message, Protocol, write_acks, write_message};
 
 const CLIENT: u8 = 1;
 
@@ -130,6 +130,15 @@ impl Harness {
         matches!(update.records[0], UpdateRecord::Full { .. })
     }
 
+    /// For an entity that has changed in every frame since its baseline, with no acknowledgement of that.
+    fn assert_relative_until_given_up(&self, packet: &BitBuffer, baseline: u32) {
+        if self.server.frame() <= baseline + BASELINE_RETENTION as u32 {
+            assert_eq!(self.delta_baseline(packet), baseline);
+        } else {
+            assert!(self.is_full(packet));
+        }
+    }
+
     fn receive(&mut self, packet: &BitBuffer) -> bool {
         self.client.process(&mut self.client_world.registry, &mut packet.clone(), &mut self.client_host)
     }
@@ -174,7 +183,7 @@ fn queued_updates_stay_readable_at_the_edges_of_the_baseline_history() {
         for update in 1..=count {
             harness.set_position(entity.server, alternating_position(update, 0));
             let packet = harness.tick();
-            assert_eq!(harness.delta_baseline(&packet), initial.frame);
+            harness.assert_relative_until_given_up(&packet, initial.frame);
             queued.push(packet);
         }
         let mut refused = 0;
@@ -198,7 +207,7 @@ fn after_an_ack_blackout_the_newest_ack_alone_lets_the_client_converge() {
     for update in 1..=129 {
         harness.set_position(entity.server, alternating_position(update, 0));
         let packet = harness.tick();
-        assert_eq!(harness.delta_baseline(&packet), initial.frame);
+        harness.assert_relative_until_given_up(&packet, initial.frame);
         if !harness.receive(&packet) {
             refused += 1;
         }
@@ -246,7 +255,7 @@ fn acks_out_of_order_do_not_take_the_server_back_to_an_older_baseline() {
 #[test]
 fn an_ack_that_comes_after_the_server_forgot_its_frame_changes_nothing() {
     let mut harness = Harness::new(define_networked_actor);
-    let (initial, entity) = harness.establish_one();
+    let (_, entity) = harness.establish_one();
     let mut delayed = Vec::new();
     for update in 1..=BASELINE_RETENTION + 1 {
         harness.set_position(entity.server, alternating_position(update, 0));
@@ -259,7 +268,7 @@ fn an_ack_that_comes_after_the_server_forgot_its_frame_changes_nothing() {
     assert!(!harness.forward_ack(&delayed[0]));
     harness.set_position(entity.server, 3.0);
     let packet = harness.tick();
-    assert_eq!(harness.delta_baseline(&packet), initial.frame);
+    assert!(harness.is_full(&packet));
     assert!(harness.receive(&packet));
     harness.forward_all_acks();
     assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
@@ -343,6 +352,40 @@ fn a_whole_state_that_was_sent_bars_deltas_from_older_baselines() {
     assert_eq!(harness.client_position(tracked), NetworkedPosition { x: 2.0, y: 2.0 });
     let local = harness.client.local_entity(tracked.id).unwrap();
     assert_eq!(harness.client_world.health(local), Some(Health { value: 75 }));
+}
+
+/// As if the acknowledgement of an earlier packet with the same id came late.
+#[test]
+fn an_entity_recovers_after_a_lost_update_was_taken_for_acknowledged() {
+    let mut harness = Harness::new(define_networked_actor);
+    let (_, entity) = harness.establish_one();
+    harness.set_position(entity.server, 1.0);
+    let lost = harness.tick();
+    let lost = harness.read(&lost);
+    let mut ack = BitBuffer::new();
+    write_message(&mut ack, Message::ClientAck);
+    write_acks(&mut ack, &[lost.packet_id], Protocol::default().packet_id_bits());
+    assert!(harness.forward_ack(&ack));
+
+    let mut refused = 0;
+    loop {
+        harness.set_position(entity.server, alternating_position(refused, 0));
+        let packet = harness.tick();
+        if harness.receive(&packet) {
+            assert!(harness.is_full(&packet));
+            break;
+        }
+        assert_eq!(harness.delta_baseline(&packet), lost.frame);
+        refused += 1;
+    }
+    assert_eq!(refused, BASELINE_RETENTION);
+    harness.forward_all_acks();
+
+    harness.set_position(entity.server, 3.0);
+    let next = harness.tick();
+    assert_eq!(harness.delta_baseline(&next), harness.server.frame() - 1);
+    assert!(harness.receive(&next));
+    assert_eq!(harness.client_position(entity), NetworkedPosition { x: 3.0, y: 3.0 });
 }
 
 /// Holds every entity back while its priority is 0.
