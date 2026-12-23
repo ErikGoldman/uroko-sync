@@ -226,9 +226,9 @@ less can choose fewer bits with `Protocol::new`.
 
 ## Toolchain issues
 
-- **An `-O3` miscompile.** `(product as u32) < range` followed by `(product >> 32) as i32` of a `u64` product gives a
-  high word of 0 with `o3 = True`, and the right one without. The stress benchmarks' `bench/src/random.rt` works around
-  it with `carrying_mul`. A proof says nothing about this, since it is below the semantics that proofs are about.
+- **A cast doesn't truncate.** `n as u32` is only defined if the number fits. A proved crate has to show that, but in an
+  unproved one nothing checks it: `(product as u32) < range` for a `u64` product gave wrong results with `o3 = True`. The
+  stress benchmarks' `bench/src/random.rt` uses `carrying_mul`. With `#![dialect(Rust)]` a cast truncates, as in Rust.
 - Under the test runner, `assert!` and `panic!` messages with format arguments print only "panicked"; `expect("literal")` prints its message.
 
 ## Suggested Uroko changes
@@ -245,6 +245,6 @@ less can choose fewer bits with `Protocol::new`.
   was after entities are created.
 - `storage` could export its `IndexMap`, a proved map from small numbers to places in a list. `component/src/index_map.rt`
   is a copy of it.
-- `SparseSet` keeps its dirty marks beside the members, so finding what changed takes a pass over every member of every
-  watched component in each frame (`server/src/changes.rt`, `each_changed`), even if nothing did. A list of the dirty
-  members, or a bit per block of members, would make it proportional to the changes.
+
+Not worth a change: finding what changed takes a pass over every member of every watched component in each frame
+(`server/src/changes.rt`, `each_changed`), but that is cheap (`OPTIMIZATION_EXPERIMENTS.md`, Experiment 43).

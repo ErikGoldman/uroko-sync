@@ -45,7 +45,12 @@ fn acknowledged(mut fixture: Fixture) -> Fixture {
 
 #[unconfined]
 fn move_all(fixture: &mut Fixture, step: i32) {
-    for i in 0..fixture.entities.len() {
+    move_first(fixture, fixture.entities.len(), step);
+}
+
+#[unconfined]
+fn move_first(fixture: &mut Fixture, count: usize, step: i32) {
+    for i in 0..count {
         if let Some(position) = fixture.registry.write(&fixture.keys.delta, fixture.entities[i]) {
             *position = DeltaPosition { x: i as i32 + step, y: i as i32 + step + 1 };
         }
@@ -91,6 +96,20 @@ fn cases_of_our_own(filter: &Filter) {
                 timer.pause();
                 drop(fixture);
                 timer.resume();
+            },
+        );
+    }
+    // What a tick costs for the entities that didn't change.
+    for (entities, moving) in [(1024, 0), (16384, 0), (65536, 0), (65536, 64)] {
+        filter.measure(
+            &format!("BM_ServerTickStillWorld/{entities}/{moving}"),
+            entities,
+            || acknowledged(fixture(Kind::Delta, entities, 1, options(entities * 32), true)),
+            |fixture, _| {
+                let step = fixture.ticks;
+                move_first(fixture, moving, step);
+                fixture.tick();
+                fixture.acknowledge_all();
             },
         );
     }
