@@ -31,7 +31,8 @@ impl From<DecodeError> for PacketProblem {
 }
 
 impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
-    /// Keeps a packet for the next tick.
+    /// Keeps a packet for the next `tick`. A server that only publishes frames, as a replay's does, never takes it: use
+    /// `process` there.
     pub fn receive(&mut self, peer: PeerId, packet: BitBuffer) {
         self.received.push((peer, packet));
     }
@@ -226,7 +227,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             all_awaited = all_awaited && awaited;
         }
         read?;
-        replication.drop_superseded_packets(self.timeline.frame(), &self.options, &self.world.slots);
+        replication.drop_superseded_packets(&self.options, &self.world.slots);
         Ok(all_awaited)
     }
 

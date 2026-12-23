@@ -138,6 +138,17 @@ struct Shared {
     replay: (World, GameServer, Net),
     live: (World, GameServer, Net),
     sharing: Sharing,
+    replayed: Vec<Entity>,
+}
+
+/// The client acknowledges all that it was sent. Returns the bytes that this was charged as.
+fn acknowledge_all((_, server, net): &mut (World, GameServer, Net)) -> usize {
+    let protocol = server.options().protocol;
+    let charged = net.sent.iter().map(|(_, packet)| packet.byte_size() + 28).sum();
+    for (client, update) in net.updates(server.schema()) {
+        assert!(server.process(client, &mut update.ack(protocol), net));
+    }
+    charged
 }
 
 impl Shared {
@@ -152,14 +163,13 @@ impl Shared {
         let budget = live.budget(1).unwrap();
         assert!(live.share_budget(1, budget.clone()));
         assert!(replay.share_budget(1, budget));
-        for i in 0..replayed_entities {
-            replay_world.spawn(replay.schema(), moving, i, i);
-        }
+        let replayed = (0..replayed_entities).map(|i| replay_world.spawn(replay.schema(), moving, i, i)).collect();
         live_world.spawn(live.schema(), live_moving, 9, 9);
         Shared {
             replay: (replay_world, replay, replay_net),
             live: (live_world, live, live_net),
             sharing: Sharing::new(),
+            replayed,
         }
     }
 
@@ -190,6 +200,23 @@ fn servers_that_share_a_budget_split_it_and_count_what_either_has_delivered() {
     let update = replay.2.update(replay.1.schema());
     assert!(replay.1.process(1, &mut update.ack(replay.1.options().protocol), &mut replay.2));
     assert_eq!(shared.live.1.bandwidth_stats(1).delivered_bytes, charged as u64);
+}
+
+#[test]
+fn a_quiet_server_at_a_later_frame_does_not_keep_the_others_deliveries_in_the_window() {
+    let charged = one_moving_bytes() + 28;
+    let mut shared = Shared::new(100 * charged, 1);
+    shared.live.1.skip_to(&mut shared.live.0.registry, 1000);
+
+    let mut sent_by_replay = 0;
+    for i in 0..2 * BandwidthOptions::default().sample_window_frames {
+        shared.replay.0.move_to(shared.replayed[0], i as i32, 0);
+        shared.tick();
+        acknowledge_all(&mut shared.live);
+        sent_by_replay += acknowledge_all(&mut shared.replay);
+    }
+    let delivered = shared.live.1.bandwidth_stats(1).delivered_bytes as usize;
+    assert!(0 < delivered && delivered < sent_by_replay * 3 / 4);
 }
 
 #[test]

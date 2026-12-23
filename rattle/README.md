@@ -104,6 +104,9 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - What `flush` sends between `skip_to` and `publish_frame` is of the last frame that was published, for the same reason.
 - A client is flushed once in a frame: `flush` does nothing if it is called again. C++ sends once more, but the client
   takes one state of an entity for each frame, so an acknowledgement of the first would count for the second.
+- A packet's delivery or loss counts for `BandwidthOptions::sample_window_frames` ticks of the budget. In C++ it counts
+  for as many frames of the server that says so. If a replay's server and a live one at a later frame share a budget and
+  the live one is quiet, that keeps the samples of both for as long as the replay lasts.
 - Sharing bandwidth: a weight of 0 gets no turn, and each server has one turn in a frame. In C++ those that want more get
   another one, with what others left. Here what a server leaves goes to those after it in the same frame, and those that
   needed more than their part the last time come last. So a server gets what another leaves one frame after that goes

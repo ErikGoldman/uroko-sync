@@ -4,12 +4,12 @@ use std::num::casts::FloatCast;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
-    pub(crate) frame: u32,
+    pub(crate) tick: u64,
     pub(crate) bytes: usize,
     pub(crate) lost: bool,
 }
 
-/// What became of the packets of the last few frames. The sums wrap around, as the samples could in theory exceed them.
+/// What became of the packets of the last few ticks. The sums wrap around, as the samples could in theory exceed them.
 #[derive(Drop)]
 pub(crate) struct DeliveryWindow {
     samples: VecDeque<Sample>,
@@ -48,8 +48,8 @@ impl DeliveryWindow {
         lost / total
     }
 
-    /// Adds a sample, and forgets those from more than `kept_frames` before it.
-    pub(crate) fn push(&mut self, sample: Sample, kept_frames: u32) {
+    /// Adds a sample, and forgets those from more than `kept_ticks` before it.
+    pub(crate) fn push(&mut self, sample: Sample, kept_ticks: u32) {
         self.samples.push_back(sample);
         self.delivered_bytes = self.delivered_bytes.wrapping_add(sample.bytes as u64);
         if sample.lost {
@@ -57,20 +57,20 @@ impl DeliveryWindow {
         } else {
             self.delivered_packets = self.delivered_packets.wrapping_add(1);
         }
-        self.forget_before(sample.frame.saturating_sub(kept_frames));
+        self.forget_before(sample.tick.saturating_sub(kept_ticks as u64));
     }
 
-    fn forget_before(&mut self, first_kept_frame: u32) {
-        while self.starts_before(first_kept_frame) {
+    fn forget_before(&mut self, first_kept_tick: u64) {
+        while self.starts_before(first_kept_tick) {
             self.pop();
         }
     }
 
-    fn starts_before(&self, frame: u32) -> bool
+    fn starts_before(&self, tick: u64) -> bool
         ensures { result ≡ true → 0 < length self.now.samples }
     {
         match self.samples.front() {
-            Some(oldest) => oldest.frame < frame,
+            Some(oldest) => oldest.tick < tick,
             None => false,
         }
     }

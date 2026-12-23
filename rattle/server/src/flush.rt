@@ -508,7 +508,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
 
         let charged_bytes = self.options.charged_bytes(buffers.packet.bit_size().div_ceil(8));
         if let Some(given_up) = client.packets.add(self.frame, charged_bytes, &buffers.sent) {
-            client.count_as_lost(given_up, self.frame, self.options);
+            client.count_as_lost(given_up, self.options);
         }
         client.budget.with(|budget| {
             budget.packet_sent(charged_bytes);

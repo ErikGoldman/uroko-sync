@@ -138,14 +138,14 @@ impl Replication {
             all_awaited = all_awaited && awaited;
         }
         if let Some(bandwidth) = &options.bandwidth {
-            self.budget.with(|budget| budget.packet_acked(bandwidth, packet.frame, frame, packet.charged_bytes));
+            self.budget.with(|budget| budget.packet_acked(bandwidth, frame.saturating_sub(packet.frame), packet.charged_bytes));
         }
         self.packets.recycle(packet);
         all_awaited
     }
 
     /// Gives up the packets that say nothing any more that the client could still acknowledge.
-    pub fn drop_superseded_packets(&mut self, frame: u32, options: &ServerOptions, slots: &Slots) {
+    pub fn drop_superseded_packets(&mut self, options: &ServerOptions, slots: &Slots) {
         for place in 0..self.packets.places() {
             let Some(packet) = self.packets.at(place) else {
                 continue;
@@ -154,7 +154,7 @@ impl Replication {
                 continue;
             }
             if let Some(superseded) = self.packets.take_at(place) {
-                self.count_as_lost(superseded, frame, options);
+                self.count_as_lost(superseded, options);
             }
         }
     }
@@ -177,11 +177,11 @@ impl Replication {
         false
     }
 
-    pub fn count_as_lost(&mut self, packet: SentPacket, frame: u32, options: &ServerOptions)
+    pub fn count_as_lost(&mut self, packet: SentPacket, options: &ServerOptions)
         ensures entities { self.new.entities ≡ self.old.entities }
     {
         if let Some(bandwidth) = &options.bandwidth {
-            self.budget.with(|budget| budget.packet_lost(bandwidth, frame, packet.charged_bytes));
+            self.budget.with(|budget| budget.packet_lost(bandwidth, packet.charged_bytes));
         }
         self.packets.recycle(packet);
     }

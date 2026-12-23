@@ -1,6 +1,50 @@
+diff -ru a/include/ashiato/sync/bandwidth_budget.hpp b/include/ashiato/sync/bandwidth_budget.hpp
+--- a/include/ashiato/sync/bandwidth_budget.hpp	2026-12-23 12:45:04.805055692 -0500
++++ b/include/ashiato/sync/bandwidth_budget.hpp	2026-12-23 12:45:04.868768620 -0500
+@@ -56,6 +56,7 @@
+           available_bytes_(static_cast<double>(burst_limit(options))) {}
+ 
+     std::size_t begin_tick(const ReplicationBandwidthOptions& options, double fixed_dt_seconds) {
++        ++ticks_;
+         const double burst = static_cast<double>(burst_limit(options));
+         target_bytes_per_second_ = std::clamp(
+             target_bytes_per_second_,
+@@ -188,7 +189,7 @@
+         } else {
+             in_flight_bytes_ = 0;
+         }
+-        push_sample(options, ack_frame, charged_bytes, false);
++        push_sample(options, ticks_, charged_bytes, false);
+         const SyncFrame rtt_frames = ack_frame >= sent_frame ? ack_frame - sent_frame : 0;
+         const double rtt = static_cast<double>(rtt_frames);
+         if (!has_baseline_rtt_ || rtt < baseline_rtt_frames_) {
+@@ -199,13 +200,13 @@
+         has_rtt_ = true;
+     }
+ 
+-    void packet_lost(const ReplicationBandwidthOptions& options, SyncFrame frame, std::size_t charged_bytes) {
++    void packet_lost(const ReplicationBandwidthOptions& options, SyncFrame, std::size_t charged_bytes) {
+         if (charged_bytes <= in_flight_bytes_) {
+             in_flight_bytes_ -= charged_bytes;
+         } else {
+             in_flight_bytes_ = 0;
+         }
+-        push_sample(options, frame, 0, true);
++        push_sample(options, ticks_, 0, true);
+     }
+ 
+     double target_bytes_per_second() const noexcept {
+@@ -366,6 +367,7 @@
+     }
+ 
+     std::deque<Sample> samples_;
++    SyncFrame ticks_ = 0;
+     std::vector<ParticipantState> participants_;
+     std::vector<PendingRequest> pending_requests_;
+     double target_bytes_per_second_ = 0.0;
 diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_scheduler.cpp
---- a/src/server/client_update_scheduler.cpp	2026-12-23 12:29:09.849454740 -0500
-+++ b/src/server/client_update_scheduler.cpp	2026-12-23 12:29:09.888620007 -0500
+--- a/src/server/client_update_scheduler.cpp	2026-12-23 12:45:04.819922669 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-23 12:45:04.865770268 -0500
 @@ -202,6 +202,7 @@
                  records_,
                  destroy.network_id,
@@ -47,8 +91,8 @@ diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_sch
  
      if (!records_.empty()) {
 diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
---- a/src/server/packet.cpp	2026-12-23 12:29:09.850097073 -0500
-+++ b/src/server/packet.cpp	2026-12-23 12:29:09.887340064 -0500
+--- a/src/server/packet.cpp	2026-12-23 12:45:04.820625079 -0500
++++ b/src/server/packet.cpp	2026-12-23 12:45:04.865950013 -0500
 @@ -11,7 +11,7 @@
  }
  
@@ -59,8 +103,8 @@ diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
  
  ServerPacketIdAllocator::ServerPacketIdAllocator(std::size_t max_pending_packet_acks_per_client) noexcept
 diff -ru a/src/server.cpp b/src/server.cpp
---- a/src/server.cpp	2026-12-23 12:29:09.848692090 -0500
-+++ b/src/server.cpp	2026-12-23 12:29:09.888743844 -0500
+--- a/src/server.cpp	2026-12-23 12:45:04.819120732 -0500
++++ b/src/server.cpp	2026-12-23 12:45:04.866151551 -0500
 @@ -2936,7 +2936,7 @@
          }
          ASHIATO_SERIALIZE_BOOL_TRACE_WITH_CONTEXT(serialization_capture, out, !delta, "full_state");
