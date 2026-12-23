@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# A first-person shooter for the terminal, with prediction, lag compensation, bots and a kill cam. `play.sh` runs it.
+rattle_binary(
+    name = "fps",
+    deps = [
+        "//bandwidth",
+        "//client",
+        "//component",
+        "//cue",
+        "//decode",
+        "//link",
+        "//replay",
+        "//schema",
+        "//server",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)
+
+rattle_test(
+    name = "fps_test",
+    size = "small",
+    crate = ":fps",
+)

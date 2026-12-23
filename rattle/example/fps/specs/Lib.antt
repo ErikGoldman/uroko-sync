@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, ltb, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌
+from Rattle.wire.specs use either_width, low_bits
+pub from Rattle.wire.specs use ReadsBack, append
+
+-- A coordinate's change from its baseline: one bit for whether it went back, then how far, in 9 bits if that is
+-- enough and in 14 if not.
+abbrev pub change : (baseline value : ℕ) → List Bool
+change baseline value = ltb value baseline ∷ either_width 9 14 (cond (ltb value baseline) (baseline - value) (value - baseline))
+
+-- A place's bits: both coordinates in 14 bits each, or each one's change from the baseline's.
+abbrev pub place_bits : Option (ℕ × ℕ) → ℕ × ℕ → List Bool
+place_bits None place = low_bits 14 place.0 ++ low_bits 14 place.1
+place_bits (Some baseline) place = change baseline.0 place.0 ++ change baseline.1 place.1
+
+abbrev pub kept_inside : ℕ → ℕ
+kept_inside coordinate = cond (ltb 16383 coordinate) 16383 coordinate
+
+pub kept_if_inside : (coordinate : ℕ) → coordinate < 16384 → kept_inside coordinate ≡ coordinate
+kept_if_inside coordinate inside = grind
+
+pub place_rounds_once : (place : ℕ × ℕ) → (place.0 < 16384) × (place.1 < 16384)
+    → (kept_inside place.0, kept_inside place.1) ≡ place
+place_rounds_once place fits = grind (kept_if_inside place.0 fits.0, kept_if_inside place.1 fits.1)

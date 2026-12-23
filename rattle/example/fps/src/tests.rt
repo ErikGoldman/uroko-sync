@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+use crate::arena::{self, TURN};
+use crate::codecs::{Hit, Place};
+use crate::game::PLAYER_NUMBER;
+use crate::hindsight::Hindsight;
+use crate::keyboard::Keyboard;
+use crate::pilot::Pilot;
+use crate::player::{Scene, Source};
+use crate::round::Round;
+use crate::rules::{self, Intent, Move};
+use crate::screen;
+
+/// Lets a bot play for the player, and calls `see` with the player's screen after each frame.
+fn play(seed: u32, frames: u32, mut see: impl FnMut(&Scene)) -> Round {
+    let mut round = Round::new(seed);
+    let mut pilot = Pilot::new(seed);
+    for _ in 0..frames {
+        round.tick(pilot.next_intent(&round.player));
+        if let Some(scene) = round.player.scene() {
+            see(&scene);
+        }
+    }
+    round
+}
+
+#[test]
+fn a_player_who_dies_sees_the_killer_shoot_and_then_lives_again() {
+    let mut deaths = 0;
+    let mut kill_cams_with_the_shot = 0;
+    let mut lives = 0;
+    let mut last = Source::LastSight;
+    let round = play(7, 120 * 60, |scene| {
+        if scene.source == Source::KillCam {
+            let is_the_shot = |(by, hit, age): &(u32, Hit, u32)| {
+                *by == scene.eye.number && *hit == Hit { victim: PLAYER_NUMBER, is_fatal: true } && *age == 0
+            };
+            if scene.hits.iter().any(is_the_shot) {
+                kill_cams_with_the_shot += 1;
+            }
+        }
+        if scene.source != last {
+            match (last, scene.source) {
+                (Source::Own, _) => deaths += 1,
+                (_, Source::Own) => lives += 1,
+                _ => {}
+            }
+            last = scene.source;
+        }
+    });
+    assert!(deaths >= 3, "the bots are a match for the pilot");
+    assert_eq!(deaths, round.player.deaths);
+    assert!(lives >= deaths, "each death is followed by a life");
+    assert!(kill_cams_with_the_shot >= deaths - 1, "all but the last kill cam came to the shot");
+    assert!(round.player.kills >= 1, "the pilot hits what its client shows it");
+}
+
+#[test]
+fn a_kill_cam_starts_before_the_death_with_the_player_alive_in_it() {
+    let mut was_seen_alive = false;
+    play(7, 60 * 60, |scene| {
+        was_seen_alive |= scene.source == Source::KillCam && scene.others.iter().any(|other| other.number == PLAYER_NUMBER);
+    });
+    assert!(was_seen_alive);
+}
+
+#[test]
+fn any_number_is_an_intent_and_packing_one_loses_nothing() {
+    for number in (0..1 << 21).step_by(97) {
+        let intent = Intent::unpacked(number);
+        assert!(intent.packed() < 1 << 21);
+        assert_eq!(Intent::unpacked(intent.packed()), intent);
+    }
+}
+
+#[test]
+fn walls_stop_shots_and_soldiers() {
+    let west = arena::centre(1, 13);
+    let north = TURN / 4;
+    assert_eq!(arena::facing_toward(west, arena::centre(1, 14)), north);
+    // A wall is between the columns 6 and 8.
+    let (left, right) = (arena::centre(6, 13), arena::centre(8, 13));
+    assert!(arena::sees(west, left) && !arena::sees(left, right));
+    assert_eq!(rules::first_hit(west, 0, &[(1, left)]), Some(1));
+    assert_eq!(rules::first_hit(left, 0, &[(1, right)]), None);
+    assert_eq!(rules::first_hit(west, 0, &[(2, left), (1, arena::centre(4, 13))]), Some(1));
+
+    let mut place = left;
+    for _ in 0..100 {
+        place = arena::walk(place, (70, 30));
+    }
+    assert!(place.x < 7 * arena::CELL, "the wall is solid");
+    assert!(place.y > left.y, "but one can slide along it");
+}
+
+#[test]
+fn hindsight_knows_the_last_second_and_no_more() {
+    let mut hindsight = Hindsight::new();
+    for frame in 1..=100 {
+        hindsight.remember(frame, [(3, Place { x: frame, y: 0 })].into_iter());
+    }
+    assert_eq!(hindsight.places_in(40), &[(3, Place { x: 40, y: 0 })]);
+    assert!(hindsight.places_in(20).is_empty());
+}
+
+#[test]
+fn keys_that_repeat_stay_down() {
+    let mut keyboard = Keyboard::default();
+    keyboard.take_in(b"w\x1b[D");
+    let intent = keyboard.next_intent();
+    assert_eq!(intent.advance, Move::Ahead);
+    assert!(intent.facing > 0 && intent.facing < TURN / 4, "it turned to the left");
+    for _ in 0..40 {
+        keyboard.next_intent();
+    }
+    assert_eq!(keyboard.next_intent().advance, Move::Stay);
+}
+
+#[test]
+fn a_screen_has_all_its_rows_whatever_its_size() {
+    let mut last = None;
+    play(7, 120, |scene| last = Some(screen::draw(scene, 0, 0, 40, 12)));
+    let screen = last.expect("the player is alive by now");
+    assert_eq!(screen.matches("\r\n").count(), 11);
+    for (columns, rows) in [(1, 1), (3, 2), (200, 60)] {
+        play(7, 60, |scene| {
+            screen::draw(scene, 0, 0, columns, rows);
+        });
+    }
+}

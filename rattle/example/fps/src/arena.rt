@@ -1,0 +1,132 @@
+//! The map, and the geometry on it. Lengths are in millimetres and angles in 1024ths of a turn, counted from east to
+//! north. With whole numbers, the client predicts exactly what the server does.
+#![dialect(Rust)]
+
+use crate::codecs::Place;
+
+pub const TURN: u32 = 1024;
+/// Directions are this long.
+const UNIT: i32 = 1024;
+pub const CELL: u32 = 1024;
+const CELLS: u32 = 16;
+/// Half as wide as a soldier.
+pub const GIRTH: u32 = 260;
+/// How far a ray goes between two looks at the map, for a direction as long as `UNIT`.
+pub const STRIDE: u32 = 16;
+const STRIDES_PER_UNIT: i32 = UNIT / STRIDE as i32;
+
+/// The top row is the north. The walls around it keep everyone inside, and every ray ends at a wall.
+const MAP: [&[u8; 16]; 16] = [
+    b"################",
+    b"#......#.......#",
+    b"#......#.......#",
+    b"#..##......##..#",
+    b"#..#........#..#",
+    b"#..............#",
+    b"#.....#..#.....#",
+    b"###............#",
+    b"#............###",
+    b"#.....#..#.....#",
+    b"#..............#",
+    b"#..#........#..#",
+    b"#..##......##..#",
+    b"#.......#......#",
+    b"#.......#......#",
+    b"################",
+];
+
+/// The columns and rows, from the south-west, of the cells where soldiers appear.
+pub const STARTS: [(u32, u32); 6] = [(1, 1), (14, 14), (1, 14), (14, 1), (5, 8), (10, 7)];
+
+pub fn centre(column: u32, row: u32) -> Place {
+    Place { x: column * CELL + CELL / 2, y: row * CELL + CELL / 2 }
+}
+
+pub fn is_wall(x: u32, y: u32) -> bool {
+    let (column, row) = (x / CELL, y / CELL);
+    column >= CELLS || row >= CELLS || MAP[(CELLS - 1 - row) as usize][column as usize] == b'#'
+}
+
+fn has_room(place: Place) -> bool {
+    let (west, east) = (place.x - GIRTH, place.x + GIRTH);
+    let (south, north) = (place.y - GIRTH, place.y + GIRTH);
+    !(is_wall(west, south) || is_wall(east, south) || is_wall(west, north) || is_wall(east, north))
+}
+
+/// Goes as far as the walls let it, and slides along one that it meets.
+pub fn walk(from: Place, step: (i32, i32)) -> Place {
+    let mut place = from;
+    let sideways = Place { x: place.x.saturating_add_signed(step.0), ..place };
+    if has_room(sideways) {
+        place = sideways;
+    }
+    let onward = Place { y: place.y.saturating_add_signed(step.1), ..place };
+    if has_room(onward) { onward } else { place }
+}
+
+/// The way that a facing points, as steps east and north that are `UNIT` long together.
+pub fn direction(facing: u32) -> (i32, i32) {
+    let angle = (facing % TURN) as f32 / TURN as f32 * std::f32::consts::TAU;
+    let (north, east) = angle.sin_cos();
+    ((east * UNIT as f32).round() as i32, (north * UNIT as f32).round() as i32)
+}
+
+pub fn facing_toward(from: Place, to: Place) -> u32 {
+    let (east, north) = offset(from, to);
+    let turns = (north as f32).atan2(east as f32) / std::f32::consts::TAU;
+    ((turns + 1.0) * TURN as f32).round() as u32 % TURN
+}
+
+/// How far to turn from one facing to the other, the shorter way. It is positive to the left.
+pub fn turn_between(from: u32, to: u32) -> i32 {
+    let left = (to + TURN - from % TURN) % TURN;
+    if left > TURN / 2 { left as i32 - TURN as i32 } else { left as i32 }
+}
+
+pub fn offset(from: Place, to: Place) -> (i32, i32) {
+    (to.x as i32 - from.x as i32, to.y as i32 - from.y as i32)
+}
+
+/// Where something is for one who looks along a direction: how far ahead, and how far to the right.
+pub fn seen_along(direction: (i32, i32), offset: (i32, i32)) -> (i32, i32) {
+    let ahead = offset.0 * direction.0 + offset.1 * direction.1;
+    let right = offset.0 * direction.1 - offset.1 * direction.0;
+    (ahead / UNIT, right / UNIT)
+}
+
+/// The wall that a ray ends at.
+#[derive(Clone, Copy)]
+pub struct WallAhead {
+    /// How many of the ray's strides away it is.
+    pub strides: u32,
+    /// Whether it faces east or west.
+    pub is_side: bool,
+    /// How far along the wall's cell the ray meets it.
+    pub along: u32,
+}
+
+/// Follows a ray, which goes `ray` / 64 in a stride.
+pub fn wall_ahead(from: Place, ray: (i32, i32)) -> WallAhead {
+    let mut strides = 0;
+    let mut last = from;
+    loop {
+        strides += 1;
+        let next = Place {
+            x: from.x.saturating_add_signed(ray.0 * strides / STRIDES_PER_UNIT),
+            y: from.y.saturating_add_signed(ray.1 * strides / STRIDES_PER_UNIT),
+        };
+        if is_wall(next.x, next.y) {
+            let is_side = is_wall(next.x, last.y);
+            let along = if is_side { next.y } else { next.x } % CELL;
+            return WallAhead { strides: strides as u32, is_side, along };
+        }
+        last = next;
+    }
+}
+
+/// Whether no wall is between two places.
+pub fn sees(from: Place, to: Place) -> bool {
+    let facing = direction(facing_toward(from, to));
+    let (ahead, _) = seen_along(facing, offset(from, to));
+    (wall_ahead(from, facing).strides * STRIDE) as i32 > ahead
+}

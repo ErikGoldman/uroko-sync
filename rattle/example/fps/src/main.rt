@@ -1,0 +1,41 @@
+//! A first-person shooter in a terminal: you against three bots, over a network that delays and loses packets. When you
+//! die, a kill cam shows you the last seconds from your killer's eyes, while the live game goes on.
+//!
+//! - `codecs` and `world`: what is sent, and in how many bits.
+//! - `rules`: what soldiers can do. The server and the predicting client run the same function.
+//! - `game`: the server, with lag compensation (`hindsight`), bots, the recording and the kill cam's server.
+//! - `player`: the live client and the kill cam's.
+//! - `arena`, `screen` and `keyboard`: the map, drawing it, and playing with keys.
+//!
+//! `play.sh` runs it with the terminal set up. `fps demo` lets a bot play for you and prints what happens.
+
+#![targets("x86_64-linux")]
+
+mod arena;
+mod bots;
+mod codecs;
+mod game;
+mod hindsight;
+mod keyboard;
+mod pilot;
+mod player;
+mod round;
+mod rules;
+mod screen;
+mod terminal;
+mod world;
+
+#[cfg(test)]
+mod tests;
+
+#[unconfined]
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let number = |place: usize, default: u32| arguments.get(place).and_then(|text| text.parse().ok()).unwrap_or(default);
+    match arguments.first().map(String::as_str) {
+        Some("play") => terminal::play(number(1, 100), number(2, 32), false),
+        Some("watch") => terminal::play(number(1, 100), number(2, 32), true),
+        Some("demo") | None => terminal::demo(number(1, 60)),
+        Some(_) => println!("fps play|watch [COLUMNS] [ROWS], or fps demo [SECONDS]"),
+    }
+}

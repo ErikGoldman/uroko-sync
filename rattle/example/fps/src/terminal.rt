@@ -1,0 +1,89 @@
+//! Plays a round on the terminal, or prints how one goes.
+#![dialect(Rust)]
+
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use crate::game::NAMES;
+use crate::keyboard::Keyboard;
+use crate::pilot::Pilot;
+use crate::player::Source;
+use crate::round::Round;
+use crate::screen;
+use crate::world::SECONDS_PER_FRAME;
+
+const SEED: u32 = 7;
+
+/// Plays until the player quits. The terminal has to give keys at once and say so if there are none, as `play.sh` sets it.
+#[unconfined]
+pub fn play(columns: u32, rows: u32, is_watched: bool) {
+    let mut round = Round::new(SEED);
+    let mut keyboard = Keyboard::default();
+    let mut pilot = Pilot::new(SEED);
+    let mut was_alive = false;
+    let start = Instant::now();
+    let mut frame = 0;
+    while !keyboard.quits {
+        keyboard.take_in(&typed());
+        let own = round.player.own_soldier();
+        if let Some(own) = own.filter(|_| !was_alive) {
+            keyboard.face(own.facing);
+        }
+        was_alive = own.is_some();
+        let wanted = if is_watched { pilot.next_intent(&round.player) } else { keyboard.next_intent() };
+        round.tick(wanted);
+        frame += 1;
+        let ahead = Duration::from_secs_f64(frame as f64 * SECONDS_PER_FRAME).saturating_sub(start.elapsed());
+        // Half as many pictures as frames, and none while the game is late.
+        if frame % 2 == 0 && !ahead.is_zero() {
+            show(&round, columns, rows);
+        }
+        std::thread::sleep(Duration::from_secs_f64(frame as f64 * SECONDS_PER_FRAME).saturating_sub(start.elapsed()));
+    }
+}
+
+#[unconfined]
+fn typed() -> Vec<u8> {
+    let mut keys = [0; 64];
+    match std::io::stdin().lock().read(&mut keys) {
+        Ok(count) => keys[..count].to_vec(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[unconfined]
+fn show(round: &Round, columns: u32, rows: u32) {
+    if let Some(scene) = round.player.scene() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(screen::draw(&scene, round.player.kills, round.player.deaths, columns, rows).as_bytes());
+        let _ = out.flush();
+    }
+}
+
+/// Lets a bot play for the player for so long, and prints who shot whom and what the player was shown.
+#[unconfined]
+pub fn demo(seconds: u32) {
+    let mut round = Round::new(SEED);
+    let mut pilot = Pilot::new(SEED);
+    let mut source = Source::LastSight;
+    for frame in 1..=seconds * 60 {
+        round.tick(pilot.next_intent(&round.player));
+        let at = frame as f64 * SECONDS_PER_FRAME;
+        let Some(scene) = round.player.scene() else { continue };
+        for (by, hit, age) in &scene.hits {
+            if hit.is_fatal && *age == 0 && scene.source != Source::KillCam {
+                println!("{at:6.2} s: {} shot {}", NAMES[*by as usize], NAMES[hit.victim as usize]);
+            }
+        }
+        if scene.source != source {
+            source = scene.source;
+            match source {
+                Source::Own => println!("{at:6.2} s: you are alive"),
+                Source::KillCam => println!("{at:6.2} s: the kill cam shows what {} saw", NAMES[scene.eye.number as usize]),
+                Source::LastSight => println!("{at:6.2} s: you are dead"),
+            }
+        }
+    }
+    println!("you: {} kills, {} deaths", round.player.kills, round.player.deaths);
+    println!("bytes sent: {} by the server, {} by the player", round.bytes_down, round.bytes_up);
+}

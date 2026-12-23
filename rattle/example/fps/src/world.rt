@@ -1,0 +1,205 @@
+//! What a registry holds of the game, and what the server and the player's clients agree to send of it.
+#![dialect(Rust)]
+
+use std::rc::Rc;
+
+use component::{ArchetypeId, ClientId, Entry, NetworkOwner, OwnerCodec, Replicate};
+use cue::{Cues, CueQueue, CueValue};
+use registry::{Key, Registry, SingletonKey};
+use schema::Schema;
+use storage::Entity;
+
+use crate::codecs::{Feed, Hit, HitCodec, News, NumberCodec, Place, PlaceCodec, Reporter, Shot, ShotCodec};
+use crate::rules::Intent;
+
+pub const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+pub const FULL_HEALTH: u32 = 100;
+/// How long a cue is sent for if it isn't acknowledged. What comes later than that is no news.
+const CUE_SECONDS: f32 = 0.5;
+
+/// The components, by index, and the cues.
+pub type Parts = (
+    Entry<PlaceCodec>,
+    (Entry<NumberCodec>, (Entry<NumberCodec>, (Entry<NumberCodec>, (Entry<NumberCodec>, (Entry<NumberCodec>, (Entry<OwnerCodec>, ())))))),
+);
+pub type GameCues = (ShotCodec, (HitCodec, ()));
+pub type GameSchema = Schema<Parts, GameCues>;
+const PLACE: usize = 0;
+const FACING: usize = 1;
+const HEALTH: usize = 2;
+const NUMBER: usize = 3;
+const RELOAD: usize = 4;
+const INTENT: usize = 5;
+pub const OWNER: usize = 6;
+
+pub const INTENT_CODEC: NumberCodec = NumberCodec::new(21);
+
+/// The keys to one side's registry.
+#[derive(Clone)]
+pub struct Keys {
+    pub place: Key<Place>,
+    pub facing: Key<u32>,
+    pub health: Key<u32>,
+    /// What the players call a soldier. It keeps its number when it comes back to life as another entity.
+    pub number: Key<u32>,
+    /// How many frames until the soldier can fire again.
+    pub reload: Key<u32>,
+    /// What the player or the bot who controls the soldier wants, as an `Intent`'s number. Only the server and that
+    /// player have it.
+    pub intent: Key<u32>,
+    feed: Rc<SingletonKey<Feed>>,
+    emitted: Rc<SingletonKey<CueQueue>>,
+    pub soldier: ArchetypeId,
+}
+
+/// A registry and its keys. The live server, the kill cam's server and what the player has of each are four of these.
+pub struct World {
+    pub registry: Registry,
+    pub keys: Keys,
+}
+
+/// Every side makes its world the same way, so that each index and archetype means the same to all.
+pub fn new_world() -> (World, GameSchema) {
+    let mut registry = Registry::new();
+    let place = registry.register::<Place>("Place").unwrap();
+    let facing = registry.register::<u32>("Facing").unwrap();
+    let health = registry.register::<u32>("Health").unwrap();
+    let number = registry.register::<u32>("Number").unwrap();
+    let reload = registry.register::<u32>("Reload").unwrap();
+    let intent = registry.register::<u32>("Intent").unwrap();
+    let owner = registry.register::<NetworkOwner>("NetworkOwner").unwrap();
+    let Ok(feed) = registry.register_singleton("Feed", Feed { news: Vec::new() }) else { panic!("Feed is taken") };
+    let feed = Rc::new(feed);
+
+    let number_in = |key: &Key<u32>, bits| Entry { key: key.clone(), codec: NumberCodec::new(bits) };
+    let parts = (
+        Entry { key: place.clone(), codec: PlaceCodec },
+        (
+            number_in(&facing, 10),
+            (
+                number_in(&health, 7),
+                (
+                    number_in(&number, 3),
+                    (
+                        number_in(&reload, 4),
+                        (
+                            Entry { key: intent.clone(), codec: INTENT_CODEC },
+                            (Entry { key: owner.clone(), codec: OwnerCodec }, ()),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let reporter = Reporter { feed: feed.clone(), number: number.clone() };
+    let cues = (ShotCodec { reporter: reporter.clone() }, (HitCodec { reporter }, ()));
+    let Ok(mut schema) = Schema::new(&mut registry, owner, parts, cues, SECONDS_PER_FRAME) else {
+        panic!("the schema's own components are taken");
+    };
+    // Only the player who predicts a soldier needs to know when it can fire again. The intent isn't sent back at all.
+    let sent = [
+        Replicate::to_all(PLACE),
+        Replicate::to_all(FACING),
+        Replicate::to_all(HEALTH),
+        Replicate::to_all(NUMBER),
+        Replicate::to_all(RELOAD).to(component::Audience::Owner),
+        Replicate::to_all(OWNER),
+    ];
+    let soldier = schema.define(&registry, "Soldier", &[], &sent).unwrap();
+    schema.set_input(INTENT);
+    let emitted = schema.emitted.clone();
+    (World { registry, keys: Keys { place, facing, health, number, reload, intent, feed, emitted, soldier } }, schema)
+}
+
+pub fn get<T: Copy>(registry: &Registry, key: &Key<T>, entity: Entity) -> Option<T> {
+    assert!(registry.owns(key), "the key is this registry's");
+    registry.get(key, entity).copied()
+}
+
+/// Leaves a value that is the same alone, so that it doesn't count as changed.
+pub fn set<T: Copy + PartialEq>(registry: &mut Registry, key: &Key<T>, entity: Entity, value: T) {
+    assert!(registry.owns(key), "the key is this registry's");
+    if registry.get(key, entity).copied() != Some(value) {
+        let _ = registry.add(key, entity, value);
+    }
+}
+
+pub fn entities_with<T>(registry: &Registry, key: &Key<T>) -> Vec<Entity> {
+    assert!(registry.owns(key), "the key is this registry's");
+    let values = registry.read(key);
+    let mut entities = Vec::with_capacity(values.len());
+    for place in 0..values.len() {
+        entities.push(values.entity_at(place));
+    }
+    entities
+}
+
+/// What anyone can see of a soldier.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Soldier {
+    pub number: u32,
+    pub place: Place,
+    pub facing: u32,
+    pub health: u32,
+}
+
+impl Keys {
+    pub fn soldier_of(&self, registry: &Registry, entity: Entity) -> Option<Soldier> {
+        Some(Soldier {
+            number: get(registry, &self.number, entity)?,
+            place: get(registry, &self.place, entity)?,
+            facing: get(registry, &self.facing, entity)?,
+            health: get(registry, &self.health, entity)?,
+        })
+    }
+
+    pub fn soldiers(&self, registry: &Registry) -> Vec<Soldier> {
+        entities_with(registry, &self.number).into_iter().filter_map(|entity| self.soldier_of(registry, entity)).collect()
+    }
+
+    pub fn emit_shot(&self, registry: &mut Registry, frame: u32, by: Entity) {
+        self.emit(registry, frame, by, CueValue::First(Shot));
+    }
+
+    pub fn emit_hit(&self, registry: &mut Registry, frame: u32, by: Entity, hit: Hit) {
+        self.emit(registry, frame, by, CueValue::Rest(CueValue::First(hit)));
+    }
+
+    fn emit(&self, registry: &mut Registry, frame: u32, by: Entity, cue: <GameCues as Cues>::Value) {
+        assert!(registry.owns_singleton(&self.emitted), "the key is this registry's");
+        let _ = registry.write_singleton(&self.emitted).emit::<GameCues>(frame, by, cue, CUE_SECONDS, false);
+    }
+}
+
+impl World {
+    pub fn soldiers(&self) -> Vec<Soldier> {
+        self.keys.soldiers(&self.registry)
+    }
+
+    /// Brings a soldier to life. A bot's has no owner.
+    pub fn spawn(&mut self, schema: &GameSchema, number: u32, place: Place, facing: u32, owner: Option<ClientId>) -> Entity {
+        let soldier = self.registry.create();
+        set(&mut self.registry, &self.keys.place, soldier, place);
+        set(&mut self.registry, &self.keys.facing, soldier, facing);
+        set(&mut self.registry, &self.keys.health, soldier, FULL_HEALTH);
+        set(&mut self.registry, &self.keys.number, soldier, number);
+        set(&mut self.registry, &self.keys.reload, soldier, 0);
+        set(&mut self.registry, &self.keys.intent, soldier, Intent::idle(facing).packed());
+        if let Some(client) = owner {
+            schema.set_owner(&mut self.registry, soldier, client);
+        }
+        assert!(schema.replicate(&mut self.registry, soldier, self.keys.soldier), "the soldier is alive");
+        soldier
+    }
+
+    pub fn remove(&mut self, soldier: Entity) {
+        assert!(!self.registry.is_component(soldier));
+        self.registry.destroy(soldier);
+    }
+
+    /// What the cues said since the last call.
+    pub fn take_news(&mut self) -> Vec<News> {
+        assert!(self.registry.owns_singleton(&self.keys.feed), "the key is this registry's");
+        std::mem::take(&mut self.registry.write_singleton(&self.keys.feed).news)
+    }
+}

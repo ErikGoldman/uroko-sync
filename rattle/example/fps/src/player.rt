@@ -1,0 +1,223 @@
+//! The player's side: a client for the live game, which predicts the player's soldier, and another for the kill cam
+//! while the player is dead.
+#![dialect(Rust)]
+
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Mode, NewEntity};
+use component::{NetworkOwner, OwnerCodec};
+use registry::Registry;
+use storage::Entity;
+use wire::Protocol;
+
+use crate::codecs::{Happening, Hit, News};
+use crate::game::{PLAYER, PLAYER_NUMBER, Stream};
+use crate::rules::{self, Intent, MOST_LAG};
+use crate::world::{GameCues, INTENT_CODEC, Keys, OWNER, Parts, SECONDS_PER_FRAME, Soldier, World, new_world};
+
+const FLASH_FRAMES: u32 = 4;
+const NEWS_FRAMES: u32 = 240;
+
+struct ViewHost {
+    keys: Keys,
+    /// Whether the player's soldier is predicted. In a kill cam even that one is only watched.
+    plays: bool,
+    sent: Vec<BitBuffer>,
+}
+
+impl client::Host for ViewHost {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    /// Only the player's own soldier has an intent here, so only that one moves.
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        if self.plays {
+            rules::step(registry, &self.keys, frame);
+        }
+    }
+
+    fn resimulate(&mut self, registry: &mut Registry, frame: u32, _: Option<&[Entity]>) {
+        self.simulate(registry, frame);
+    }
+
+    fn choose_mode(&mut self, soldier: NewEntity<'_>) -> Option<Mode> {
+        let is_own = soldier.value(OWNER, &OwnerCodec) == Some(NetworkOwner { client: PLAYER });
+        Some(if self.plays && is_own { Mode::Predicted } else { Mode::Buffered })
+    }
+}
+
+/// What the player has of one server.
+struct View {
+    world: World,
+    client: Client<Parts, GameCues>,
+    host: ViewHost,
+    /// What the cues said lately, with how many frames ago that was.
+    news: Vec<(News, u32)>,
+}
+
+impl View {
+    fn new(plays: bool, options: ClientOptions) -> View {
+        let (mut world, schema) = new_world();
+        let Ok(client) = Client::new(&mut world.registry, schema, options) else { panic!("bad options") };
+        let host = ViewHost { keys: world.keys.clone(), plays, sent: Vec::new() };
+        View { world, client, host, news: Vec::new() }
+    }
+
+    /// Runs a frame, and returns what is new.
+    fn tick(&mut self) -> Vec<News> {
+        self.client.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.host);
+        for (_, age) in &mut self.news {
+            *age += 1;
+        }
+        self.news.retain(|(_, age)| *age < NEWS_FRAMES);
+        let new = self.world.take_news();
+        self.news.extend(new.iter().map(|news| (*news, 0)));
+        new
+    }
+
+    fn soldier(&self, number: u32) -> Option<Soldier> {
+        self.world.soldiers().into_iter().find(|soldier| soldier.number == number)
+    }
+
+    /// Everything from the eyes of a soldier, or of one who was there.
+    fn seen_by(&self, eye: Soldier) -> Scene {
+        let mut hits = Vec::new();
+        let mut firing = Vec::new();
+        for (news, age) in &self.news {
+            match news.what {
+                Happening::Hit(hit) => hits.push((news.by, hit, *age)),
+                Happening::Shot if *age < FLASH_FRAMES => firing.push(news.by),
+                Happening::Shot => {}
+            }
+        }
+        let others = self.world.soldiers().into_iter().filter(|other| other.number != eye.number && other.health > 0).collect();
+        Scene { eye, others, firing, hits, source: Source::Own }
+    }
+}
+
+/// Whose eyes a scene is seen from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Own,
+    /// The killer's, or the player's own then if the player never heard who it was.
+    KillCam,
+    /// The player is dead, and the kill cam hasn't come yet or is over.
+    LastSight,
+}
+
+/// What is on the player's screen.
+pub struct Scene {
+    pub source: Source,
+    pub eye: Soldier,
+    pub others: Vec<Soldier>,
+    /// The numbers of those who are firing.
+    pub firing: Vec<u32>,
+    /// Who hit whom lately, and how many frames ago.
+    pub hits: Vec<(u32, Hit, u32)>,
+}
+
+pub struct Player {
+    live: View,
+    kill_cam: Option<View>,
+    /// The player's soldier when it was last alive, and who killed it.
+    last_self: Option<Soldier>,
+    killer: Option<u32>,
+    pub kills: u32,
+    pub deaths: u32,
+}
+
+impl Player {
+    pub fn new() -> Player {
+        Player {
+            live: View::new(true, ClientOptions::connected(Protocol::default(), PLAYER)),
+            kill_cam: None,
+            last_self: None,
+            killer: None,
+            kills: 0,
+            deaths: 0,
+        }
+    }
+
+    /// The player's soldier, while it is alive.
+    pub fn own_soldier(&self) -> Option<Soldier> {
+        self.live.soldier(PLAYER_NUMBER).filter(|soldier| soldier.health > 0)
+    }
+
+    /// Where the player sees the others, which is a little in the past.
+    pub fn others(&self) -> Vec<Soldier> {
+        self.live.world.soldiers().into_iter().filter(|soldier| soldier.number != PLAYER_NUMBER).collect()
+    }
+
+    pub fn receive(&mut self, stream: Stream, packet: BitBuffer) {
+        match (stream, &mut self.kill_cam) {
+            (Stream::Live, _) => self.live.client.receive(packet),
+            (Stream::KillCam, Some(view)) => view.client.receive(packet),
+            // It comes after the kill cam, or before the player knows of being dead, and then what it said is sent again.
+            (Stream::KillCam, None) => {}
+        }
+    }
+
+    /// Runs a frame with what the player wants, and returns what is sent to the server.
+    pub fn tick(&mut self, wanted: Intent) -> Vec<(Stream, BitBuffer)> {
+        let intent = Intent { lag: self.lag(), ..wanted };
+        self.live.client.set_input(&mut self.live.world.registry, &INTENT_CODEC, &intent.packed());
+        let news = self.live.tick();
+        self.count(&news);
+        self.follow_own_fate();
+
+        let mut sent: Vec<_> = std::mem::take(&mut self.live.host.sent).into_iter().map(|packet| (Stream::Live, packet)).collect();
+        if let Some(view) = &mut self.kill_cam {
+            view.tick();
+            sent.extend(std::mem::take(&mut view.host.sent).into_iter().map(|packet| (Stream::KillCam, packet)));
+        }
+        sent
+    }
+
+    /// How many frames the others are shown behind the player's own soldier.
+    fn lag(&self) -> u32 {
+        let (Some(own), Some(others)) = (self.live.client.predicted_frame(), self.live.client.buffered_frame()) else {
+            return 0;
+        };
+        own.saturating_sub(others).min(MOST_LAG)
+    }
+
+    fn count(&mut self, news: &[News]) {
+        for News { by, what } in news {
+            if let Happening::Hit(Hit { victim, is_fatal: true }) = what {
+                if *victim == PLAYER_NUMBER {
+                    self.killer = Some(*by);
+                }
+                if *by == PLAYER_NUMBER {
+                    self.kills += 1;
+                }
+            }
+        }
+    }
+
+    /// Asks for the kill cam when the player's soldier has died, and leaves it when there is a new one. The kill cam's
+    /// server is at a late frame when this client comes, so the client has to connect to learn the time.
+    fn follow_own_fate(&mut self) {
+        if let Some(own) = self.own_soldier() {
+            if self.kill_cam.take().is_some() {
+                self.killer = None;
+            }
+            self.last_self = Some(own);
+        } else if self.last_self.is_some() && self.kill_cam.is_none() {
+            let options = ClientOptions { default_mode: Mode::Buffered, ..ClientOptions::connecting(Protocol::default(), b"") };
+            self.kill_cam = Some(View::new(false, options));
+            self.deaths += 1;
+        }
+    }
+
+    /// Nothing before the player's soldier has first come.
+    pub fn scene(&self) -> Option<Scene> {
+        let last_self = self.last_self?;
+        let Some(view) = &self.kill_cam else {
+            return Some(self.live.seen_by(last_self));
+        };
+        Some(match view.soldier(self.killer.unwrap_or(PLAYER_NUMBER)) {
+            Some(killer) => Scene { source: Source::KillCam, ..view.seen_by(killer) },
+            None => Scene { source: Source::LastSight, ..self.live.seen_by(last_self) },
+        })
+    }
+}

@@ -1,0 +1,22 @@
+-- A shot says nothing but that it was fired, so no bits are written for it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Shot ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use [], ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden
+from Rattle.fps.crate.needs use codecs-impl-CueCodec-for-ShotCodec-serialize-returns-goal
+from Rattle.wire.specs use Buffer, append
+from std.List use append-nil
+from std.Path use ◌∙◌
+
+nothing_appended : (out : Buffer) → out ≡ append out []
+nothing_appended out = grind append-nil
+
+pub codecs-impl-CueCodec-for-ShotCodec-serialize-returns {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    → codecs-impl-CueCodec-for-ShotCodec-serialize-returns-goal {𝓁}
+codecs-impl-CueCodec-for-ShotCodec-serialize-returns generics known =
+    let same = known.end-value ∙ nothing_appended known.args.parameter-3.old in
+    record { value = ([], same); encodes = λ _. same }

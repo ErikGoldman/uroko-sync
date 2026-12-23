@@ -217,6 +217,23 @@ plays the last two seconds to that player again while the live game goes on. Run
   `connected` is only for a client that is there from the server's first frame.
 - The replay's server only publishes frames and never ticks, so its packets go to `process`, not `receive`.
 
+### A shooter with a kill cam
+
+[`rattle/example/fps`](rattle/example/fps) is a first-person shooter for the terminal: you against three bots, over a
+network with 40 ms of latency each way that loses one packet in fifty. When you die, you see the last seconds from your
+killer's eyes, while the live game goes on, and then you live again. `rattle/example/fps/play.sh` runs it in a terminal
+with 24-bit colours, `play.sh watch` lets a bot play for you, and `bazel run //example/fps -- demo 60` only prints who
+shot whom. It has what the examples above leave out:
+
+- **One rule for both sides.** `rules::step` moves soldiers and fires their guns, on the server for all of them and in the
+  client for the one that it predicts. Everything is in whole numbers, so the client predicts exactly what the server does.
+- **Lag compensation.** The player is shown the others a little in the past. The input says how many frames, and the
+  server looks for whom a shot hits among the places of that frame (`hindsight.rt`).
+- **Few bits.** A soldier's place is sent as its change, in 22 bits for most steps. When its owner can fire again is sent
+  to the owner alone. Nobody is sent an input: it is in the schema, but not in what is replicated of a soldier.
+- **Cues that are predicted and cues that aren't.** The player's own `Shot` is seen at once. A `Hit` is the server's to say.
+- **A new life is a new entity,** so nothing slides across the map from where a soldier died to where it lives again.
+
 ### Proving your own code
 
 The example is proved the same way the library is, and it shows what that takes:
@@ -495,7 +512,7 @@ The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, o
 | `replay` | `Recorder`, `Recording` and `Playback`: a server's frames, kept and played back through another server | `component`, `cue`, `schema`, `server`, `trace`, `wire` |
 | `link` | `SimulatedLink`: latency, jitter and loss by a seed, as the C++ link has them | — |
 | `sample` | The components of the C++ benchmarks, for `bench` and `difftest`. Unproved. | `component`, `cue`, `schema` |
-| `example` | The usage example and the kill cam above. Proved. | `client`, `link`, `replay`, `server`, and those below them |
+| `example` | The usage example, the kill cam and the shooter above. Proved. | `client`, `link`, `replay`, `server`, and those below them |
 | `bench` | The C++ benchmarks and stress programs, ported. Unproved. | most of the above |
 | `difftest` | Seeded drivers of a client, a server and replay, their C++ counterparts, and `run.py` | most of the above |
 | `tests` | Tests that drive whole servers and clients, the fuzzer, and stress runs. Unproved. | most of the above |

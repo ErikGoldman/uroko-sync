@@ -1,0 +1,133 @@
+//! What soldiers can do. The server runs `step` for all of them, and a client for the one that it predicts.
+#![dialect(Rust)]
+
+use registry::Registry;
+use storage::Entity;
+
+use crate::arena::{self, TURN};
+use crate::codecs::Place;
+use crate::world::{Keys, entities_with, get, set};
+
+/// Millimetres in a frame: 4.2 m/s.
+const PACE: i32 = 70;
+const RELOAD_FRAMES: u32 = 12;
+pub const DAMAGE: u32 = 20;
+/// How many frames back the server looks for what the shooter saw.
+pub const MOST_LAG: u32 = 63;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Move {
+    Stay,
+    Ahead,
+    Back,
+}
+
+/// What a soldier is told to do in a frame. This is the input that a client sends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Intent {
+    pub facing: u32,
+    pub advance: Move,
+    /// Ahead is to the right.
+    pub strafe: Move,
+    pub fires: bool,
+    /// How many frames ago the others were where the player is shown them.
+    pub lag: u32,
+}
+
+impl Intent {
+    pub fn idle(facing: u32) -> Intent {
+        Intent { facing, advance: Move::Stay, strafe: Move::Stay, fires: false, lag: 0 }
+    }
+
+    /// As a number of 21 bits.
+    pub fn packed(self) -> u32 {
+        self.facing % TURN
+            | move_number(self.advance) << 10
+            | move_number(self.strafe) << 12
+            | (self.fires as u32) << 14
+            | self.lag.min(MOST_LAG) << 15
+    }
+
+    /// Any number is an intent, since a client may send any.
+    pub fn unpacked(number: u32) -> Intent {
+        Intent {
+            facing: number % TURN,
+            advance: move_of(number >> 10 & 3),
+            strafe: move_of(number >> 12 & 3),
+            fires: number >> 14 & 1 != 0,
+            lag: number >> 15 & MOST_LAG,
+        }
+    }
+}
+
+fn move_number(way: Move) -> u32 {
+    match way {
+        Move::Stay => 0,
+        Move::Ahead => 1,
+        Move::Back => 2,
+    }
+}
+
+fn move_of(number: u32) -> Move {
+    match number {
+        1 => Move::Ahead,
+        2 => Move::Back,
+        _ => Move::Stay,
+    }
+}
+
+fn sign(way: Move) -> i32 {
+    match way {
+        Move::Stay => 0,
+        Move::Ahead => 1,
+        Move::Back => -1,
+    }
+}
+
+/// Runs a frame of every soldier whose intent is known here, and returns those who fired.
+pub fn step(registry: &mut Registry, keys: &Keys, frame: u32) -> Vec<Entity> {
+    let mut fired = entities_with(registry, &keys.intent);
+    fired.retain(|soldier| step_one(registry, keys, *soldier));
+    for soldier in &fired {
+        keys.emit_shot(registry, frame, *soldier);
+    }
+    fired
+}
+
+/// Whether the soldier fired.
+fn step_one(registry: &mut Registry, keys: &Keys, entity: Entity) -> bool {
+    let (Some(soldier), Some(intent)) = (keys.soldier_of(registry, entity), get(registry, &keys.intent, entity)) else {
+        return false;
+    };
+    if soldier.health == 0 {
+        return false;
+    }
+    let intent = Intent::unpacked(intent);
+    set(registry, &keys.facing, entity, intent.facing);
+    set(registry, &keys.place, entity, arena::walk(soldier.place, pace(intent)));
+
+    let reload = get(registry, &keys.reload, entity).unwrap_or(0);
+    let fires = intent.fires && reload == 0;
+    set(registry, &keys.reload, entity, if fires { RELOAD_FRAMES } else { reload.saturating_sub(1) });
+    fires
+}
+
+/// The step that a frame takes, which is no longer aslant than straight.
+fn pace(intent: Intent) -> (i32, i32) {
+    let (east, north) = arena::direction(intent.facing);
+    let (ahead, right) = (sign(intent.advance), sign(intent.strafe));
+    let pace = if ahead != 0 && right != 0 { PACE * 7 / 10 } else { PACE };
+    ((east * ahead + north * right) * pace / 1024, (north * ahead - east * right) * pace / 1024)
+}
+
+/// The first of the soldiers that a shot meets before it meets a wall.
+pub fn first_hit(from: Place, facing: u32, others: &[(u32, Place)]) -> Option<u32> {
+    let direction = arena::direction(facing);
+    let wall = (arena::wall_ahead(from, direction).strides * arena::STRIDE) as i32;
+    others
+        .iter()
+        .map(|(number, place)| (*number, arena::seen_along(direction, arena::offset(from, *place))))
+        .filter(|(_, (ahead, right))| *ahead > 0 && *ahead < wall && right.unsigned_abs() < arena::GIRTH)
+        .min_by_key(|(_, (ahead, _))| *ahead)
+        .map(|(number, _)| number)
+}

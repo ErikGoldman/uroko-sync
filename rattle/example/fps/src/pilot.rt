@@ -1,0 +1,27 @@
+//! Plays for the player: a bot that sees only what the player's client has, late as that is.
+#![dialect(Rust)]
+
+use crate::bots::{Bot, Dice};
+use crate::player::Player;
+use crate::rules::Intent;
+
+pub struct Pilot {
+    bot: Option<Bot>,
+    dice: Dice,
+    frame: u32,
+}
+
+impl Pilot {
+    pub fn new(seed: u32) -> Pilot {
+        Pilot { bot: None, dice: Dice::new(seed), frame: 0 }
+    }
+
+    pub fn next_intent(&mut self, player: &Player) -> Intent {
+        self.frame += 1;
+        let Some(me) = player.own_soldier() else {
+            self.bot = None;
+            return Intent::idle(0);
+        };
+        self.bot.get_or_insert_with(|| Bot::new(me.place)).think(&me, &player.others(), self.frame, &mut self.dice)
+    }
+}

@@ -1,0 +1,57 @@
+//! The server's and the player's side, joined by a network that delays and loses packets.
+#![dialect(Rust)]
+
+use std::num::MaybeNan;
+
+use bit_buffer::BitBuffer;
+use link::{LinkSettings, SimulatedLink};
+
+use crate::game::{Game, Stream};
+use crate::player::Player;
+use crate::rules::Intent;
+use crate::world::SECONDS_PER_FRAME;
+
+/// 40 ms of latency each way, give or take 10, and one packet in fifty lost.
+const NETWORK: LinkSettings = LinkSettings { latency_ms: 40.0, jitter_ms: 10.0, loss_percent: 2.0 };
+
+pub struct Round {
+    pub game: Game,
+    pub player: Player,
+    down: SimulatedLink<(Stream, BitBuffer)>,
+    up: SimulatedLink<(Stream, BitBuffer)>,
+    seconds: MaybeNan<f64>,
+    pub bytes_down: usize,
+    pub bytes_up: usize,
+}
+
+impl Round {
+    pub fn new(seed: u32) -> Round {
+        Round {
+            game: Game::new(seed),
+            player: Player::new(),
+            down: SimulatedLink::new(NETWORK, seed),
+            up: SimulatedLink::new(NETWORK, seed + 1),
+            seconds: 0.0,
+            bytes_down: 0,
+            bytes_up: 0,
+        }
+    }
+
+    pub fn tick(&mut self, wanted: Intent) {
+        self.seconds += MaybeNan::new(SECONDS_PER_FRAME);
+        for (stream, packet) in self.game.tick() {
+            self.bytes_down += packet.byte_size();
+            let _ = self.down.send((stream, packet), self.seconds);
+        }
+        while let Some((stream, packet)) = self.down.receive(self.seconds) {
+            self.player.receive(stream, packet);
+        }
+        for (stream, packet) in self.player.tick(wanted) {
+            self.bytes_up += packet.byte_size();
+            let _ = self.up.send((stream, packet), self.seconds);
+        }
+        while let Some((stream, packet)) = self.up.receive(self.seconds) {
+            self.game.receive(stream, packet);
+        }
+    }
+}

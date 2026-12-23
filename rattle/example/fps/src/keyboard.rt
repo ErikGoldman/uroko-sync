@@ -1,0 +1,120 @@
+//! Turns the keys that a terminal sends into what the player wants. A terminal says when a key is pressed and, after a
+//! while, that it is still down, but never that it was let go. So a key counts as down until it should have repeated.
+#![dialect(Rust)]
+
+use crate::arena::TURN;
+use crate::rules::{Intent, Move};
+
+/// Most terminals repeat a key after half a second, and then 30 times a second.
+const FIRST_REPEAT_FRAMES: u32 = 32;
+const REPEAT_FRAMES: u32 = 6;
+const TURN_IN_A_FRAME: u32 = 12;
+
+/// A key that is held down for as long as it repeats.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    frames_left: u32,
+}
+
+impl Held {
+    fn press(&mut self) {
+        self.frames_left = if self.frames_left > 0 { REPEAT_FRAMES.max(self.frames_left) } else { FIRST_REPEAT_FRAMES };
+    }
+
+    fn release(&mut self) {
+        self.frames_left = 0;
+    }
+
+    fn is_down(&self) -> bool {
+        self.frames_left > 0
+    }
+
+    fn pass_frame(&mut self) {
+        self.frames_left = self.frames_left.saturating_sub(1);
+    }
+}
+
+#[derive(Default)]
+pub struct Keyboard {
+    facing: u32,
+    ahead: Held,
+    back: Held,
+    left: Held,
+    right: Held,
+    /// How far the arrows still turn the player. Each press turns a little, so that a tap can aim.
+    turn_left: u32,
+    turn_right: u32,
+    fire: Held,
+    pub quits: bool,
+}
+
+impl Keyboard {
+    /// Faces the way that a new soldier does.
+    pub fn face(&mut self, facing: u32) {
+        self.facing = facing;
+    }
+
+    pub fn take_in(&mut self, typed: &[u8]) {
+        let mut rest = typed;
+        while let Some((&key, after)) = rest.split_first() {
+            rest = after;
+            match key {
+                b'w' => press_one(&mut self.ahead, &mut self.back),
+                b's' => press_one(&mut self.back, &mut self.ahead),
+                b'a' => press_one(&mut self.left, &mut self.right),
+                b'd' => press_one(&mut self.right, &mut self.left),
+                b' ' => self.fire.press(),
+                b'q' | 3 => self.quits = true,
+                // An arrow is ESC [ and a letter.
+                27 if rest.len() >= 2 && rest[0] == b'[' => {
+                    match rest[1] {
+                        b'D' => (self.turn_left, self.turn_right) = (3, 0),
+                        b'C' => (self.turn_left, self.turn_right) = (0, 3),
+                        b'A' => press_one(&mut self.ahead, &mut self.back),
+                        b'B' => press_one(&mut self.back, &mut self.ahead),
+                        _ => {}
+                    }
+                    rest = &rest[2..];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What the player wants in this frame.
+    pub fn next_intent(&mut self) -> Intent {
+        if self.turn_left > 0 {
+            self.facing = (self.facing + TURN_IN_A_FRAME) % TURN;
+        }
+        if self.turn_right > 0 {
+            self.facing = (self.facing + TURN - TURN_IN_A_FRAME) % TURN;
+        }
+        self.turn_left = self.turn_left.saturating_sub(1);
+        self.turn_right = self.turn_right.saturating_sub(1);
+        let intent = Intent {
+            advance: one_of(&self.ahead, &self.back),
+            strafe: one_of(&self.right, &self.left),
+            fires: self.fire.is_down(),
+            ..Intent::idle(self.facing)
+        };
+        for key in [&mut self.ahead, &mut self.back, &mut self.left, &mut self.right, &mut self.fire] {
+            key.pass_frame();
+        }
+        intent
+    }
+}
+
+fn press_one(key: &mut Held, opposite: &mut Held) {
+    opposite.release();
+    key.press();
+}
+
+fn one_of(ahead: &Held, back: &Held) -> Move {
+    if ahead.is_down() {
+        Move::Ahead
+    } else if back.is_down() {
+        Move::Back
+    } else {
+        Move::Stay
+    }
+}

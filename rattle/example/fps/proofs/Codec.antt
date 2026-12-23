@@ -1,0 +1,122 @@
+-- The proofs that `PlaceCodec` reads back what it writes. Its coordinates are two fields, one after the other, so
+-- reading the first leaves the second next. A read that fails can't have had a written place in front of it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Codec ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Option, Result, Some, inl, inr, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.decode.specs use IfSome
+from Rattle.component.specs use IfOk
+from Rattle.fps.specs use change, place_bits
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.wire.specs use Buffer, ReadsBack, low_bits, unread
+from Rattle.wire.specs.Lemmas.Stream use read_field
+from Rattle.fps.crate.needs use
+    codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-goal,
+    codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-x-goal,
+    codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-y-goal
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Two numbers that were written one after the other are read back one after the other.
+pub reads_pair : {E : Type 0} (first second : ℕ → List Bool) (Fits : ℕ → Type 0) (old middle new : Buffer)
+    (x_read y_read : Result ℕ E) → ReadsBack first Fits old middle x_read → ReadsBack second Fits middle new y_read
+    → (x y : ℕ) (rest : List Bool) → Fits x → Fits y → unread old ≡ (first x ++ second y) ++ rest
+    → (x_read ≡ Ok x) × (y_read ≡ Ok y) × (unread new ≡ rest)
+reads_pair first second Fits old middle new x_read y_read reads_x reads_y x y rest fits_x fits_y is =
+    let (x_is, at_y) = read_field first Fits old middle x_read reads_x x (second y) rest fits_x is in
+    let (y_is, at_end) = reads_y y rest fits_y at_y in
+    (x_is, y_is, at_end)
+
+-- What holds of an `Option` that is `Some` holds of what is in it.
+pub some_holds : {A : Type 0} (Holds : A → Type 0) {option : Option A} {it : A} → option ≡ Some it → IfSome Holds option
+    → Holds it
+some_holds Holds is holds = subst (IfSome Holds) is holds
+
+-- What holds of a result that is `Ok` holds of what is in it.
+pub ok_holds : {A E : Type 0} (Holds : A → Type 0) {result : Result A E} {it : A} → result ≡ Ok it → IfOk Holds result
+    → Holds it
+ok_holds Holds is holds = subst (IfOk Holds) is holds
+
+-- A place read as two coordinates that each fit, fits.
+pub pair_fits : {E : Type 0} {result : Result (ℕ × ℕ) E} {x y : ℕ} → result ≡ Ok (x, y) → x < 16384 → y < 16384
+    → IfOk (λ place. (place.0 < 16384) × (place.1 < 16384)) result
+pair_fits is fits_x fits_y = subst (IfOk (λ place. (place.0 < 16384) × (place.1 < 16384))) (sym is) (fits_x, fits_y)
+
+pub err_is_not_ok : {A E : Type 0} {error : E} {value : A} → Err error ≡ Ok value → ⊥
+err_is_not_ok is = cc is
+
+pub codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-x {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-x-goal {𝓁}
+codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-x generics known = record {
+  decoded_fits = record {};
+  keeps_bits = ap (λ buffer. buffer.bits) known.end-input ∙ known.read_change-x.ensures.keeps_bits;
+  reads_back = λ portable value rest fits is.
+    let baseline = known.in-Some.field-0 in
+    let holds : (ltb baseline.0 16384 && ltb baseline.1 16384) ≡ true = some_holds _ known.in-Some.is portable in
+    let small : baseline.0 < 2 ^ 14 = grind (holds) in
+    let fits_x : value.0 < 16384 = grind only (fits) in
+    let bits : unread known.args.input.old ≡ (change baseline.0 value.0 ++ change baseline.1 value.1) ++ rest =
+      subst (λ it. unread known.args.input.old ≡ place_bits it value ++ rest) known.in-Some.is is in
+    let (x_is, _) =
+      read_field (change baseline.0) (λ number. number < 16384) known.args.input.old known.borrow-read_change.new
+        known.read_change-x.result (known.read_change-x.ensures.reads_back small) value.0 (change baseline.1 value.1)
+        rest fits_x bits in
+    absurd (err_is_not_ok (sym known.in_err-x.is ∙ x_is));
+}
+
+pub codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-y {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-y-goal {𝓁}
+codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-in_err-y generics known = record {
+  decoded_fits = record {};
+  keeps_bits = known.read_change-y.ensures.keeps_bits ∙ known.read_change-x.ensures.keeps_bits;
+  reads_back = λ portable value rest fits is.
+    let baseline = known.in-Some.field-0 in
+    let holds : (ltb baseline.0 16384 && ltb baseline.1 16384) ≡ true = some_holds _ known.in-Some.is portable in
+    let bits : unread known.args.input.old ≡ (change baseline.0 value.0 ++ change baseline.1 value.1) ++ rest =
+      subst (λ it. unread known.args.input.old ≡ place_bits it value ++ rest) known.in-Some.is is in
+    let (_, y_is, _) =
+      reads_pair (change baseline.0) (change baseline.1) (λ number. number < 16384) known.args.input.old
+        known.borrow-read_change.new known.args.input.new known.read_change-x.result known.read_change-y.result
+        (known.read_change-x.ensures.reads_back (grind (holds)))
+        (known.read_change-y.ensures.reads_back (grind (holds))) value.0 value.1 rest (grind only (fits))
+        (grind only (fits)) bits in
+    absurd (err_is_not_ok (sym known.in_err-y.is ∙ y_is));
+}
+
+pub codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns-goal {𝓁}
+codecs-impl-SyncCodec-for-PlaceCodec-deserialize-returns generics known =
+  elim known.match-baseline.branch [
+    inl way ↦ record {
+      decoded_fits = pair_fits way.value-is
+        (ok_holds _ way.in_ok-x.is way.read_change-x.ensures.inside)
+        (ok_holds _ way.in_ok-y.is way.read_change-y.ensures.inside);
+      keeps_bits = way.read_change-y.ensures.keeps_bits ∙ way.read_change-x.ensures.keeps_bits;
+      reads_back = λ portable value rest fits is.
+        let baseline = way.in-Some.field-0 in
+        let holds : (ltb baseline.0 16384 && ltb baseline.1 16384) ≡ true = some_holds _ way.in-Some.is portable in
+        let bits : unread known.args.input.old ≡ (change baseline.0 value.0 ++ change baseline.1 value.1) ++ rest =
+          subst (λ it. unread known.args.input.old ≡ place_bits it value ++ rest) way.in-Some.is is in
+        let (x_is, y_is, at_end) =
+          reads_pair (change baseline.0) (change baseline.1) (λ number. number < 16384) known.args.input.old
+            way.borrow-read_change.new known.args.input.new way.read_change-x.result way.read_change-y.result
+            (way.read_change-x.ensures.reads_back (grind (holds)))
+            (way.read_change-y.ensures.reads_back (grind (holds))) value.0 value.1 rest (grind only (fits))
+            (grind only (fits)) bits in
+        (cc (way.value-is, way.in_ok-x.is, way.in_ok-y.is, x_is, y_is), at_end);
+    }
+  | inr way ↦ record {
+      decoded_fits = pair_fits way.value-is
+        (ok_holds _ way.in_ok-x-2.is way.read_coordinate-x.ensures.inside)
+        (ok_holds _ way.in_ok-y-2.is way.read_coordinate-y.ensures.inside);
+      keeps_bits = way.read_coordinate-y.ensures.keeps_bits ∙ way.read_coordinate-x.ensures.keeps_bits;
+      reads_back = λ _ value rest fits is.
+        let (x_is, y_is, at_end) =
+          reads_pair (low_bits 14) (low_bits 14) (λ number. number < 16384) known.args.input.old
+            way.borrow-read_coordinate.new known.args.input.new way.read_coordinate-x.result way.read_coordinate-y.result
+            way.read_coordinate-x.ensures.reads_back way.read_coordinate-y.ensures.reads_back value.0 value.1 rest
+            (grind only (fits)) (grind only (fits))
+            (subst (λ it. unread known.args.input.old ≡ place_bits it value ++ rest) way.in-None.is is) in
+        (cc (way.value-is, way.in_ok-x-2.is, way.in_ok-y-2.is, x_is, y_is), at_end);
+    }
+  ]

@@ -1,0 +1,343 @@
+//! What is sent of a soldier, and of a shot and what it hits.
+
+use std::rc::Rc;
+
+use bit_buffer::BitBuffer;
+use component::{Frames, References, SyncCodec};
+use cue::{CueCodec, Played};
+use decode::DecodeError;
+use registry::{Key, Registry, SingletonKey};
+use storage::Entity;
+use wire::{read_either_width, read_flag, read_number, write_either_width, write_flag, write_number};
+
+ghost { from Rattle.wire.specs use low_bits };
+ghost { from Rattle.component.specs use IfOk };
+
+pub const PLACE_BITS: usize = 14;
+/// The most that a coordinate can be.
+pub const FARTHEST: u32 = (1 << 14) - 1;
+/// A soldier's steps since the last frame that the client confirmed nearly always fit in this.
+const STEP_BITS: usize = 9;
+const VICTIM_BITS: usize = 3;
+
+/// Where a soldier stands, in millimetres east and north of the arena's south-west corner.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Place {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Sends each coordinate as its change from the baseline when there is one.
+#[derive(Clone, Copy, Drop)]
+pub struct PlaceCodec;
+
+impl SyncCodec for PlaceCodec {
+    type Value = Place;
+    type Quantized = (u32, u32);
+    type Error = ();
+
+    ghost quantized = { λ _ place. (specs.kept_inside place.x, specs.kept_inside place.y) };
+    ghost restored = { λ _ place. record { x = place.0; y = place.1 } };
+    ghost Fits = { λ _ place. (place.0 < 16384) × (place.1 < 16384) };
+    ghost rounds_once = { λ _ place fits. specs.place_rounds_once place fits };
+    ghost encoded = { λ _ _ baseline place. specs.place_bits baseline place };
+    ghost portable = { λ _ place. ltb place.0 16384 && ltb place.1 16384 };
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &Place) -> (u32, u32) {
+        (keep_inside(value.x), keep_inside(value.y))
+    }
+
+    fn dequantize(&self, quantized: (u32, u32)) -> Place {
+        Place { x: quantized.0, y: quantized.1 }
+    }
+
+    fn serialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(u32, u32)>,
+        current: (u32, u32),
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
+        match baseline {
+            Some(baseline) => {
+                write_change(out, baseline.0, current.0);
+                write_change(out, baseline.1, current.1);
+            }
+            None => {
+                write_number(out, current.0, PLACE_BITS);
+                write_number(out, current.1, PLACE_BITS);
+            }
+        }
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        baseline: Option<(u32, u32)>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<(u32, u32), DecodeError> {
+        match baseline {
+            Some(baseline) => {
+                let x = read_change(input, baseline.0)?;
+                let y = read_change(input, baseline.1)?;
+                Ok((x, y))
+            }
+            None => {
+                let x = read_coordinate(input)?;
+                let y = read_coordinate(input)?;
+                Ok((x, y))
+            }
+        }
+    }
+
+    fn should_roll_back(&self, predicted: (u32, u32), authoritative: (u32, u32)) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: (u32, u32), _: (u32, u32)) {}
+}
+
+fn keep_inside(coordinate: u32) -> u32
+    ensures { result ≡ specs.kept_inside coordinate }
+{
+    if coordinate > FARTHEST { FARTHEST } else { coordinate }
+}
+
+/// One bit for whether the coordinate went back, then how far it went.
+fn write_change(out: &mut BitBuffer, baseline: u32, value: u32)
+    ensures { out.new ≡ specs.append out.old (specs.change baseline value) }
+{
+    let went_back = value < baseline;
+    write_flag(out, went_back);
+    let distance = if went_back { baseline - value } else { value - baseline };
+    write_either_width(out, distance, STEP_BITS, PLACE_BITS);
+}
+
+fn read_change(input: &mut BitBuffer, baseline: u32) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        baseline < 2 ^ 14 → specs.ReadsBack (specs.change baseline) (λ value. value < 16384) input.old input.new result
+    }
+    ensures inside { IfOk (λ value. value < 16384) result }
+{
+    let went_back = read_flag(input)?;
+    let distance = read_either_width(input, STEP_BITS, PLACE_BITS)?;
+    let value = if went_back { baseline.checked_sub(distance) } else { baseline.checked_add(distance) };
+    inside(value.ok_or(DecodeError::Invalid)?)
+}
+
+fn read_coordinate(input: &mut BitBuffer) -> Result<u32, DecodeError>
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back { specs.ReadsBack (low_bits 14) (λ value. value < 16384) input.old input.new result }
+    ensures inside { IfOk (λ value. value < 16384) result }
+{
+    inside(read_number(input, PLACE_BITS)?)
+}
+
+/// Refuses a coordinate outside the arena, so that one that was read is one that could have been sent.
+fn inside(coordinate: u32) -> Result<u32, DecodeError>
+    ensures fits { IfOk (λ value. value < 16384) result }
+    ensures keeps { coordinate < 16384 → result ≡ Ok coordinate }
+{
+    if coordinate > FARTHEST { Err(DecodeError::Invalid) } else { Ok(coordinate) }
+}
+
+/// Sends a small number in so many bits. All of a soldier but its place is one.
+#[derive(Clone, Copy, Drop)]
+pub struct NumberCodec {
+    bits: usize,
+    ghost fits: { (0 < bits) × (bits ≤ 32) },
+}
+
+impl NumberCodec {
+    pub const fn new(bits: usize) -> NumberCodec
+        requires { (0 < bits) × (bits ≤ 32) }
+    {
+        NumberCodec { bits }
+    }
+}
+
+impl SyncCodec for NumberCodec {
+    type Value = u32;
+    type Quantized = u32;
+    type Error = ();
+
+    ghost quantized = { λ _ number. number };
+    ghost restored = { λ _ number. number };
+    ghost Fits = { λ _ _. ⊤ };
+    ghost rounds_once = { λ _ _ _. refl };
+    ghost encoded = { λ codec _ _ number. low_bits codec.bits number };
+    ghost portable = { λ codec number. ltb number (2 ^ codec.bits) };
+
+    const ROLLS_BACK: bool = true;
+
+    fn quantize(&self, value: &u32) -> u32 {
+        *value
+    }
+
+    fn dequantize(&self, quantized: u32) -> u32 {
+        quantized
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<u32>, current: u32, _: &mut R, out: &mut BitBuffer) {
+        write_number(out, current, self.bits);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<u32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u32, DecodeError> {
+        read_number(input, self.bits)
+    }
+
+    fn should_roll_back(&self, predicted: u32, authoritative: u32) -> bool {
+        predicted != authoritative
+    }
+
+    fn error_between(&self, _: u32, _: u32) {}
+}
+
+/// What the player is shown, for as long as it is news.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Happening {
+    Shot,
+    Hit(Hit),
+}
+
+/// Something that the soldier with number `by` did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct News {
+    pub by: u32,
+    pub what: Happening,
+}
+
+/// The cues that were played since the player's side last took them.
+#[derive(Drop)]
+pub struct Feed {
+    pub news: Vec<News>,
+}
+
+/// Where cues are played: into the feed, with the number of the soldier that they are about.
+#[derive(Clone, Drop)]
+pub struct Reporter {
+    pub feed: Rc<SingletonKey<Feed>>,
+    pub number: Key<u32>,
+}
+
+impl Reporter {
+    fn report(&self, registry: &mut Registry, soldier: Entity, what: Happening) -> bool {
+        if !(registry.owns(&self.number) && registry.owns_singleton(&self.feed)) {
+            return false;
+        }
+        let Some(&by) = registry.get(&self.number, soldier) else {
+            return false;
+        };
+        registry.write_singleton(&self.feed).news.push(News { by, what });
+        true
+    }
+}
+
+/// A soldier fires. The one who does predicts it, so it is seen at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Shot;
+
+#[derive(Drop)]
+pub struct ShotCodec {
+    pub reporter: Reporter,
+}
+
+impl CueCodec for ShotCodec {
+    type Value = Shot;
+    type Stored = ();
+
+    ghost encoded = { λ _ _. [] };
+    ghost portable = { λ _ _. true };
+    ghost stored = { λ _. tt };
+    ghost restored = { λ _. record {} };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Shot";
+
+    fn serialize<R: References>(&self, _: &Shot, _: &mut R, _: &mut BitBuffer) {}
+
+    fn deserialize<R: References>(&self, _: &R, _: &mut BitBuffer) -> Result<Shot, DecodeError> {
+        Ok(Shot)
+    }
+
+    fn store(_: &Shot) {}
+
+    fn restore(_: ()) -> Shot {
+        Shot
+    }
+
+    fn play(&self, registry: &mut Registry, soldier: Entity, _: &Shot, _: Played) -> bool {
+        self.reporter.report(registry, soldier, Happening::Shot)
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Shot) {}
+
+    fn same(&self, _: &Shot, _: &Shot) -> bool {
+        true
+    }
+}
+
+/// A shot hit the soldier with this number. Only the server knows, so nobody predicts it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Hit {
+    pub victim: u32,
+    pub is_fatal: bool,
+}
+
+#[derive(Drop)]
+pub struct HitCodec {
+    pub reporter: Reporter,
+}
+
+impl CueCodec for HitCodec {
+    type Value = Hit;
+    type Stored = (u32, bool);
+
+    ghost encoded = { λ _ hit. hit.is_fatal ∷ low_bits 3 hit.victim };
+    ghost portable = { λ _ hit. ltb hit.victim (2 ^ 3) };
+    ghost stored = { λ hit. (hit.victim, hit.is_fatal) };
+    ghost restored = { λ words. record { victim = words.0; is_fatal = words.1 } };
+    ghost restores = { λ _ _. refl };
+
+    const NAME: &'static str = "Hit";
+
+    fn serialize<R: References>(&self, value: &Hit, _: &mut R, out: &mut BitBuffer) {
+        write_flag(out, value.is_fatal);
+        write_number(out, value.victim, VICTIM_BITS);
+    }
+
+    fn deserialize<R: References>(&self, _: &R, input: &mut BitBuffer) -> Result<Hit, DecodeError> {
+        let is_fatal = read_flag(input)?;
+        let victim = read_number(input, VICTIM_BITS)?;
+        Ok(Hit { victim, is_fatal })
+    }
+
+    fn store(value: &Hit) -> (u32, bool) {
+        (value.victim, value.is_fatal)
+    }
+
+    fn restore(words: (u32, bool)) -> Hit {
+        Hit { victim: words.0, is_fatal: words.1 }
+    }
+
+    fn play(&self, registry: &mut Registry, soldier: Entity, value: &Hit, _: Played) -> bool {
+        self.reporter.report(registry, soldier, Happening::Hit(*value))
+    }
+
+    fn roll_back(&self, _: &mut Registry, _: Entity, _: &Hit) {}
+
+    fn same(&self, one: &Hit, other: &Hit) -> bool {
+        one == other
+    }
+}

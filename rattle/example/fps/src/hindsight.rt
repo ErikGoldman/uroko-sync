@@ -1,0 +1,37 @@
+//! Where everyone was in the last frames, so that a shot hits what its player saw and not where that has gone since.
+#![dialect(Rust)]
+
+use crate::codecs::Place;
+use crate::rules::MOST_LAG;
+
+const FRAMES: usize = MOST_LAG as usize + 1;
+
+/// The numbers and places of those who were alive in a frame.
+struct Moment {
+    frame: u32,
+    places: Vec<(u32, Place)>,
+}
+
+pub struct Hindsight {
+    /// The moment of each frame is at its remainder.
+    moments: Vec<Moment>,
+}
+
+impl Hindsight {
+    pub fn new() -> Hindsight {
+        Hindsight { moments: (0..FRAMES).map(|_| Moment { frame: 0, places: Vec::new() }).collect() }
+    }
+
+    pub fn remember(&mut self, frame: u32, places: impl Iterator<Item = (u32, Place)>) {
+        let moment = &mut self.moments[frame as usize % FRAMES];
+        moment.frame = frame;
+        moment.places.clear();
+        moment.places.extend(places);
+    }
+
+    /// Who was where in the frame. Nobody, if it is too long ago.
+    pub fn places_in(&self, frame: u32) -> &[(u32, Place)] {
+        let moment = &self.moments[frame as usize % FRAMES];
+        if moment.frame == frame { &moment.places } else { &[] }
+    }
+}

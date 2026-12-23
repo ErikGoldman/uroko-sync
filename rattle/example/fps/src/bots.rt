@@ -1,0 +1,104 @@
+//! Bots, which run on the server and see only what a player in their place could.
+#![dialect(Rust)]
+
+use crate::arena::{self, TURN};
+use crate::codecs::Place;
+use crate::rules::{Intent, Move};
+use crate::world::Soldier;
+
+const TURN_IN_A_FRAME: i32 = 10;
+/// A bot fires when it aims this well.
+const STEADY: i32 = 8;
+/// How long it takes a bot to see that somebody came into view.
+const REACTION_FRAMES: u32 = 20;
+/// How long a bot keeps to a strafe and an error of its aim.
+const WHIM_FRAMES: u32 = 24;
+
+/// Numbers that look random and are the same in every run.
+pub struct Dice(u32);
+
+impl Dice {
+    pub fn new(seed: u32) -> Dice {
+        Dice(seed.max(1))
+    }
+
+    pub fn below(&mut self, limit: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 % limit
+    }
+}
+
+pub struct Bot {
+    goal: Place,
+    last_place: Place,
+    seen_for: u32,
+    strafe: Move,
+    aim_error: i32,
+}
+
+impl Bot {
+    pub fn new(place: Place) -> Bot {
+        Bot { goal: place, last_place: place, seen_for: 0, strafe: Move::Stay, aim_error: 0 }
+    }
+
+    /// What the bot does next. `others` are all soldiers but its own, and it looks at those that no wall hides.
+    pub fn think(&mut self, me: &Soldier, others: &[Soldier], frame: u32, dice: &mut Dice) -> Intent {
+        if frame % WHIM_FRAMES == 0 {
+            self.strafe = [Move::Stay, Move::Ahead, Move::Back][dice.below(3) as usize];
+            self.aim_error = dice.below(25) as i32 - 12;
+        }
+        let intent = match nearest_in_view(me.place, others) {
+            Some(enemy) => self.fight(me, enemy),
+            None => self.wander(me, dice),
+        };
+        self.last_place = me.place;
+        intent
+    }
+
+    fn fight(&mut self, me: &Soldier, enemy: Place) -> Intent {
+        self.seen_for += 1;
+        if self.seen_for < REACTION_FRAMES {
+            return Intent::idle(me.facing);
+        }
+        let aim = turned(arena::facing_toward(me.place, enemy), self.aim_error);
+        let fires = arena::turn_between(me.facing, aim).abs() <= STEADY;
+        Intent { strafe: self.strafe, fires, ..Intent::idle(turned_toward(me.facing, aim)) }
+    }
+
+    fn wander(&mut self, me: &Soldier, dice: &mut Dice) -> Intent {
+        self.seen_for = 0;
+        let (east, north) = arena::offset(me.place, self.goal);
+        let has_arrived = east.abs() + north.abs() < arena::CELL as i32 / 2;
+        if has_arrived || (me.place == self.last_place && dice.below(20) == 0) {
+            let somewhere = arena::centre(1 + dice.below(14), 1 + dice.below(14));
+            if !arena::is_wall(somewhere.x, somewhere.y) && arena::sees(me.place, somewhere) {
+                self.goal = somewhere;
+            }
+        }
+        let way = arena::facing_toward(me.place, self.goal);
+        let is_on_course = arena::turn_between(me.facing, way).abs() < TURN as i32 / 16;
+        let advance = if is_on_course && !has_arrived { Move::Ahead } else { Move::Stay };
+        Intent { advance, ..Intent::idle(turned_toward(me.facing, way)) }
+    }
+}
+
+fn nearest_in_view(from: Place, others: &[Soldier]) -> Option<Place> {
+    others
+        .iter()
+        .filter(|other| other.health > 0 && arena::sees(from, other.place))
+        .min_by_key(|other| {
+            let (east, north) = arena::offset(from, other.place);
+            east * east + north * north
+        })
+        .map(|other| other.place)
+}
+
+fn turned(facing: u32, by: i32) -> u32 {
+    (facing as i32 + by).rem_euclid(TURN as i32) as u32
+}
+
+fn turned_toward(facing: u32, goal: u32) -> u32 {
+    turned(facing, arena::turn_between(facing, goal).clamp(-TURN_IN_A_FRAME, TURN_IN_A_FRAME))
+}

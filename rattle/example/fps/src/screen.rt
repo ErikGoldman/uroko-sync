@@ -1,0 +1,269 @@
+//! Draws a scene in a terminal. Each character is two pixels, one above the other: "▀" in the colour of the upper on the
+//! colour of the lower.
+#![dialect(Rust)]
+
+use crate::arena::{self, CELL, STRIDE};
+use crate::game::NAMES;
+use crate::player::{Scene, Source};
+use crate::world::Soldier;
+
+type Colour = (u8, u8, u8);
+
+const SKY: Colour = (28, 30, 44);
+const FLOOR: Colour = (92, 84, 72);
+const WALL: Colour = (150, 140, 128);
+const MORTAR: Colour = (92, 86, 80);
+const FLASH: Colour = (255, 214, 96);
+const BLOOD: Colour = (176, 24, 24);
+const UNIFORMS: [Colour; 4] = [(92, 168, 255), (216, 84, 72), (104, 196, 112), (224, 176, 64)];
+const SKIN: Colour = (224, 180, 148);
+const BOOTS: Colour = (40, 36, 36);
+
+/// The edge of the picture is this far aside for each 1024 ahead, which makes the view 74 degrees wide.
+const SPREAD: i32 = 768;
+const WALL_HEIGHT: i32 = 1500;
+const EYE_HEIGHT: i32 = 850;
+const SOLDIER_HEIGHT: i32 = 1100;
+const SOLDIER_WIDTH: i32 = 620;
+/// Where walls are at their darkest.
+const DARK_AT: i32 = 12_000;
+/// How long the screen shows that a shot hit, in frames.
+const MARKED_FRAMES: u32 = 12;
+const LINES_OF_NEWS: usize = 4;
+
+/// h: skin, u: uniform, g: the gun, or its flash, b: boots.
+const FIGURE: [&[u8; 11]; 16] = [
+    b"....hhh....",
+    b"...hhhhh...",
+    b"...hhhhh...",
+    b"....hhh....",
+    b"..uuuuuuu..",
+    b".uuuuuuuuu.",
+    b".uuuuguuuu.",
+    b".uuugggguu.",
+    b".uuuuguuuu.",
+    b"..uuuuuuu..",
+    b"..uuuuuuu..",
+    b"..uuu.uuu..",
+    b"..uuu.uuu..",
+    b"..uuu.uuu..",
+    b"..bbb.bbb..",
+    b"..bbb.bbb..",
+];
+
+/// A picture, row by row from the top.
+struct Picture {
+    width: i32,
+    height: i32,
+    pixels: Vec<Colour>,
+}
+
+impl Picture {
+    fn new(width: u32, height: u32) -> Picture {
+        Picture { width: width as i32, height: height as i32, pixels: vec![SKY; (width * height) as usize] }
+    }
+
+    fn put(&mut self, x: i32, y: i32, colour: Colour) {
+        if x >= 0 && x < self.width && y >= 0 && y < self.height {
+            self.pixels[(y * self.width + x) as usize] = colour;
+        }
+    }
+
+    fn at(&self, x: i32, y: i32) -> Colour {
+        self.pixels[(y * self.width + x) as usize]
+    }
+
+    /// The row in which something is seen that is so high and so far ahead.
+    fn row_of(&self, height: i32, ahead: i32) -> i32 {
+        self.height / 2 + (EYE_HEIGHT - height) * self.pixels_per_metre() / ahead
+    }
+
+    /// How many pixels long 1 m is, 1 m ahead, times 1 m in millimetres.
+    fn pixels_per_metre(&self) -> i32 {
+        self.width / 2 * 1024 / SPREAD
+    }
+}
+
+fn shaded(colour: Colour, brightness: i32) -> Colour {
+    let shade = |part: u8| (part as i32 * brightness.clamp(0, 256) / 256) as u8;
+    (shade(colour.0), shade(colour.1), shade(colour.2))
+}
+
+fn brightness_at(ahead: i32) -> i32 {
+    256 - ahead.min(DARK_AT) * 190 / DARK_AT
+}
+
+/// The text of a whole screen of so many characters: the picture, and a few lines under it.
+pub fn draw(scene: &Scene, kills: u32, deaths: u32, columns: u32, rows: u32) -> String {
+    let text = lines(scene, kills, deaths);
+    let mut picture = Picture::new(columns, rows.saturating_sub(text.len() as u32).max(1) * 2);
+    let depths = draw_arena(&mut picture, scene);
+    draw_soldiers(&mut picture, scene, &depths);
+    draw_overlay(&mut picture, scene);
+
+    let mut out = String::from("\x1b[H");
+    print_picture(&picture, &mut out);
+    for line in text {
+        let shown: String = line.chars().take(columns as usize).collect();
+        out.push_str(&format!("\x1b[0m\r\n{shown}\x1b[K"));
+    }
+    out
+}
+
+/// Draws the walls and the floor, and returns how far ahead the wall is in each column.
+fn draw_arena(picture: &mut Picture, scene: &Scene) -> Vec<i32> {
+    let (east, north) = arena::direction(scene.eye.facing);
+    let mut depths = Vec::with_capacity(picture.width as usize);
+    for x in 0..picture.width {
+        let aside = (2 * x + 1 - picture.width) * SPREAD / picture.width;
+        let ray = (east + north * aside / 1024, north - east * aside / 1024);
+        let wall = arena::wall_ahead(scene.eye.place, ray);
+        let ahead = (wall.strides * STRIDE) as i32;
+        let (top, bottom) = (picture.row_of(WALL_HEIGHT, ahead), picture.row_of(0, ahead));
+        let brightness = brightness_at(ahead) * if wall.is_side { 4 } else { 5 } / 5;
+        for y in top.max(0)..bottom.min(picture.height) {
+            let colour = if is_mortar(wall.along as i32, (y - top) * WALL_HEIGHT / (bottom - top).max(1)) { MORTAR } else { WALL };
+            picture.put(x, y, shaded(colour, brightness));
+        }
+        for y in bottom.max(0)..picture.height {
+            let nearness = (y - picture.height / 2) * 256 / picture.height;
+            picture.put(x, y, shaded(FLOOR, 100 + nearness));
+        }
+        depths.push(ahead);
+    }
+    depths
+}
+
+/// Bricks of a quarter of a cell, laid in rows that are shifted by half a brick.
+fn is_mortar(along: i32, down: i32) -> bool {
+    const LENGTH: i32 = CELL as i32 / 2;
+    const HEIGHT: i32 = 250;
+    const JOINT: i32 = 28;
+    let shift = if down / HEIGHT % 2 == 0 { 0 } else { LENGTH / 2 };
+    down % HEIGHT < JOINT || (along + shift) % LENGTH < JOINT
+}
+
+/// Draws those who aren't behind a wall, the farthest first.
+fn draw_soldiers(picture: &mut Picture, scene: &Scene, depths: &[i32]) {
+    let direction = arena::direction(scene.eye.facing);
+    let mut seen: Vec<(i32, i32, Soldier)> = scene
+        .others
+        .iter()
+        .map(|other| {
+            let (ahead, right) = arena::seen_along(direction, arena::offset(scene.eye.place, other.place));
+            (ahead, right, *other)
+        })
+        .filter(|(ahead, _, _)| *ahead > arena::GIRTH as i32)
+        .collect();
+    seen.sort_by_key(|(ahead, _, _)| -*ahead);
+    for (ahead, right, soldier) in seen {
+        let scale = picture.pixels_per_metre();
+        let middle = picture.width / 2 + right * scale / ahead;
+        let width = (SOLDIER_WIDTH * scale / ahead).max(1);
+        let (top, bottom) = (picture.row_of(SOLDIER_HEIGHT, ahead), picture.row_of(0, ahead));
+        let height = (bottom - top).max(1);
+        let is_firing = scene.firing.contains(&soldier.number);
+        for x in 0..width {
+            let column = middle - width / 2 + x;
+            if column < 0 || column >= picture.width || depths[column as usize] < ahead {
+                continue;
+            }
+            for y in 0..height {
+                let part = FIGURE[(y * 16 / height) as usize][(x * 11 / width) as usize];
+                let colour = match part {
+                    b'h' => SKIN,
+                    b'u' => UNIFORMS[soldier.number as usize % UNIFORMS.len()],
+                    b'g' if is_firing => FLASH,
+                    b'g' | b'b' => BOOTS,
+                    _ => continue,
+                };
+                let brightness = if part == b'g' && is_firing { 256 } else { brightness_at(ahead) };
+                picture.put(column, top + y, shaded(colour, brightness));
+            }
+        }
+    }
+}
+
+/// The crosshair, the eye's own gun, and a red frame for one who was just hit.
+fn draw_overlay(picture: &mut Picture, scene: &Scene) {
+    let (middle, centre) = (picture.width / 2, picture.height / 2);
+    let eye = scene.eye.number;
+    let has_hit = scene.hits.iter().any(|(by, _, age)| *by == eye && *age < MARKED_FRAMES);
+    let is_hit = scene.hits.iter().any(|(_, hit, age)| hit.victim == eye && *age < MARKED_FRAMES);
+    if scene.source != Source::LastSight {
+        let cross = if has_hit { BLOOD } else { (240, 240, 240) };
+        for (x, y) in [(-2, 0), (2, 0), (0, -2), (0, 2)] {
+            picture.put(middle + x, centre + y, cross);
+        }
+        draw_gun(picture, scene.firing.contains(&eye));
+    }
+    if is_hit {
+        for x in 0..picture.width {
+            picture.put(x, 0, BLOOD);
+            picture.put(x, picture.height - 1, BLOOD);
+        }
+        for y in 0..picture.height {
+            picture.put(0, y, BLOOD);
+            picture.put(picture.width - 1, y, BLOOD);
+        }
+    }
+}
+
+fn draw_gun(picture: &mut Picture, is_firing: bool) {
+    let length = picture.height / 4;
+    let half_width = picture.width / 40 + 1;
+    for y in 0..length {
+        for x in -half_width..=half_width {
+            let grey = 70 - x.abs() * 40 / half_width;
+            picture.put(picture.width / 2 + x + y / 3, picture.height - length + y, (grey as u8, grey as u8, grey as u8 + 6));
+        }
+    }
+    if is_firing {
+        for y in -2..=1i32 {
+            for x in y.abs() - 3..=3 - y.abs() {
+                picture.put(picture.width / 2 + x, picture.height - length + y, FLASH);
+            }
+        }
+    }
+}
+
+/// Says each colour only where it changes.
+fn print_picture(picture: &Picture, out: &mut String) {
+    for row in 0..picture.height / 2 {
+        if row > 0 {
+            out.push_str("\r\n");
+        }
+        let mut last = None;
+        for x in 0..picture.width {
+            let (upper, lower) = (picture.at(x, 2 * row), picture.at(x, 2 * row + 1));
+            if last != Some((upper, lower)) {
+                out.push_str(&format!(
+                    "\x1b[38;2;{};{};{};48;2;{};{};{}m",
+                    upper.0, upper.1, upper.2, lower.0, lower.1, lower.2
+                ));
+                last = Some((upper, lower));
+            }
+            out.push('▀');
+        }
+        out.push_str("\x1b[0m");
+    }
+}
+
+fn lines(scene: &Scene, kills: u32, deaths: u32) -> Vec<String> {
+    let name = |number: u32| NAMES[number as usize % NAMES.len()];
+    let status = match scene.source {
+        Source::Own => format!(" health {:>3}", scene.eye.health),
+        Source::KillCam => format!(" KILL CAM: what {} saw", name(scene.eye.number)),
+        Source::LastSight => String::from(" You are dead"),
+    };
+    let mut lines = vec![format!("{status}   kills {kills}   deaths {deaths}   (wasd: walk, arrows: turn, space: fire, q: quit)")];
+    let mut deaths: Vec<_> = scene.hits.iter().filter(|(_, hit, _)| hit.is_fatal).collect();
+    deaths.reverse();
+    for i in 0..LINES_OF_NEWS {
+        lines.push(match deaths.get(i) {
+            Some((by, hit, _)) => format!(" {} shot {}", name(*by), name(hit.victim)),
+            None => String::new(),
+        });
+    }
+    lines
+}

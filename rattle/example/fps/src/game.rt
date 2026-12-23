@@ -1,0 +1,315 @@
+//! The server's side: the live game with its bots, and a second server that plays the kill cam to a player who died.
+//! Both send over the player's one connection and share what it has room for.
+#![dialect(Rust)]
+
+use bandwidth::{BandwidthOptions, Flushed, Share, SharedBudget, Sharing};
+use bit_buffer::BitBuffer;
+use component::{ClientId, Components};
+use cue::Cues;
+use registry::Registry;
+use replay::{Playback, PlaybackOptions, Recorder, RecorderOptions, Recording};
+use server::{PeerId, Server, ServerOptions, SimulatedFrame};
+use storage::Entity;
+use wire::Protocol;
+
+use crate::arena::{self, STARTS};
+use crate::bots::{Bot, Dice};
+use crate::codecs::{Hit, Place};
+use crate::hindsight::Hindsight;
+use crate::rules::{self, DAMAGE, Intent};
+use crate::world::{GameCues, Keys, Parts, SECONDS_PER_FRAME, World, get, new_world, set};
+
+pub const PLAYER: ClientId = 1;
+/// The player and three bots, by their numbers.
+pub const NAMES: [&str; 4] = ["You", "Viper", "Ghost", "Rook"];
+pub const PLAYER_NUMBER: u32 = 0;
+
+/// The kill cam starts two and a half seconds before the death, and goes on for half a second after it.
+const KILL_CAM: PlaybackOptions = PlaybackOptions { preroll_frames: 150, tail_frames: 30 };
+/// Long enough for the player's client to connect and see the kill cam to its end.
+const FRAMES_DEAD: u32 = 240;
+/// The oldest full frame has to be from before a kill cam starts.
+const RECORDED_FRAMES: usize = 300;
+
+/// Of each four bytes, the kill cam may have three and the live game one, and what one leaves goes to the other.
+const SHARES: [Share; 2] = [Share { weight: 1, priority: 0 }, Share { weight: 3, priority: 1 }];
+const LIVE: usize = 0;
+
+/// Which of the two servers a packet is from or for. A transport with channels can use one for each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stream {
+    Live,
+    KillCam,
+}
+
+/// A number in the game, and the entity that has it while it is alive.
+struct Seat {
+    number: u32,
+    /// The player has none.
+    bot: Option<Bot>,
+    body: Option<Entity>,
+    comes_back_in: u32,
+}
+
+/// Runs and records the live game. Packets wait in `sent` until they are put on the connection.
+struct LiveHost {
+    keys: Keys,
+    seats: Vec<Seat>,
+    dice: Dice,
+    hindsight: Hindsight,
+    recorder: Recorder,
+    recording: Recording,
+    sent: Vec<BitBuffer>,
+}
+
+impl LiveHost {
+    fn command_bots(&mut self, registry: &mut Registry, frame: u32) {
+        let soldiers = self.keys.soldiers(registry);
+        for seat in &mut self.seats {
+            let (Some(bot), Some(body)) = (&mut seat.bot, seat.body) else { continue };
+            let Some(me) = self.keys.soldier_of(registry, body) else { continue };
+            let others: Vec<_> = soldiers.iter().copied().filter(|other| other.number != me.number).collect();
+            let intent = bot.think(&me, &others, frame, &mut self.dice);
+            set(registry, &self.keys.intent, body, intent.packed());
+        }
+    }
+
+    /// Hits who stood in the shot's way where the shooter saw them. Who was shot dead earlier in the frame hits nobody.
+    fn resolve_shot(&self, registry: &mut Registry, frame: u32, shooter: Entity) {
+        let (Some(me), Some(intent)) = (self.keys.soldier_of(registry, shooter), get(registry, &self.keys.intent, shooter)) else {
+            return;
+        };
+        if me.health == 0 {
+            return;
+        }
+        let seen_in = frame.saturating_sub(Intent::unpacked(intent).lag);
+        let targets: Vec<(u32, Place)> = self
+            .hindsight
+            .places_in(seen_in)
+            .iter()
+            .copied()
+            .filter(|(number, _)| *number != me.number && self.health_of(registry, *number) > 0)
+            .collect();
+        let Some(victim) = rules::first_hit(me.place, me.facing, &targets) else { return };
+        let Some(body) = self.body_of(victim) else { return };
+        let health = self.health_of(registry, victim).saturating_sub(DAMAGE);
+        set(registry, &self.keys.health, body, health);
+        self.keys.emit_hit(registry, frame, shooter, Hit { victim, is_fatal: health == 0 });
+    }
+
+    fn body_of(&self, number: u32) -> Option<Entity> {
+        self.seats.iter().find(|seat| seat.number == number)?.body
+    }
+
+    fn health_of(&self, registry: &Registry, number: u32) -> u32 {
+        self.body_of(number).and_then(|body| get(registry, &self.keys.health, body)).unwrap_or(0)
+    }
+
+    /// A free start that is as far from the others as any.
+    fn best_start(&self, registry: &Registry) -> Place {
+        let soldiers = self.keys.soldiers(registry);
+        let room = |start: &Place| {
+            let distance = |place| {
+                let (east, north) = arena::offset(*start, place);
+                east.abs() + north.abs()
+            };
+            soldiers.iter().map(|soldier| distance(soldier.place)).min().unwrap_or(i32::MAX)
+        };
+        STARTS.iter().map(|(column, row)| arena::centre(*column, *row)).max_by_key(room).unwrap()
+    }
+
+    /// Not in `simulated` itself: the prover doesn't take a `&mut` of the frame in a method of a trait yet.
+    fn record<C: Components, Q: Cues>(&mut self, mut frame: SimulatedFrame<'_, C, Q>) {
+        if let Some(recorded) = self.recorder.record(&mut frame) {
+            self.recording.push(recorded);
+        }
+    }
+}
+
+impl server::Host for LiveHost {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, frame: u32) {
+        self.command_bots(registry, frame);
+        let fired = rules::step(registry, &self.keys, frame);
+        let soldiers = self.keys.soldiers(registry);
+        self.hindsight.remember(frame, soldiers.iter().map(|soldier| (soldier.number, soldier.place)));
+        for shooter in fired {
+            self.resolve_shot(registry, frame, shooter);
+        }
+    }
+
+    fn simulated<C: Components, Q: Cues>(&mut self, frame: SimulatedFrame<'_, C, Q>) {
+        self.record(frame);
+    }
+}
+
+/// Only sends. Playback moves the entities of the kill cam's server.
+struct Projector {
+    sent: Vec<BitBuffer>,
+}
+
+impl server::Host for Projector {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    /// The connection is the player's already, so whoever asks over it is the player.
+    fn connect(&mut self, _: PeerId, _: &[u8], _: ClientId) -> Result<ClientId, Vec<u8>> {
+        Ok(PLAYER)
+    }
+}
+
+/// Plays what was recorded around a death from a world of its own, so that nothing of the live game changes.
+struct KillCam {
+    world: World,
+    server: Server<Parts, GameCues>,
+    host: Projector,
+    playback: Playback,
+    /// The live game's, which this shares.
+    budget: SharedBudget,
+    /// Whether the player's client is connected.
+    is_watched: bool,
+}
+
+impl KillCam {
+    fn new(recording: &Recording, around: u32, options: ServerOptions, budget: SharedBudget) -> KillCam {
+        let (mut world, schema) = new_world();
+        let mut server = Server::new(&mut world.registry, schema, options);
+        let Ok(playback) = Playback::begin(recording, around, KILL_CAM, &mut world.registry, &mut server) else {
+            panic!("the death is recorded");
+        };
+        KillCam { world, server, host: Projector { sent: Vec::new() }, playback, budget, is_watched: false }
+    }
+
+    /// Shows the next frame of the recording to the server's world, once the player can watch.
+    fn tick(&mut self, recording: &Recording) {
+        if !self.is_watched {
+            self.is_watched = self.server.share_budget(PLAYER, self.budget.clone());
+        }
+        if self.is_watched {
+            let played = self.playback.tick(recording, &mut self.world.registry, &mut self.server, &mut self.host);
+            assert!(played.is_ok(), "the recording is this program's own");
+        }
+    }
+}
+
+pub struct Game {
+    world: World,
+    server: Server<Parts, GameCues>,
+    host: LiveHost,
+    budget: SharedBudget,
+    sharing: Sharing,
+    kill_cam: Option<KillCam>,
+}
+
+impl Game {
+    pub fn new(seed: u32) -> Game {
+        let (mut world, schema) = new_world();
+        let options = ServerOptions { bandwidth: Some(BandwidthOptions::default()), ..ServerOptions::new(Protocol::default()) };
+        let mut server = Server::new(&mut world.registry, schema, options);
+        let seats = (0..NAMES.len() as u32)
+            .map(|number| Seat { number, bot: (number != PLAYER_NUMBER).then(|| Bot::new(arena::centre(8, 8))), body: None, comes_back_in: 0 })
+            .collect();
+        let mut host = LiveHost {
+            keys: world.keys.clone(),
+            seats,
+            dice: Dice::new(seed),
+            hindsight: Hindsight::new(),
+            recorder: Recorder::new(RecorderOptions::default(), &mut server),
+            recording: Recording::new(RECORDED_FRAMES),
+            sent: Vec::new(),
+        };
+        assert!(server.add_client(PLAYER, &mut host));
+        // From here on the server's tick sends the player nothing, and `flush` does.
+        let budget = server.budget(PLAYER).unwrap();
+        assert!(server.share_budget(PLAYER, budget.clone()));
+        Game { world, server, host, budget, sharing: Sharing::new(), kill_cam: None }
+    }
+
+    /// Runs a frame, and returns what is sent to the player.
+    pub fn tick(&mut self) -> Vec<(Stream, BitBuffer)> {
+        self.bring_back();
+        self.server.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.host);
+        self.bury_the_dead();
+        if let Some(kill_cam) = &mut self.kill_cam {
+            kill_cam.tick(&self.host.recording);
+        }
+        self.flush();
+
+        let mut sent: Vec<_> = std::mem::take(&mut self.host.sent).into_iter().map(|packet| (Stream::Live, packet)).collect();
+        if let Some(kill_cam) = &mut self.kill_cam {
+            sent.extend(std::mem::take(&mut kill_cam.host.sent).into_iter().map(|packet| (Stream::KillCam, packet)));
+        }
+        sent
+    }
+
+    /// Takes in a packet of the player's. One for a kill cam may come after its end.
+    pub fn receive(&mut self, stream: Stream, mut packet: BitBuffer) {
+        match (stream, &mut self.kill_cam) {
+            (Stream::Live, _) => self.server.receive(PLAYER as PeerId, packet),
+            (Stream::KillCam, Some(kill_cam)) => {
+                let _ = kill_cam.server.process(PLAYER as PeerId, &mut packet, &mut kill_cam.host);
+            }
+            (Stream::KillCam, None) => {}
+        }
+    }
+
+    fn bring_back(&mut self) {
+        for i in 0..self.host.seats.len() {
+            let seat = &mut self.host.seats[i];
+            if seat.body.is_some() {
+                continue;
+            }
+            if seat.comes_back_in > 0 {
+                seat.comes_back_in -= 1;
+                continue;
+            }
+            let start = self.host.best_start(&self.world.registry);
+            let seat = &mut self.host.seats[i];
+            let owner = if seat.bot.is_none() { Some(PLAYER) } else { None };
+            if let Some(bot) = &mut seat.bot {
+                *bot = Bot::new(start);
+            } else {
+                self.kill_cam = None;
+            }
+            let middle = arena::facing_toward(start, arena::centre(8, 8));
+            seat.body = Some(self.world.spawn(self.server.schema(), seat.number, start, middle, owner));
+        }
+    }
+
+    /// Takes the soldiers that were shot dead off the field, and starts the player's kill cam if the player is one.
+    fn bury_the_dead(&mut self) {
+        for seat in &mut self.host.seats {
+            let Some(body) = seat.body else { continue };
+            if get(&self.world.registry, &self.world.keys.health, body) != Some(0) {
+                continue;
+            }
+            self.world.remove(body);
+            seat.body = None;
+            seat.comes_back_in = FRAMES_DEAD;
+            if seat.bot.is_none() {
+                let around = self.server.frame();
+                self.kill_cam = Some(KillCam::new(&self.host.recording, around, *self.server.options(), self.budget.clone()));
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let Game { world, server, host, sharing, kill_cam, .. } = self;
+        let room = server.begin_bandwidth_tick(PLAYER);
+        sharing.run(room, &SHARES, |sender, allowance| {
+            if sender == LIVE {
+                return server.flush(&world.registry, PLAYER, allowance, host);
+            }
+            match kill_cam {
+                Some(kill_cam) => kill_cam.server.flush(&kill_cam.world.registry, PLAYER, allowance, &mut kill_cam.host),
+                None => Flushed::default(),
+            }
+        });
+    }
+}
