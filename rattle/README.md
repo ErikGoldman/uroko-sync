@@ -71,6 +71,13 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 **Server**
 - Acknowledgements are taken for the last `max_pending_acks` packets, however many of them are acknowledged already.
   C++ counts only the others, which differs if the number isn't one less than a power of two.
+- An entity is sent until the client acknowledges any update since its last change. In C++ each send counts as a change, so
+  an entity that changed once is sent in every tick for as long as an acknowledgement takes longer than a tick (Experiment
+  15 in `BANDWIDTH_EXPERIMENTS.md`). `server_fixes.patch` mends that.
+- A packet that says nothing any more that the server waits for counts as lost only if a later one was acknowledged. In
+  C++ it counts as lost at once, although it may be on its way. `server_fixes.patch` mends that too.
+- Acknowledging a packet that the server waits for always returns true. In C++ it doesn't if any of its records is out of
+  date, which says nothing about the client.
 - Sending a state gives up the unacknowledged one of 64, 128, … frames before, whose place it takes in the client's
   history. C++ keeps the last 64 that were sent, however old. If an entity is sent rarely, a late acknowledgement can
   then make a baseline of a state that the client has dropped, and the client refuses every later update of the entity
@@ -215,6 +222,11 @@ In the port, latent, fixed here: `Watch::add` resized an id's sync slots to `arc
 are longer, so watching an id for an earlier archetype after a later one would stop the later one's changes from being
 counted. `Watch::new` goes through the archetypes in order, so it never happened. Proving that every archetype's
 components are watched showed it; `add` now only grows the list.
+
+In both, fixed here: an entity that had changed once was sent in every tick, for ever, if its acknowledgement took longer
+than a tick, as it does over any network. Each send marked the entity as changed in that frame, so an acknowledgement of
+an earlier one was never enough. Stating for a proof that a client catches up, and that the server is quiet then, showed
+it. The server difftest couldn't, as it acknowledged every packet before the next tick, and now it doesn't.
 
 In both, made much rarer here: packet ids repeat, and an acknowledgement names a packet only by its id. In C++ the ids
 start again after as many packets as the server waits for, 255 by default, so an acknowledgement that comes later than

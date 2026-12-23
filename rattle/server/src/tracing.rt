@@ -232,6 +232,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// for.
     #[partial]
     pub(crate) fn trace_update(&mut self, client: &Replication, slot: u32, data: FrameId)
+        requires recorded { slot < length client.now.entities.tracked }
         ensures room {
             (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
             × (self.new.buffers.old.records ≡ self.old.buffers.old.records)

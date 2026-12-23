@@ -335,9 +335,12 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
 - **One round trip that comes through is enough** (`one_round_trip_is_enough`, `agreement/specs/Lib.antt`). However much
   was lost before, the next update that the server sends of an entity is later than all that the client has of it, and
   is relative to a state that the client has, so the client can take it in. Once the server hears of that, it has no
-  change up to that frame left to send, and its next update is relative to this one. That the link ever lets an update
-  and its acknowledgement through isn't part of it, of course, nor that the codecs can read the update back, which is
-  the codec's own promise.
+  change up to that frame left to send, and its next update is relative to this one. That the codecs can read the update
+  back is their own promise.
+- **A client catches up** (`a_client_catches_up`, `agreement/specs/Lib.antt`). If an entity stops changing, and one of
+  the updates that are sent of it from then on comes through, as does its acknowledgement, then the client has the
+  entity's last state and the server stops sending it, however much was lost before and in between. That the link lets
+  one through some day isn't part of it, of course.
 - **A change is offered until it is heard** (`Tracked::mark_dirty`, `record_sent`, `acknowledge`, `Flush::run`). An
   entity's change stays unsent, however often it is sent, until the client acknowledges a state from its frame or
   later. In particular, a whole flush leaves every change up to its frame unsent, whether it was written, had no room
@@ -347,14 +350,21 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   with an unsent change is always in the client's queue (`Replication`, its invariant `all_queued`). It isn't part of
   this that the budget is ever enough. An update that is bigger than a packet may be is
   reported and not sent.
+- **The queue and the records agree** (`Replication`, its invariants `all_queued` and `recorded`). Every slot in a client's
+  queue has a record, and every place that a flush comes to is in the queue, so neither look-up can fail.
 - **A number names one entity at a time** (`NetworkIds`, `Destroys::acknowledge`). A client's number for an entity is
   only given to another once it isn't in use, and an acknowledged destroy takes back the destroy of that very name and
   frees its number, and no other. That the client has taken in what it acknowledges is what the point on baselines above
   rests on.
 - **The client counts a number's entities as the server does** (`Names::retire_wire`). If the client's version of a number
   is that of the entity that is gone or already the next one, it is the next one after the destroy, whether or not the
-  client ever heard of the entity, and however often it is told. That it is one of these two rests on the server not
-  using a number again before its destroy is acknowledged, which is by its code and not part of this.
+  client ever heard of the entity, and however often it is told.
+- **Neither side takes an entity for the next one with its number** (`agreement/specs/WireIds.antt`). However updates and
+  destroys are lost, repeated, late or out of order, an update that the client takes in is of the entity that has the
+  number on the server when it is sent, a destroy never takes away a later entity, and a number and version that both
+  sides know mean the same entity. The versions are 32 bits, so this is for a number that is used fewer than 2^32 - 2 times.
+- **Pending destroys are told in turn** (`Destroys::order_into`). A flush goes through every destroy that the client hasn't
+  acknowledged, once each, those first that were last sent longest ago.
 - **An archetype's name fits** (`Schema::archetype_bits`, `write_update_start`). Every archetype that a whole state names
   is one of the schema's, and is written in enough bits to be read back by a side that has as many archetypes.
 - **A peer is one client** (`Clients`). No two clients have the same id or the same peer, and at most one plays on the
@@ -432,25 +442,22 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   sizes; the clock keeps its lags below its buffers' capacities and its time dilation within its limits, whatever
   times it is given; the link's queue stays in the order of delivery.
 
-Only tested, for the server and the client: that a client catches up in the end over a link that keeps losing packets,
-and that a destroyed entity and the next one with its wire id aren't taken for each other.
-
 Only checked at run time, by panics in `#[partial]` functions:
 
 - **That the registry is the schema's.** A server, a client and a schema are handed a registry on each call. They
   assert that it has the components that the schema was made with.
 - **Misuse of the API.** For example: an input when the schema has no input component, a host that asks to predict an
   entity with a component that can't roll back, a priority that is NaN, a time between frames that isn't positive.
-- **Some bookkeeping.** A few of the server's internal tables, such as that a baseline is kept for as long as it is
-  used and the order of the pending destroys, are checked with `expect` where they are used rather than proved to agree.
+- **That the server's tables fit its schema.** The archetype of each slot is one of the schema's, and a frame has as many
+  words as its archetype. The slots and frames don't name the schema they are for, so this is checked where they are used.
+- **Numbers that don't run out in practice.** For example: 2^32 frames, slots or subscribers.
 
 What the proofs rely on, and what they leave out:
 
 - **The trusted base:** the Rattle compiler's front end, its standard library's foreign calls and the operating
   system. A proved program can still abort when it runs out of stack or heap.
 - **Code generation.** The proofs are about the program's semantics, not about the machine code that the backend
-  makes of it. An `-O3` miscompile was found during the port: the high word of a `u64` product came out as 0. See
-  "Toolchain issues" in [`rattle/README.md`](rattle/README.md).
+  makes of it.
 - **Not proved, only tested:** the benchmarks, the differential test drivers, the test crates under `rattle/tests`,
   the components of `sample`, and the C++ trace viewer.
 - **Correct contracts:** a proof shows that the code meets its contract, not that the contract is what you wanted.

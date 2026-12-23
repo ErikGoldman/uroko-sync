@@ -15,7 +15,7 @@ use crate::tracked::Tracked;
 use crate::world::World;
 
 ghost { from Rattle.component.specs use no_reference };
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, length };
 
 /// What the server remembers of one client in order to send it only what it doesn't have.
 #[derive(Drop)]
@@ -30,6 +30,7 @@ pub(crate) struct Replication {
     /// The last frame that this client was flushed in, or 0.
     flushed_in: u32,
     ghost all_queued: { specs.AllQueued entities },
+    ghost recorded: { specs.AreRecorded entities },
 }
 
 /// One client's records of the replicated entities, by slot.
@@ -182,6 +183,7 @@ impl Replication {
 impl Entities {
     pub fn grow(&mut self, slots: usize)
         ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+        ensures recorded { specs.AreRecorded self.old → specs.AreRecorded self.new }
     {
         for _ in self.tracked.len()..slots {
             self.tracked.push(Tracked::new());
@@ -189,30 +191,31 @@ impl Entities {
         self.names.grow(slots);
     }
 
-    /// The record of a slot. Panics if there is none.
-    #[partial]
     pub fn tracked(&self, slot: u32) -> &Tracked
+        requires { slot < length self.now.tracked }
         ensures { get_elem? self.now.tracked slot ≡ Some result.now }
     {
-        self.tracked.get(slot as usize).expect("each slot has a record")
+        &self.tracked[slot as usize]
     }
 
-    #[partial]
     pub fn tracked_mut(&mut self, slot: u32) -> &mut Tracked
+        requires { slot < length self.old.tracked }
         ensures lends {
             (get_elem? self.old.tracked slot ≡ Some result.old) × (get_elem? self.new.tracked slot ≡ Some result.new)
         }
         ensures others {
             (other : ℕ) → (other ≡ slot → ⊥) → get_elem? self.new.tracked other ≡ get_elem? self.old.tracked other
         }
+        ensures count { length self.new.tracked ≡ length self.old.tracked }
         ensures queue { self.new.queue ≡ self.old.queue }
         ensures names { self.new.names ≡ self.old.names }
     {
-        self.tracked.get_mut(slot as usize).expect("each slot has a record")
+        &mut self.tracked[slot as usize]
     }
 
     pub fn mark_dirty(&mut self, slot: u32, frame: u32, frames: &FramePool)
         ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+        ensures recorded { specs.AreRecorded self.old → specs.AreRecorded self.new }
     {
         let Some(tracked) = self.tracked.get_mut(slot as usize) else {
             return;
@@ -237,6 +240,7 @@ impl Entities {
         }
         ensures frames { specs.KeepsOrDrops frames.old frames.new }
         ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+        ensures recorded { specs.AreRecorded self.old → specs.AreRecorded self.new }
     {
         match self.tracked.get_mut(slot as usize) {
             Some(tracked) => tracked.acknowledge(frame, frames),
@@ -254,6 +258,7 @@ impl Entities {
     pub fn unlist_sent(&mut self)
         ensures tracked { self.new.tracked ≡ self.old.tracked }
         ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+        ensures recorded { specs.AreRecorded self.old → specs.AreRecorded self.new }
     {
         let tracked = &self.tracked;
         self.queue.retain(|slot| is_queued(tracked, slot));
@@ -261,6 +266,7 @@ impl Entities {
 
     pub fn add_cue(&mut self, slot: u32, frame: u32, expires: u32, kind: u16, value: &BitBuffer)
         ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+        ensures recorded { specs.AreRecorded self.old → specs.AreRecorded self.new }
     {
         let Some(tracked) = self.tracked.get_mut(slot as usize) else {
             return;
@@ -272,6 +278,7 @@ impl Entities {
     pub fn expire_cues(&mut self, frame: u32)
         ensures unsent { (at : ℕ) → specs.StaysUnsent at self.old.tracked self.new.tracked }
         ensures queued { specs.AllQueued self.old → specs.AllQueued self.new }
+        ensures recorded { specs.AreRecorded self.old → specs.AreRecorded self.new }
     {
         for i in 0..self.with_cues.listed.len() {
             if let Some(tracked) = self.tracked.get_mut(self.with_cues.listed[i] as usize) {

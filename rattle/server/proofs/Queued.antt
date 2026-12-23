@@ -11,14 +11,14 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
 from Rattle.core.specs.Sequences.Slice use GetsOr, IsKept, LendsAt
 from Rattle.server.crate.proofs.Frames use some_same
 from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
-from Rattle.server.specs use AllQueued, EachQueued
+from Rattle.server.specs use AllQueued, AreRecorded, EachQueued
 from Rattle.storage.specs.Lists use is_some, place_of
 from Rattle.server.types use tracked-Tracked as Tracked
 from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 from RattleOwnership.References use MutValue
-from native.List use get_elem?
+from native.List use get_elem?, length-append, length-set
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 -- Only one record changed, and it isn't queued unless it was.
@@ -52,6 +52,14 @@ pub lent_records : {old new : List Tracked} {listed : List ℕ} (whole : MutValu
 lent_records {listed} whole slot gotten gets before after no_more each =
     subst (λ it. EachQueued it listed) after
       (lent_queued whole slot gotten gets no_more (subst (λ it. EachQueued it listed) (sym before) each))
+
+-- Lending one of them leaves as many records.
+pub lent_count : {old new : List Tracked} (whole : MutValue (List Tracked)) (slot : ℕ) (gotten : Option (MutValue Tracked))
+    → GetsOr (slot < length whole.old) (LendsAt whole slot) (IsKept whole) gotten → whole.old ≡ old → whole.new ≡ new
+    → length new ≡ length old
+lent_count whole slot None (_, same) before after = ap length (sym after ∙ same ∙ before)
+lent_count whole slot (Some part) (_, (_, written)) before after =
+    ap length (sym after ∙ written) ∙ length-set whole.old slot part.new ∙ ap length before
 
 last_or_before : (records : List Tracked) (more : Tracked) (slot : ℕ) (tracked : Tracked)
     → get_elem? (records ++ [ more ]) slot ≡ Some tracked → (get_elem? records slot ≡ Some tracked) ⊎ (tracked ≡ more)
@@ -110,9 +118,12 @@ mod _ {𝓁} where
           (λ part is queued. grind (known.end-tracked, some_same (sym is ∙ known.in-Some.is), queued)) all)
 
   pub replication-impl-Entities-grow-loop-self-preserved : needs.replication-impl-Entities-grow-loop-self-preserved-goal {𝓁}
-  replication-impl-Entities-grow-loop-self-preserved known all =
-      subst (λ it. EachQueued it known.args.self.old.queue.listed) (sym known.push.ensures.value)
-        (pushed_queued known.loop-self.self-tracked known.new.result known.new.ensures.queued (known.loop-self.invariant all))
+  replication-impl-Entities-grow-loop-self-preserved known =
+      (λ all. subst (λ it. EachQueued it known.args.self.old.queue.listed) (sym known.push.ensures.value)
+          (pushed_queued known.loop-self.self-tracked known.new.result known.new.ensures.queued (known.loop-self.invariant.0 all)),
+        λ recorded slot there.
+          let before = known.loop-self.invariant.1 recorded slot there in
+          omega only (before, ap length known.push.ensures.value ∙ length-append known.loop-self.self-tracked [ known.new.result ]))
 
   pub replication-impl-Replication-destroy-invariant_of-self-2 : needs.replication-impl-Replication-destroy-invariant_of-self-2-goal {𝓁}
   replication-impl-Replication-destroy-invariant_of-self-2 known = record {
@@ -120,17 +131,23 @@ mod _ {𝓁} where
       known.deref_mut.ensures.before known.deref_mut.ensures.after
       (λ part is queued. absurd (grind (known.clear.ensures.queued, some_same (sym is ∙ known.in-Some.is), queued)))
       known.ranges.self-invariant.all_queued;
+    recorded = λ slot there. subst (λ n. slot < n)
+      (sym (lent_count known.deref_mut.result known.args.slot known.get_mut-tracked.result known.get_mut-tracked.ensures.value
+        known.deref_mut.ensures.before known.deref_mut.ensures.after))
+      (known.ranges.self-invariant.recorded slot there);
   }
 
   pub replication-impl-Replication-release_frames-loop-slot-preserved : needs.replication-impl-Replication-release_frames-loop-slot-preserved-goal {𝓁}
   replication-impl-Replication-release_frames-loop-slot-preserved known =
-      lent_records known.deref_mut.result known.loop-slot.slot known.get_mut.result known.get_mut.ensures.value
+      (lent_records known.deref_mut.result known.loop-slot.slot known.get_mut.result known.get_mut.ensures.value
         known.deref_mut.ensures.before known.deref_mut.ensures.after
         (λ part is queued. elim known.after-match-get_mut.branch [
           | inl way ↦ absurd (grind (way.clear.ensures.queued, some_same (sym is ∙ way.in-Some.is), queued))
           | inr way ↦ absurd (grind only (way.in-None.is, is))
           ])
-        known.loop-slot.invariant
+        known.loop-slot.invariant.0,
+        lent_count known.deref_mut.result known.loop-slot.slot known.get_mut.result known.get_mut.ensures.value
+          known.deref_mut.ensures.before known.deref_mut.ensures.after ∙ known.loop-slot.invariant.1)
 
   pub replication-is_queued-returns : needs.replication-is_queued-returns-goal {𝓁}
   replication-is_queued-returns known entry there =

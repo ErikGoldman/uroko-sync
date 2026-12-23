@@ -9,7 +9,7 @@ from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.crate.proofs.SendQueue use lower_after
 from Rattle.server.crate.proofs.Unsent use at_frame, stays_and_stays
-from Rattle.server.specs use ComesBefore, StaysUnsent, TookFirst, place_in
+from Rattle.server.specs use places_in, ComesBefore, StaysUnsent, TookFirst, place_in
 from Rattle.server.types use send_queue-SendQueue as SendQueue
 from Rattle.std.contracts use
     collections-binary_heap-BinaryHeap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
@@ -49,20 +49,21 @@ mod _ {𝓁}
   pub flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved :
       needs.flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved-goal {𝓁}
   flush-impl-Flush-a-C-Q-H-T-write_updates-loop-self-preserved generics known =
-      let (same_queue, _, options, took, same_frame, stays) = known.loop-self.invariant in
+      let (same_queue, _, options, took, within, same_frame, stays) = known.loop-self.invariant in
       let start = known.args.self.old.buffers.old.candidates in
       let (first, _, taking, longest) = known.pop.ensures.longest known.in-Some.field-0 known.in-Some.is in
       let writes = known.write_entity.ensures in
       (writes.queue ∙ same_queue, writes.room, writes.options ∙ options,
         subst (TookFirst start) (sym writes.same_run.0)
           (took_another start known.loop-self.self.buffers.old.candidates known.borrow-pop.new first taking longest took),
+        λ place left. within place (known.pop.ensures.fewer place (subst (λ it. Mem place (places_in it)) writes.same_run.0 left)),
         writes.same_run.1 ∙ same_frame,
         stays_and_stays stays (at_frame same_frame writes.unsent))
 
   pub flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first :
       needs.flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first-goal {𝓁}
   flush-impl-Flush-a-C-Q-H-T-write_updates-returns-clause-longest_first generics known =
-      let (_, _, _, took, _, _) = known.loop-self.invariant in
+      let (_, _, _, took, _, _, _) = known.loop-self.invariant in
       let start = known.args.self.old.buffers.old.candidates in
       elim known.after-loop-self.branch [
         | inl way ↦

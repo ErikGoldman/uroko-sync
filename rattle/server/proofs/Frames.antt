@@ -5,8 +5,8 @@ mod Frames ⦃this_target : ThisTarget⦄ where
 
 use Rattle.server.crate.needs as needs
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ,
-    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Rattle.server.specs use AreUnused, Distinct, KeepsNamed, KeepsOrDrops, Pooled, UsedLive, content_of, frame_in,
     has_passed
 from Rattle.server.types use frames-FrameId as FrameId, frames-FramePool as FramePool, frames-PooledFrame as PooledFrame
@@ -456,3 +456,17 @@ pub frames-impl-FramePool-release-in_bounds-value {𝓁} : needs.frames-impl-Fra
 frames-impl-FramePool-release-in_bounds-value known =
     let (_, (_, there, _, _)) = known.place_of-place.ensures.value known.in-Some.field-0 known.in-Some.is in
     grind (at_bound known.args.self.old.frames known.in-Some.field-0 there, known.deref_mut-pooled.ensures.before)
+
+-- A frame that an id names is in the pool.
+at_place : (found : Option PooledFrame) (id : FrameId) (it : Pooled)
+    → elim found [ | Some it ↦ cond (eqb it.life id.life && not (eqb it.references 0)) (Some (content_of it)) None | None ↦ None ] ≡ Some it
+    → (one : PooledFrame) × (found ≡ Some one)
+at_place None _ _ never = absurd (grind only never)
+at_place (Some one) _ _ _ = (one, refl)
+
+pub frames-impl-FramePool-state_of-in_bounds-value {𝓁} : needs.frames-impl-FramePool-state_of-in_bounds-value-goal {𝓁}
+frames-impl-FramePool-state_of-in_bounds-value known =
+    let (it, named) = known.requires in
+    let (_, there) = at_place (get_elem? known.args.self.now.frames known.args.id.place) known.args.id it named in
+    subst (λ list. known.args.id.place < length list) (sym known.deref.ensures.value)
+      (at_bound known.args.self.now.frames known.args.id.place there)

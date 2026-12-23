@@ -497,3 +497,24 @@ had its turn by then. If the budget keeps bytes, live also sends what was left o
 loses them for good in the last two cases. While both servers are busy, each has its share as before.
 
 Conclusion: accepted.
+
+## Experiment 15: An Entity That Settled Isn't Sent Again
+
+Rationale: every send of an entity counted as its last change, so only an acknowledgement of the very last send made the
+server stop. With a round trip of more than a tick there always was a later one, and an entity that had changed once was
+sent in every tick. Now an acknowledgement of any update since the entity's last real change is enough. What is sent of it
+in the meantime, before the first acknowledgement comes, stays as it was: that repeats a change in case it is lost.
+
+200 entities, each of which changes every so many ticks, and acknowledgements that come 6 ticks after the update. A probe
+in `tests/server` counted the bytes of all updates over 600 ticks, for one client, with a budget that never runs out:
+
+| Changes every | Bytes a tick, before | Now |
+|---|---|---|
+| 1 or 4 ticks | 999 | 999 (every entity has changed since the last acknowledgement) |
+| 20 ticks | 743 | 374 |
+| 60 ticks | 650 | 223 |
+| 600 ticks | 609 | 55 |
+
+`ball_stress`, in which everything always moves, sends the same bytes as before.
+
+Conclusion: accepted. Most entities of a game are still most of the time.

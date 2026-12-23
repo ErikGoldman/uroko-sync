@@ -27,6 +27,10 @@ impl SlotSet {
         ensures stays {
             (other : ℕ) → is_some (place_of self.old.listed other) ≡ true → is_some (place_of self.new.listed other) ≡ true
         }
+        ensures no_other {
+            (other : ℕ) → is_some (place_of self.new.listed other) ≡ true
+            → (is_some (place_of self.old.listed other) ≡ true) ⊎ (other ≡ slot)
+        }
     {
         let place = slot as usize;
         while self.is_listed.len() <= place {
@@ -60,6 +64,9 @@ impl SlotSet {
         ensures {
             (slot : ℕ) → is_some (place_of self.old.listed slot) ≡ true
             → (is_some (place_of self.new.listed slot) ≡ true) ⊎ F-Fn.post keep slot false
+        }
+        ensures fewer {
+            (slot : ℕ) → is_some (place_of self.new.listed slot) ≡ true → is_some (place_of self.old.listed slot) ≡ true
         }
     {
         std::mem::swap(&mut self.listed, &mut self.spare);

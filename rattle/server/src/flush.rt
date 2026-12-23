@@ -134,6 +134,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         ensures ranks {
             specs.RankedByWaits client.new.entities.names client.new.entities.queue.listed client.new.entities.tracked self.new.buffers.old.candidates
         }
+        ensures queued { specs.AllBefore (specs.places_in self.new.buffers.old.candidates) (length client.new.entities.queue.listed) }
         ensures frame { self.new.frame ≡ self.old.frame }
     {
         self.buffers.candidates.clear();
@@ -161,6 +162,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// every tick.
     #[partial]
     fn priority_of(&mut self, client: &mut Replication, slot: u32) -> f32
+        requires recorded { slot < length client.old.entities.tracked }
         ensures room {
             (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
             × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
@@ -203,6 +205,10 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         ensures same_run {
             (self.new.frame ≡ self.old.frame) × (client.new.entities.tracked ≡ client.old.entities.tracked)
         }
+        ensures queues {
+            (client.new.entities.queue ≡ client.old.entities.queue)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates)
+        }
     {
         let width = self.options.protocol.network_ids();
         let mut order = std::mem::take(&mut self.buffers.destroy_order);
@@ -228,6 +234,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
 
     #[partial]
     fn write_updates(&mut self, client: &mut Replication, flushed: &mut Flushed)
+        requires queued { specs.AllBefore (specs.places_in self.old.buffers.old.candidates) (length client.old.entities.queue.listed) }
         requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
         ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
         ensures options { self.new.options ≡ self.old.options }
@@ -242,7 +249,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         let mut refusals: usize = 0;
         // Each place comes out once and the queue stays as it is, so no entity is written twice.
         while let Some(place) = self.buffers.candidates.pop() {
-            let slot = *client.entities.queue.listed.get(place).expect("candidates are queued");
+            let slot = client.entities.queue.listed[place];
             if self.write_entity(client, slot) == Outcome::NoBudget {
                 flushed.stopped_for_budget = true;
                 refusals = refusals.saturating_add(1);
@@ -256,6 +263,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// Adds the entity's update to the records, unless it doesn't fit or there is nothing to say of it.
     #[partial]
     fn write_entity(&mut self, client: &mut Replication, slot: u32) -> Outcome
+        requires recorded { slot < length client.old.entities.tracked }
         requires room { specs.AreSendable self.old.options.now self.old.remaining self.old.buffers.old.records }
         ensures room { specs.AreSendable self.new.options.now self.new.remaining self.new.buffers.old.records }
         ensures options { self.new.options ≡ self.old.options }
@@ -326,6 +334,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
 
     #[partial]
     fn add_update(&mut self, client: &mut Replication, slot: u32, id: FrameId)
+        requires recorded { slot < length client.old.entities.tracked }
         requires room {
             specs.Fits self.old.options.now self.old.remaining
               (length self.old.buffers.old.records.bits + length self.old.buffers.old.update.bits)
@@ -370,6 +379,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// acknowledges some destroys.
     #[partial]
     fn serialize(&mut self, client: &mut Replication, slot: u32) -> Option<FrameId>
+        requires recorded { slot < length client.old.entities.tracked }
         ensures room {
             (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
             × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
@@ -399,7 +409,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         let id = self.world.slots.get(slot).archetype;
         let archetype = self.schema.archetype(id).expect("a slot's archetype is the schema's");
         let width = self.options.protocol.network_ids();
-        let state = self.world.frames.view(data).expect("the frame was just made");
+        let state = self.world.frames.state_of(data);
         assert!(state.words.len() == archetype.words(), "a frame has its archetype's words");
         let known = baseline_for(&self.world.frames, baseline, state);
         if let Some(known) = known {

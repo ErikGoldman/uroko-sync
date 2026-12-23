@@ -16,6 +16,13 @@ pub mod NetworkIds
 pub mod Destroys
 pub mod Names
 pub mod Offers
+pub from Frames use frames-impl-FramePool-state_of-in_bounds-value
+pub from SlotSet use slot_set-impl-SlotSet-add-returns-clause-no_other, slot_set-impl-SlotSet-retain-returns-clause-fewer
+pub from Records use
+    replication-impl-Entities-tracked_mut-returns-clause-lends, replication-impl-Entities-tracked_mut-returns-clause-others
+pub from Offers use
+    flush-impl-Flush-a-C-Q-H-T-collect_updates-tracked-requires,
+    flush-impl-Flush-a-C-Q-H-T-write_updates-write_entity-requires-clause-recorded
 pub mod PendingCues
 pub mod Records
 pub mod Queued
@@ -122,8 +129,6 @@ pub from PendingCues use
     pending_cues-impl-PendingCues-add-returns, pending_cues-impl-PendingCues-retain-returns-clause-keeps,
     pending_cues-impl-PendingCues-retain-returns-clause-drops
 pub from Records use
-    replication-impl-Entities-tracked_mut-returns-clause-lends,
-    replication-impl-Entities-tracked_mut-returns-clause-others,
     replication-impl-Entities-acknowledge-returns-clause-fewer,
     replication-impl-Entities-acknowledge-returns-clause-hears,
     replication-impl-Entities-acknowledge-returns-clause-others

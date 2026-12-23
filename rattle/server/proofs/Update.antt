@@ -85,9 +85,9 @@ flush-impl-Flush-a-C-Q-H-T-serialize-returns-clause-says generics known id track
     let made = known.in_ok-data.field-0 in
     let is_made : made ≡ id = some_same is in
     let (it, named, at) = known.frame_for-data.ensures.of_frame made known.in_ok-data.is in
-    let state = known.expect-state.result in
+    let state = known.state_of-state.result in
     let state_is : state ≡ view_of it.state =
-          some_same (sym known.expect-state.ensures.value ∙ known.view.ensures.value ∙ ap (mapped (λ (one : Pooled). view_of one.state)) named) in
+          known.state_of-state.ensures.value it named in
     let about : About = record {
           wire_id = known.in-Some.field-0; width = known.network_ids-width.result; archetype_id = known.get-id.result.now.archetype;
           archetype_bits = known.archetype_bits.result;

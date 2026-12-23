@@ -7,7 +7,7 @@ use Rattle.server.crate.needs as needs
 from RattleGenerated.Prelude use List, Some, inl, inr, length, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.core.specs.Sequences.Slice use GetsOr, IsKept, LendsAt
 from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
-from Rattle.server.crate.proofs.Queued use lent_records
+from Rattle.server.crate.proofs.Queued use lent_count, lent_records
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.server.crate.proofs.Frames use some_same
 from Rattle.server.specs use IsUnsent, StaysUnsent
@@ -64,4 +64,7 @@ mod _ {𝓁} where
           (λ part is queued. elim known.after-match-get_mut.branch [
             | inl way ↦ grind (way.end-tracked, way.in-Some.is, is, queued)
             | inr way ↦ absurd (grind only (way.in-None.is, is))
-            ]) (known.loop-i.invariant.1 all))
+            ]) (known.loop-i.invariant.1 all),
+        λ recorded slot there. subst (λ n. slot < n)
+          (sym (lent_count whole _ known.get_mut.result gets known.deref_mut.ensures.before known.deref_mut.ensures.after))
+          (known.loop-i.invariant.2 recorded slot there))

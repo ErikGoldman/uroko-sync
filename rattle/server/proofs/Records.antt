@@ -33,17 +33,16 @@ pub replication-impl-Entities-tracked_mut-returns-clause-others {𝓁} :
     needs.replication-impl-Entities-tracked_mut-returns-clause-others-goal {𝓁}
 replication-impl-Entities-tracked_mut-returns-clause-others known other apart =
     ap (λ it. get_elem? it.tracked other) known.end-self ∙ ap (λ it. get_elem? it other) (sym known.deref_mut.ensures.after)
-    ∙ kept_elsewhere known.deref_mut.result known.args.slot other known.get_mut.result known.get_mut.ensures.value apart
+    ∙ ap (λ it. get_elem? it other) known.end-value ∙ at_set_other known.deref_mut.result.old known.args.slot other _ apart
     ∙ ap (λ it. get_elem? it other) known.deref_mut.ensures.before
 
 pub replication-impl-Entities-tracked_mut-returns-clause-lends {𝓁} :
     needs.replication-impl-Entities-tracked_mut-returns-clause-lends-goal {𝓁}
 replication-impl-Entities-tracked_mut-returns-clause-lends known =
-    let (was, now) = lent_at known.deref_mut.result known.args.slot known.get_mut.result known.expect.result
-          known.get_mut.ensures.value known.expect.ensures.value in
-    (ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.before) ∙ was,
+    (ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.before) ∙ known.element-value.is,
       ap (λ it. get_elem? it.tracked known.args.slot) known.end-self
-        ∙ ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.after) ∙ now)
+        ∙ ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.after ∙ known.end-value)
+        ∙ at_set_same known.deref_mut.result.old known.args.slot _ (at_bound known.deref_mut.result.old known.args.slot known.element-value.is))
 
 pub replication-impl-Entities-acknowledge-returns-clause-fewer {𝓁} :
     needs.replication-impl-Entities-acknowledge-returns-clause-fewer-goal {𝓁}

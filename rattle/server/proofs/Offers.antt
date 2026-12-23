@@ -6,19 +6,21 @@ mod Offers ⦃this_target : ThisTarget⦄ where
 use Rattle.server.crate.needs as needs
 use std.List.Perm
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, Some, [], inl, inr, refl, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, Some, [], inl, inr, length, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.crate.proofs.Frames use some_same
 from Rattle.server.crate.proofs.Unsent use at_frame, one_stays, stays_and_stays
 from Rattle.server.crate.proofs.Queued use one_queued
-from Rattle.server.specs use EachQueued, AllBefore, IsHeldBack, IsUnsent, OffersUpTo, is_referred_to, RankedByWaits, Waited, place_in, places_in, wait_compared
-from Rattle.server.types use names-Names as ClientNames, send_queue-SendQueue as SendQueue, tracked-Tracked as Tracked
+from Rattle.server.specs use AreRecorded, EachQueued, AllBefore, IsHeldBack, IsUnsent, OffersUpTo, is_referred_to, RankedByWaits, Waited, place_in, places_in, wait_compared
+from Rattle.server.types use names-Names as ClientNames, replication-Entities as Entities, send_queue-SendQueue as SendQueue, tracked-Tracked as Tracked
 from Rattle.std.contracts use
     collections-binary_heap-BinaryHeap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
     string-String-read-Hidden
-from Rattle.storage.specs.Lists use IsIn, NoneTwice
+from Rattle.server.crate.proofs.SlotSet use is_some-one_further
+from Rattle.storage.specs.Lemmas.Lists use eqb_itself
+from Rattle.storage.specs.Lists use IsIn, NoneTwice, is_some, place_of
 from RattleLanguage.Target use address_space
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt
@@ -30,6 +32,16 @@ is_in : (list : List ℕ) (place slot : ℕ) → get_elem? list place ≡ Some s
 is_in [] _ _ found = absurd (grind only found)
 is_in (first ∷ _) zero slot found = inl (some_same (sym found))
 is_in (_ ∷ rest) (suc place) slot found = inr (is_in rest place slot found)
+
+placed : (list : List ℕ) (slot : ℕ) → IsIn slot list → is_some (place_of list slot) ≡ true
+placed [] _ there = absurd there
+placed (first ∷ rest) slot (inl here) = grind (eqb_itself slot, here)
+placed (first ∷ rest) slot (inr there) = grind (placed rest slot there, is_some-one_further (place_of rest slot))
+
+-- Every slot in a client's queue has a record.
+pub has_record : (entities : Entities) (place slot : ℕ) → AreRecorded entities → get_elem? entities.queue.listed place ≡ Some slot
+    → slot < length entities.tracked
+has_record entities place slot recorded found = recorded slot (placed entities.queue.listed slot (is_in entities.queue.listed place slot found))
 
 -- A list that has nothing twice has a slot at one place.
 one_place : (list : List ℕ) (place other slot : ℕ) → NoneTwice list → get_elem? list place ≡ Some slot → get_elem? list other ≡ Some slot
@@ -101,7 +113,7 @@ flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-2 generics known =
     let names = known.args.client.old.entities.names in
     let after = known.borrow-priority_of.new.entities in
     let decided = known.priority_of-priority.ensures in
-    let (before, same_queue, offers, same_frame, stays, same_names, ranked, _) = known.loop-i.invariant in
+    let (before, same_queue, offers, same_frame, stays, same_names, ranked, _, _) = known.loop-i.invariant in
     let next : (i + 1) % address_space known.target ≡ i + 1 =
           mod-eq_of_lt (omega (known.loop-i-test.is, known.min.range)) in
     let there : get_elem? known.deref.result.now i ≡ Some slot = grind (known.get-slot.ensures.value, known.in-Some.is) in
@@ -132,7 +144,8 @@ flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-2 generics known =
       subst (RankedByWaits names listed after.tracked) same_ranks
         (still_ranked names listed known.loop-i.client.entities.tracked after.tracked known.loop-i.self.buffers.old.candidates i slot
           known.ranges.client-entities-queue-invariant.once at_i before decided.others ranked),
-      known.ranges-returned-client.client-invariant.all_queued)
+      known.ranges-returned-client.client-invariant.all_queued,
+      known.ranges-returned-client.client-invariant.recorded)
 
 pub flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-init {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
@@ -145,7 +158,7 @@ flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-init generics known =
     let nothing = known.clear.ensures.value in
     (nothing, refl, λ place slot tracked below. absurd (omega only below), refl, (λ slot tracked found unsent within. (tracked, found, unsent, within)), refl,
       λ rank there. absurd (omega only (nothing (place_in rank) (mem-map.1 ∣ (rank, there, refl) ∣₁))),
-      known.ranges.client-invariant.all_queued)
+      known.ranges.client-invariant.all_queued, known.ranges.client-invariant.recorded)
 
 pub flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3 {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
@@ -163,7 +176,7 @@ flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3 generics known =
     let after = known.borrow-tracked_mut.new in
     let before_places = places_in known.loop-i.self.buffers.old.candidates in
     let after_places = places_in known.borrow-add.new in
-    let (before, same_queue, offers, same_frame, stays, same_names, ranked, _) = known.loop-i.invariant in
+    let (before, same_queue, offers, same_frame, stays, same_names, ranked, _, _) = known.loop-i.invariant in
     let next : (i + 1) % address_space known.target ≡ i + 1 =
           mod-eq_of_lt (omega (known.loop-i-test.is, known.min.range)) in
     let there : get_elem? known.deref.result.now i ≡ Some slot = grind (known.get-slot.ensures.value, known.in-Some.is) in
@@ -203,4 +216,30 @@ flush-impl-Flush-a-C-Q-H-T-collect_updates-loop-i-preserved-3 generics known =
       subst (EachQueued after.tracked) (ap (λ it. it.listed) (sym known.tracked_mut-tracked.ensures.queue))
         (one_queued slot known.tracked_mut-tracked.result.old known.tracked_mut-tracked.result.new
           known.tracked_mut-tracked.ensures.lends.0 known.tracked_mut-tracked.ensures.lends.1 known.tracked_mut-tracked.ensures.others
-          (λ queued. grind (known.end-tracked, queued)) known.ranges-returned-client.client-invariant.all_queued))
+          (λ queued. grind (known.end-tracked, queued)) known.ranges-returned-client.client-invariant.all_queued),
+      λ other there. grind (known.tracked_mut-tracked.ensures.count, known.tracked_mut-tracked.ensures.queue,
+        known.ranges-returned-client.client-invariant.recorded other (subst (λ it. is_some (place_of it.listed other) ≡ true) known.tracked_mut-tracked.ensures.queue there)))
+
+pub flush-impl-Flush-a-C-Q-H-T-collect_updates-tracked-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.flush-impl-Flush-a-C-Q-H-T-collect_updates-tracked-requires-goal {𝓁}
+flush-impl-Flush-a-C-Q-H-T-collect_updates-tracked-requires generics known =
+    let (_, _, _, _, _, _, _, _, recorded) = known.loop-i.invariant in
+    has_record known.loop-i.client.entities known.loop-i.i known.in-Some.field-0.now recorded
+      (ap (λ it. get_elem? it known.loop-i.i) (sym known.deref.ensures.value) ∙ grind (known.get-slot.ensures.value, known.in-Some.is))
+
+pub flush-impl-Flush-a-C-Q-H-T-write_updates-write_entity-requires-clause-recorded {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.flush-impl-Flush-a-C-Q-H-T-write_updates-write_entity-requires-clause-recorded-goal {𝓁}
+flush-impl-Flush-a-C-Q-H-T-write_updates-write_entity-requires-clause-recorded generics known =
+    has_record known.loop-self.client.entities known.in-Some.field-0 known.element-value.value
+      known.ranges-loop-self.client-invariant.recorded
+      (ap (λ it. get_elem? it known.in-Some.field-0) (sym known.deref-slot.ensures.value) ∙ known.element-value.is)

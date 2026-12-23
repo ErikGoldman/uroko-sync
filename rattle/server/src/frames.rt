@@ -150,6 +150,14 @@ impl FramePool {
         }
     }
 
+    /// The state of a frame that is still there.
+    pub fn state_of(&self, id: FrameId) -> FrameView<'_>
+        requires { (it : _) × (specs.frame_in self.now id ≡ Some it) }
+        ensures { (it : _) → specs.frame_in self.now id ≡ Some it → result ≡ specs.view_of it.state }
+    {
+        self.frames[id.place as usize].data.view()
+    }
+
     /// Does nothing if the id names no frame any more.
     pub fn retain(&mut self, id: FrameId)
         ensures { specs.KeepsNamed self.old self.new }

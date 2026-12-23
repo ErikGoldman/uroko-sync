@@ -27,7 +27,7 @@ from Rattle.std.contracts use string-String-read-Hidden, collections-binary_heap
     collections-hash_map-map-HashMap-read-Hidden
 from native.List use drop, get_elem?, get_or, length-map
 from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of
-from Rattle.server.specs use SlotsHoldNames, AllQueued, EachQueued, StaysUnsent, TookFirst, AreSendable, IsPeerAt, CanSend, RankedByWaits,
+from Rattle.server.specs use SlotsHoldNames, AllQueued, AreRecorded, EachQueued, StaysUnsent, TookFirst, AreSendable, IsPeerAt, CanSend, RankedByWaits,
     HasWhatWasMade, inputs_bits, unread, AllBefore, OffersUpTo, places_in, append, KeepsOrDrops, Announced,
     ArrivedUpTo, Released, Distinct, Entity, Holds, marked_indices, slot_of_index, ComponentsWatched, TagsWatched,
     WatchesUpTo, Counted, CountsDirty, IsListed, Keeps, Notes, SameShape, archetypes_of, sends
@@ -91,7 +91,8 @@ slot_set-impl-SlotSet-retain generics = record {
   loop-slot = λ now. NoneTwice (now.self.old.listed ++ now.slot-iterator)
     × ((k : ℕ) → get_or now.self.old.is_listed k false ≡ is_some (place_of (now.self.old.listed ++ now.slot-iterator) k))
     × ((k : ℕ) → is_some (place_of now.args.self.old.listed k) ≡ true
-      → (is_some (place_of (now.self.old.listed ++ now.slot-iterator) k) ≡ true) ⊎ generics.F-Fn.post now.keep k false);
+      → (is_some (place_of (now.self.old.listed ++ now.slot-iterator) k) ≡ true) ⊎ generics.F-Fn.post now.keep k false)
+    × ((k : ℕ) → is_some (place_of (now.self.old.listed ++ now.slot-iterator) k) ≡ true → is_some (place_of now.args.self.old.listed k) ≡ true);
 }
 
 abbrev pub subscribers-impl-Subscribers-add {𝓁} : subscribers-impl-Subscribers-add-given {𝓁, _}
@@ -325,7 +326,7 @@ flush-impl-Flush-a-C-Q-H-T-collect_updates generics = record {
     × StaysUnsent now.args.self.old.frame now.args.client.old.entities.tracked now.client.old.entities.tracked
     × (now.client.old.entities.names ≡ now.args.client.old.entities.names)
     × RankedByWaits now.args.client.old.entities.names now.args.client.old.entities.queue.listed now.client.old.entities.tracked now.self.old.buffers.old.candidates
-    × AllQueued now.client.old.entities;
+    × AllQueued now.client.old.entities × AreRecorded now.client.old.entities;
 }
 
 abbrev pub flush-impl-Flush-a-C-Q-H-T-write_updates {𝓁} :
@@ -341,6 +342,7 @@ flush-impl-Flush-a-C-Q-H-T-write_updates generics = record {
     × AreSendable now.self.old.options.now now.self.old.remaining now.self.old.buffers.old.records
     × (now.self.old.options ≡ now.args.self.old.options)
     × TookFirst now.args.self.old.buffers.old.candidates now.self.old.buffers.old.candidates
+    × AllBefore (places_in now.self.old.buffers.old.candidates) (length now.args.client.old.entities.queue.listed)
     × (now.self.old.frame ≡ now.args.self.old.frame)
     × StaysUnsent now.args.self.old.frame now.args.client.old.entities.tracked now.client.old.entities.tracked;
 }
@@ -367,7 +369,9 @@ flush-impl-Flush-a-C-Q-H-T-write_destroys generics = record {
     × (now.self.old.options ≡ now.args.self.old.options)
     × (now.self.old.frame ≡ now.args.self.old.frame)
     × (now.client.old.entities.tracked ≡ now.args.client.old.entities.tracked)
-    × AllQueued now.client.old.entities
+    × (now.client.old.entities.queue ≡ now.args.client.old.entities.queue)
+    × (now.self.old.buffers.old.candidates ≡ now.args.self.old.buffers.old.candidates)
+    × AllQueued now.client.old.entities × AreRecorded now.client.old.entities
     × ((at place : ℕ) → get_elem? now.order at ≡ Some place → place < length now.client.old.entities.names.destroys.pending);
 }
 
@@ -380,17 +384,18 @@ destroys-impl-Destroys-order_into = record {
 abbrev pub replication-impl-Entities-expire_cues {𝓁} : replication-impl-Entities-expire_cues-given {𝓁, _}
 replication-impl-Entities-expire_cues = record {
   loop-i = λ now. ((at : ℕ) → StaysUnsent at now.args.self.old.tracked now.self.old.tracked)
-    × (AllQueued now.args.self.old → AllQueued now.self.old);
+    × (AllQueued now.args.self.old → AllQueued now.self.old)
+    × (AreRecorded now.args.self.old → AreRecorded now.self.old);
 }
 
 abbrev pub replication-impl-Entities-grow {𝓁} : replication-impl-Entities-grow-given {𝓁, _}
 replication-impl-Entities-grow = record {
-  loop-self = λ now. AllQueued now.args.self.old → AllQueued now.self.old;
+  loop-self = λ now. (AllQueued now.args.self.old → AllQueued now.self.old) × (AreRecorded now.args.self.old → AreRecorded now.self.old);
 }
 
 abbrev pub replication-impl-Replication-new {𝓁} : replication-impl-Replication-new-given {𝓁, _}
 replication-impl-Replication-new = record {
-  loop-slot = λ now. AllQueued now.replication.entities;
+  loop-slot = λ now. AllQueued now.replication.entities × AreRecorded now.replication.entities;
 }
 
 abbrev pub names-impl-Names-grow {𝓁} : names-impl-Names-grow-given {𝓁, _}
@@ -400,12 +405,13 @@ names-impl-Names-grow = record {
 
 abbrev pub replication-impl-Replication-release_frames {𝓁} : replication-impl-Replication-release_frames-given {𝓁, _}
 replication-impl-Replication-release_frames = record {
-  loop-slot = λ now. EachQueued now.self.old.entities.tracked now.args.self.old.entities.queue.listed;
+  loop-slot = λ now. EachQueued now.self.old.entities.tracked now.args.self.old.entities.queue.listed
+    × (length now.self.old.entities.tracked ≡ length now.args.self.old.entities.tracked);
 }
 
 abbrev pub replication-impl-Replication-acknowledge {𝓁} : replication-impl-Replication-acknowledge-given {𝓁, _}
 replication-impl-Replication-acknowledge = record {
-  loop-i = λ now. AllQueued now.self.old.entities;
+  loop-i = λ now. AllQueued now.self.old.entities × AreRecorded now.self.old.entities;
 }
 
 abbrev pub packets-impl-SentPackets-places_heard_from {𝓁} : packets-impl-SentPackets-places_heard_from-given {𝓁, _}
@@ -416,7 +422,7 @@ packets-impl-SentPackets-places_heard_from = record {
 
 abbrev pub replication-impl-Replication-drop_superseded_packets {𝓁} : replication-impl-Replication-drop_superseded_packets-given {𝓁, _}
 replication-impl-Replication-drop_superseded_packets = record {
-  loop-place = λ now. AllQueued now.self.old.entities;
+  loop-place = λ now. AllQueued now.self.old.entities × AreRecorded now.self.old.entities;
 }
 
 abbrev pub clients-impl-Clients-C-mark_dirty {𝓁} :
@@ -426,7 +432,7 @@ abbrev pub clients-impl-Clients-C-mark_dirty {𝓁} :
     → (generics : _) → clients-impl-Clients-C-mark_dirty-given {𝓁, _} generics
 clients-impl-Clients-C-mark_dirty generics = record {
   loop-client = λ _. ⊤;
-  loop-j = λ now. AllQueued now.replication.old.entities;
+  loop-j = λ now. AllQueued now.replication.old.entities × AreRecorded now.replication.old.entities;
 }
 
 abbrev pub tracked-impl-Tracked-place_of {𝓁} : tracked-impl-Tracked-place_of-given {𝓁, _}

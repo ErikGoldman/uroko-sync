@@ -1,6 +1,6 @@
 -- What the ids of pooled frames name.
 
-from RattleGenerated.Prelude use ◌≤◌, ◌%◌, Bool, List, cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌<◌, ◌^◌, ◌-◌, ◌≡◌,
+from RattleGenerated.Prelude use ◌≤◌, ◌%◌, Bool, List, cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌<◌, ◌^◌, ◌-◌, ◌≡◌,
     ◌⊎◌
 from Rattle.component.types use archetype-ArchetypeId as ArchetypeId, frame-FrameData as FrameData
 from Rattle.storage.specs.Lists use is_some, place_of
@@ -75,6 +75,10 @@ EachQueued records listed =
 -- Every entity that is marked as queued is in the queue, so that each flush comes to it.
 abbrev pub AllQueued : Entities → Type 0
 AllQueued entities = EachQueued entities.tracked entities.queue.listed
+
+-- Every queued slot has a record.
+abbrev pub AreRecorded : Entities → Type 0
+AreRecorded entities = (slot : ℕ) → is_some (place_of entities.queue.listed slot) ≡ true → slot < length entities.tracked
 
 -- Each change up to `frame` that some client isn't known to have still waits to be sent.
 abbrev pub StaysUnsent : (frame : ℕ) → (old new : List Tracked) → Type 0
