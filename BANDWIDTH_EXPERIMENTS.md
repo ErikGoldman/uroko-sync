@@ -474,3 +474,26 @@ if the budget keeps at least 1 / share frames' worth.
 
 Conclusion: accepted, as it makes one flush in a frame provable. Small shares, small caps and fixed budgets are still to
 be improved.
+
+## Experiment 14: What a Server Leaves Goes to Those after It
+
+Rationale: with one turn for each server (Experiment 13), a server with a small share, or a budget that keeps little,
+never got all that a quiet server left. Now a server is lent its part and what those before it in the same frame left of
+theirs. Those that needed more than their part in their last turn come last, the ones with a higher priority first.
+
+Same command and settings as Experiment 13. The ages are again the mean of what the player sees in the first 100 ms:
+
+| Live's share, and the most that the budget keeps | Grown after, before | Grown after, now | Mean age, before | Now | Ideal |
+|---|---|---|---|---|---|
+| 1/2, 6 frames' worth (the default) | 4 frames | 1 frame | 52 ms | 41 ms | 39 ms |
+| 1/4, 6 frames | 10 frames | 1 frame | 227 ms | 115 ms | 106 ms |
+| 1/10, 6 frames | never | 1 frame | 969 ms | 474 ms | 428 ms |
+| 1/10, 30 frames | 28 frames | 1 frame | 936 ms | 464 ms | 422 ms |
+| 1/2, 1 frame | never | 1 frame | 75 ms | 47 ms | 40 ms |
+| 1/2, fixed `bytes_per_tick` | never | 1 frame | 70 ms | 44 ms | 38 ms |
+
+Live then has all of the bandwidth in every case. The one frame is the one in which the replay goes quiet: live may have
+had its turn by then. If the budget keeps bytes, live also sends what was left of that frame in the next one, so it only
+loses them for good in the last two cases. While both servers are busy, each has its share as before.
+
+Conclusion: accepted.

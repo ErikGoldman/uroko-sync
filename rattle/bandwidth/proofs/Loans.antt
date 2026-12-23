@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use List, [], drop, length, inl, inr, min, Some, �
 use Rattle.bandwidth.crate.needs as needs
 from Rattle.bandwidth.crate.proofs.Shares use written
 from Rattle.bandwidth.crate.proofs.Sums use drop_set, sum-append, sum-drop_next
-from Rattle.bandwidth.specs use IsSplit, Loan, Runs, allowance_of, lent_in, sum_of, used_in
+from Rattle.bandwidth.specs use FitsWithin, IsSplit, Loan, Runs, allowance_of, lent_in, sum_of, used_in
 from Rattle.bandwidth.types use sharing-Flushed
 from RattleLanguage.Target use address_space
 from native.List use get_elem?, length-set
@@ -30,11 +30,18 @@ mod _ {𝓁} {State : Type 0} (flushes : State → ℕ × ℕ → sharing-Flushe
   nothing_lent : (dropped : State → Type 𝓁) (state : State) (total : ℕ) {charged : ℕ}
       → dropped state → charged ≡ 0 → IsSplit flushes dropped state total charged
   nothing_lent _ state total is_dropped is_nothing =
-      ([], state, record { lower = refl }, is_dropped, is_nothing, omega)
+      ([], state, record { lower = refl }, is_dropped, is_nothing, tt)
 
 sum-one_more : (part : Loan → ℕ) (loans : List Loan) (loan : Loan)
     → sum_of part (loans ++ [ loan ]) ≡ sum_of part loans + part loan
 sum-one_more part loans loan = omega (sum-append part loans [ loan ])
+
+fits-one_more : (bytes : ℕ) (loans : List Loan) (loan : Loan)
+    → FitsWithin bytes loans → lent_in loan ≤ bytes - sum_of used_in loans
+    → FitsWithin bytes (loans ++ [ loan ])
+fits-one_more bytes [] loan fits last = (omega only last, tt)
+fits-one_more bytes (first ∷ rest) loan fits last =
+    (fits.0, fits-one_more (bytes - used_in first) rest loan fits.1 (omega last))
 
 pub sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns {𝓁} : needs.sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns-goal {𝓁}
 sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns generics known =
@@ -48,28 +55,41 @@ sharing-impl-Sharing-run-returns-then-total_weight-eq0-clause-turns generics kno
 
 pub sharing-impl-Sharing-run-returns-clause-turns {𝓁} : needs.sharing-impl-Sharing-run-returns-clause-turns-goal {𝓁}
 sharing-impl-Sharing-run-returns-clause-turns generics known =
-    let (loans, runs, enough, charged, _) = known.run_turns.ensures.value in
-    (loans, known.borrow-run_turns.new, runs, known.drop-flush, charged, enough)
+    let (loans, runs, fits, charged, _) = known.run_turns.ensures.value in
+    (loans, known.borrow-run_turns.new, runs, known.drop-flush, charged, fits)
+
+pub sharing-impl-Sharing-run_turns-overflow_add-allowance {𝓁} : needs.sharing-impl-Sharing-run_turns-overflow_add-allowance-goal {𝓁}
+sharing-impl-Sharing-run_turns-overflow_add-allowance generics known =
+    let (_, _, _, _, same_turns, enough) = known.loop-i.invariant in
+    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value)
+          (known.deref-sender.ensures.value ∙ same_turns) known.element-value.is in
+    omega (sum-drop_next allowance_of known.args.self.old.turns known.loop-i.i found, enough,
+      known.ranges.total_bytes)
 
 pub sharing-impl-Sharing-run_turns-and-all-requires {𝓁} : needs.sharing-impl-Sharing-run_turns-and-all-requires-goal {𝓁}
 sharing-impl-Sharing-run_turns-and-all-requires generics known =
-    let (loans, _, enough, _, within) = known.loop-i.invariant in
-    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value) known.deref-sender.ensures.value known.element-value.is in
-    omega (sum-drop_next allowance_of known.args.self.now.turns known.loop-i.i found, enough, within, known.lend.ensures.charged)
+    let (_, _, _, _, same_turns, enough) = known.loop-i.invariant in
+    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value)
+          (known.deref-sender.ensures.value ∙ same_turns) known.element-value.is in
+    omega (sum-drop_next allowance_of known.args.self.old.turns known.loop-i.i found, enough, known.allowance.is, known.lend-flushed.ensures.charged,
+      known.ranges.total_bytes)
 
 pub sharing-impl-Sharing-run_turns-loop-i-preserved {𝓁} : needs.sharing-impl-Sharing-run_turns-loop-i-preserved-goal {𝓁}
 sharing-impl-Sharing-run_turns-loop-i-preserved generics known =
-    let (loans, runs, enough, used, within) = known.loop-i.invariant in
-    let (flushed, call, charged) = known.lend.ensures.ran in
-    let turns = known.args.self.now.turns in
+    let (loans, runs, fits, used, same_turns, enough) = known.loop-i.invariant in
+    let (flushed, call, charged) = known.lend-flushed.ensures.ran in
+    let turns = known.args.self.old.turns in
     let i = known.loop-i.i in
     let turn = known.element-value.value in
-    let loan : Loan = record { sender = turn.sender; allowance = turn.allowance; flushed = flushed } in
-    let found = subst (λ it. get_elem? it i ≡ Some turn) known.deref-sender.ensures.value known.element-value.is in
+    let loan : Loan = record { sender = turn.sender; allowance = known.allowance.result; flushed = flushed } in
+    let found : get_elem? turns i ≡ Some turn =
+          subst (λ it. get_elem? it i ≡ Some turn) (known.deref-sender.ensures.value ∙ same_turns) known.element-value.is in
     let next : (i + 1) % address_space known.target ≡ i + 1 = grind in
-    let lent = sum-one_more lent_in loans loan in
+    let here = sum-drop_next allowance_of turns i found in
     (loans ++ [ loan ],
       runs-one_more generics.F-FnMut.post loans loan runs call,
-      omega (ap (λ n. sum_of allowance_of (drop n turns)) next, sum-drop_next allowance_of turns i found, enough, lent),
+      fits-one_more known.args.total_bytes loans loan fits (omega (known.allowance.is, used, enough, here)),
       omega (known.and-all.ensures.value, charged, used, sum-one_more used_in loans loan),
-      omega (known.and-all.ensures.value, known.lend.ensures.charged, within, lent))
+      known.note_need.ensures.value ∙ same_turns,
+      omega (ap (λ n. sum_of allowance_of (drop n turns)) next, known.and-all.ensures.value, known.left.is, known.allowance.is, here, enough,
+        known.lend-flushed.ensures.charged))

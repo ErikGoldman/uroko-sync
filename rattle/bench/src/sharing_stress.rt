@@ -61,7 +61,7 @@ const CASES: [Case; 6] = [
 /// How a quiet replay's part of the bandwidth is split.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Split {
-    /// It still has its share, and what it leaves is for the next frame.
+    /// It still has its share, and live gets what it leaves as `Sharing` lends it.
     OneTurn,
     /// It has none, as if the split knew that it has nothing to send.
     Ideal,
@@ -276,7 +276,7 @@ fn report(case: Case) {
     report_growth("one turn", &one_turn.quiet);
     report_growth("ideal", &ideal.quiet);
     match frames_to_grow(&one_turn.quiet, mean_bytes(settled(&ideal.quiet))) {
-        Some(frames) => println!("  grown after {frames} frames ({:.0} ms)", frames as f64 * SECONDS_PER_FRAME * 1000.0),
+        Some(frames) => println!("  frames until grown: {frames} ({:.0} ms)", frames as f64 * SECONDS_PER_FRAME * 1000.0),
         None => println!("  never grown"),
     }
     let behind = bytes_in(&ideal.quiet) as i64 - bytes_in(&one_turn.quiet) as i64;

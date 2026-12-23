@@ -6,7 +6,7 @@ from Rattle.bandwidth.crate.given use
     sharing-impl-Sharing-allot-given, sharing-impl-Sharing-line_up-given, sharing-impl-Sharing-place_for-given,
     sharing-impl-Sharing-run_turns-given,
     window-impl-DeliveryWindow-forget_before-given
-from Rattle.bandwidth.specs use Loan, Runs, allowance_of, lent_in, sum_of, used_in, weight_of
+from Rattle.bandwidth.specs use FitsWithin, Loan, Runs, allowance_of, sum_of, used_in, weight_of
 
 abbrev pub window-impl-DeliveryWindow-forget_before {𝓁} : window-impl-DeliveryWindow-forget_before-given {𝓁, _}
 window-impl-DeliveryWindow-forget_before = record {
@@ -44,7 +44,8 @@ sharing-impl-Sharing-run_turns generics = record {
   loop-i = λ now.
       (loans : List Loan)
       × Runs generics.F-FnMut.post now.args.flush.old loans now.flush.old
-      × (sum_of lent_in loans + sum_of allowance_of (drop now.i now.args.self.now.turns) ≤ now.args.total_bytes)
+      × FitsWithin now.args.total_bytes loans
       × (now.all.charged_bytes ≡ sum_of used_in loans)
-      × (now.all.charged_bytes ≤ sum_of lent_in loans);
+      × (now.self.old.turns ≡ now.args.self.old.turns)
+      × (now.all.charged_bytes + now.left + sum_of allowance_of (drop now.i now.args.self.old.turns) ≤ now.args.total_bytes);
 }

@@ -97,9 +97,10 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - A client is flushed once in a frame: `flush` does nothing if it is called again. C++ sends once more, but the client
   takes one state of an entity for each frame, so an acknowledgement of the first would count for the second.
 - Sharing bandwidth: a weight of 0 gets no turn, and each server has one turn in a frame. In C++ those that want more get
-  another one, with what others left. Here that stays in the budget for the next frame, up to `max_burst_bytes`. With
-  `bytes_per_tick` it isn't kept, and a server never gets more than its share. `bench/src/sharing_stress.rt` measures
-  how long a server takes to use what a quiet one leaves (Experiment 13 in `BANDWIDTH_EXPERIMENTS.md`).
+  another one, with what others left. Here what a server leaves goes to those after it in the same frame, and those that
+  needed more than their part the last time come last. So a server gets what another leaves one frame after that goes
+  quiet (`bench/src/sharing_stress.rt`, Experiments 13 and 14 in `BANDWIDTH_EXPERIMENTS.md`). `Sharing` remembers who
+  needed more, so each budget has its own.
 - `server::Display` replaces `FractionalTickSampler` for a server: fed from `Host::simulated`, it keeps the last two
   frames and interpolates with `Server::frame_fraction`.
 

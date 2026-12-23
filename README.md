@@ -346,7 +346,8 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   server itself, however they come and go.
 - **An update packet fits** (`Flush::make_room`, `send_records`). Every update packet that a flush sends is no bigger
   than the MTU and costs no more than the budget has left, and just its cost, with the transport's overhead, is taken
-  from that. What several senders are lent of a shared budget is never more than there is (`Sharing::run`).
+  from that. Senders that share a budget are each lent no more than those before them have
+  left of it (`Sharing::run`).
 - **An entity that a flush comes to is sent if it fits** (`Flush::write_entity`, `make_room`). Its update is added to the
   records that the flush sends, unless the client may see nothing of it. It is only left out if it alone is bigger than
   a packet may be, or if the budget that is left isn't enough for a packet with it and the records that aren't sent yet.
