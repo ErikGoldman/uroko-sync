@@ -76,11 +76,15 @@ wire_in wires wire_id = elim (get_elem? wires wire_id) [ | some wire ↦ wire | 
 abbrev pub wire_at : Names → ℕ → Wire
 wire_at names wire_id = wire_in names.wires wire_id
 
+-- How often a wire id was used, counting the entity that has it now, or that will next. An unused one's entry has 0.
+abbrev pub version_of : Names → ℕ → ℕ
+version_of names wire_id = max 1 (wire_at names wire_id).version
+
 -- What the client calls the entity that has a wire id now: 0 for an id out of range.
 abbrev pub id_of_wire : Names → (client wire_id : ℕ) → ℕ
 id_of_wire names client wire_id =
     cond (eqb wire_id 0 || leb (2 ^ 20) wire_id) 0
-      (network_id (cond (eqb client 255) 0 client) wire_id (max 1 (wire_at names wire_id).version))
+      (network_id (cond (eqb client 255) 0 client) wire_id (version_of names wire_id))
 
 -- What a list of places, of which some are empty, has at an index.
 abbrev pub filled_at : {A : Type 0} → List (Option A) → ℕ → Option A

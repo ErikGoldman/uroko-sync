@@ -264,10 +264,11 @@ pub fn read_update(packet: &BitBuffer, schema: &TestSchema) -> Update {
         let kind = record::read_record_kind(&mut input, protocol.network_ids()).unwrap();
         let wire_id = kind.network_id;
         if kind.destroys {
+            record::read_version_parity(&mut input).unwrap();
             records.push(UpdateRecord::Destroy { wire_id });
             continue;
         }
-        match record::read_state_kind(&mut input, header.frame).unwrap() {
+        match record::read_state_kind(&mut input, schema.archetype_bits(), header.frame).unwrap() {
             StateKind::Full(id) => {
                 let archetype = schema.archetype(id).unwrap();
                 let slots =

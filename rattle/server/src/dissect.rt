@@ -13,7 +13,6 @@ use wire::{NetworkIdWidth, bits_for, read_baseline_frame, read_cue_frame, read_f
 
 ghost { from Rattle.component.specs use network_id };
 
-const ARCHETYPE_BITS: usize = 32;
 const COUNT_BITS: usize = 16;
 const KIND_BITS: usize = 16;
 
@@ -89,7 +88,7 @@ impl<'a, 'b, C: Components, Q: Cues> Dissector<'a, 'b, C, Q> {
         parts.end(scope);
         let is_full = parts.flag(b"full_state")?;
         let baseline = if is_full {
-            let _ = parts.number(b"archetype", ARCHETYPE_BITS)?;
+            let _ = parts.number(b"archetype", self.schema.archetype_bits())?;
             0
         } else {
             let scope = parts.begin(b"baseline_frame");

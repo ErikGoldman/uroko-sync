@@ -35,7 +35,7 @@ abbrev pub WritesWhole : (portable : ℕ → List ℕ → Bool)
     (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool) → About → FrameView → (old new : Buffer) → Type 0
 WritesWhole portable encoded about state old new =
     (body : List Bool)
-    × (new ≡ append old (update_start about.width.bits about.wire_id about.frame (Full about.archetype_id) ++ body))
+    × (new ≡ append old (update_start about.width.bits about.archetype_bits about.wire_id about.frame (Full about.archetype_id) ++ body))
     × (TagsFit about state → (rest : List Bool)
       → SaysWhole portable encoded (length about.archetype.now.tags) about.archetype.now.components about.archetype.now.words
           (update_of about state none) (body ++ rest))
@@ -46,7 +46,7 @@ abbrev pub WritesDelta : (portable : ℕ → List ℕ → Bool)
     → Type 0
 WritesDelta portable encoded about state known old new =
     (body : List Bool)
-    × (new ≡ append old (update_start about.width.bits about.wire_id about.frame (DeltaFrom known.frame) ++ body))
+    × (new ≡ append old (update_start about.width.bits about.archetype_bits about.wire_id about.frame (DeltaFrom known.frame) ++ body))
     × (TagsFit about state → TagsFit about known.«data» → (rest : List Bool)
       → SaysDelta portable encoded (length about.archetype.now.tags) about.archetype.now.components about.archetype.now.words
           (update_of about state (some (baseline_of known))) (baseline_of known) (body ++ rest))

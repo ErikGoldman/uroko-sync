@@ -9,7 +9,8 @@ has it whole.
 
 `difftest/cpp/build.sh OUT` takes the C++ library from this repository's history and builds its drivers and benchmarks
 into `OUT`. The server and client drivers are built with `difftest/cpp/server_fixes.patch` and `difftest/cpp/fixes.patch`,
-which mend the C++ bugs listed below that their difftests would otherwise trip on. These two and `replay_traced_cpp`
+which mend the C++ bugs listed below that their difftests would otherwise trip on, and give it the two fields of packets
+that differ on purpose. These two and `replay_traced_cpp`
 have tracing compiled in.
 
 | Check | Command, from `rattle/` |
@@ -58,6 +59,13 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Packet ids have 12 bits by default and their width is an option of its own. In C++ it is that of
   `max_pending_packet_acks_per_client`, 8 bits by default, so a C++ peer has to set that to 4095, or a Rattle one its
   `Protocol` to 8 bits. The difftests run with both widths.
+- A destroy has one more bit, the parity of the version of its network id. If it overtakes the whole state of its entity
+  and an earlier entity had the same id, the C++ client takes it for that one's destroy and doesn't move on to the next
+  version, while the server does (in `tests/stress`,
+  `a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on`).
+- A whole state names its archetype in as few bits as tell the schema's archetypes apart, 4 for 10 of them and 7 for 100,
+  and not in 32. Both sides find that from their own schemas, which have to be the same already.
+- For these two, a C++ end can't talk to a Rattle one. The patches of the difftests' drivers give C++ both.
 - Quantizing: step counts of 2^64 and more are refused, a NaN step is 0, `DeltaInt` wraps.
 
 **Server**
@@ -166,14 +174,14 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   it takes them with `SimulatedFrame::take_changes`, so the frame that it records after a pause has what changed while
   it was paused. Cues that come while it is paused are left out.
 
-## Known problems
+## Known problem
 
-Each has a test that is ignored until it is fixed. C++ has them too.
+It has a test that is ignored until it is fixed. C++ has it too.
 
-- If the destroy of an entity overtakes its whole state, and an earlier entity with the same wire id was destroyed, the
-  client takes it for that one's destroy and doesn't move on to the next version of the id, while the server does.
-  Telling them apart takes the version on the wire (in `tests/stress`,
-  `a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on`).
+- If a client is flushed twice in a frame, as when servers share a budget, and may see more of an entity at the second
+  flush than at the first, it doesn't get what was added until that changes again. It refuses the second state for being
+  of a frame that it has, and the acknowledgement of the first counts for the second (in `tests/stress`,
+  `a_component_that_is_shown_between_two_flushes_of_a_frame_reaches_the_client`).
 
 ## Bugs found on the way
 

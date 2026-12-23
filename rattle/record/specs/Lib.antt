@@ -6,7 +6,7 @@ pub mod Lemmas
 
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, length, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌++◌,
-    ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌||◌
+    ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌||◌
 from Rattle.component.types use
     archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData, frame-FrameView as FrameView
 from Rattle.component.specs.Lemmas.Parts use replaced
@@ -24,23 +24,27 @@ record_kind short_bits kind = kind.destroys ∷ network_id short_bits kind.netwo
 abbrev pub RecordKindFits : RecordKind → Type 0
 RecordKindFits kind = (kind.network_id < 2 ^ 32) × ((kind.network_id ≡ 0) → ⊥)
 
-abbrev pub state_kind : (frame : ℕ) → StateKind → List Bool
-state_kind frame = elim [
-  | Full archetype ↦ true ∷ low_bits 32 archetype.field-0
+abbrev pub state_kind : (archetype_bits frame : ℕ) → StateKind → List Bool
+state_kind archetype_bits frame = elim [
+  | Full archetype ↦ true ∷ low_bits archetype_bits archetype.field-0
   | DeltaFrom baseline ↦ false ∷ earlier_frame 5 frame baseline
   ]
 
-abbrev pub StateKindFits : StateKind → Type 0
-StateKindFits = elim [
-  | Full archetype ↦ archetype.field-0 < 2 ^ 32
+abbrev pub StateKindFits : (archetype_bits : ℕ) → StateKind → Type 0
+StateKindFits archetype_bits = elim [
+  | Full archetype ↦ archetype.field-0 < 2 ^ archetype_bits
   | DeltaFrom baseline ↦ baseline < 2 ^ 32
   ]
 
-abbrev pub destroy : (short_bits id : ℕ) → List Bool
-destroy short_bits id = true ∷ network_id short_bits id
+abbrev pub version_parity : (parity : ℕ) → List Bool
+version_parity = low_bits 1
 
-abbrev pub update_start : (short_bits id frame : ℕ) → StateKind → List Bool
-update_start short_bits id frame kind = (false ∷ network_id short_bits id) ++ state_kind frame kind
+abbrev pub destroy : (short_bits id version : ℕ) → List Bool
+destroy short_bits id version = (true ∷ network_id short_bits id) ++ version_parity (version % 2)
+
+abbrev pub update_start : (short_bits archetype_bits id frame : ℕ) → StateKind → List Bool
+update_start short_bits archetype_bits id frame kind =
+    (false ∷ network_id short_bits id) ++ state_kind archetype_bits frame kind
 
 -- A cue's header, and then its value as its codec wrote it.
 abbrev pub cue : (sent_frame cue_frame kind : ℕ) (value : List Bool) → List Bool

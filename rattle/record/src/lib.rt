@@ -16,6 +16,7 @@ mod write;
 pub use cues::{ReceivedCue, read_cue, write_cue, write_no_more_cues};
 pub use read::{read_delta, read_full};
 pub use start::{
-    RecordKind, StateKind, destroy_record_bits, read_record_kind, read_state_kind, write_destroy, write_update_start,
+    RecordKind, StateKind, destroy_record_bits, read_record_kind, read_state_kind, read_version_parity, version_parity,
+    write_destroy, write_update_start,
 };
 pub use write::{Sent, write_delta, write_full};

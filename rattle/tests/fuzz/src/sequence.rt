@@ -154,13 +154,12 @@ impl Sequence {
         check_server_totals(&self.server, case);
     }
 
-    /// The client shows what the server has once their packets have all arrived. It is found by its wire id, since the
-    /// client may rightly be a version behind; see `stress::lifecycle`'s ignored test of a destroy that overtakes.
+    /// The client shows what the server has once their packets have all arrived, and calls it what the server does.
     fn check_converged(&self, case: &str) {
         let server = &self.server.server;
         match self.server.entities.last() {
             Some(entity) => {
-                let id = self.client.client.network_id_of_wire(server.network_id_of(PEER, *entity).wire_id());
+                let id = server.network_id_of(PEER, *entity);
                 let Some(local) = self.client.client.local_entity(id) else {
                     panic!("{case}: the client lacks {id:?}");
                 };

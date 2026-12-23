@@ -1,4 +1,5 @@
 use component::{ClientId, EntityReference, NO_CLIENT, NetworkId, References};
+use record::version_parity;
 use std::collections::HashMap;
 use storage::Entity;
 use wire::NetworkIdWidth;
@@ -37,7 +38,8 @@ struct Wire {
     /// How often the id was used for another entity. It is counted from 1, but 0 here means 1 too.
     version: u32,
     index: u32,
-    /// The last frame in which an entity with this id was destroyed, or 0. Whole states from before it are too late.
+    /// The last frame in which the server said that an entity with this id is gone, or 0. Whole states from before it are
+    /// too late.
     destroyed: u32,
 }
 
@@ -270,26 +272,23 @@ impl Names {
         frame <= self.wire(wire_id).destroyed
     }
 
-    /// The server has destroyed the entity with this id, which stands for another one from now on. Has to be told only
-    /// once for each entity, and `was_destroyed_since` must be false.
-    pub fn retire_wire(&mut self, wire_id: u32, frame: u32)
+    /// The server has destroyed the entity that had this id in the version with this parity. The id stands for the next
+    /// one from now on, if it doesn't already because the server said so before.
+    pub fn retire_wire(&mut self, wire_id: u32, parity: u32, frame: u32)
         ensures { self.new.identities ≡ self.old.identities }
+        ensures moves_on {
+            (version : ℕ) → parity ≡ version % 2 → 0 < version → version + 1 < 2 ^ 32
+            → (specs.version_of self.old wire_id ≡ version) ⊎ (specs.version_of self.old wire_id ≡ version + 1)
+            → specs.version_of self.new wire_id ≡ version + 1
+        }
     {
         let wire = self.wire(wire_id);
-        let was_told = wire.index == NONE && wire.destroyed != 0;
-        let version = if was_told { wire.version } else { wire.version.max(1).wrapping_add(1) };
+        let current = wire.version.max(1);
+        let version = if version_parity(current) == parity { current.wrapping_add(1) } else { current };
         self.set_wire(wire_id, Wire { version, index: NONE, destroyed: frame });
         if let Some(who) = self.identity(wire.index) {
             self.outlived.insert(who.id, wire.index);
         }
-    }
-
-    /// A whole state came, so the entity that it is of isn't one that was destroyed.
-    pub fn forget_destroyed(&mut self, wire_id: u32)
-        ensures { self.new.identities ≡ self.old.identities }
-    {
-        let wire = self.wire(wire_id);
-        self.set_wire(wire_id, Wire { destroyed: 0, ..wire });
     }
 }
 

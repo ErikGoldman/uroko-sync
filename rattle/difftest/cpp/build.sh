@@ -7,7 +7,7 @@
 # OUT/server_cpp, OUT/client_cpp, OUT/replay_cpp and OUT/replay_traced_cpp are the drivers for difftest/run.py and
 # difftest/replay/run.py, and OUT/build/benchmarks/ has the C++ benchmarks for bench/compare*.py. The server and
 # client drivers are built from the library with server_fixes.patch and fixes.patch, which mend the C++ bugs that their
-# difftests would otherwise trip on (listed in rattle/README.md). These two and replay_traced_cpp have tracing compiled
+# difftests would otherwise trip on, and give it the fields of packets that differ on purpose (rattle/README.md has both). These two and replay_traced_cpp have tracing compiled
 # in, and print traced events only when given `trace`.
 set -euo pipefail
 

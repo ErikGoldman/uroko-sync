@@ -344,17 +344,10 @@ impl<V: Drop> Entities<V> {
     }
 
     /// See `Names::retire_wire`.
-    pub fn retire_wire(&mut self, wire_id: u32, frame: u32)
+    pub fn retire_wire(&mut self, wire_id: u32, parity: u32, frame: u32)
         ensures received { self.new.replicas ≡ self.old.replicas }
     {
-        self.names.retire_wire(wire_id, frame);
-    }
-
-    /// See `Names::forget_destroyed`.
-    pub fn forget_destroyed(&mut self, wire_id: u32)
-        ensures received { self.new.replicas ≡ self.old.replicas }
-    {
-        self.names.forget_destroyed(wire_id);
+        self.names.retire_wire(wire_id, parity, frame);
     }
 }
 

@@ -118,11 +118,9 @@ fn an_entity_id_used_again_refuses_every_packet_about_its_earlier_lives() {
 }
 
 /// The destroy of an entity overtakes its whole state, after an earlier entity with the same wire id was destroyed. The
-/// client takes it for that earlier destroy again, so it doesn't move on to the next version of the id, while the server
-/// does once the destroy is acknowledged. The C++ client's tombstones do the same. Ignored until that is fixed, which
-/// needs the version, or something else that tells the two destroys apart, on the wire.
+/// client can tell it from that earlier destroy by the parity of the version, and so moves on to the next version of the
+/// id when the server does.
 #[test]
-#[ignore]
 fn a_destroy_that_overtakes_the_whole_state_of_its_entity_still_moves_the_id_on() {
     let mut pair = Pair::new(Protocol::default());
 

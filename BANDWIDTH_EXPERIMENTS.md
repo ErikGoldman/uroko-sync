@@ -408,3 +408,36 @@ Conclusion: accepted as the configurable default requested, with a workload
 note. It is much better than the 8-bit tier for this stress case, but slightly
 worse than the previous 15-bit tier in total downstream bytes because enough
 records still use ids above `2047` and pay the 25-bit middle tier.
+
+## Experiment 12: Archetype Ids as Wide as the Schema Needs, and a Destroy's Version Parity
+
+The first one on the Rattle crates.
+
+Rationale: every full upsert spent 32 bits on its archetype. Both sides have the same archetypes, so
+`Schema::archetype_bits` finds how many bits tell them apart: 1 for up to 2 archetypes, 4 for 10, 7 for 100. A destroy
+gets one more bit, the parity of its network id's version, which fixes a bug (see `rattle/README.md`).
+
+Commands, for the trees before and after, from `rattle/`, with `BIN` the binary that
+`$(bazel info execution_root)/$(bazel cquery --output=files //bench:ball_stress)` or `//bench:sync_benchmark` names:
+
+```sh
+BIN --duration-seconds 30 --clients 4 --max-balls 4096 --spawn-interval-ms 5 --latency-ms 50 --jitter-ms 25 --loss-percent 1 --client-mode buffered-interpolation --wire-diagnostics --report text
+BIN BM_ServerTickPackedFullBudget BM_ServerTickDestroyBurst BM_ServerTickSerializedFullBudget
+```
+
+Result of the stress, whose schema has one archetype:
+
+- `server_to_clients.bytes`: `210270010` -> `208014094`, 1.1% less
+- `server_to_clients.destroy_record_bits`: `4202838` -> `4676194`
+- A full upsert of one position and a small id: 114 -> 83 bits
+
+Result of the benchmark, best of 3 alternating runs:
+
+- `BM_ServerTickPackedFullBudget`, whose budget has room for every entity: 3-7% faster.
+- `BM_ServerTickDestroyBurst`: about 4 ns more for each destroy, between 4% faster and 15% slower.
+- `BM_ServerTickSerializedFullBudget` and `BM_ServerTickSerializedDelta` take 20-55% longer, and
+  `BM_ServerTickPendingDestroysBudgetLimited` 65%. That isn't comparable: their budget is 8 bytes for each entity, which
+  now has room for about 37% more full upserts in a tick (778 of 1024 and not 566), or for more to be destroyed later.
+  With the archetype written in 32 bits again, the same code is as fast as before.
+
+Conclusion: accepted.

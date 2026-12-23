@@ -105,13 +105,13 @@ update-impl-Client-C-Q-T-take_whole-returns-clause-known generics known index re
     let state = known.borrow-read_whole_state-2.new.decoded in
     let schema_is : known.borrow-trace_received.new.schema ≡ old.schema = traced.1 ∙ made.same.0 ∙ read.same.1 in
     let decoded_is : known.borrow-trace_received.new.decoded ≡ state = traced.2 ∙ made.same.1 in
-    let kept_at : (index : ℕ) → filled_at known.borrow-forget_destroyed.new.replicas index ≡ replica_at mid.entities index =
-          λ index. ap (λ it. filled_at it index) known.forget_destroyed.ensures.received ∙ ap (λ it. replica_at it index) traced.0 in
+    let kept_at : (index : ℕ) → replica_at known.borrow-trace_received.new.entities index ≡ replica_at mid.entities index =
+          λ index. ap (λ it. replica_at it index) traced.0 in
     let same_archetype = read.matches slots index replica known.in_ok-slots.is is_known found in
     let at_asked = ap (λ it. get_elem? old.schema.archetypes it.field-0) (sym same_archetype) ∙ found_archetype in
     let (result_is, same_entities) = made.known index is_known in
     let at_is : at ≡ index = ok_same (sym known.in_ok-index.is ∙ result_is) in
-    let there : filled_at known.borrow-forget_destroyed.new.replicas at ≡ Some replica =
+    let there : replica_at known.borrow-trace_received.new.entities at ≡ Some replica =
           kept_at at ∙ ap (replica_at mid.entities) at_is ∙ ap (λ it. replica_at it index) (same_entities ∙ read.same.0) ∙ found in
     let stored = known.take_state.ensures.stores replica archetype there
           (ap (λ it. get_elem? it.archetypes replica.archetype.field-0) schema_is ∙ found_archetype) not_0
@@ -141,8 +141,8 @@ update-impl-Client-C-Q-T-take_whole-returns-clause-stores_new generics known arc
     let state = known.borrow-read_whole_state-2.new.decoded in
     let schema_is : known.borrow-trace_received.new.schema ≡ old.schema = traced.1 ∙ made.same.0 ∙ read.same.1 in
     let decoded_is : known.borrow-trace_received.new.decoded ≡ state = traced.2 ∙ made.same.1 in
-    let kept_at : (index : ℕ) → filled_at known.borrow-forget_destroyed.new.replicas index ≡ replica_at mid.entities index =
-          λ index. ap (λ it. filled_at it index) known.forget_destroyed.ensures.received ∙ ap (λ it. replica_at it index) traced.0 in
+    let kept_at : (index : ℕ) → replica_at known.borrow-trace_received.new.entities index ≡ replica_at mid.entities index =
+          λ index. ap (λ it. replica_at it index) traced.0 in
     let (absent, (replica, there_now, archetype_is, width, nothing)) =
           made.new at archetype unknown known.in_ok-index.is
             (ap (λ it. get_elem? it.archetypes known.args.archetype_id.field-0) read.same.1 ∙ found_archetype) in

@@ -15,6 +15,8 @@ pub(crate) struct About<'a> {
     pub wire_id: u32,
     pub width: NetworkIdWidth,
     pub archetype_id: ArchetypeId,
+    /// The schema's, for writing `archetype_id`.
+    pub archetype_bits: usize,
     pub archetype: &'a Archetype,
     pub frame: u32,
     /// The components that the client may see.
@@ -48,6 +50,9 @@ pub(crate) fn write_state<C: Components, R: References>(
     references: &mut R,
 )
     requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes about.archetype.now.components }
+    requires names_archetype {
+        (0 < about.archetype_bits) × (about.archetype_bits ≤ 32) × (about.archetype_id.field-0 < 2 ^ about.archetype_bits)
+    }
     requires fits { length state.words.now ≡ about.archetype.now.words }
     requires baseline_fits {
         (known : _) → baseline ≡ Some known → length known.data.words.now ≡ about.archetype.now.words
@@ -68,11 +73,13 @@ pub(crate) fn write_state<C: Components, R: References>(
     let current = Sent { frame: about.frame, data: state };
     match baseline {
         Some(known) => {
-            write_update_start(out, about.wire_id, about.width, about.frame, StateKind::DeltaFrom(known.frame));
+            let kind = StateKind::DeltaFrom(known.frame);
+            write_update_start(out, about.wire_id, about.width, about.archetype_bits, about.frame, kind);
             write_delta(out, components, about.archetype, current, known, about.mask, references);
         }
         None => {
-            write_update_start(out, about.wire_id, about.width, about.frame, StateKind::Full(about.archetype_id));
+            let kind = StateKind::Full(about.archetype_id);
+            write_update_start(out, about.wire_id, about.width, about.archetype_bits, about.frame, kind);
             write_full(out, components, about.archetype, current, about.mask, references);
         }
     }

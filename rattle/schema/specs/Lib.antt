@@ -7,6 +7,7 @@ from RattleGenerated.Prelude use List, None, Option, Some, cond, eqb, not, ℕ, 
 from Rattle.component.types use archetype-Archetype as Archetype
 from Rattle.schema.types use Input, input_ring-InputRing as InputRing
 from native.List use get_elem?, get_or
+pub from Rattle.wire.specs use bits_for
 pub from Rattle.component.specs use AreOf, AreSized, AreTags, Each, IfSome, now_of, row
 
 -- Every archetype has as many words for each component as the component's codec.

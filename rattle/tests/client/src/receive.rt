@@ -6,7 +6,8 @@ use server::Decision;
 use wire::{Message, write_message};
 
 use crate::fixtures::{
-    Match, POS, Pos, ROCK, SECRET, Walk, acks_in, destroy_packet, packet_id_of, problems, restamped, update,
+    ARCHETYPE_BITS, Match, POS, Pos, ROCK, SECRET, Walk, acks_in, destroy_packet, packet_id_of, problems, restamped,
+    update,
 };
 
 #[test]
@@ -122,16 +123,16 @@ fn bad_updates_are_refused_and_not_acknowledged() {
     let mut cut_record = restamped(&full, 60, 60);
     cut_record.truncate_bits(cut_record.bit_size() - 9);
     let unknown_archetype = update(50, 50, 1, |out, width| {
-        write_update_start(out, 77, width, 50, StateKind::Full(ArchetypeId(9)));
+        write_update_start(out, 77, width, ARCHETYPE_BITS, 50, StateKind::Full(ArchetypeId(7)));
     });
     let other_archetype = update(51, 51, 1, |out, width| {
-        write_update_start(out, wire_id, width, 51, StateKind::Full(SECRET));
+        write_update_start(out, wire_id, width, ARCHETYPE_BITS, 51, StateKind::Full(SECRET));
     });
     let unknown_entity = update(52, 52, 1, |out, width| {
-        write_update_start(out, 77, width, 52, StateKind::DeltaFrom(51));
+        write_update_start(out, 77, width, ARCHETYPE_BITS, 52, StateKind::DeltaFrom(51));
     });
     let missing_baseline = update(53, 53, 1, |out, width| {
-        write_update_start(out, wire_id, width, 53, StateKind::DeltaFrom(40));
+        write_update_start(out, wire_id, width, ARCHETYPE_BITS, 53, StateKind::DeltaFrom(40));
     });
     let cases = [
         (BitBuffer::new(), PacketProblem::NoMessage),
@@ -313,8 +314,8 @@ fn resent_destroys_advance_the_version_of_a_wire_id_once() {
     let wire_id = game.id_on(1, rock).wire_id();
     let player = game.player(1);
     assert!(player.process(&restamped(&full, 10, 1)));
-    assert!(player.process(&destroy_packet(11, 2, wire_id)));
-    assert!(player.process(&destroy_packet(12, 3, wire_id)));
+    assert!(player.process(&destroy_packet(11, 2, wire_id, 1)));
+    assert!(player.process(&destroy_packet(12, 3, wire_id, 1)));
     assert!(player.process(&restamped(&full, 13, 4)));
     let id = player.client.network_id_of_wire(wire_id);
     assert_eq!(id, NetworkId::new(1, wire_id, 2));
@@ -332,9 +333,9 @@ fn a_destroyed_wire_id_refuses_older_states_however_long_ago_it_was_destroyed() 
     let wire_id = game.id_on(1, rock).wire_id();
     let player = game.player(1);
     assert!(player.process(&restamped(&full, 10, 1)));
-    assert!(player.process(&destroy_packet(11, 2, wire_id)));
+    assert!(player.process(&destroy_packet(11, 2, wire_id, 1)));
     for i in 0..200 {
-        assert!(player.process(&destroy_packet(20 + i, 3 + i, 500 + i)));
+        assert!(player.process(&destroy_packet(20 + i, 3 + i, 500 + i, 1)));
     }
     player.take_events();
     assert!(!player.process(&restamped(&full, 10, 300)));

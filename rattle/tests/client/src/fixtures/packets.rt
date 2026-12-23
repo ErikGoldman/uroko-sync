@@ -76,8 +76,8 @@ pub fn update<F: FnOnce(&mut BitBuffer, NetworkIdWidth) + Drop>(
 }
 
 #[unconfined]
-pub fn destroy_packet(frame: u32, packet_id: u32, wire_id: u32) -> BitBuffer {
-    update(frame, packet_id, 1, |out, width| write_destroy(out, wire_id, width))
+pub fn destroy_packet(frame: u32, packet_id: u32, wire_id: u32, version: u32) -> BitBuffer {
+    update(frame, packet_id, 1, |out, width| write_destroy(out, wire_id, version, width))
 }
 
 /// The problems of the bad packets that the events report.

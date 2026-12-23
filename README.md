@@ -25,10 +25,9 @@ What sets it apart:
   written is proved to read back. [What is formally proved](#what-is-formally-proved) says exactly what is and isn't.
 - **Codecs with laws.** A component's codec states which bits it writes, with a baseline or without, and proves that
   reading them gives the value back. The library relies on that law rather than on tests of each codec.
-- **Wire compatible with the C++ library, bit for bit.** Packets, `.ktrace` trace files and replay recordings are the
-  same, so a C++ client can play against a Rattle server if both are set to the same widths of ids (see
-  [below](#wire-compatibility-with-c)). Differential tests run both libraries on seeded sessions and compare every
-  packet.
+- **Checked against the C++ library, bit for bit.** `.ktrace` trace files and replay recordings are the same, and packets
+  are but for two fields that save bandwidth and fix a bug (see [below](#wire-compatibility-with-c)). Differential tests
+  run both libraries on seeded sessions, C++ with those two fields patched in, and compare every packet.
 - **Bandwidth-aware.** Each client has a byte budget, which can adapt to loss and latency. Changed entities are sent by
   priority, as deltas against the last state that the client acknowledged, and a host can decide for each client and
   entity whether to send it, how much weight it gets, and which of its components go.
@@ -335,8 +334,13 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
 - **A number names one entity at a time** (`NetworkIds`, `Destroys::acknowledge`). A client's number for an entity is
   only given to another once it isn't in use, and an acknowledged destroy takes back the destroy of that very name and
   frees its number, and no other. That the client has taken in what it acknowledges is what the point on baselines above
-  rests on. Between two entities with the same number, the client can still take one's destroy for the other's, see
-  "Known problems" in [`rattle/README.md`](rattle/README.md).
+  rests on.
+- **The client counts a number's entities as the server does** (`Names::retire_wire`). If the client's version of a number
+  is that of the entity that is gone or already the next one, it is the next one after the destroy, whether or not the
+  client ever heard of the entity, and however often it is told. That it is one of these two rests on the server not
+  using a number again before its destroy is acknowledged, which is by its code and not part of this.
+- **An archetype's name fits** (`Schema::archetype_bits`, `write_update_start`). Every archetype that a whole state names
+  is one of the schema's, and is written in enough bits to be read back by a side that has as many archetypes.
 - **A peer is one client** (`Clients`). No two clients have the same id or the same peer, and at most one plays on the
   server itself, however they come and go.
 - **An update packet fits** (`Flush::make_room`, `send_records`). Every update packet that a flush sends is no bigger
@@ -411,8 +415,7 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   times it is given; the link's queue stays in the order of delivery.
 
 Only tested, for the server and the client: that a client catches up in the end over a link that keeps losing packets,
-and that a destroyed entity and the next one with its wire id aren't taken for each other. The last is known to fail
-when a destroy overtakes the whole state of its entity (see "Known problems" in [`rattle/README.md`](rattle/README.md)).
+and that a destroyed entity and the next one with its wire id aren't taken for each other.
 
 Only checked at run time, by panics in `#[partial]` functions:
 
@@ -437,9 +440,8 @@ What the proofs rely on, and what they leave out:
 
 ## Wire compatibility with C++
 
-Packets and `.ktrace` files are bit for bit those of the C++ library, so either end of a connection can be either
-library, as long as both have the same widths of network and packet ids. Those of packet ids differ by default: give a C++
-end a `max_pending_packet_acks_per_client` of 4095, or a Rattle one a `Protocol` with 8 bits. Replay recordings are byte for byte the C++ writer's. The C++ player fails on some recordings, its own
+Both ends of a connection have to be Rattle: packets are bit for bit those of the C++ library but for two fields, a bit
+that destroys have in addition and the width of an archetype's number. `.ktrace` files have the same format in both. Replay recordings are byte for byte the C++ writer's. The C++ player fails on some recordings, its own
 included, because of bugs listed in [`rattle/README.md`](rattle/README.md); the Rattle player reads them all.
 
 `rattle/difftest` checks this. For each seed, a Rattle driver and a C++ driver run the same session over the same lossy
@@ -458,7 +460,7 @@ The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, a
 | `wire` | The fields of packets: numbers, flags, messages, headers, network ids, frames | — |
 | `component` | The `SyncCodec` trait, quantized values as words, an entity's frames, archetypes, entity references, `NetworkOwner` | `wire` |
 | `cue` | The `CueCodec` trait, the kinds of cue as nested pairs, and the `CueQueue` that the game emits into | `component`, `wire` |
-| `schema` | `Schema`: the components, cues, archetypes and input that both sides agree on | `component`, `cue` |
+| `schema` | `Schema`: the components, cues, archetypes and input that both sides agree on | `component`, `cue`, `wire` |
 | `record` | What an update says of one entity: that it is gone, or its state, whole or as a delta, and its cues | `component`, `cue`, `wire` |
 | `bandwidth` | `Budget`: the bytes that may be sent to a client each tick, and how several senders share them | — |
 | `clock` | `ClientClock`: which frames a client shows and predicts, and how fast it runs to stay there | — |

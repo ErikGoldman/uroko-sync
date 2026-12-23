@@ -221,7 +221,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             }
             let sent = client.destroys.pending.get_mut(place).expect("the order is of the pending destroys");
             sent.sent_in = client.flushes;
-            write_destroy(&mut self.buffers.records, destroy.id.number, width);
+            write_destroy(&mut self.buffers.records, destroy.id.number, destroy.id.version, width);
             self.buffers.sent.push(SentRecord { entity: destroy.entity, destroys: Some(destroy.id) });
             self.trace_destroy(client.client, destroy);
         }
@@ -401,7 +401,15 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         if let Some(known) = known {
             assert!(known.data.words.len() == archetype.words(), "a frame has its archetype's words");
         }
-        let about = About { wire_id: number, width, archetype_id: id, archetype, frame: self.frame, mask };
+        let about = About {
+            wire_id: number,
+            width,
+            archetype_id: id,
+            archetype_bits: self.schema.archetype_bits(),
+            archetype,
+            frame: self.frame,
+            mask,
+        };
         let mut references =
             ClientReferences { slots: &self.world.slots, names: &mut client.entities.names, width, source: slot };
         let out = &mut self.buffers.update;

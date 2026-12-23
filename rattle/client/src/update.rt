@@ -4,7 +4,9 @@ use bit_buffer::BitBuffer;
 use clock::ServerUpdate;
 use component::{Archetype, ArchetypeId, Components, FrameView, Frames, NetworkId, changed_components};
 use cue::PlayCues;
-use record::{ReceivedCue, StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind};
+use record::{
+    ReceivedCue, StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind, read_version_parity,
+};
 use registry::Registry;
 use trace::{EventKind, Tracer};
 use wire::{BASELINE_RETENTION, UpdateHeader, read_update_header};
@@ -192,7 +194,8 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
             return Err(PacketProblem::Malformed);
         }
         if kind.destroys {
-            return self.destroy(registry, kind.network_id, frame);
+            let parity = read_version_parity(packet)?;
+            return self.destroy(registry, kind.network_id, parity, frame);
         }
         let known = self.entities.names().find_wire(kind.network_id);
         if let Some(index) = known {
@@ -200,7 +203,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
                 return Err(PacketProblem::Stale);
             }
         }
-        match read_state_kind(packet, frame)? {
+        match read_state_kind(packet, self.schema.archetype_bits(), frame)? {
             StateKind::Full(archetype) => {
                 self.take_whole(registry, packet, kind.network_id, known, archetype, frame, host)
             }
@@ -256,7 +259,6 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         let slots = self.read_whole_state(packet, wire_id, known, archetype_id, frame)?;
         let index = self.index_for(wire_id, known, archetype_id, frame, host)?;
         self.trace_received(registry, index, slots | 1, frame);
-        self.entities.forget_destroyed(wire_id);
         self.take_state(registry, index, frame, Changed::Unknown);
         Ok(())
     }
@@ -800,7 +802,13 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     }
 
     #[partial]
-    fn destroy(&mut self, registry: &mut Registry, wire_id: u32, frame: u32) -> Result<(), PacketProblem>
+    fn destroy(
+        &mut self,
+        registry: &mut Registry,
+        wire_id: u32,
+        parity: u32,
+        frame: u32,
+    ) -> Result<(), PacketProblem>
         ensures advances { specs.NeverGoesBack self.old.entities self.new.entities }
     {
         if self.entities.names().was_destroyed_since(wire_id, frame) {
@@ -813,7 +821,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
             self.trace_entity(EventKind::EntityDestroyed, index, frame);
             self.end_life(registry, index, frame);
         }
-        self.entities.retire_wire(wire_id, frame);
+        self.entities.retire_wire(wire_id, parity, frame);
         Ok(())
     }
 
