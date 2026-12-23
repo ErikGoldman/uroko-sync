@@ -1779,3 +1779,27 @@ $(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmar
   `RollbackScope::Affected`, which none of these cases measure.
 
 Conclusion: accepted.
+
+## Experiment 43: What Entities That Don't Change Cost
+
+Rationale: in each frame the server looks at the dirty mark of every member of every watched component. A list of the
+dirty members in Uroko's `SparseSet` would make that proportional to the changes, at the cost of keeping the list on
+every write, also in jobs that write one component from several threads. The new case has a client that has acknowledged
+everything, and a world in which so many entities move in each frame:
+
+```sh
+$(bazel info execution_root)/$(bazel cquery --output=files //bench:sync_benchmark) BM_ServerTickStillWorld
+```
+
+| Entities | That move | A whole tick |
+|---|---|---|
+| 1024 | 0 | 0.48 us |
+| 16384 | 0 | 6.8 us |
+| 65536 | 0 | 27.5 us |
+| 65536 | 64 | 34.1 us |
+
+Another program was using the machine. Everything that a tick does for 65536 entities that stay as they are takes 0.4 ns
+for each, or 0.16% of a frame at 60 ticks a second. These have one component. The pass grows with the number of
+components that are sent.
+
+Conclusion: rejected. There is too little to gain.

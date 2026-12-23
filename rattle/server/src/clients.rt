@@ -52,6 +52,14 @@ impl<C: Components> Client<C> {
         }
     }
 
+    /// Of how many entities the client hasn't acknowledged that they are gone.
+    pub fn pending_destroys(&self) -> usize {
+        match &self.replication {
+            Some(replication) => replication.destroys.pending.len(),
+            None => 0,
+        }
+    }
+
     pub fn acknowledged_input(&self) -> u32 {
         match &self.inputs {
             Some(inputs) => inputs.acknowledged(),

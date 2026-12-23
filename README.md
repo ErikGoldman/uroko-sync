@@ -202,6 +202,21 @@ simulates, and a component that isn't replicated for what only the client shows.
 Entities have other ids on the server and on each client. To send a reference to another entity, store an
 `EntityReference` and write it with `write_reference`, which sends what the receiving client calls the entity.
 
+### A kill cam
+
+[`rattle/example/killcam/src/main.rt`](rattle/example/killcam/src/main.rt) records a game and, when a player is shot,
+plays the last two seconds to that player again while the live game goes on. Run it with
+`bazel run //example/killcam`. It shows how the parts fit together:
+
+- The live server's host gives each frame to a `Recorder`, and keeps what it returns in a `Recording`.
+- A `Playback` shows the recording to a second server, in a registry of its own, and the player has a second client for
+  it. Packets of both go over one connection, each with the server that it is from or for.
+- Both servers send from one budget. `Sharing` gives the replay three bytes of four, and either gets what the other
+  leaves.
+- The second client asks to connect with `ClientOptions::connecting`, by which it learns what frame its server is at.
+  `connected` is only for a client that is there from the server's first frame.
+- The replay's server only publishes frames and never ticks, so its packets go to `process`, not `receive`.
+
 ### Proving your own code
 
 The example is proved the same way the library is, and it shows what that takes:
@@ -474,7 +489,7 @@ The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, a
 | `replay` | `Recorder`, `Recording` and `Playback`: a server's frames, kept and played back through another server | `component`, `cue`, `schema`, `server`, `trace`, `wire` |
 | `link` | `SimulatedLink`: latency, jitter and loss by a seed, as the C++ link has them | — |
 | `sample` | The components of the C++ benchmarks, for `bench` and `difftest`. Unproved. | `component`, `cue`, `schema` |
-| `example` | The usage example above. Proved. | `client`, `link`, `server`, and those below them |
+| `example` | The usage example and the kill cam above. Proved. | `client`, `link`, `replay`, `server`, and those below them |
 | `bench` | The C++ benchmarks and stress programs, ported. Unproved. | most of the above |
 | `difftest` | Seeded drivers of a client, a server and replay, their C++ counterparts, and `run.py` | most of the above |
 | `tests` | Tests that drive whole servers and clients, the fuzzer, and stress runs. Unproved. | most of the above |

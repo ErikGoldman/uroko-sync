@@ -21,6 +21,8 @@ pub struct Budget {
     in_flight_bytes: usize,
     round_trip: Option<RoundTrip>,
     window: DeliveryWindow,
+    /// How many have begun. Not the frame of a server, as those that share the budget may be at different ones.
+    ticks: u64,
 
     ghost no_debt: { specs.IsAtMost specs.zero available_bytes },
 }
@@ -34,6 +36,7 @@ impl Budget {
             in_flight_bytes: 0,
             round_trip: None,
             window: DeliveryWindow::new(),
+            ticks: 0,
         }
     }
 
@@ -46,6 +49,7 @@ impl Budget {
               (specs.as_float options.now.max_bytes_per_second) self.new.target_bytes_per_second
         }
     {
+        self.ticks = self.ticks.saturating_add(1);
         let seconds_per_frame = MaybeNan::<f64>::new(seconds_per_frame);
         self.set_target(self.target_bytes_per_second, options);
         let earned = self.target_bytes_per_second * seconds_per_frame;
@@ -90,19 +94,19 @@ impl Budget {
         self.in_flight_bytes = self.in_flight_bytes.wrapping_add(bytes);
     }
 
-    pub fn packet_acked(&mut self, options: &BandwidthOptions, sent_frame: u32, ack_frame: u32, bytes: usize)
+    pub fn packet_acked(&mut self, options: &BandwidthOptions, round_trip_frames: u32, bytes: usize)
         ensures { self.new.in_flight_bytes ≡ self.old.in_flight_bytes - bytes }
     {
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
-        self.window.push(Sample { frame: ack_frame, bytes, lost: false }, options.sample_window_frames);
-        self.record_round_trip(ack_frame.saturating_sub(sent_frame).cast());
+        self.window.push(Sample { tick: self.ticks, bytes, lost: false }, options.sample_window_frames);
+        self.record_round_trip(round_trip_frames.cast());
     }
 
-    pub fn packet_lost(&mut self, options: &BandwidthOptions, frame: u32, bytes: usize)
+    pub fn packet_lost(&mut self, options: &BandwidthOptions, bytes: usize)
         ensures { self.new.in_flight_bytes ≡ self.old.in_flight_bytes - bytes }
     {
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
-        self.window.push(Sample { frame, bytes: 0, lost: true }, options.sample_window_frames);
+        self.window.push(Sample { tick: self.ticks, bytes: 0, lost: true }, options.sample_window_frames);
     }
 
     pub fn target_bytes_per_second(&self) -> MaybeNan<f64>

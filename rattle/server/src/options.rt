@@ -27,6 +27,8 @@ pub struct ServerOptions {
     pub max_budget_refusals: usize,
     /// How many frames to simulate in one tick at most, after which time is lost. 0 is no limit.
     pub max_steps_per_tick: u32,
+    /// A client that leaves the destruction of more entities than this unacknowledged is removed.
+    pub max_pending_destroys: usize,
     /// How many warnings about one peer's packets are reported. 0 is no limit.
     pub max_warnings_per_peer: u32,
 }
@@ -45,6 +47,7 @@ impl ServerOptions {
             decision_interval_frames: 4,
             max_budget_refusals: 2,
             max_steps_per_tick: 0,
+            max_pending_destroys: 65536,
             max_warnings_per_peer: 8,
         }
     }

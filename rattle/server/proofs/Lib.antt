@@ -79,7 +79,7 @@ pub from NetworkIds use
     network_ids-impl-NetworkIds-free-returns-clause-others, network_ids-impl-NetworkIds-allocate-returns-clause-fresh,
     network_ids-impl-NetworkIds-free-invariant_of-self,
     network_ids-impl-NetworkIds-free-returns-clause-freed, network_ids-impl-NetworkIds-is_in_use-returns,
-    destroys-impl-Destroys-acknowledge-returns-clause-others
+    destroys-impl-Destroys-remove-returns-clause-others, destroys-impl-Destroys-acknowledge-returns-clause-others
 pub from Budget use
     flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3,
     flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends

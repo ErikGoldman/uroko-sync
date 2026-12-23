@@ -1,0 +1,43 @@
+use std::collections::HashMap;
+
+use crate::host::PeerId;
+
+/// Packets can come from any number of peers, so the counts start again when there are this many.
+const MOST_PEERS: usize = 1024;
+
+/// How many warnings about each peer's packets were reported.
+#[derive(Drop)]
+pub(crate) struct Warnings {
+    by_peer: HashMap<PeerId, u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Warning {
+    Reported,
+    /// The first that isn't reported.
+    FirstSilenced,
+    Silenced,
+}
+
+impl Warnings {
+    pub fn new() -> Warnings {
+        Warnings { by_peer: HashMap::new() }
+    }
+
+    /// Counts a warning about this peer. A limit of 0 is none.
+    pub fn count(&mut self, peer: PeerId, limit: u32) -> Warning {
+        if self.by_peer.len() >= MOST_PEERS && !self.by_peer.contains_key(&peer) {
+            self.by_peer.clear();
+        }
+        let count = self.by_peer.entry(peer).or_insert(0);
+        let before = *count;
+        *count = before.saturating_add(1);
+        if limit == 0 || before < limit {
+            Warning::Reported
+        } else if before == limit {
+            Warning::FirstSilenced
+        } else {
+            Warning::Silenced
+        }
+    }
+}

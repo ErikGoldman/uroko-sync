@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# How a game shows a kill cam: recording, playback, and two servers that share one client's bandwidth.
+rattle_binary(
+    name = "killcam",
+    deps = [
+        "//bandwidth",
+        "//client",
+        "//component",
+        "//cue",
+        "//link",
+        "//replay",
+        "//schema",
+        "//server",
+        "//wire",
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+        "@uroko//codec",
+        "@uroko//registry",
+        "@uroko//storage",
+    ],
+)

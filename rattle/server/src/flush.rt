@@ -89,7 +89,7 @@ enum Fit {
 enum Outcome {
     /// It is among the records that the flush sends.
     Written,
-    /// The client may see nothing of it, or it is gone.
+    /// The client may see nothing of it, it is gone, or there is no wire id for it yet.
     Unseen,
     NoBudget,
     /// It is bigger than a whole packet may be. That was reported.
@@ -282,6 +282,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             → self.old.options.now.mtu_bytes < specs.packet_size self.old.options.now (length self.new.buffers.old.update.bits)
         }
     {
+        client.entities.tracked_mut(slot).give_up_unanswered_baseline(self.frame, &mut self.world.frames);
         let Some(data) = self.serialize(client, slot) else {
             return Outcome::Unseen;
         };
@@ -367,7 +368,8 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     }
 
     /// Writes the entity's update to `update`, and returns the frame that it says. None if the client may see nothing
-    /// of the entity, or if it is gone since the last tick.
+    /// of the entity, if it is gone since the last tick, or if all wire ids are in use, as they can be until the client
+    /// acknowledges some destroys.
     #[partial]
     fn serialize(&mut self, client: &mut Replication, slot: u32) -> Option<FrameId>
         ensures room {
@@ -392,7 +394,10 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         let tracked = client.entities.tracked(slot);
         let (baseline, mask) = (tracked.baseline(), tracked.component_mask);
         let data = self.world.frame_for(self.registry, self.schema, client.client, slot, self.frame, baseline)?;
-        let number = client.entities.names.wire_id_for(slot).expect("no more entities are replicated than there are wire ids");
+        let Some(number) = client.entities.names.wire_id_for(slot) else {
+            self.world.frames.release(data);
+            return None;
+        };
         let id = self.world.slots.get(slot).archetype;
         let archetype = self.schema.archetype(id).expect("a slot's archetype is the schema's");
         let width = self.options.protocol.network_ids();
@@ -503,7 +508,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
 
         let charged_bytes = self.options.charged_bytes(buffers.packet.bit_size().div_ceil(8));
         if let Some(given_up) = client.packets.add(self.frame, charged_bytes, &buffers.sent) {
-            client.count_as_lost(given_up, self.frame, self.options);
+            client.count_as_lost(given_up, self.options);
         }
         client.budget.with(|budget| {
             budget.packet_sent(charged_bytes);

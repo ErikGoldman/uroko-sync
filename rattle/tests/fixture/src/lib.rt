@@ -246,6 +246,7 @@ pub enum UpdateRecord {
 
 #[derive(Clone, PartialEq, Debug, Drop)]
 pub struct Update {
+    pub packet_id: u32,
     pub frame: u32,
     pub record_count: u16,
     /// The records up to and with the first delta, after which the rest can't be told apart without its baseline.
@@ -282,7 +283,7 @@ pub fn read_update(packet: &BitBuffer, schema: &TestSchema) -> Update {
             }
         }
     }
-    Update { frame: header.frame, record_count: header.records, records }
+    Update { packet_id: header.packet_id, frame: header.frame, record_count: header.records, records }
 }
 
 /// The message that a packet starts with, if it has one.

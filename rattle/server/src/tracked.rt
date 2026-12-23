@@ -1,6 +1,7 @@
 use std::num::MaybeNan;
 
 use component::Capacity;
+use wire::BASELINE_RETENTION;
 
 use crate::frames::{FrameId, FramePool, PooledFrame};
 use crate::keep::move_kept_to_front;
@@ -107,6 +108,30 @@ impl Tracked {
         self.release_baseline(frames);
         for i in 0..self.sent.len() {
             self.sent[i].can_be_baseline = false;
+        }
+    }
+
+    /// If the client lacks the baseline, it can read no update that is relative to it, and never acknowledges one. That
+    /// happens when an acknowledgement comes so late that its packet's id was used again. So a baseline is given up once
+    /// nothing that was sent since is acknowledged for as long as a sent frame is remembered.
+    pub fn give_up_unanswered_baseline(&mut self, frame: u32, frames: &mut FramePool)
+        ensures dirty {
+            (self.new.queued ≡ self.old.queued) × (self.new.clean_frame ≡ self.old.clean_frame) × (self.new.dirty_frame ≡ self.old.dirty_frame)
+        }
+        ensures priority { self.new.priority ≡ self.old.priority }
+        ensures baseline { (self.new ≡ self.old) ⊎ ((id : _) → specs.IsUsable self.new id → ⊥) }
+        ensures mask { self.new.component_mask ≡ self.old.component_mask }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+    {
+        if self.baseline.is_some() && self.has_waited_too_long(frame) {
+            self.give_up_baseline(frames);
+        }
+    }
+
+    fn has_waited_too_long(&self, frame: u32) -> bool {
+        match self.sent.first() {
+            Some(oldest) => frame.saturating_sub(oldest.frame) as usize >= BASELINE_RETENTION,
+            None => false,
         }
     }
 

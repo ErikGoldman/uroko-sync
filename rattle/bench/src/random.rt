@@ -27,8 +27,8 @@ pub fn uniform_f32(random: &mut Mt19937, low: f32, high: f32) -> f32 {
 pub fn uniform_i32(random: &mut Mt19937, low: i32, high: i32) -> i32 {
     assert!(low <= high && (high as i64 - low as i64) < u32::MAX as i64);
     let range = (high as i64 - low as i64 + 1) as u32;
-    // Not `(draw as u64 * range as u64 >> 32) as i32`: unproved -O3 builds miscompile that, next to a test of the
-    // product's low word, to give 0.
+    // Not `product as u32` for the low word: a cast is only defined for a number that fits, which nothing checks in an
+    // unproved crate, and -O3 builds then get the high word wrong too.
     let (mut low_word, mut high_word) = random.next_u32().carrying_mul(range, 0);
     if low_word < range {
         let threshold = range.wrapping_neg() % range;

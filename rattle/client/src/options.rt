@@ -58,7 +58,8 @@ impl ClientOptions {
         ClientOptions { connect_token: Some(token.to_vec()), ..ClientOptions::connected(protocol, NO_CLIENT) }
     }
 
-    /// For a client that the server has added by itself.
+    /// For a client that the server has added by itself, before its first frame: the clock starts at frame 0. One that
+    /// comes later has to ask, with `connecting`, or it stays as far behind as it came late.
     pub fn connected(protocol: Protocol, client: ClientId) -> ClientOptions {
         ClientOptions {
             mtu_bytes: 1200,

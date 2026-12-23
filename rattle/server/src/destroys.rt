@@ -11,24 +11,42 @@ pub(crate) struct Destroy {
     pub id: WireId,
     /// The frame that it was last sent in, or 0. The longest unsent ones go first.
     pub sent_in: u32,
+    /// How many were added before it.
+    pub serial: u64,
 }
 
 #[derive(Drop)]
 pub(crate) struct Destroys {
+    /// In no lasting order.
     pub pending: Vec<Destroy>,
+    /// Where each wire number's destroy is. For a number that has none, this is out of date.
+    places: Vec<usize>,
+    added: u64,
 }
 
 impl Destroys {
     pub fn new() -> Destroys {
-        Destroys { pending: Vec::new() }
+        Destroys { pending: Vec::new(), places: Vec::new(), added: 0 }
     }
 
     pub fn add(&mut self, entity: Entity, id: WireId)
         ensures {
-            self.new.pending ≡ self.old.pending ++ [ record { entity = entity; id = id; sent_in = 0 } ]
+            self.new.pending ≡ self.old.pending ++ [ record { entity = entity; id = id; sent_in = 0; serial = self.old.added } ]
         }
     {
-        self.pending.push(Destroy { entity, id, sent_in: 0 });
+        self.note_place(id.number, self.pending.len());
+        self.pending.push(Destroy { entity, id, sent_in: 0, serial: self.added });
+        self.added = self.added.wrapping_add(1);
+    }
+
+    fn note_place(&mut self, number: u32, place: usize)
+        ensures { self.new ≡ record self.old { places = self.new.places } }
+    {
+        let number = number as usize;
+        if number >= self.places.len() {
+            self.places.resize(number + 1, 0);
+        }
+        self.places[number] = place;
     }
 
     pub fn awaits(&self, id: WireId) -> bool {
@@ -42,12 +60,8 @@ impl Destroys {
             → (destroy : _) × (get_elem? self.now.pending place ≡ Some destroy) × (destroy.id ≡ id)
         }
     {
-        for i in 0..self.pending.len() {
-            if self.pending[i].id == id {
-                return Some(i);
-            }
-        }
-        None
+        let place = *self.places.get(id.number as usize)?;
+        if self.pending.get(place)?.id == id { Some(place) } else { None }
     }
 
     /// The client knows of it, so its number can be used again.
@@ -63,10 +77,24 @@ impl Destroys {
     {
         match self.place_of(id) {
             Some(place) => {
-                ids.free(self.pending.remove(place).id.number);
+                self.remove(place);
+                ids.free(id.number);
                 true
             }
             None => false,
+        }
+    }
+
+    fn remove(&mut self, place: usize)
+        requires { place < length self.old.pending }
+        ensures others {
+            (at : ℕ) (destroy : _) → get_elem? self.old.pending at ≡ Some destroy → (at ≡ place → ⊥)
+            → specs.Holds self.new.pending destroy
+        }
+    {
+        self.pending.swap_remove(place);
+        if let Some(&moved) = self.pending.get(place) {
+            self.note_place(moved.id.number, place);
         }
     }
 
@@ -77,13 +105,14 @@ impl Destroys {
         for i in 0..count {
             order.push(i);
         }
-        order.sort_by_key(|&i| (sent_in_at(&self.pending, i), i));
+        order.sort_by_key(|&i| age_rank(&self.pending, i));
     }
 }
 
-fn sent_in_at(pending: &[Destroy], place: u32) -> u32 {
+/// Those that were sent in the same frame go in the order that they were added in.
+fn age_rank(pending: &[Destroy], place: u32) -> (u32, u64) {
     match pending.get(place as usize) {
-        Some(destroy) => destroy.sent_in,
-        None => 0,
+        Some(destroy) => (destroy.sent_in, destroy.serial),
+        None => (0, 0),
     }
 }

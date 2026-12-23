@@ -8,7 +8,7 @@ pub struct BandwidthOptions {
     pub max_burst_bytes: usize,
     /// What the transport adds to each packet, which the server counts as sent.
     pub transport_overhead_bytes_per_packet: usize,
-    /// For how many frames a packet's delivery or loss counts.
+    /// For how many ticks of the budget a packet's delivery or loss counts.
     pub sample_window_frames: u32,
     /// The rate goes down if a larger share of packets than this is lost.
     pub loss_decrease_threshold: f32,

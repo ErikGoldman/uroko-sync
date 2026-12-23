@@ -104,6 +104,25 @@ one_with_own_peer identities who own new place other peer one two =
           inl (it, sym (at_front identities [ who ] at front) ∙ found, has)
       ]
 
+-- What `swap_remove` leaves: the last one in the place of the one that is gone.
+mod _ {A : Type 0} (list new : List A) (place : ℕ) (gone : A) (is : new ≡ swap_remove list place gone)
+    (sized : length list ≡ length new + 1) (inside : place < length list) where
+  pub others_keep_place : (k : ℕ) → k < length new → (k ≡ place → ⊥) → get_elem? new k ≡ get_elem? list k
+  others_keep_place k below apart =
+      let last : length list - 1 ≡ length new = omega only (sized) in
+      ap (λ it. get_elem? it k) is
+      ∙ at_take _ (length list - 1) k (omega only (last, below))
+      ∙ at_set_other list place k _ apart
+
+  pub last_moves : place < length new → get_elem? new place ≡ get_elem? list (length new)
+  last_moves below =
+      let last : length list - 1 ≡ length new = omega only (sized) in
+      ap (λ it. get_elem? it place) is
+      ∙ at_take _ (length list - 1) place (omega only (last, below))
+      ∙ at_set_same list place _ inside
+      ∙ sym (get_elem?-eq-get_or list gone (omega only (sized)))
+      ∙ ap (get_elem? list) last
+
 -- What `remove` leaves: the last client in the place of the one that is gone.
 mod _ (identities : List Identity) (places : Places) (place : ℕ) (gone : Identity)
     (placed : ArePlaced identities places) (found : get_elem? identities place ≡ Some gone)
@@ -112,20 +131,10 @@ mod _ (identities : List Identity) (places : Places) (place : ℕ) (gone : Ident
   without = set places gone.id None
 
   at_new : (k : ℕ) → k < length new → (k ≡ place → ⊥) → get_elem? new k ≡ get_elem? identities k
-  at_new k below apart =
-      let last : length identities - 1 ≡ length new = omega only (sized) in
-      ap (λ it. get_elem? it k) is
-      ∙ at_take _ (length identities - 1) k (omega only (last, below))
-      ∙ at_set_other identities place k _ apart
+  at_new = others_keep_place identities new place gone is sized (at_bound identities place found)
 
   moved : place < length new → get_elem? new place ≡ get_elem? identities (length new)
-  moved below =
-      let last : length identities - 1 ≡ length new = omega only (sized) in
-      ap (λ it. get_elem? it place) is
-      ∙ at_take _ (length identities - 1) place (omega only (last, below))
-      ∙ at_set_same identities place _ (at_bound identities place found)
-      ∙ sym (get_elem?-eq-get_or identities gone (omega only (sized)))
-      ∙ ap (get_elem? identities) last
+  moved = last_moves identities new place gone is sized (at_bound identities place found)
 
   -- Whoever is left was somewhere before, and no two were at one place.
   came_from : (k : ℕ) (peer : Option ℕ) → IsPeerAt new k peer

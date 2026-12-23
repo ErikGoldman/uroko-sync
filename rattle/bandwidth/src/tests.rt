@@ -37,7 +37,7 @@ fn budget_charges_acked_bytes_and_tracks_in_flight_bytes() {
     budget.packet_sent(200);
     assert!(budget.in_flight_bytes() == 500);
 
-    budget.packet_acked(&options, 10, 14, 300);
+    budget.packet_acked(&options, 4, 300);
     assert!(budget.in_flight_bytes() == 200);
     assert!(budget.delivered_bytes() == 300);
     assert!(budget.loss_rate() == 0.0);
@@ -53,7 +53,7 @@ fn budget_decreases_target_on_packet_loss() {
     };
     let mut budget = Budget::new(&options);
     budget.packet_sent(300);
-    budget.packet_lost(&options, 1, 300);
+    budget.packet_lost(&options, 300);
     budget.begin_tick(&options, 1.0 / 60.0);
     assert!(is_about(budget.target_bytes_per_second(), 4000.0));
 }
@@ -64,8 +64,8 @@ fn budget_decreases_target_when_round_trips_take_longer() {
     let options = options(1000, 8000, 16000, 800);
     let mut budget = Budget::new(&options);
     budget.packet_sent(200);
-    budget.packet_acked(&options, 1, 3, 100);
-    budget.packet_acked(&options, 3, 33, 100);
+    budget.packet_acked(&options, 2, 100);
+    budget.packet_acked(&options, 30, 100);
     budget.begin_tick(&options, 1.0 / 60.0);
     assert!(is_about(budget.target_bytes_per_second(), 6000.0));
 }
@@ -75,7 +75,7 @@ fn target_after_clean_delivery(seconds_per_frame: f64) -> MaybeNan<f64> {
     let options = BandwidthOptions { additive_increase_bytes_per_second: 600.0, ..options(1000, 4000, 5000, 500) };
     let mut budget = Budget::new(&options);
     budget.packet_sent(100);
-    budget.packet_acked(&options, 1, 2, 100);
+    budget.packet_acked(&options, 1, 100);
     budget.begin_tick(&options, seconds_per_frame);
     budget.target_bytes_per_second()
 }
@@ -95,12 +95,15 @@ fn budget_additive_increase_follows_the_configured_tick_duration() {
 
 #[test]
 #[partial]
-fn budget_keeps_sample_loss_in_the_configured_frame_window() {
+fn budget_keeps_sample_loss_in_the_configured_window() {
     let options = BandwidthOptions { sample_window_frames: 2, ..options(1000, 6000, 6000, 600) };
     let mut budget = Budget::new(&options);
-    budget.packet_lost(&options, 1, 100);
+    budget.packet_lost(&options, 100);
     assert!(budget.loss_rate() == 1.0);
-    budget.packet_acked(&options, 2, 4, 100);
+    for _ in 0..3 {
+        budget.begin_tick(&options, 1.0 / 60.0);
+    }
+    budget.packet_acked(&options, 2, 100);
     assert!(budget.loss_rate() == 0.0);
 }
 

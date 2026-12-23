@@ -87,6 +87,14 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - Dirty marks are cleared only for the components that some archetype sends.
 - No empty update when a component changes that the entity's archetype doesn't send.
 - An ack, input or ping from a client that isn't ready is always reported as a bad packet.
+- A client that leaves the destruction of more than `ServerOptions::max_pending_destroys` entities unacknowledged is
+  removed, with `Event::FellBehind`. In C++ it kept their network ids for ever, and when those ran out the server went
+  down for everyone. An entity that a client has no id left for waits for one. More entities than there are ids, about a
+  million, are refused when they are replicated.
+- The counts of warnings about each peer start again once there are 1024 peers, since anyone can send packets.
+- Acknowledging a destroy takes the same time however many are pending.
+- A baseline is given up once nothing sent of its entity since was acknowledged for 64 frames ("Bugs found on the way").
+  A client whose round trip takes longer than that is always sent whole states.
 - Clients are flushed in another order. Entities that change in the same frame and have the same priority are sent in
   the order of the archetypes' components, where C++ has that of a hash map.
 - No `rediscover_all_replicated_entities`: every change of `Replicated` is seen at the next tick.
@@ -96,6 +104,10 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
 - What `flush` sends between `skip_to` and `publish_frame` is of the last frame that was published, for the same reason.
 - A client is flushed once in a frame: `flush` does nothing if it is called again. C++ sends once more, but the client
   takes one state of an entity for each frame, so an acknowledgement of the first would count for the second.
+- A packet's delivery or loss counts for `BandwidthOptions::sample_window_frames` ticks of the budget. In C++ it counts
+  for as many frames of the server that says so. If a replay's server and a live one at a later frame share a budget and
+  the live one is quiet, that keeps the samples of both for as long as the replay lasts. Writing `example/killcam` showed
+  it.
 - Sharing bandwidth: a weight of 0 gets no turn, and each server has one turn in a frame. In C++ those that want more get
   another one, with what others left. Here what a server leaves goes to those after it in the same frame, and those that
   needed more than their part the last time come last. So a server gets what another leaves one frame after that goes
@@ -207,16 +219,23 @@ components are watched showed it; `add` now only grows the list.
 In both, made much rarer here: packet ids repeat, and an acknowledgement names a packet only by its id. In C++ the ids
 start again after as many packets as the server waits for, 255 by default, so an acknowledgement that comes later than
 that counts for a later packet. If the client never got that one, the server encodes against a state the client lacks,
-the client refuses every update of the entity, and nothing recovers it. The fuzzer found it. Ids now have 12 bits by
+the client refuses every update of the entity, and nothing recovers it. The fuzzer found it. Now something does: if
+nothing that was sent of an entity is acknowledged for 64 frames, the server gives up its baseline and sends it whole.
+The C++ server does so in the difftests too. Ids now have 12 bits by
 default, whatever `ServerOptions::max_pending_acks` is, and an acknowledgement of a packet before the last
 `max_pending_acks` is ignored. It is still taken for another's if it comes 4095 packets late or more, which is 8.5
-seconds at 8 packets a tick and 60 ticks a second. A game that sends less can choose fewer bits with `Protocol::new`.
+seconds at 8 packets a tick and 60 ticks a second. If the entity doesn't change any more after such an acknowledgement,
+the server can't know that the client lacks its last state, which is then missing until it changes. A game that sends
+less can choose fewer bits with `Protocol::new`.
 
 ## Toolchain issues
 
-- **An `-O3` miscompile.** `(product as u32) < range` followed by `(product >> 32) as i32` of a `u64` product gives a
-  high word of 0 with `o3 = True`, and the right one without. The stress benchmarks' `bench/src/random.rt` works around
-  it with `carrying_mul`. A proof says nothing about this, since it is below the semantics that proofs are about.
+- **A cast doesn't truncate.** `n as u32` is only defined if the number fits. A proved crate has to show that, but in an
+  unproved one nothing checks it: `(product as u32) < range` for a `u64` product gave wrong results with `o3 = True`. The
+  stress benchmarks' `bench/src/random.rt` uses `carrying_mul`. With `#![dialect(Rust)]` a cast truncates, as in Rust.
+- The prover doesn't take a `&mut` of a value whose type has a lifetime and two generic types, such as `SimulatedFrame`,
+  in a method of a trait ("needs a bound between lifetimes"). `example/killcam` passes the frame on by value, to a method
+  that isn't a trait's.
 - Under the test runner, `assert!` and `panic!` messages with format arguments print only "panicked"; `expect("literal")` prints its message.
 
 ## Suggested Uroko changes
@@ -233,6 +252,6 @@ seconds at 8 packets a tick and 60 ticks a second. A game that sends less can ch
   was after entities are created.
 - `storage` could export its `IndexMap`, a proved map from small numbers to places in a list. `component/src/index_map.rt`
   is a copy of it.
-- `SparseSet` keeps its dirty marks beside the members, so finding what changed takes a pass over every member of every
-  watched component in each frame (`server/src/changes.rt`, `each_changed`), even if nothing did. A list of the dirty
-  members, or a bit per block of members, would make it proportional to the changes.
+
+Not worth a change: finding what changed takes a pass over every member of every watched component in each frame
+(`server/src/changes.rt`, `each_changed`), but that is cheap (`OPTIMIZATION_EXPERIMENTS.md`, Experiment 43).
