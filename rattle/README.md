@@ -106,7 +106,8 @@ C++'s writer doesn't (see below), so the replay difftest doesn't pause its recor
   takes one state of an entity for each frame, so an acknowledgement of the first would count for the second.
 - A packet's delivery or loss counts for `BandwidthOptions::sample_window_frames` ticks of the budget. In C++ it counts
   for as many frames of the server that says so. If a replay's server and a live one at a later frame share a budget and
-  the live one is quiet, that keeps the samples of both for as long as the replay lasts.
+  the live one is quiet, that keeps the samples of both for as long as the replay lasts. Writing `example/killcam` showed
+  it.
 - Sharing bandwidth: a weight of 0 gets no turn, and each server has one turn in a frame. In C++ those that want more get
   another one, with what others left. Here what a server leaves goes to those after it in the same frame, and those that
   needed more than their part the last time come last. So a server gets what another leaves one frame after that goes
@@ -232,6 +233,9 @@ less can choose fewer bits with `Protocol::new`.
 - **A cast doesn't truncate.** `n as u32` is only defined if the number fits. A proved crate has to show that, but in an
   unproved one nothing checks it: `(product as u32) < range` for a `u64` product gave wrong results with `o3 = True`. The
   stress benchmarks' `bench/src/random.rt` uses `carrying_mul`. With `#![dialect(Rust)]` a cast truncates, as in Rust.
+- The prover doesn't take a `&mut` of a value whose type has a lifetime and two generic types, such as `SimulatedFrame`,
+  in a method of a trait ("needs a bound between lifetimes"). `example/killcam` passes the frame on by value, to a method
+  that isn't a trait's.
 - Under the test runner, `assert!` and `panic!` messages with format arguments print only "panicked"; `expect("literal")` prints its message.
 
 ## Suggested Uroko changes

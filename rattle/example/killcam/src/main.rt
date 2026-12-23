@@ -1,0 +1,433 @@
+//! A kill cam in one file. A server records its game. When a player is shot, a second server plays the last seconds
+//! again to that player, over the same connection as the live game, which goes on meanwhile. The two servers share the
+//! bandwidth: the replay has the larger part, and either gets what the other leaves.
+//!
+//! The first example, `//example`, explains codecs, schemas and hosts. This one has as little of them as it can.
+
+#![targets("x86_64-linux")]
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+use bandwidth::{BandwidthOptions, Flushed, Share, SharedBudget, Sharing};
+use bit_buffer::BitBuffer;
+use client::{Client, ClientOptions, Mode};
+use codec::DecodeError;
+use component::{ArchetypeId, ClientId, Components, Entry, Frames, NetworkOwner, References, Replicate, SyncCodec};
+use cue::Cues;
+use link::{LinkSettings, SimulatedLink};
+use registry::{Key, Registry};
+use replay::{Playback, PlaybackOptions, Recorder, RecorderOptions, Recording};
+use schema::Schema;
+use server::{PeerId, Server, ServerOptions, SimulatedFrame};
+use storage::Entity;
+use wire::{Protocol, read_number, write_number};
+
+ghost { from Rattle.wire.specs use low_bits };
+
+const SECONDS_PER_FRAME: f64 = 1.0 / 60.0;
+const PLAYER: ClientId = 1;
+
+/// The runner walks east, and the hunter comes up from behind and shoots.
+const STRIDE: u32 = 2;
+const HUNTER_STARTS_AT: u32 = 0;
+const RUNNER_STARTS_AT: u32 = 200;
+const SHOT_FRAME: u32 = 200;
+const LAST_FRAME: u32 = 420;
+/// The kill cam starts two seconds before the shot, and goes on for half a second after it.
+const KILL_CAM: PlaybackOptions = PlaybackOptions { preroll_frames: 120, tail_frames: 30 };
+
+/// Of each four bytes, the replay may have three and the live game one, and what one leaves goes to the other.
+const SHARES: [Share; 2] = [Share { weight: 1, priority: 0 }, Share { weight: 3, priority: 1 }];
+const LIVE: usize = 0;
+
+// ---- The game: walkers on a line
+
+/// How far east a walker is, in centimetres.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+struct Place {
+    east: u32,
+}
+
+/// Sends a place in 16 bits.
+#[derive(Clone, Copy, Drop)]
+struct PlaceCodec;
+
+impl SyncCodec for PlaceCodec {
+    type Value = Place;
+    type Quantized = u32;
+    type Error = ();
+
+    ghost quantized = { λ _ place. place.east };
+    ghost restored = { λ _ east. record { east = east } };
+    ghost Fits = { λ _ _. ⊤ };
+    ghost rounds_once = { λ _ _ _. refl };
+    ghost encoded = { λ _ _ _ east. low_bits 16 east };
+    ghost portable = { λ _ east. ltb east (2 ^ 16) };
+
+    fn quantize(&self, value: &Place) -> u32 {
+        value.east
+    }
+
+    fn dequantize(&self, east: u32) -> Place {
+        Place { east }
+    }
+
+    fn serialize<R: References>(&self, _: Frames, _: Option<u32>, current: u32, _: &mut R, out: &mut BitBuffer) {
+        write_number(out, current, 16);
+    }
+
+    fn deserialize<R: References>(
+        &self,
+        _: Frames,
+        _: Option<u32>,
+        _: &R,
+        input: &mut BitBuffer,
+    ) -> Result<u32, DecodeError> {
+        read_number(input, 16)
+    }
+
+    fn error_between(&self, _: u32, _: u32) {}
+}
+
+type GameComponents = (Entry<PlaceCodec>, ());
+type GameServer = Server<GameComponents, ()>;
+type GameClient = Client<GameComponents, ()>;
+
+/// One side's registry, with the keys to it. The live server, the replay's server and what the player has of each are
+/// four of these.
+#[derive(Drop)]
+struct World {
+    registry: Registry,
+    place: Key<Place>,
+    walker: ArchetypeId,
+}
+
+#[partial]
+fn new_world() -> (World, Schema<GameComponents, ()>) {
+    let mut registry = Registry::new();
+    let Ok(place) = registry.register::<Place>("Place") else { panic!("Place is taken") };
+    let Ok(owner) = registry.register::<NetworkOwner>("NetworkOwner") else { panic!("NetworkOwner is taken") };
+    let components = (Entry { key: place.clone(), codec: PlaceCodec }, ());
+    let Ok(mut schema) = Schema::new(&mut registry, owner, components, (), SECONDS_PER_FRAME) else {
+        panic!("the schema's own components are taken");
+    };
+    let Ok(walker) = schema.define(&registry, "Walker", &[], &[Replicate::to_all(0)]) else {
+        panic!("Walker is refused")
+    };
+    (World { registry, place, walker }, schema)
+}
+
+impl World {
+    #[partial]
+    fn spawn(&mut self, schema: &Schema<GameComponents, ()>, east: u32) -> Entity {
+        let entity = self.registry.create();
+        assert!(self.registry.owns(&self.place), "the key is this registry's");
+        let _ = self.registry.add(&self.place, entity, Place { east });
+        assert!(schema.replicate(&mut self.registry, entity, self.walker), "the entity is alive");
+        entity
+    }
+
+    #[partial]
+    fn remove(&mut self, walker: Entity) {
+        assert!(!self.registry.is_component(walker));
+        self.registry.destroy(walker);
+    }
+
+    /// Where everyone is, from west to east.
+    fn places(&self) -> Vec<u32> {
+        let mut places = Vec::new();
+        if self.registry.owns(&self.place) {
+            let walkers = self.registry.read(&self.place);
+            for i in 0..walkers.len() {
+                places.push(walkers.value_at(i).east);
+            }
+        }
+        places.sort();
+        places
+    }
+}
+
+fn walk(registry: &mut Registry, key: &Key<Place>, walker: Entity) {
+    if !registry.owns(key) {
+        return;
+    }
+    if let Some(place) = registry.write(key, walker) {
+        place.east = place.east.saturating_add(STRIDE);
+    }
+}
+
+// ---- The hosts
+
+/// Runs and records the live game. Packets wait in `sent` until they are put on the connection.
+#[derive(Drop)]
+struct LiveHost {
+    place: Key<Place>,
+    walkers: Vec<Entity>,
+    recorder: Recorder,
+    recording: Recording,
+    sent: Vec<BitBuffer>,
+}
+
+impl LiveHost {
+    /// Not in `simulated` itself: the prover doesn't take a `&mut` of the frame in a method of a trait yet.
+    #[partial]
+    fn record<C: Components, Q: Cues>(&mut self, mut frame: SimulatedFrame<'_, C, Q>) {
+        if let Some(recorded) = self.recorder.record(&mut frame) {
+            self.recording.push(recorded);
+        }
+    }
+}
+
+impl server::Host for LiveHost {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, registry: &mut Registry, _: u32) {
+        for i in 0..self.walkers.len() {
+            walk(registry, &self.place, self.walkers[i]);
+        }
+    }
+
+    #[partial]
+    fn simulated<C: Components, Q: Cues>(&mut self, frame: SimulatedFrame<'_, C, Q>) {
+        self.record(frame);
+    }
+}
+
+/// Only sends. The replay's server has nothing to simulate, since playback moves its entities, and neither has the
+/// player, who only watches.
+#[derive(Drop)]
+struct Outbox {
+    sent: Vec<BitBuffer>,
+}
+
+impl server::Host for Outbox {
+    fn send(&mut self, _: PeerId, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    /// The connection is the player's already, so whoever asks over it is the player.
+    fn connect(&mut self, _: PeerId, _: &[u8], _: ClientId) -> Result<ClientId, Vec<u8>> {
+        Ok(PLAYER)
+    }
+}
+
+impl client::Host for Outbox {
+    fn send(&mut self, packet: &BitBuffer) {
+        self.sent.push(packet.clone());
+    }
+
+    fn simulate(&mut self, _: &mut Registry, _: u32) {}
+
+    fn resimulate(&mut self, _: &mut Registry, _: u32, _: Option<&[Entity]>) {}
+}
+
+// ---- The connection
+
+/// Which of the two servers a packet is from or for. A transport with channels can use one for each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+enum Stream {
+    Live,
+    Replay,
+}
+
+/// Both servers' packets go over one connection, one link each way.
+type Link = SimulatedLink<(Stream, BitBuffer)>;
+
+/// 30 ms of latency, give or take 10, and one packet in fifty lost.
+fn new_link(seed: u32) -> Link {
+    SimulatedLink::new(LinkSettings { latency_ms: 30.0, jitter_ms: 10.0, loss_percent: 2.0 }, seed)
+}
+
+fn post(sent: &mut Vec<BitBuffer>, stream: Stream, link: &mut Link, now: MaybeNan<f64>) {
+    for packet in std::mem::take(sent) {
+        let _ = link.send((stream, packet), now);
+    }
+}
+
+// ---- What the player has of one server
+
+#[derive(Drop)]
+struct View {
+    world: World,
+    client: GameClient,
+    host: Outbox,
+}
+
+impl View {
+    #[partial]
+    fn new(options: ClientOptions) -> View {
+        let (mut world, schema) = new_world();
+        let options = ClientOptions { default_mode: Mode::Buffered, ..options };
+        let Ok(client) = Client::new(&mut world.registry, schema, options) else { panic!("bad options") };
+        View { world, client, host: Outbox { sent: Vec::new() } }
+    }
+
+    #[partial]
+    fn tick(&mut self) {
+        self.client.tick(&mut self.world.registry, SECONDS_PER_FRAME, &mut self.host);
+    }
+}
+
+// ---- The kill cam
+
+/// The replay's server with its world, and what the player sees of it.
+#[derive(Drop)]
+struct KillCam {
+    world: World,
+    server: GameServer,
+    host: Outbox,
+    playback: Playback,
+    view: View,
+    /// The live game's, which this shares.
+    budget: SharedBudget,
+    /// Whether the player's client is ready to watch.
+    is_watched: bool,
+}
+
+impl KillCam {
+    /// Starts to play what happened around a frame. The replay has a server, and the player a client, of its own, so
+    /// that nothing of the live game changes. Unlike the live game's client, this one comes when its server is at a late
+    /// frame, so it has to ask to be let in, by which it learns the time.
+    #[partial]
+    fn new(recording: &Recording, around: u32, options: ServerOptions, budget: SharedBudget) -> KillCam {
+        let (mut world, schema) = new_world();
+        let mut server = Server::new(&mut world.registry, schema, options);
+        let Ok(playback) = Playback::begin(recording, around, KILL_CAM, &mut world.registry, &mut server) else {
+            panic!("the shot is recorded");
+        };
+        let view = View::new(ClientOptions::connecting(Protocol::default(), b""));
+        KillCam { world, server, host: Outbox { sent: Vec::new() }, playback, view, budget, is_watched: false }
+    }
+
+    /// Shows the next frame of the recording to the server's world, once the player can watch. No updates are sent
+    /// before `flush`.
+    #[partial]
+    fn tick(&mut self, recording: &Recording) {
+        if !self.is_watched {
+            self.is_watched = self.server.share_budget(PLAYER, self.budget.clone());
+        }
+        if !self.is_watched {
+            return;
+        }
+        let played = self.playback.tick(recording, &mut self.world.registry, &mut self.server, &mut self.host);
+        assert!(played.is_ok(), "the recording is this program's own");
+    }
+
+    #[partial]
+    fn flush(&mut self, allowance: usize) -> Flushed {
+        self.server.flush(&self.world.registry, PLAYER, allowance, &mut self.host)
+    }
+
+    #[partial]
+    fn process(&mut self, packet: &mut BitBuffer) {
+        let _ = self.server.process(PLAYER as PeerId, packet, &mut self.host);
+    }
+
+    /// Whether the player has seen the last frame, or can't any more.
+    fn is_over(&self) -> bool {
+        self.playback.next_frame().is_none() && self.view.client.buffered_frame() >= Some(self.server.frame())
+    }
+}
+
+fn seconds_at(frame: u32) -> MaybeNan<f64> {
+    let frames: MaybeNan<f64> = frame.cast();
+    frames * MaybeNan::new(SECONDS_PER_FRAME)
+}
+
+#[unconfined]
+fn main() {
+    let (mut world, schema) = new_world();
+    let options = ServerOptions { bandwidth: Some(BandwidthOptions::default()), ..ServerOptions::new(Protocol::default()) };
+    let mut server = Server::new(&mut world.registry, schema, options);
+    let hunter = world.spawn(server.schema(), HUNTER_STARTS_AT);
+    let runner = world.spawn(server.schema(), RUNNER_STARTS_AT);
+    let mut live = LiveHost {
+        place: world.place.clone(),
+        walkers: vec![hunter, runner],
+        recorder: Recorder::new(RecorderOptions::default(), &mut server),
+        // The oldest full frame has to be from before the kill cam starts.
+        recording: Recording::new(300),
+        sent: Vec::new(),
+    };
+    assert!(server.add_client(PLAYER, &mut live));
+    // From here on the server's tick sends the player nothing, and `flush` does.
+    let budget = server.budget(PLAYER).unwrap();
+    assert!(server.share_budget(PLAYER, budget.clone()));
+
+    let mut view = View::new(ClientOptions::connected(Protocol::default(), PLAYER));
+    let mut sharing = Sharing::new();
+    let mut down = new_link(1);
+    let mut up = new_link(2);
+    let mut kill_cam: Option<KillCam> = None;
+
+    for frame in 1..=LAST_FRAME {
+        let now = seconds_at(frame);
+        if frame == SHOT_FRAME {
+            println!("frame {frame}: the runner is shot, and the kill cam starts");
+            live.walkers.retain(|walker| *walker != runner);
+            world.remove(runner);
+        }
+
+        // Both servers run a frame, and then share what the connection has room for.
+        server.tick(&mut world.registry, SECONDS_PER_FRAME, &mut live);
+        if frame == SHOT_FRAME {
+            kill_cam = Some(KillCam::new(&live.recording, frame, options, budget.clone()));
+        }
+        if let Some(kill_cam) = &mut kill_cam {
+            kill_cam.tick(&live.recording);
+        }
+        let room = server.begin_bandwidth_tick(PLAYER);
+        sharing.run(room, &SHARES, |sender, allowance| {
+            if sender == LIVE {
+                return server.flush(&world.registry, PLAYER, allowance, &mut live);
+            }
+            match &mut kill_cam {
+                Some(kill_cam) => kill_cam.flush(allowance),
+                None => Flushed::default(),
+            }
+        });
+        post(&mut live.sent, Stream::Live, &mut down, now);
+        if let Some(kill_cam) = &mut kill_cam {
+            post(&mut kill_cam.host.sent, Stream::Replay, &mut down, now);
+        }
+
+        // The player hands each packet to the client that it is for. A replay's packet may come after the replay.
+        while let Some((stream, packet)) = down.receive(now) {
+            match (stream, &mut kill_cam) {
+                (Stream::Live, _) => view.client.receive(packet),
+                (Stream::Replay, Some(kill_cam)) => kill_cam.view.client.receive(packet),
+                (Stream::Replay, None) => {}
+            }
+        }
+        view.tick();
+        post(&mut view.host.sent, Stream::Live, &mut up, now);
+        if let Some(kill_cam) = &mut kill_cam {
+            kill_cam.view.tick();
+            post(&mut kill_cam.view.host.sent, Stream::Replay, &mut up, now);
+        }
+        while let Some((stream, mut packet)) = up.receive(now) {
+            match (stream, &mut kill_cam) {
+                (Stream::Live, _) => server.receive(PLAYER as PeerId, packet),
+                (Stream::Replay, Some(kill_cam)) => kill_cam.process(&mut packet),
+                (Stream::Replay, None) => {}
+            }
+        }
+
+        if frame % 30 == 0 {
+            println!("frame {frame}: the player has the live walkers at {:?}", view.world.places());
+            if let Some(KillCam { view, .. }) = &kill_cam {
+                let shown = view.client.buffered_frame();
+                println!("    the kill cam shows frame {shown:?}, with the walkers at {:?}", view.world.places());
+            }
+        }
+        if kill_cam.as_ref().is_some_and(KillCam::is_over) {
+            println!("frame {frame}: the kill cam is over");
+            kill_cam = None;
+        }
+    }
+}
