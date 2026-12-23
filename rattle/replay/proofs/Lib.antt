@@ -6,15 +6,24 @@ pub mod Replayed
 pub mod Apply
 pub mod Write
 pub mod Entries
-pub mod Frame
 pub mod Removal
-pub mod Tags
-pub mod Tagging
 pub mod State
 pub mod Create
+pub mod Recordings
+pub mod Recorded
+pub mod Frame
+pub mod Cues
+pub mod Matched
+pub mod Emitted
+pub mod Payload
+pub mod Played
+pub mod Skip
+pub mod Standing
+pub mod Told
 
 pub from Format use
-    format-read_mask-returns-clause-reads_back, format-write_destroyed-returns, format-write_state-returns, format-write_component-returns, format-read_component-returns-clause-reads_back,
+    format-read_mask-returns-clause-reads_back, format-write_destroyed-returns, format-write_state-returns,
+    format-write_component-returns, format-read_component-returns-clause-reads_back,
     format-read_component-returns-in_err-head-clause-reads_back,
     format-read_component-returns-in_err-read_buffer_bits-clause-reads_back
 pub from Replayed use replayed-entity_at-returns, replayed-remove_absent-remove-requires
@@ -25,8 +34,75 @@ pub from Apply use replayed-impl-ReplayedEntities-2-apply_component-returns-clau
 pub from Write use recorder-impl-Recorder-T-write_entity-write_component_of-requires
 pub from Entries use replayed-impl-ReplayedEntities-2-apply_components-loop-_done-preserved,
     replayed-impl-ReplayedEntities-2-apply_components-returns-in_err-apply_component-clause-reads_back
-pub from Replayed use replayed-set_tag-returns-clause-sets, replayed-impl-ReplayedEntities-entity-returns-clause-found
+pub from Replayed use replayed-impl-ReplayedEntities-entity-returns-clause-found
 pub from Removal use replayed-remove_absent-loop-i-preserved, replayed-remove_absent-returns-clause-absent
-pub from Tags use replayed-apply_tags-loop-i-preserved, replayed-apply_tags-returns-clause-sets
-pub from State use replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back
+pub from State use replayed-impl-ReplayedEntities-apply_state-returns-clause-beside,
+    replayed-impl-ReplayedEntities-apply_state-returns-in_err-apply_components-clause-beside,
+    replayed-impl-ReplayedEntities-apply_state-returns-clause-reads_back
 pub from Create use created_apart
+pub from Told use
+    replayed-impl-ReplayedEntities-apply_states-loop-_done-preserved,
+    replayed-impl-ReplayedEntities-apply_states-returns-clause-reads_back,
+    replayed-impl-ReplayedEntities-apply_states-returns-in_err-apply_state-clause-reads_back,
+    replayed-impl-ReplayedEntities-apply_states-returns-in_err-read_record-clause-reads_back
+pub from Matched use
+    replayed-impl-ReplayedEntities-match_entities-loop-_done-preserved,
+    replayed-impl-ReplayedEntities-match_entities-returns-clause-reads_back,
+    replayed-impl-ReplayedEntities-match_entities-returns-in_err-read_record-clause-reads_back,
+    replayed-impl-ReplayedEntities-match_entities-returns-in_err-skip_components-clause-reads_back,
+    replayed-impl-ReplayedEntities-match_entities-returns-then-is_none-clause-reads_back
+pub from Played use
+    replayed-impl-ReplayedEntities-read_state-returns-clause-plays,
+    replayed-impl-ReplayedEntities-read_state-returns-in_err-apply_states-clause-plays,
+    replayed-impl-ReplayedEntities-read_state-returns-in_err-match_entities-clause-plays
+pub from Emitted use
+    replayed-impl-ReplayedEntities-read_cue-returns-clause-reads_back,
+    replayed-impl-ReplayedEntities-read_cue-returns-else-read_cue_head-clause-reads_back,
+    replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_buffer_bits-clause-reads_back,
+    replayed-impl-ReplayedEntities-read_cue-returns-in_err-read_cue_head-clause-reads_back,
+    replayed-impl-ReplayedEntities-entity-returns-clause-missing,
+    replayed-impl-ReplayedEntities-emit_cue-returns-clause-emits,
+    replayed-impl-ReplayedEntities-emit_cues-loop-self-preserved,
+    replayed-impl-ReplayedEntities-emit_cues-returns-clause-emits
+pub from Skip use
+    replayed-skip_component-returns-clause-reads_back, replayed-skip_component-returns-in_err-head-clause-reads_back,
+    replayed-skip_component-returns-in_err-skip_bits-clause-reads_back, replayed-skip_components-loop-_done-preserved,
+    replayed-skip_components-returns-in_err-skip_component-clause-reads_back
+pub from Standing use
+    replayed-impl-ReplayedEntities-destroy-returns-clause-gone,
+    replayed-impl-ReplayedEntities-ensure_entity-returns-clause-replaces,
+    replayed-impl-ReplayedEntities-destroy-returns-clause-stands,
+    replayed-impl-ReplayedEntities-destroy_those_without_state-loop-id-preserved,
+    replayed-impl-ReplayedEntities-destroy_those_without_state-returns-clause-none_left,
+    replayed-impl-ReplayedEntities-destroy-returns-clause-only_it,
+    replayed-impl-ReplayedEntities-forget_states-loop-id-preserved,
+    replayed-impl-ReplayedEntities-ensure_entity-returns-clause-others,
+    replayed-impl-ReplayedEntities-ensure_entity-returns-clause-stands,
+    replayed-impl-ReplayedEntities-make_room_for-returns-clause-longer
+pub from Payload use
+    recorder-write_cues-loop-i-preserved, recorder-write_cues-returns,
+    recorder-impl-Recorder-T-note_cues-loop-i-init, recorder-impl-Recorder-T-note_cues-loop-i-preserved,
+    recorder-impl-Recorder-T-note_cues-returns-clause-noted,
+    recorder-impl-Recorder-T-record-returns-clause-payload
+pub from Cues use
+    format-write_cue-returns,
+    format-read_cue-returns-in_err-frame-clause-reads_back,
+    format-read_cue-returns-in_err-kind-clause-reads_back,
+    format-read_cue-returns-in_err-seconds-clause-reads_back,
+    format-read_cue-returns-in_err-only_to_owner-clause-reads_back,
+    format-read_cue-returns-in_err-value_bits-clause-reads_back,
+    format-read_cue-returns-then-value_bits-gt512-clause-reads_back,
+    format-read_cue-returns-clause-reads_back
+pub from Frame use
+    recorder-impl-Recorder-T-write_records-loop-i-preserved, recorder-impl-Recorder-T-write_records-loop-i-2-init,
+    recorder-impl-Recorder-T-write_records-loop-i-2-preserved,
+    recorder-impl-Recorder-T-write_records-returns-clause-writes
+pub from Recorded use
+    recorder-present_components-loop-i-init, recorder-present_components-loop-i-preserved,
+    recorder-present_components-returns-clause-says,
+    recorder-impl-Recorder-T-write_entity-loop-i-preserved, recorder-impl-Recorder-T-write_entity-loop-i-preserved-2,
+    recorder-impl-Recorder-T-write_entity-returns-clause-writes
+pub from Recordings use
+    recording-impl-Recording-push-invariant_of-self, recording-impl-Recording-first_after-loop-place-init,
+    recording-impl-Recording-last_pushed-returns-clause-frames,
+    recording-impl-Recording-share_between-loop-place-preserved

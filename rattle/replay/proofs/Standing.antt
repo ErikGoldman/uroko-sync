@@ -1,0 +1,345 @@
+-- Which entities stand for those of a recording, after making sure that there is one.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Standing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+use Rattle.replay.crate.needs as needs
+from RattleGenerated.Prelude use
+    List, Some, [], false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.specs.Lemmas.Handles use same_entity_or_not
+from Rattle.component.specs.Lemmas.Padded use before_padding
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_front, at_set, at_set_other, at_set_same, same_or_not
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.registry.specs use IsUser, UsersKept, World, alive, destroys
+from Rattle.replay.crate.proofs.Create use created_apart
+from Rattle.replay.specs use IsNone, Stand
+from Rattle.replay.types use replayed-Replayed as Replayed
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.storage.specs.Handles use Creates, Store, is_alive
+from Rattle.storage.types use entity-Entity as Entity
+from RattleLanguage.Target use address_space
+from native.Nat use mod-eq_of_lt
+from native.List use get_elem?, length-set, replicate, set, take_of_length-le
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+none_added : (list : List Replayed) (value : Replayed) → list ≡ list ++ replicate 0 value
+unfolding replicate
+none_added list value = sym (append-nil list)
+
+-- Ids that nothing stands for yet change nothing.
+pub stand_padded : (world : World) (list : List Replayed) (count : ℕ) (value : Replayed) → IsNone value.entity → Stand world list
+    → Stand world (list ++ replicate count value)
+stand_padded world list count value none stands =
+    let was : (id : ℕ) (one : Replayed) → get_elem? (list ++ replicate count value) id ≡ Some one → (IsNone one.entity → ⊥)
+              → get_elem? list id ≡ Some one =
+          λ id one found some.
+            elim (before_padding list count id value found) [
+              | inl before ↦ before
+              | inr is ↦ absurd (some (ap (λ it. it.entity) is ∙ none))
+              ] in
+    record {
+      users = λ id one found some. stands.users id one (was id one found some) some;
+      apart = λ id other_id one other found found_other some same.
+        stands.apart id other_id one other (was id one found some)
+          (was other_id other found_other (λ none_other. some (same ∙ none_other))) some same;
+    }
+
+-- One id's entity changes to none, or to one that no other id has.
+pub stand_changed : (old new : World) (before : List Replayed) (id : ℕ) (now : Replayed) → Stand old before
+    → ((IsNone now.entity → ⊥) → IsUser new now.entity)
+    → ((other : ℕ) (one : Replayed) → (other ≡ id → ⊥) → get_elem? before other ≡ Some one → (IsNone one.entity → ⊥)
+        → IsUser new one.entity × (one.entity ≡ now.entity → ⊥))
+    → Stand new (set before id now)
+stand_changed old new before id now stands user others = record {
+  users = λ at one found some.
+    elim (at_set before id at now found) [
+      | inl here ↦ subst (λ it. IsUser new it.entity) (sym here.1) (user (subst (λ it. IsNone it.entity → ⊥) here.1 some))
+      | inr apart ↦ (others at one apart.0 apart.1 some).0
+      ];
+  apart = λ at other_at one other found found_other some equal.
+    elim (at_set before id at now found) [
+      | inl here ↦
+          elim (at_set before id other_at now found_other) [
+            | inl other_here ↦ here.0 ∙ sym other_here.0
+            | inr other_apart ↦
+                absurd ((others other_at other other_apart.0 other_apart.1 (λ none. some (equal ∙ none))).1
+                  (sym equal ∙ ap (λ it. it.entity) here.1))
+            ]
+      | inr one_apart ↦
+          elim (at_set before id other_at now found_other) [
+            | inl other_here ↦
+                absurd ((others at one one_apart.0 one_apart.1 some).1 (equal ∙ ap (λ it. it.entity) other_here.1))
+            | inr other_apart ↦ stands.apart at other_at one other one_apart.1 other_apart.1 some equal
+            ]
+      ];
+}
+
+pub replayed-impl-ReplayedEntities-make_room_for-returns-clause-longer {𝓁} :
+    needs.replayed-impl-ReplayedEntities-make_room_for-returns-clause-longer-goal {𝓁}
+replayed-impl-ReplayedEntities-make_room_for-returns-clause-longer known =
+    elim known.if-len-needed.branch [
+      | inl way ↦ 
+          let added = known.needed.result - length known.args.self.old.entities in
+          (added, ap (λ it. it.entities) known.end-self ∙ way.self-entities-is ∙ way.resize_with_copies.ensures.value
+            ∙ ap (λ it. it ++ replicate added way.default.result)
+                (take_of_length-le known.args.self.old.entities (omega only (way.if-len-needed.is, known.len.ensures.value)))
+            ∙ ap (λ it. known.args.self.old.entities ++ replicate added it) (grind (way.default.ensures.value)))
+      | inr way ↦ (0, ap (λ it. it.entities) known.end-self ∙ way.self-entities-is ∙ none_added known.args.self.old.entities _)
+      ]
+
+-- The same, with what the entity's id leads to after it.
+settled : {old new : World} {before after : List Replayed} (id : ℕ) (now : Replayed) → Stand old before → id < length before
+    → after ≡ set before id now → now.has_state ≡ true → (IsNone now.entity → ⊥) → IsUser new now.entity
+    → ((other : ℕ) (one : Replayed) → (other ≡ id → ⊥) → get_elem? before other ≡ Some one → (IsNone one.entity → ⊥)
+        → IsUser new one.entity × (one.entity ≡ now.entity → ⊥))
+    → Stand new after
+      × ((one : Replayed) × (get_elem? after id ≡ Some one) × (one.has_state ≡ true) × (IsNone one.entity → ⊥))
+settled {old} {new} {before} id now stands inside changed has_state some user others =
+    (subst (Stand new) (sym changed) (stand_changed old new before id now stands (λ _. user) others),
+      (now, ap (λ it. get_elem? it id) changed ∙ at_set_same before id now inside, has_state, some))
+
+created_is_some : {old new : Store} {created : Entity} → Creates old created new → IsNone created → ⊥
+created_is_some creates none = omega (creates.in_range.0, ap (λ it. it.version) none)
+
+-- An entity that is created was not alive before.
+not_yet_alive : {old new : Store} {created : Entity} → Creates old created new → (other : Entity) → is_alive old.entities other ≡ true
+    → other ≡ created → ⊥
+not_yet_alive creates other lives same = grind (creates.was_free, lives, same)
+
+-- Only what else is known of each entity changes.
+pub stand_same : (world : World) (before after : List Replayed) → Stand world before
+    → ((id : ℕ) (one : Replayed) → get_elem? after id ≡ Some one
+        → (was : Replayed) × (get_elem? before id ≡ Some was) × (was.entity ≡ one.entity))
+    → Stand world after
+stand_same world before after stands same = record {
+  users = λ id one found some.
+    let (was, there, is) = same id one found in
+    subst (IsUser world) is (stands.users id was there (λ none. some (sym is ∙ none)));
+  apart = λ id other_id one other found found_other some equal.
+    let (was, there, is) = same id one found in
+    let (other_was, other_there, other_is) = same other_id other found_other in
+    stands.apart id other_id was other_was there other_there (λ none. some (sym is ∙ none)) (is ∙ equal ∙ sym other_is);
+}
+
+pub replayed-impl-ReplayedEntities-forget_states-loop-id-preserved {𝓁} :
+    needs.replayed-impl-ReplayedEntities-forget_states-loop-id-preserved-goal {𝓁}
+replayed-impl-ReplayedEntities-forget_states-loop-id-preserved known =
+    let (as_many, same) = known.loop-id.invariant in
+    let changed = sym known.deref_mut.ensures.after ∙ known.end-value in
+    let there = known.element-value.is in
+    (ap length changed ∙ length-set known.deref_mut.result.old known.loop-id.id _ ∙ ap length known.deref_mut.ensures.before ∙ as_many,
+      λ id one found.
+        elim (at_set known.deref_mut.result.old known.loop-id.id id _ (ap (λ it. get_elem? it id) (sym changed) ∙ found)) [
+          | inl here ↦
+              let (was, before, is) = same known.loop-id.id known.element-value.value
+                    (ap (λ it. get_elem? it known.loop-id.id) (sym known.deref_mut.ensures.before) ∙ there) in
+              (was, ap (get_elem? known.args.self.old.entities) here.0 ∙ before, is ∙ sym (ap (λ it. it.entity) here.1))
+          | inr apart ↦ same id one (ap (λ it. get_elem? it id) (sym known.deref_mut.ensures.before) ∙ apart.1)
+          ])
+
+some_same : {one other : Replayed} → Some one ≡ Some other → one ≡ other
+some_same same = grind (same)
+
+set_outside : (list : List Replayed) (id : ℕ) (now : Replayed) → length list ≤ id → list ≡ set list id now
+set_outside [] _ _ _ = refl
+set_outside (_ ∷ _) zero _ outside = absurd (omega only (outside))
+set_outside (one ∷ rest) (suc id) now outside = ap (λ it. one ∷ it) (set_outside rest id now (omega only (outside)))
+
+pub replayed-impl-ReplayedEntities-destroy-returns-clause-only_it {𝓁} :
+    needs.replayed-impl-ReplayedEntities-destroy-returns-clause-only_it-goal {𝓁}
+replayed-impl-ReplayedEntities-destroy-returns-clause-only_it known =
+    elim known.if-id-len.branch [
+      | inl way ↦
+          let now = way.borrow-destroy-then-id-len.new in
+          (now, ap (λ it. it.entities) known.end-self ∙ way.self-entities-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+              ∙ ap (λ it. set it known.args.id now) way.deref_mut.ensures.before,
+            way.destroy.ensures.none.0)
+      | inr way ↦
+          (none, ap (λ it. it.entities) known.end-self ∙ way.self-entities-is
+              ∙ set_outside known.args.self.old.entities known.args.id none (omega only (way.if-id-len.is, known.len.ensures.value)),
+            refl)
+      ]
+  where
+    none : Replayed
+    none = record { entity = record { version = 0; index = 0 }; has_state = false }
+
+pub replayed-impl-ReplayedEntities-destroy-returns-clause-stands {𝓁} :
+    needs.replayed-impl-ReplayedEntities-destroy-returns-clause-stands-goal {𝓁}
+replayed-impl-ReplayedEntities-destroy-returns-clause-stands known stands =
+    elim known.if-id-len.branch [
+      | inl way ↦
+          let value = way.element-value.value in
+          let there : get_elem? known.args.self.old.entities known.args.id ≡ Some value =
+                ap (λ it. get_elem? it known.args.id) (sym way.deref_mut.ensures.before) ∙ way.element-value.is in
+          let now = way.borrow-destroy-then-id-len.new in
+          let changed : known.args.self.new.entities ≡ set known.args.self.old.entities known.args.id now =
+                ap (λ it. it.entities) known.end-self ∙ way.self-entities-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+                ∙ ap (λ it. set it known.args.id now) way.deref_mut.ensures.before in
+          let none = way.destroy.ensures.none.0 in
+          subst (Stand known.args.registry.new) (sym changed)
+            (stand_changed known.args.registry.old known.args.registry.new known.args.self.old.entities known.args.id now stands
+              (λ some. absurd (some none))
+              λ other one apart found some.
+                (way.destroy.ensures.users one.entity
+                    (λ same. apart (stands.apart other known.args.id one value found there some same))
+                    (stands.users other one found some),
+                  λ same. some (same ∙ none)))
+      | inr way ↦
+          subst (Stand known.args.registry.new) (sym (ap (λ it. it.entities) known.end-self ∙ way.self-entities-is))
+            (subst (λ it. Stand it known.args.self.old.entities) (sym way.end-registry) stands)
+      ]
+
+pub replayed-impl-ReplayedEntities-destroy-returns-clause-gone {𝓁} :
+    needs.replayed-impl-ReplayedEntities-destroy-returns-clause-gone-goal {𝓁}
+replayed-impl-ReplayedEntities-destroy-returns-clause-gone known was found some destroyable =
+    elim known.if-id-len.branch [
+      | inl way ↦
+          let value_is : way.element-value.value ≡ was =
+                some_same (sym way.element-value.is ∙ ap (λ it. get_elem? it known.args.id) way.deref_mut.ensures.before ∙ found) in
+          subst (λ (it : Replayed). (IsNone it.entity → ⊥) → destroys known.args.registry.old it.entity ≡ true
+              → alive known.args.registry.new it.entity ≡ false) value_is way.destroy.ensures.gone some destroyable
+      | inr way ↦
+          absurd (omega (at_bound known.args.self.old.entities known.args.id found, way.if-id-len.is, known.len.ensures.value))
+      ]
+
+pub replayed-impl-ReplayedEntities-destroy_those_without_state-loop-id-preserved {𝓁} :
+    needs.replayed-impl-ReplayedEntities-destroy_those_without_state-loop-id-preserved-goal {𝓁}
+replayed-impl-ReplayedEntities-destroy_those_without_state-loop-id-preserved known =
+    let (as_many, stands, so_far, keeps) = known.loop-id.invariant in
+    let id = known.loop-id.id in
+    let next : (id + 1) % address_space known.target ≡ id + 1 = mod-eq_of_lt (omega (known.loop-id-test.is, known.len.range)) in
+    elim known.if-not-has_state.branch [
+      | inl way ↦
+          let (now, changed, none) = way.destroy.ensures.only_it in
+          let changed_here : known.if-not-has_state.self.entities ≡ set known.loop-id.self.entities id now =
+                ap (λ it. it.entities) way.self-is ∙ changed in
+          (ap length changed_here ∙ length-set known.loop-id.self.entities id now ∙ as_many,
+            λ before. subst (λ it. Stand it known.if-not-has_state.self.entities) (sym way.registry-is)
+              (subst (λ it. Stand way.borrow-destroy.new it.entities) (sym way.self-is) (way.destroy.ensures.stands (stands before))),
+            λ other one below found without.
+              elim (at_set known.loop-id.self.entities id other now (ap (λ it. get_elem? it other) (sym changed_here) ∙ found)) [
+                | inl here ↦ ap (λ it. it.entity) here.1 ∙ none
+                | inr apart ↦ so_far other one (omega only (below, next, apart.0)) apart.1 without
+                ],
+            λ other one found has_state.
+              let there = keeps other one found has_state in
+              let apart : other ≡ id → ⊥ =
+                    λ here. absurd (grind (known.element-value.is, there, here, way.if-not-has_state.is, has_state)) in
+              ap (λ it. get_elem? it other) changed_here ∙ at_set_other known.loop-id.self.entities id other now apart ∙ there)
+      | inr way ↦
+          (ap (λ it. length it.entities) way.self-is ∙ as_many,
+            λ before. subst (λ it. Stand it known.if-not-has_state.self.entities) (sym way.registry-is)
+              (subst (λ it. Stand known.loop-id.registry it.entities) (sym way.self-is) (stands before)),
+            λ other one below found without.
+              let there = ap (λ it. get_elem? it.entities other) (sym way.self-is) ∙ found in
+              elim (same_or_not other id) [
+                | inl here ↦ absurd (grind (known.element-value.is, there, here, way.if-not-has_state.is, without))
+                | inr apart ↦ so_far other one (omega only (below, next, apart)) there without
+                ],
+            λ other one found has_state. ap (λ it. get_elem? it.entities other) way.self-is ∙ keeps other one found has_state)
+      ]
+
+pub replayed-impl-ReplayedEntities-destroy_those_without_state-returns-clause-none_left {𝓁} :
+    needs.replayed-impl-ReplayedEntities-destroy_those_without_state-returns-clause-none_left-goal {𝓁}
+replayed-impl-ReplayedEntities-destroy_those_without_state-returns-clause-none_left known id one found =
+    let (as_many, _, so_far, _) = known.loop-id.invariant in
+    let there = ap (λ it. get_elem? it.entities id) (sym known.end-self) ∙ found in
+    so_far id one (omega (at_bound known.loop-id.self.entities id there, known.loop-id-test.is, as_many, known.len.ensures.value)) there
+
+pub stand_kept : (old new : World) (entities : List Replayed) → UsersKept old new → Stand old entities → Stand new entities
+stand_kept old new entities kept stands = record {
+  users = λ id one found some. kept one.entity (stands.users id one found some);
+  apart = stands.apart;
+}
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  -- What there is at the id before the entity is looked at, and that nothing else changes after that.
+  only_there : (generics : _) (known : needs.replayed-impl-ReplayedEntities-ensure_entity-known-5 {𝓁} generics)
+      → (get_elem? known.borrow-make_room_for.new.entities known.args.id ≡ Some known.element-value.value)
+        × (known.args.self.new.entities ≡ set known.borrow-make_room_for.new.entities known.args.id known.borrow-replayed.new)
+  only_there generics known =
+      (ap (λ it. get_elem? it known.args.id) (sym known.deref_mut-replayed.ensures.before) ∙ known.element-value.is,
+        ap (λ it. it.entities) known.end-self ∙ sym known.deref_mut-replayed.ensures.after ∙ known.end-value
+        ∙ ap (λ it. set it known.args.id known.borrow-replayed.new) known.deref_mut-replayed.ensures.before)
+
+  pub replayed-impl-ReplayedEntities-ensure_entity-returns-clause-stands :
+      needs.replayed-impl-ReplayedEntities-ensure_entity-returns-clause-stands-goal {𝓁}
+  replayed-impl-ReplayedEntities-ensure_entity-returns-clause-stands generics known stands =
+      let before = known.borrow-make_room_for.new.entities in
+      let value = known.element-value.value in
+      let padded = stand_padded known.args.registry.old known.args.self.old.entities known.make_room_for.ensures.longer.0
+            (record { entity = record { version = 0; index = 0 }; has_state = false }) refl stands in
+      let room : Stand known.args.registry.old before =
+            subst (Stand known.args.registry.old) (sym known.make_room_for.ensures.longer.1) padded in
+      let (there, changed) = only_there generics known in
+      let inside : known.args.id < length before = at_bound before known.args.id there in
+      elim known.if-not-stands_for_a.branch [
+        | inl way ↦
+            let created = way.create-entity.result in
+            let creates = way.create-entity.ensures in
+            let is : known.borrow-replayed.new ≡ record { entity = created; has_state = true } =
+                  way.end-replayed ∙ ap (λ it. record { entity = created; has_state = it }) way.destroy.ensures.none.1 in
+            let user : IsUser known.args.registry.new created = way.replicate.ensures.users created creates.user in
+            let others : (other : ℕ) (one : Replayed) → (other ≡ known.args.id → ⊥) → get_elem? before other ≡ Some one
+                  → (IsNone one.entity → ⊥) → IsUser known.args.registry.new one.entity × (one.entity ≡ created → ⊥) =
+                  λ other one apart found some.
+                    let stayed = way.destroy.ensures.users one.entity
+                          (λ same. apart (room.apart other known.args.id one value found there some same))
+                          (room.users other one found some) in
+                    (way.replicate.ensures.users one.entity (creates.keys.1 one.entity stayed),
+                      λ same. not_yet_alive creates.creates one.entity stayed.0 same) in
+            settled known.args.id (record { entity = created; has_state = true }) room inside (changed ∙ ap (set before known.args.id) is)
+              refl (created_is_some creates.creates) user others
+        | inr way ↦
+            let some = known.stands_for_a.ensures.value way.if-not-stands_for_a.is in
+            settled known.args.id (record { entity = value.entity; has_state = true }) room inside
+              (changed ∙ ap (set before known.args.id) way.end-replayed) refl some
+              (subst (λ it. IsUser it value.entity) (sym way.end-registry) (room.users known.args.id value there some))
+              λ other one apart found is_some.
+                (subst (λ it. IsUser it one.entity) (sym way.end-registry) (room.users other one found is_some),
+                  λ equal. apart (room.apart other known.args.id one value found there is_some equal))
+        ]
+
+  pub replayed-impl-ReplayedEntities-ensure_entity-returns-clause-others :
+      needs.replayed-impl-ReplayedEntities-ensure_entity-returns-clause-others-goal {𝓁}
+  replayed-impl-ReplayedEntities-ensure_entity-returns-clause-others generics known other one apart found =
+      let old = known.args.self.old.entities in
+      let (_, changed) = only_there generics known in
+      ap (λ it. get_elem? it other) changed
+      ∙ at_set_other known.borrow-make_room_for.new.entities known.args.id other known.borrow-replayed.new apart
+      ∙ ap (λ it. get_elem? it other) known.make_room_for.ensures.longer.1
+      ∙ at_front old (replicate known.make_room_for.ensures.longer.0 _) other (at_bound old other found) ∙ found
+
+  pub replayed-impl-ReplayedEntities-ensure_entity-returns-clause-replaces :
+      needs.replayed-impl-ReplayedEntities-ensure_entity-returns-clause-replaces-goal {𝓁}
+  replayed-impl-ReplayedEntities-ensure_entity-returns-clause-replaces generics known was one found found_now some destroyable =
+      let old = known.args.self.old.entities in
+      let id = known.args.id in
+      let (there, changed) = only_there generics known in
+      let value_is : known.element-value.value ≡ was =
+            some_same (sym there ∙ ap (λ it. get_elem? it id) known.make_room_for.ensures.longer.1
+              ∙ at_front old (replicate known.make_room_for.ensures.longer.0 _) id (at_bound old id found) ∙ found) in
+      let one_is : one ≡ known.borrow-replayed.new =
+            some_same (sym found_now ∙ ap (λ it. get_elem? it id) changed
+              ∙ at_set_same known.borrow-make_room_for.new.entities id _ (at_bound known.borrow-make_room_for.new.entities id there)) in
+      elim known.if-not-stands_for_a.branch [
+        | inl way ↦
+            let created = way.create-entity.result in
+            let destroyed : alive way.borrow-destroy.new was.entity ≡ false =
+                  subst (λ (it : Replayed). (IsNone it.entity → ⊥) → destroys known.args.registry.old it.entity ≡ true
+                      → alive way.borrow-destroy.new it.entity ≡ false) value_is way.destroy.ensures.gone some destroyable in
+            elim (same_entity_or_not was.entity created) [
+              | inl same ↦ inl (ap (λ it. it.entity) (one_is ∙ way.end-replayed) ∙ sym same)
+              | inr other ↦
+                  inr (ap (λ it. is_alive it.entities was.entity) way.replicate.ensures.entities
+                    ∙ created_apart way.borrow-destroy.new way.borrow-create.new created was.entity
+                        way.create-entity.ensures.creates other
+                    ∙ destroyed)
+              ]
+        | inr way ↦ inl (ap (λ it. it.entity) (one_is ∙ way.end-replayed) ∙ ap (λ it. it.entity) value_is)
+        ]

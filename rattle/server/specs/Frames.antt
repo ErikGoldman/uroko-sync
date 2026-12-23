@@ -1,0 +1,120 @@
+-- What the ids of pooled frames name.
+
+from RattleGenerated.Prelude use ◌≤◌, ◌%◌, Bool, List, cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌<◌, ◌^◌, ◌-◌, ◌≡◌,
+    ◌⊎◌
+from Rattle.component.types use archetype-ArchetypeId as ArchetypeId, frame-FrameData as FrameData
+from Rattle.storage.specs.Lists use is_some, place_of
+from Rattle.server.types use replication-Entities as Entities, tracked-SentFrame as SentFrame,
+    tracked-Tracked as Tracked, frames-FrameId as FrameId, frames-FramePool as FramePool,
+    frames-PooledFrame as PooledFrame
+from native.List use get_elem?
+from std.Option use Option, none, some
+
+-- The list has the value somewhere.
+abbrev pub Holds : {A : Type 0} → List A → A → Type 0
+Holds xs x = (place : ℕ) × (get_elem? xs place ≡ some x)
+
+-- What was put into the pool.
+pub record Pooled : Type 0 where
+  pub slot : ℕ
+  pub frame : ℕ
+  pub archetype : ArchetypeId
+  pub state : FrameData
+
+abbrev pub content_of : PooledFrame → Pooled
+content_of it = record { slot = it.slot; frame = it.frame; archetype = it.archetype; state = it.«data» }
+
+abbrev pub frame_in : FramePool → FrameId → Option Pooled
+frame_in pool id = elim (get_elem? pool.frames id.place) [
+  | some it ↦ cond (eqb it.life id.life && not (eqb it.references 0)) (some (content_of it)) none
+  | none ↦ none
+  ]
+
+-- The id named a frame that is gone, and never names one again.
+abbrev pub has_passed : FramePool → FrameId → Bool
+has_passed pool id = elim (get_elem? pool.frames id.place) [ | some it ↦ ltb id.life it.life | none ↦ false ]
+
+-- What an id named it still names, and one that has passed still has.
+abbrev pub KeepsNamed : (old new : FramePool) → Type 0
+KeepsNamed old new =
+    ((id : FrameId) (it : Pooled) → frame_in old id ≡ some it → frame_in new id ≡ some it)
+    × ((id : FrameId) → has_passed old id ≡ true → has_passed new id ≡ true)
+
+-- The same, but some ids may have passed since.
+abbrev pub KeepsOrDrops : (old new : FramePool) → Type 0
+KeepsOrDrops old new =
+    ((id : FrameId) (it : Pooled) → frame_in old id ≡ some it
+      → (frame_in new id ≡ some it) ⊎ (has_passed new id ≡ true))
+    × ((id : FrameId) → has_passed old id ≡ true → has_passed new id ≡ true)
+
+abbrev pub AreUnused : List PooledFrame → (free : List ℕ) → Type 0
+AreUnused frames free =
+    (at place : ℕ) (it : PooledFrame) → get_elem? free at ≡ some place → get_elem? frames place ≡ some it
+    → it.references ≡ 0 × (it.life < 2 ^ 32 - 1)
+
+abbrev pub UsedLive : List PooledFrame → Type 0
+UsedLive frames =
+    (place : ℕ) (it : PooledFrame) → get_elem? frames place ≡ some it → (it.references ≡ 0 → ⊥) → it.life < 2 ^ 32 - 1
+
+-- An update may be relative to this frame, now or once the client says that it has it.
+abbrev pub IsUsable : Tracked → FrameId → Type 0
+IsUsable tracked id =
+    (tracked.baseline ≡ some id)
+    ⊎ ((place : ℕ) × (sent : SentFrame) × (get_elem? tracked.sent place ≡ some sent) × (sent.can_be_baseline ≡ true)
+      × (sent.«data» ≡ id))
+
+-- There is a change that the client isn't known to have, so the entity goes on being offered to every flush.
+abbrev pub IsUnsent : Tracked → Type 0
+IsUnsent tracked = (tracked.queued ≡ true) × tracked.clean_frame < tracked.dirty_frame
+
+abbrev pub EachQueued : List Tracked → (listed : List ℕ) → Type 0
+EachQueued records listed =
+    (slot : ℕ) (tracked : Tracked) → get_elem? records slot ≡ some tracked → tracked.queued ≡ true
+    → is_some (place_of listed slot) ≡ true
+
+-- Every entity that is marked as queued is in the queue, so that each flush comes to it.
+abbrev pub AllQueued : Entities → Type 0
+AllQueued entities = EachQueued entities.tracked entities.queue.listed
+
+-- Each change up to `frame` that some client isn't known to have still waits to be sent.
+abbrev pub StaysUnsent : (frame : ℕ) → (old new : List Tracked) → Type 0
+StaysUnsent frame old new =
+    (slot : ℕ) (tracked : Tracked) → get_elem? old slot ≡ some tracked → IsUnsent tracked → tracked.dirty_frame ≤ frame
+    → (now : Tracked) × (get_elem? new slot ≡ some now) × IsUnsent now × now.dirty_frame ≤ frame
+
+-- Whatever is still waited for was waited for before, and updates are relative to what they were.
+abbrev pub WaitsForNoMore : (old new : Tracked) → Type 0
+WaitsForNoMore old new =
+    (new.baseline ≡ old.baseline)
+    × ((place : ℕ) (sent : SentFrame) → get_elem? new.sent place ≡ some sent → Holds old.sent sent)
+
+-- The client has this frame, which updates are relative to now, and only later ones are still waited for.
+abbrev pub BasedOnHeard : (old new : Tracked) → (frame : ℕ) → Type 0
+BasedOnHeard old new frame =
+    (heard : SentFrame) × Holds old.sent heard × (heard.frame ≡ frame) × (heard.can_be_baseline ≡ true)
+    × (new.baseline ≡ some heard.«data»)
+    × ((place : ℕ) (sent : SentFrame) → get_elem? new.sent place ≡ some sent → Holds old.sent sent × frame < sent.frame)
+
+-- Whatever is waited for is this frame, or was before and has another place in the client's history.
+abbrev pub TakesPlace : (old new : Tracked) → FrameId → (frame : ℕ) → Type 0
+TakesPlace old new id frame =
+    (place : ℕ) (sent : SentFrame) → get_elem? new.sent place ≡ some sent
+    → (sent ≡ record { «data» = id; frame = frame; can_be_baseline = true })
+      ⊎ (Holds old.sent sent × (sent.frame % 64 ≡ frame % 64 → ⊥))
+
+-- The frame was sent, and becomes the baseline if the client says that it has it.
+abbrev pub IsAwaited : Tracked → (frame : ℕ) → Type 0
+IsAwaited tracked frame =
+    ((sent : SentFrame) × Holds tracked.sent sent × (sent.frame ≡ frame))
+    × ((sent : SentFrame) → Holds tracked.sent sent → sent.frame ≡ frame → sent.can_be_baseline ≡ true)
+
+-- The frame was recorded as sent, relative to the baseline, unless that was given up just before.
+abbrev pub SendsFrom : (old new : Tracked) → FrameId → (frame : ℕ) → Type 0
+SendsFrom old new id frame =
+    (from : Tracked) × ((from ≡ old) ⊎ ((other : FrameId) → IsUsable from other → ⊥)) × (new.baseline ≡ from.baseline)
+    × TakesPlace from new id frame × IsAwaited new frame × (new.dirty_frame ≡ frame)
+
+-- The client has this frame, and nothing up to it is left to send.
+abbrev pub Settles : (old new : Tracked) → (frame : ℕ) → Type 0
+Settles old new frame =
+    IsAwaited old frame → BasedOnHeard old new frame × (old.dirty_frame ≤ frame → IsUnsent new → ⊥)

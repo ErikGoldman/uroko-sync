@@ -10,10 +10,11 @@ from Rattle.core.specs.Numbers.Int use Fits
 from Rattle.storage.types use entity-Entity as Entity
 from Rattle.component.types use references-EntityReference
 from RattleIeee.Float use Float, binary32
-from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
 from RattleSep.Proofs.Ieee.Class use fits
 from RattleTriples.Tests use T
-from native.List use drop, drop_left, get_elem?, get_or, length-append, length-map, set, take, take_left, take_of_length-le
+from native.List use drop, drop_left, get_elem?, get_or, length-append, length-map, set, take, take_left,
+    take_of_length-le
 from std.List use map
 from std.Path use ap, sym, ◌∙◌
 
@@ -51,6 +52,9 @@ IsF32 value = T (fits binary32 value)
 
 pub f32_back : (value : Float) → IsF32 value → f32_of_bits (f32_to_bits value) ≡ value
 f32_back = of_bits-to_bits binary32
+
+pub f32_small : (value : Float) → IsF32 value → f32_to_bits value < 2 ^ 32
+f32_small = to_bits-lt binary32
 
 abbrev pub EntityFits : Entity → Type 0
 EntityFits entity = (entity.version < 2 ^ 32) × (entity.index < 2 ^ 32)

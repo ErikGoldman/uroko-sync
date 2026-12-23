@@ -1,19 +1,117 @@
 -- What the server's contracts say of the schema's archetypes and components.
 
-pub from Rattle.component.specs use AreSized, IsSize
-pub from Rattle.schema.specs use IsInput
+pub mod Exchange
+pub from Exchange use IsBasedOn
+pub mod Frames
+pub mod Budget
+pub from Budget use *
+pub mod Inputs
+pub from Inputs use *
+pub mod Names
+pub from Names use *
+pub mod Lemmas
+pub mod Update
+pub from Update use *
+pub from Rattle.record.specs use CanSendAll
+pub from Rattle.wire.specs use append
+pub from Frames use *
+pub from Rattle.component.specs use AreSized, IsSize, test_bit, view_of
+pub from Rattle.codec.specs use mapped, now_of
+pub from Rattle.schema.specs use IsInput, frames_of, input_of, input_packet, inputs_bits, previous
+pub from Rattle.wire.specs use unread
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, ◌⊎◌, eqb, false, length, not, true, ℕ, ◌≡◌, ◌-◌, ◌<◌, ◌^◌
-from native.List use get_elem?, get_or
+from RattleGenerated.Prelude use ◌/◌, ◌≤◌
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from Rattle.component.specs use f32_of_bits
+from RattleGenerated.Prelude use ◌%◌, Bool, List, None, Option, Some, cond, ◌⊎◌, eqb, false, length, ltb, not, true, ℕ,
+    ◌≡◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from native.List use get_elem?, get_or, take
 from Rattle.storage.specs.Lists use is_some, place_of
 from Rattle.storage.specs.Sets use is_dirty
 from Rattle.registry.specs use World, members_at
 pub from Rattle.storage.types use entity-Entity as Entity
-from Rattle.component.types use builtin-Replicated as Replicated, archetype-ArchetypeId as ArchetypeId, archetype-Archetype as Archetype,
+from Rattle.component.types use builtin-Replicated as Replicated, archetype-ArchetypeId as ArchetypeId,
+    archetype-Archetype as Archetype,
     archetype-ReplicateTag as ReplicateTag, archetype-ArchetypeComponent as ArchetypeComponent
-from Rattle.server.types use slots-Slot as Slot, slots-Slots as Slots, subscribers-Subscribers as Subscribers, subscribers-Changes as Changes,
-    host-Destroyed as Destroyed, changes-Watched as Watched
-from std.List use map
+from Rattle.server.types use names-Name as Name, names-Names as ClientNames, slots-Slot as Slot, slots-Slots as Slots, subscribers-Subscribers as Subscribers,
+    subscribers-Changes as Changes,
+    host-Destroyed as Destroyed, changes-Watched as Watched,
+    pending_cues-PendingCue as PendingCue, tracked-Tracked as Tracked, send_queue-SendQueue as SendQueue,
+    pending_cues-PendingCues as PendingCues, clients-Identity as Identity, packets-SentPacket as SentPacket, packets-SentPackets as SentPackets
+from RattleIeee.Arithmetic use add
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, binary32, fin
+from Rattle.core.specs.Numbers.F64.Plain use least
+from RattleIntegers.Integer use pos
+from std.List use Mem, map
+
+
+-- The place in a client's queue that a rank is of.
+abbrev pub place_in : (rank : ℕ) → ℕ
+place_in rank = 2 ^ 32 - 1 - rank % 2 ^ 32
+
+abbrev pub places_in : SendQueue → List ℕ
+places_in queue = map place_in queue.ranked
+
+-- The bits of how long it has waited.
+abbrev pub waited_in : (rank : ℕ) → ℕ
+waited_in rank = rank / 2 ^ 32
+
+-- Those bits stand for this long.
+abbrev pub Waited : (rank : ℕ) → Float → Type 0
+Waited rank waited = forget_nan_bits (f32_of_bits (waited_in rank)) ≡ waited
+
+abbrev pub most_waited : Float
+most_waited = fin false (2 ^ 24 - 1) (pos 104)
+
+-- How long an entity has waited as a flush compares it: much longer if another one refers to it.
+abbrev pub wait_compared : (waited : Float) → (is_referred_to : Bool) → Float
+wait_compared waited is_referred_to =
+    least (add binary32 waited (cond is_referred_to (fin false (2 ^ 24 - 1) (pos 103)) (fin false 0 (pos 0)))) most_waited
+
+abbrev pub has_reference : Option Name → Bool
+has_reference (Some name) = name.referred_to
+has_reference None = false
+
+-- Whether an entity that the client was sent refers to the one in this slot, which wasn't sent since.
+abbrev pub is_referred_to : ClientNames → (slot : ℕ) → Bool
+is_referred_to names slot = has_reference (get_elem? names.by_slot slot)
+
+-- Each rank of a queue is that of an entity in the client's list, and is compared by how long that one has waited.
+abbrev pub RankedByWaits : ClientNames → (listed : List ℕ) → List Tracked → SendQueue → Type 0
+RankedByWaits names listed records queue =
+    (rank : ℕ) → Mem rank queue.ranked
+    → (slot : ℕ) × (tracked : Tracked) × (get_elem? listed (place_in rank) ≡ Some slot)
+      × (get_elem? records slot ≡ Some tracked) × Waited rank (wait_compared tracked.waited (is_referred_to names slot))
+
+-- The first has waited at least as long as the other, and is the earlier one in the client's queue if just as long.
+abbrev pub ComesBefore : (first other : ℕ) → Type 0
+ComesBefore first other =
+    waited_in other ≤ waited_in first × (waited_in other ≡ waited_in first → place_in first ≤ place_in other)
+
+-- Those that were taken out come before those that are left.
+abbrev pub TookFirst : (old new : SendQueue) → Type 0
+TookFirst old new =
+    (taken other : ℕ) → Mem taken old.ranked → (Mem taken new.ranked → ⊥) → Mem other new.ranked → ComesBefore taken other
+
+abbrev pub AllBefore : List ℕ → (end : ℕ) → Type 0
+AllBefore places end = (place : ℕ) → Mem place places → place < end
+
+-- The host's last decision was that the client isn't sent the entity.
+abbrev pub IsHeldBack : Tracked → Type 0
+IsHeldBack tracked =
+    (priority : _) × (tracked.priority ≡ Some priority) × (lt (fin false 0 (pos 0)) priority ≡ false)
+
+-- Each of the first `end` entities of a client's list that has an unsent change is among the places to be sent, unless the
+-- host holds it back.
+abbrev pub OffersUpTo : (listed : List ℕ) → List Tracked → (places : List ℕ) → (end : ℕ) → Type 0
+OffersUpTo listed records places end =
+    (place slot : ℕ) (tracked : Tracked) → place < end → get_elem? listed place ≡ Some slot → get_elem? records slot ≡ Some tracked
+    → IsUnsent tracked → Mem place places ⊎ IsHeldBack tracked
+
+-- The cues that a client may still need.
+abbrev pub pending_in : PendingCues → List PendingCue
+pending_in cues = take cues.pending cues.all
 
 -- The entity in a slot and its archetype, if the slot is in use.
 abbrev pub occupant : List Slot → ℕ → Option (Entity × ArchetypeId)
@@ -109,10 +207,6 @@ WatchesUpTo watched archetypes count =
     → TagsWatched watched archetype.tags index (length archetype.tags)
       × ComponentsWatched watched archetype.components index (length archetype.components)
 
--- The list has the value somewhere.
-abbrev pub Holds : {A : Type 0} → List A → A → Type 0
-Holds xs x = (place : ℕ) × (get_elem? xs place ≡ Some x)
-
 -- ---- How the slots and the index of entities agree
 
 -- No item is in two places.
@@ -187,3 +281,32 @@ HeardDirty world id counts by_index old new =
     (set : _) → members_at world id ≡ Some set → (index : ℕ) → is_dirty set index ≡ true
     → (slot : ℕ) → slot_of_index by_index index ≡ Some slot → counts slot ≡ true
     → Heard old new (λ changes. IsListed changes.changed.listed slot)
+
+-- ---- Which client is where
+
+-- No client has the id.
+abbrev pub IsFree : (places : List (Option ℕ)) → (id : ℕ) → Type 0
+IsFree places id = get_elem? places id ≡ Some None
+
+-- The client with the id is at the place.
+abbrev pub IsAt : List Identity → (place id : ℕ) → Type 0
+IsAt identities place id = (who : Identity) × (get_elem? identities place ≡ Some who) × (who.id ≡ id)
+
+-- Each id's place is that of the client that has it, so no two clients have the same id.
+abbrev pub ArePlaced : List Identity → (places : List (Option ℕ)) → Type 0
+ArePlaced identities places =
+    ((place : ℕ) (who : Identity) → get_elem? identities place ≡ Some who → get_elem? places who.id ≡ Some (Some place))
+    × ((id place : ℕ) → get_elem? places id ≡ Some (Some place) → IsAt identities place id)
+
+-- The id of the packet that was sent so many packets ago, where the last one was 1 packet ago. Ids go from 1 to `max_id`.
+abbrev pub id_ago : (next_id max_id age : ℕ) → ℕ
+id_ago next_id max_id age = cond (ltb age next_id) (next_id - age) (max_id + next_id - age)
+
+-- The id is that of the packet at this place among the last ones.
+abbrev pub IsPacketAt : SentPackets → (id place : ℕ) → Type 0
+IsPacketAt packets id place =
+    (place < length packets.window) × (id ≡ id_ago packets.next_id packets.max_id (length packets.window - place))
+
+-- An acknowledgement of this id counts for this packet.
+abbrev pub WaitsFor : SentPackets → (id : ℕ) → SentPacket → Type 0
+WaitsFor packets id packet = (place : ℕ) × IsPacketAt packets id place × (get_elem? packets.window place ≡ Some (Some packet))

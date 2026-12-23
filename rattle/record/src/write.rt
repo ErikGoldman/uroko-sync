@@ -1,8 +1,8 @@
 use bit_buffer::BitBuffer;
-use component::{Archetype, Components, FrameView, Frames, References};
+use component::{Archetype, Components, FrameView, Frames, References, changed_components};
 use wire::{bits_for, write_flag, write_number};
 
-ghost { from native.List use length };
+ghost { from native.List use get_elem?, length };
 
 const COUNT_BITS: usize = 16;
 
@@ -26,6 +26,17 @@ pub fn write_full<C: Components, R: References>(
 )
     requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
     requires fits { length current.data.words.now ≡ archetype.now.words }
+    ensures encodes {
+        current.data.present < 2 ^ length archetype.now.components
+        → specs.CanSendAll (C-Components.portable components.now) None current.data archetype.now.components
+        → (slots : ℕ) × specs.AreThere archetype.now.components (length archetype.now.tags) current.data mask slots
+          × (as_mask : Bool)
+          × (out.new
+            ≡ specs.append out.old
+                (specs.full_bits
+                  (λ index. C-Components.encoded components.now index (record { current = current.frame; baseline = 0 }))
+                  (length archetype.now.tags) archetype.now.components as_mask slots current.data.tags current.data.words.now))
+    }
 {
     let sent = current.data.present & mask;
     let has_tags = !archetype.tags().is_empty();
@@ -40,24 +51,13 @@ pub fn write_full<C: Components, R: References>(
         write_number(out, count as u32, COUNT_BITS);
     }
 
+    let number_bits = if as_mask { 0 } else { slot_bits };
     if has_tags {
-        if !as_mask {
-            write_number(out, 0, slot_bits);
-        }
+        out.write_unsigned_bits(0, number_bits);
         out.write_unsigned_bits(current.data.tags, archetype.tags().len());
     }
-    let frames = Frames { current: current.frame, baseline: 0 };
-    for i in 0..archetype.components().len() {
-        if sent >> i & 1 == 0 {
-            continue;
-        }
-        if !as_mask {
-            write_number(out, i as u32 + 1, slot_bits);
-        }
-        let place = &archetype.components()[i];
-        let words = &current.data.words[place.offset..place.offset + place.words];
-        components.serialize(place.index, frames, None, words, references, out);
-    }
+    let writer = StateWriter { components, archetype, frames: Frames { current: current.frame, baseline: 0 }, number_bits };
+    writer.write_components(out, current.data, sent, None, references);
 }
 
 /// Writes which slots differ from the baseline, and the values of those. Components that aren't in `mask` count as
@@ -74,35 +74,97 @@ pub fn write_delta<C: Components, R: References>(
     requires sized { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
     requires fits { length current.data.words.now ≡ archetype.now.words }
     requires baseline_fits { length baseline.data.words.now ≡ archetype.now.words }
-{
-    let tags_changed = current.data.tags != baseline.data.tags;
-    let mut changed: u64 = 0;
-    for i in 0..archetype.components().len() {
-        if (current.data.present & mask) >> i & 1 != 0 {
-            let place = &archetype.components()[i];
-            let end = place.offset + place.words;
-            if current.data.words[place.offset..end] != baseline.data.words[place.offset..end] {
-                changed |= 1 << i;
-            }
-        }
+    ensures encodes {
+        specs.CanSendAll (C-Components.portable components.now) (Some baseline.data) current.data archetype.now.components
+        → (slots : ℕ) × specs.AreChanges archetype.now.components baseline.data current.data mask slots
+          × (out.new
+            ≡ specs.append out.old
+                (specs.low_bits (length archetype.now.components + 1) slots
+                  ++ specs.state_bits
+                      (λ index. C-Components.encoded components.now index (record { current = current.frame; baseline = baseline.frame }))
+                      (Some baseline.data) 0 (length archetype.now.tags) archetype.now.components slots current.data.tags
+                      current.data.words.now))
     }
+{
+    let considered = FrameView { present: current.data.present & mask, ..current.data };
+    let changed = changed_components(archetype, baseline.data, considered);
+    let tags_changed = current.data.tags != baseline.data.tags;
     out.write_unsigned_bits(changed << 1 | tags_changed as u64, archetype.slots());
-
     if tags_changed {
         out.write_unsigned_bits(current.data.tags, archetype.tags().len());
     }
     let frames = Frames { current: current.frame, baseline: baseline.frame };
-    while changed != 0 {
-        let place = &archetype.components()[changed.trailing_zeros() as usize];
+    let writer = StateWriter { components, archetype, frames, number_bits: 0 };
+    writer.write_components(out, current.data, changed, Some(baseline.data), references);
+}
+
+#[derive_where(Clone, Copy)]
+#[keyed_by(Components)]
+struct StateWriter<'a, C: Components> {
+    components: &'a C,
+    archetype: &'a Archetype,
+    frames: Frames,
+    /// How many bits the number of each slot has, which comes before its value. 0 if a mask says which slots there are.
+    number_bits: usize,
+    ghost sized: { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components },
+    ghost short: { number_bits ≤ 32 },
+}
+
+impl<'a, C: Components> StateWriter<'a, C> {
+    /// Writes the components whose bits are set in `sent`.
+    fn write_components<R: References>(
+        self,
+        out: &mut BitBuffer,
+        current: FrameView<'_>,
+        sent: u64,
+        baseline: Option<FrameView<'_>>,
+        references: &mut R,
+    )
+        requires fits { length current.words.now ≡ self.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.archetype.now.words) baseline }
+        ensures encodes {
+            specs.CanSend (C-Components.portable self.components.now) baseline current.words.now sent self.archetype.now.components
+            → out.new
+              ≡ specs.append out.old
+                  (specs.component_bits (λ index. C-Components.encoded self.components.now index self.frames) baseline
+                    self.number_bits current.words.now sent 0 self.archetype.now.components)
+        }
+    {
+        for i in 0..self.archetype.components().len() {
+            if sent >> i & 1 != 0 {
+                out.write_unsigned_bits(i as u64 + 1, self.number_bits);
+                self.write_component(out, current, i, baseline, references);
+            }
+        }
+    }
+
+    fn write_component<R: References>(
+        self,
+        out: &mut BitBuffer,
+        current: FrameView<'_>,
+        component: usize,
+        baseline: Option<FrameView<'_>>,
+        references: &mut R,
+    )
+        requires within { component < length self.archetype.now.components }
+        requires fits { length current.words.now ≡ self.archetype.now.words }
+        requires baseline_fits { specs.IfSome (λ view. length view.words.now ≡ self.archetype.now.words) baseline }
+        ensures encodes {
+            (place : _) → get_elem? self.archetype.now.components component ≡ Some place
+            → C-Components.portable self.components.now place.index (specs.part current.words.now place) ≡ true
+            → specs.Serves (C-Components.portable self.components.now) baseline component place
+            → out.new
+              ≡ specs.append out.old
+                  (C-Components.encoded self.components.now place.index self.frames (specs.part_before baseline component place)
+                    (specs.part current.words.now place))
+        }
+    {
+        let place = &self.archetype.components()[component];
         let end = place.offset + place.words;
-        components.serialize(
-            place.index,
-            frames,
-            Some(&baseline.data.words[place.offset..end]),
-            &current.data.words[place.offset..end],
-            references,
-            out,
-        );
-        changed &= changed - 1;
+        let before = match baseline {
+            None => None,
+            Some(baseline) => baseline.component(self.archetype, component),
+        };
+        self.components.serialize(place.index, self.frames, before, &current.words[place.offset..end], references, out);
     }
 }

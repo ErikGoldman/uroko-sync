@@ -143,7 +143,7 @@ pub fn record(seed: u64, count: usize, traced: bool) -> Vec<RecordedFrame> {
     let mut steps = Steps::new(seed);
     let (setup, schema) = schemas::set_up();
     let network_ids = choose_network_ids(&mut steps);
-    let mut options = ServerOptions::new(Protocol::new(network_ids, 255).unwrap());
+    let mut options = ServerOptions::new(Protocol::new(network_ids, 8).unwrap());
     options.max_steps_per_tick = steps.one_of(&[0, 2]);
     let recording = RecorderOptions {
         full_interval_frames: steps.one_of(&[0, 1, 7, 60]),

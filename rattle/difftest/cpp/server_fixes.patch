@@ -1,0 +1,57 @@
+--- a/src/server/client_update_scheduler.cpp	2026-12-22 19:44:22.148314769 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-23 10:12:39.460960970 -0500
+@@ -202,6 +202,7 @@
+                 records_,
+                 destroy.network_id,
+                 options.protocol.network_entity_id_tier0_bits);
++            records_.write_bool(destroy.network_version % 2U == 1U);
+ #ifdef ASHIATO_SYNC_ENABLE_TRACING
+             replication_server.trace_entity_destroyed(replication.id, destroy.entity, destroy.network_id, destroy.network_version);
+ #endif
+@@ -322,16 +323,20 @@
+             replication.invalidate_entity_baseline(replication_server, entity_state);
+         }
+         entity_state.reference_priority_boost_pending = false;
++        for (auto sent = entity_state.pending.begin(); sent != entity_state.pending.end();) {
++            if ((replication_server.frame() - sent->frame) % protocol::baseline_retention_count == 0U) {
++                replication_server.release_server_quantized_frame(sent->quantized_frame);
++                sent = entity_state.pending.erase(sent);
++            } else {
++                ++sent;
++            }
++        }
+         entity_state.pending.push_back(ClientEntityState::PendingQuantizedFrame{
+             serialized_.quantized_frame,
+             replication_server.frame(),
+             entity_state.baseline_epoch});
+         // The pending entry now owns the reference retained by the guard.
+         frame_reference.transfer_to_pending();
+-        while (entity_state.pending.size() > server_detail::max_pending_quantized_frames_per_entity) {
+-            replication_server.release_server_quantized_frame(entity_state.pending.front().quantized_frame);
+-            entity_state.pending.erase(entity_state.pending.begin());
+-        }
+     }
+ 
+     if (!records_.empty()) {
+--- a/src/server/packet.cpp	2026-12-22 19:44:22.149814675 -0500
++++ b/src/server/packet.cpp	2026-12-23 10:12:39.460765834 -0500
+@@ -11,7 +11,7 @@
+ }
+ 
+ std::size_t destroy_record_bits(std::uint32_t network_id, std::size_t tier0_bits) noexcept {
+-    return 1U + protocol::network_entity_id_encoded_bits(network_id, tier0_bits);
++    return 1U + protocol::network_entity_id_encoded_bits(network_id, tier0_bits) + 1U;
+ }
+ 
+ ServerPacketIdAllocator::ServerPacketIdAllocator(std::size_t max_pending_packet_acks_per_client) noexcept
+--- a/src/server.cpp	2026-12-22 19:44:22.147205253 -0500
++++ b/src/server.cpp	2026-12-23 10:12:39.459878150 -0500
+@@ -2936,7 +2936,7 @@
+         }
+         ASHIATO_SERIALIZE_BOOL_TRACE_WITH_CONTEXT(serialization_capture, out, !delta, "full_state");
+         if (!delta) {
+-            ASHIATO_SERIALIZE_TRACE_WITH_CONTEXT(serialization_capture, out, quantized_archetype.value, 32U, "archetype");
++            ASHIATO_SERIALIZE_TRACE_WITH_CONTEXT(serialization_capture, out, quantized_archetype.value, protocol::bits_for_range(settings.archetypes.size()), "archetype");
+         } else {
+             ASHIATO_SYNC_TRACE_SCOPE_WITH_CONTEXT(serialization_capture, "baseline_frame");
+             protocol::write_baseline_frame(

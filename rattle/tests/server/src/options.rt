@@ -8,12 +8,15 @@ use crate::fixtures::{moving_server, options};
 
 #[test]
 fn options_without_a_sensible_value_are_invalid() {
-    let invalid: [(&str, ServerOptions); 11] = [
+    let invalid: [(&str, ServerOptions); 14] = [
         ("no bytes per tick", ServerOptions { bytes_per_tick: 0, ..options() }),
         ("no mtu", ServerOptions { mtu_bytes: 0, ..options() }),
+        ("no pending acknowledgements", ServerOptions { max_pending_acks: 0, ..options() }),
+        ("more pending acknowledgements than packet ids", ServerOptions { max_pending_acks: 4096, ..options() }),
         ("no refusals", ServerOptions { max_budget_refusals: 0, ..options() }),
         ("input capacity not a power of two", ServerOptions { input_capacity_frames: 48, ..options() }),
         ("no input capacity", ServerOptions { input_capacity_frames: 0, ..options() }),
+        ("more input than is ever kept", ServerOptions { input_capacity_frames: 1 << 17, ..options() }),
         ("resend time not a number", ServerOptions { connect_resend_seconds: f64::NAN, ..options() }),
         ("negative resend time", ServerOptions { connect_resend_seconds: -1.0, ..options() }),
         ("idle time not a number", ServerOptions { idle_timeout_seconds: f64::NAN, ..options() }),

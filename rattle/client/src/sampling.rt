@@ -1,0 +1,138 @@
+//! What is shown of an entity: between two of its states, or as the registry has it.
+
+use component::{Archetype, ArchetypeComponent, Components, FrameView, Interpolation};
+use registry::Registry;
+use storage::Entity;
+
+use crate::errors::Errors;
+use crate::layout::place_of;
+
+ghost { from native.List use get_elem? };
+
+/// The states to sample between. Without a second one, it is the first.
+#[derive(Clone, Copy)]
+pub(crate) struct Between<'a> {
+    pub from: FrameView<'a>,
+    pub to: Option<FrameView<'a>>,
+    pub alpha: f32,
+}
+
+impl Between<'_> {
+    /// Whether the states have the archetype's words.
+    pub fn fits(&self, archetype: &Archetype) -> bool
+        ensures { result ≡ true → specs.FitBetween archetype.now self.now }
+    {
+        self.from.words.len() == archetype.words() && self.to.is_none_or(|to| to.words.len() == archetype.words())
+    }
+
+    /// Writes the words of the components in `present`, which the first state has to have. The words of the others stay.
+    pub fn sample<C: Components>(
+        &self,
+        components: &C,
+        archetype: &Archetype,
+        present: u64,
+        errors: Option<&Errors>,
+        words: &mut [u32],
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        requires fits { specs.FitBetween archetype.now self.now }
+        requires size { length words.old ≡ archetype.now.words }
+        ensures size { length words.new ≡ archetype.now.words }
+        ensures shows {
+            specs.ShowsBetween (C-Components.interpolates components.now) archetype.now.components self.now (specs.now_of errors)
+              (length archetype.now.components) present words.new
+        }
+    {
+        for i in 0..archetype.components().len() {
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            if present >> i & 1 != 0 {
+                let value = &mut words[place.offset..place.offset + place.words];
+                self.sample_component(components, archetype, place, i, value);
+                if let Some(errors) = errors {
+                    add_error(components, archetype, place, i, errors, value);
+                }
+            }
+        }
+    }
+
+    fn sample_component<C: Components>(
+        &self,
+        components: &C,
+        archetype: &Archetype,
+        place: &ArchetypeComponent,
+        component: usize,
+        value: &mut [u32],
+    )
+        requires is_place { specs.IsPlace C-Components.sizes C-Components.error_sizes archetype.now place.now }
+        requires few { component < 64 }
+        requires fits { specs.FitBetween archetype.now self.now }
+        requires size { length value.old ≡ place.now.words }
+        ensures {
+            specs.IsBetween (C-Components.interpolates components.now place.now.index) self.now component place.now value.new
+        }
+    {
+        let from = &self.from.words[place.offset..place.offset + place.words];
+        match self.to {
+            Some(to) if to.has(component) && place.interpolation == Interpolation::Interpolate => {
+                let to = &to.words[place.offset..place.offset + place.words];
+                components.interpolate(place.index, from, to, self.alpha, value);
+            }
+            _ => value.copy_from_slice(from),
+        }
+    }
+}
+
+/// Writes the words of the components that are displayed and that the entity has, and returns which those are.
+pub(crate) fn sample_registry<C: Components>(
+    components: &C,
+    archetype: &Archetype,
+    registry: &Registry,
+    entity: Entity,
+    errors: &Errors,
+    words: &mut [u32],
+) -> u64
+    requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires size { length words.old ≡ archetype.now.words }
+    ensures size { length words.new ≡ archetype.now.words }
+    ensures shows {
+        specs.ShowsRegistry archetype.now (λ index. C-Components.words_in components.now this-call.ends registry.now index entity)
+          errors.now (length archetype.now.components) result words.new
+    }
+{
+    let mut present = 0;
+    for i in 0..archetype.components().len() {
+        let Some(place) = place_of::<C>(archetype, i) else {
+            continue;
+        };
+        if archetype.displayed() >> i & 1 == 0 {
+            continue;
+        }
+        let value = &mut words[place.offset..place.offset + place.words];
+        if components.quantize(place.index, registry, entity, value) {
+            present |= 1 << i;
+            add_error(components, archetype, place, i, errors, value);
+        }
+    }
+    present
+}
+
+/// Moves a component's value by its error, if it has one.
+pub(crate) fn add_error<C: Components>(
+    components: &C,
+    archetype: &Archetype,
+    place: &ArchetypeComponent,
+    component: usize,
+    errors: &Errors,
+    value: &mut [u32],
+)
+    requires is_place { specs.IsPlace C-Components.sizes C-Components.error_sizes archetype.now place.now }
+    requires few { component < 64 }
+    requires size { length value.old ≡ place.now.words }
+    ensures unless { specs.test_bit errors.now.present component ≡ false → value.new ≡ value.old }
+{
+    if let Some(error) = errors.get(archetype, place, component) {
+        components.add_error(place.index, error, value);
+    }
+}

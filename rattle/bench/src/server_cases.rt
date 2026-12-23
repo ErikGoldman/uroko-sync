@@ -59,8 +59,64 @@ fn destroy_all(fixture: &mut Fixture) {
     }
 }
 
+/// Ticks in which every entity emits a cue, each acknowledged at once.
+#[unconfined]
+fn tick_with_cues(fixture: &mut Fixture, ticks: u32) {
+    for _ in 0..ticks {
+        let frame = fixture.server.frame() + 1;
+        for i in 0..fixture.entities.len() {
+            let schema = fixture.server.schema();
+            sample::emit_ping(&mut fixture.registry, schema, frame, fixture.entities[i], frame, 1.0, false);
+        }
+        fixture.tick();
+        fixture.acknowledge_all();
+    }
+}
+
+/// Acknowledgements and cues, which the C++ benchmarks don't measure.
+#[unconfined]
+fn cases_of_our_own(filter: &Filter) {
+    for entities in [1024, 4096, 16384] {
+        filter.measure(
+            &format!("BM_ServerProcessDestroyAcks/{entities}"),
+            entities,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let mut fixture = acknowledged(fixture(Kind::Delta, entities, 1, options(entities * 32), true));
+                destroy_all(&mut fixture);
+                fixture.tick();
+                timer.resume();
+                fixture.acknowledge_all();
+                timer.pause();
+                drop(fixture);
+                timer.resume();
+            },
+        );
+    }
+    // The time per item should not grow with the number of ticks.
+    for (entities, clients, ticks) in [(64, 1, 64), (64, 1, 1024), (64, 8, 64), (1024, 8, 64)] {
+        filter.measure(
+            &format!("BM_ServerTickAckedCues/{entities}/{clients}/{ticks}"),
+            entities * clients * ticks as usize,
+            || (),
+            |_, timer| {
+                timer.pause();
+                let still = fixture(Kind::Position, entities, clients, options(entities * 128), true);
+                let mut fixture = acknowledged(still);
+                timer.resume();
+                tick_with_cues(&mut fixture, ticks);
+                timer.pause();
+                drop(fixture);
+                timer.resume();
+            },
+        );
+    }
+}
+
 #[unconfined]
 pub fn run(filter: &Filter) {
+    cases_of_our_own(filter);
     idle_ticks(filter, "BM_ServerTickFullBudget", Kind::Bare, |entities| options(entities * 128));
     starved_ticks(filter, "BM_ServerTickBudgetLimited", Kind::Bare, 128, 2);
     idle_ticks(filter, "BM_ServerTickSerializedFullBudget", Kind::Position, |entities| {

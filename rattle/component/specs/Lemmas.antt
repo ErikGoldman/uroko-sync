@@ -1,6 +1,11 @@
 mod Lemmas where
 
 pub mod Casts
+pub mod Handles
+pub mod Kept
 pub mod Laid
+pub mod Parts
+pub mod Padded
+pub mod Places
 pub mod Slots
 pub mod Stored

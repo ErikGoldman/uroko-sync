@@ -1,76 +1,139 @@
+use std::collections::VecDeque;
+
 use storage::Entity;
+
+use crate::network_ids::WireId;
+
+ghost { from native.List use drop, get_elem? };
 
 /// What a packet said of an entity.
 #[derive(Clone, Copy)]
 pub(crate) struct SentRecord {
     pub entity: Entity,
-    pub destroys: bool,
+    /// What the entity was called, if the packet says that it is gone. An entity that is replicated again has another name.
+    pub destroys: Option<WireId>,
 }
 
 #[derive(Drop)]
 pub(crate) struct SentPacket {
-    pub id: u32,
     pub frame: u32,
     pub charged_bytes: usize,
     pub records: Vec<SentRecord>,
 }
 
-/// The packets that a client hasn't acknowledged, oldest first.
+/// The last packets to a client, oldest first, of which it hasn't acknowledged some.
 #[derive(Drop)]
 pub(crate) struct SentPackets {
     next_id: u32,
     max_id: u32,
     max_pending: usize,
-    pub pending: Vec<SentPacket>,
+    /// The ids are the ones before `next_id`. None for a packet that isn't waited for any more.
+    window: VecDeque<Option<SentPacket>>,
     /// Lists of records that are free to be used again.
     spare: Vec<Vec<SentRecord>>,
+    ghost is_id: { (0 < next_id) × (next_id ≤ max_id) },
+    ghost few: { length window ≤ max_pending },
+    ghost ids_differ: { (0 < max_pending) × (max_pending ≤ max_id) },
 }
 
 impl SentPackets {
+    /// Waits for at least one packet, and for no more than there are ids.
     pub fn new(max_id: u32, max_pending: u32) -> SentPackets {
-        SentPackets { next_id: 1, max_id, max_pending: max_pending as usize, pending: Vec::new(), spare: Vec::new() }
-    }
-
-    /// The next packet's id. A packet that still has the same one is given up, and returned.
-    pub fn next_id(&mut self) -> (u32, Option<SentPacket>) {
-        let id = self.next_id;
-        self.next_id = if id >= self.max_id { 1 } else { id + 1 };
-        match self.place_of(id) {
-            Some(place) => (id, Some(self.pending.remove(place))),
-            None => (id, None),
+        let max_id = max_id.max(1);
+        SentPackets {
+            next_id: 1,
+            max_id,
+            max_pending: max_pending.clamp(1, max_id) as usize,
+            window: VecDeque::new(),
+            spare: Vec::new(),
         }
     }
 
-    pub fn add(&mut self, id: u32, frame: u32, charged_bytes: usize, records: &[SentRecord]) {
+    /// The id of the packet that is added next.
+    pub fn next_id(&self) -> u32
+        ensures { result ≡ self.now.next_id }
+    {
+        self.next_id
+    }
+
+    /// Adds the packet that has the id `next_id`. Returns the one that is too old now to be waited for any longer.
+    pub fn add(&mut self, frame: u32, charged_bytes: usize, records: &[SentRecord]) -> Option<SentPacket>
+        ensures added {
+            (packet : _) × specs.WaitsFor self.new self.old.next_id packet × (packet.frame ≡ frame) × (packet.records ≡ records.now)
+        }
+        ensures others {
+            (id : ℕ) (packet : _) → (id ≡ self.old.next_id → ⊥) → specs.WaitsFor self.new id packet → specs.WaitsFor self.old id packet
+        }
+    {
+        self.forget_oldest_taken();
+        let given_up = if self.window.len() >= self.max_pending { self.window.pop_front().flatten() } else { None };
         let mut copy = self.spare.pop().unwrap_or(Vec::new());
+        copy.clear();
         copy.extend_from_slice(records);
-        self.pending.push(SentPacket { id, frame, charged_bytes, records: copy });
+        self.window.push_back(Some(SentPacket { frame, charged_bytes, records: copy }));
+        self.next_id = if self.next_id >= self.max_id { 1 } else { self.next_id + 1 };
+        given_up
     }
 
-    /// The oldest packet, if there are more than the client may leave unacknowledged.
-    pub fn take_excess(&mut self) -> Option<SentPacket> {
-        if self.pending.len() > self.max_pending { Some(self.pending.remove(0)) } else { None }
-    }
-
-    pub fn take(&mut self, id: u32) -> Option<SentPacket> {
+    /// The last packet that had this id, if it is still waited for.
+    pub fn take(&mut self, id: u32) -> Option<SentPacket>
+        ensures waited_for { (packet : _) → result ≡ Some packet → specs.WaitsFor self.old id packet }
+        ensures once { (packet : _) → specs.WaitsFor self.new id packet → ⊥ }
+        ensures others { (other : ℕ) (packet : _) → specs.WaitsFor self.new other packet → specs.WaitsFor self.old other packet }
+    {
         let place = self.place_of(id)?;
-        Some(self.pending.remove(place))
+        self.take_at(place)
+    }
+
+    /// How many places there are for `at` and `take_at`, some of which may have no packet any more.
+    pub fn places(&self) -> usize {
+        self.window.len()
+    }
+
+    pub fn at(&self, place: usize) -> Option<&SentPacket> {
+        self.window.get(place)?.as_ref()
+    }
+
+    pub fn take_at(&mut self, place: usize) -> Option<SentPacket>
+        ensures was { (packet : _) → result ≡ Some packet → get_elem? self.old.window place ≡ Some (Some packet) }
+        ensures gone { (packet : _) → get_elem? self.new.window place ≡ Some (Some packet) → ⊥ }
+        ensures others { (other : ℕ) (packet : _) → get_elem? self.new.window other ≡ Some (Some packet) → get_elem? self.old.window other ≡ Some (Some packet) }
+        ensures same_ids {
+            (self.new.next_id ≡ self.old.next_id) × (self.new.max_id ≡ self.old.max_id)
+            × (length self.new.window ≡ length self.old.window)
+        }
+    {
+        self.window.get_mut(place)?.take()
     }
 
     pub fn recycle(&mut self, packet: SentPacket) {
-        let mut records = packet.records;
-        records.clear();
-        self.spare.push(records);
+        self.spare.push(packet.records);
     }
 
-    fn place_of(&self, id: u32) -> Option<usize>
-        ensures { (place : ℕ) → result ≡ Some place → place < length self.now.pending }
-    {
-        for i in 0..self.pending.len() {
-            if self.pending[i].id == id {
-                return Some(i);
-            }
+    fn forget_oldest_taken(&mut self)
+        ensures suffix { (gone : ℕ) × (self.new.window ≡ drop gone self.old.window) }
+        ensures same_ids {
+            (self.new.next_id ≡ self.old.next_id) × (self.new.max_id ≡ self.old.max_id)
+            × (self.new.max_pending ≡ self.old.max_pending)
         }
-        None
+    {
+        for _ in 0..self.window.len() {
+            if !matches!(self.window.front(), Some(None)) {
+                return;
+            }
+            self.window.pop_front();
+        }
+    }
+
+    /// Where the packet with this id is, or was until it was taken. None if it isn't one of the last.
+    fn place_of(&self, id: u32) -> Option<usize>
+        ensures right { (place : ℕ) → result ≡ Some place → specs.IsPacketAt self.now id place }
+        ensures finds { (place : ℕ) → specs.IsPacketAt self.now id place → result ≡ Some place }
+    {
+        if id == 0 || id > self.max_id {
+            return None;
+        }
+        let age = if id < self.next_id { self.next_id - id } else { self.max_id - id + self.next_id };
+        self.window.len().checked_sub(age as usize)
     }
 }

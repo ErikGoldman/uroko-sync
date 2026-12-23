@@ -1,0 +1,42 @@
+use wire::BASELINE_RETENTION;
+
+ghost { from Rattle.core.specs.Numbers.Unsigned use IsPowerOfTwo };
+
+/// For how many frames a ring keeps something: a power of two, so that a frame's place is found without dividing, and
+/// at most `Capacity::MOST`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Capacity {
+    frames: usize,
+    ghost power: { IsPowerOfTwo frames },
+    ghost some: { 0 < frames },
+    ghost few: { frames ≤ 65536 },
+}
+
+impl Capacity {
+    pub const MOST: usize = 1 << 16;
+    /// For the states that the server may refer to when it sends a later one.
+    pub const BASELINES: Capacity = Capacity { frames: BASELINE_RETENTION };
+
+    /// None if a ring can't keep so many frames.
+    pub fn of(frames: usize) -> Option<Capacity>
+        ensures { (capacity : _) → result ≡ Some capacity → capacity.frames ≡ frames }
+    {
+        if frames.is_power_of_two() && frames <= Capacity::MOST { Some(Capacity { frames }) } else { None }
+    }
+
+    pub fn frames(self) -> usize
+        ensures { result ≡ self.frames }
+        ensures some { 0 < result }
+        ensures few { result ≤ 65536 }
+    {
+        self.frames
+    }
+
+    /// Where a frame goes in a ring: at its number modulo the capacity.
+    pub fn place_of(self, frame: u32) -> usize
+        ensures { result ≡ frame % self.frames }
+        ensures inside { result < self.frames }
+    {
+        frame as usize & (self.frames - 1)
+    }
+}

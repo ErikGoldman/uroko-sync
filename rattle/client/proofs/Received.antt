@@ -1,0 +1,156 @@
+-- What the client reads of an update is what the link's theorem takes it to read.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Received ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use None, Ok, Option, Result, Some, inl, inr, length, refl, ℕ, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.specs use ReadsDelta, ReadsWhole, SaysDelta, SaysWhole, Stores, data_in, data_of, encoded_at,
+    filled_at, now_of, replica_at, unread
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.component.specs use view_of
+from Rattle.component.types use archetype-Archetype as Archetype, frame-FrameView as FrameView
+from Rattle.record.specs.Lemmas.Exchange use delta_was_read, whole_was_read
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from native.List use get_elem?
+from std.Path use Path, ap, subst, sym, ◌∙◌
+
+ok_same : {A E : Type 0} {x y : A} → Path (Result A E) (Ok x) (Ok y) → x ≡ y
+ok_same same = grind only (same)
+
+pub update-impl-Client-C-Q-T-read_whole_state-returns-clause-reads {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.update-impl-Client-C-Q-T-read_whole_state-returns-clause-reads-goal {𝓁}
+update-impl-Client-C-Q-T-read_whole_state-returns-clause-reads generics known slots archetype update is found at says =
+    let read_for = known.in_ok-archetype.field-0.now in
+    let codecs = known.args.self.old.schema.components in
+    let portable = generics.C-Components.portable codecs in
+    let encoded = encoded_at (generics.C-Components.encoded codecs) in
+    let bits = unread known.args.packet.old in
+    let after = known.args.self.new.decoded in
+    let is_archetype : archetype ≡ read_for =
+          some_same (sym found ∙ grind (known.sized_archetype.ensures.at, known.ok_or-archetype.ensures.value, known.in_ok-archetype.is)) in
+    let after_is : known.borrow-read_full.new ≡ after = sym known.read_cues.ensures.value.2 in
+    subst (λ it. ReadsWhole portable encoded (length it.tags) it.components it.words update after) (sym is_archetype)
+      (subst (ReadsWhole portable encoded (length read_for.tags) read_for.components read_for.words update) after_is
+        (whole_was_read portable encoded (length read_for.tags) read_for.components read_for.words known.args.frame update at bits
+          known.borrow-read_full.new
+          (λ as_mask some tags words rest small carries are.
+            (known.read_full-slots.ensures.reads_back as_mask some tags words rest small carries are).1)
+          (subst (λ it. SaysWhole portable encoded (length it.tags) it.components it.words update bits) is_archetype says)))
+
+pub update-impl-Client-C-Q-T-read_changes-returns-clause-reads {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.update-impl-Client-C-Q-T-read_changes-returns-clause-reads-goal {𝓁}
+update-impl-Client-C-Q-T-read_changes-returns-clause-reads generics known slots replica archetype before update baseline is found
+    found_archetype had at base_at says =
+    let read_for = known.in_ok-archetype.field-0.now in
+    let codecs = known.args.self.old.schema.components in
+    let portable = generics.C-Components.portable codecs in
+    let encoded = encoded_at (generics.C-Components.encoded codecs) in
+    let bits = unread known.args.packet.old in
+    let after = known.args.self.new.decoded in
+    let view : FrameView = known.in_ok-baseline.field-0 in
+    let is_replica : known.in_ok-replica.field-0.now ≡ replica =
+          some_same (sym (grind (known.get.ensures.value, known.ok_or-replica.ensures.value, known.in_ok-replica.is)) ∙ found) in
+    let is_archetype : archetype ≡ read_for =
+          some_same (sym found_archetype
+            ∙ grind (is_replica, known.sized_archetype.ensures.at, known.ok_or-archetype.ensures.value, known.in_ok-archetype.is)) in
+    let is_before : data_of view ≡ before =
+          some_same (sym (grind (known.state_at.ensures.value, known.ok_or-baseline.ensures.value, known.in_ok-baseline.is, is_replica)) ∙ had) in
+    let after_is : known.borrow-read_delta.new ≡ after = sym known.read_cues.ensures.value.2 in
+    subst (λ it. ReadsDelta portable encoded (length it.tags) it.components it.words update baseline before after) (sym is_archetype)
+      (subst (λ it. ReadsDelta portable encoded (length read_for.tags) read_for.components read_for.words update baseline it after) is_before
+        (subst (ReadsDelta portable encoded (length read_for.tags) read_for.components read_for.words update baseline (data_of view)) after_is
+          (delta_was_read portable encoded (length read_for.tags) read_for.components read_for.words known.args.frame update at bits
+            known.borrow-read_delta.new baseline known.args.baseline_frame (data_of view) base_at
+            (λ some tags words rest small carries are.
+              (known.read_delta-slots.ensures.reads_back some tags words rest small carries are).1)
+            (subst (λ it. SaysDelta portable encoded (length it.tags) it.components it.words update baseline bits) is_archetype says))))
+
+pub update-impl-Client-C-Q-T-take_whole-returns-clause-known {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.update-impl-Client-C-Q-T-take_whole-returns-clause-known-goal {𝓁}
+update-impl-Client-C-Q-T-take_whole-returns-clause-known generics known index replica archetype update is_known done found
+    found_archetype not_0 wide frame_is says =
+    let read = known.read_whole_state-slots.ensures in
+    let made = known.index_for-index.ensures in
+    let traced = known.trace_received.ensures.value in
+    let slots = known.in_ok-slots.field-0 in
+    let at = known.in_ok-index.field-0 in
+    let old = known.args.self.old in
+    let mid = known.borrow-index_for-2.new in
+    let state = known.borrow-read_whole_state-2.new.decoded in
+    let schema_is : known.borrow-trace_received.new.schema ≡ old.schema = traced.1 ∙ made.same.0 ∙ read.same.1 in
+    let decoded_is : known.borrow-trace_received.new.decoded ≡ state = traced.2 ∙ made.same.1 in
+    let kept_at : (index : ℕ) → replica_at known.borrow-trace_received.new.entities index ≡ replica_at mid.entities index =
+          λ index. ap (λ it. replica_at it index) traced.0 in
+    let same_archetype = read.matches slots index replica known.in_ok-slots.is is_known found in
+    let at_asked = ap (λ it. get_elem? old.schema.archetypes it.field-0) (sym same_archetype) ∙ found_archetype in
+    let (result_is, same_entities) = made.known index is_known in
+    let at_is : at ≡ index = ok_same (sym known.in_ok-index.is ∙ result_is) in
+    let there : replica_at known.borrow-trace_received.new.entities at ≡ Some replica =
+          kept_at at ∙ ap (replica_at mid.entities) at_is ∙ ap (λ it. replica_at it index) (same_entities ∙ read.same.0) ∙ found in
+    let stored = known.take_state.ensures.stores replica archetype there
+          (ap (λ it. get_elem? it.archetypes replica.archetype.field-0) schema_is ∙ found_archetype) not_0
+          (ap (λ it. length it.words) decoded_is ∙ read.fits slots archetype known.in_ok-slots.is at_asked) wide in
+    (state, read.reads slots archetype update known.in_ok-slots.is at_asked frame_is says,
+      subst (λ it. Stores replica replica.received.referred known.args.frame state known.args.self.new.entities it) at_is
+        (subst (λ it. Stores replica replica.received.referred known.args.frame it known.args.self.new.entities at) decoded_is stored))
+
+pub update-impl-Client-C-Q-T-take_whole-returns-clause-stores_new {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.update-impl-Client-C-Q-T-take_whole-returns-clause-stores_new-goal {𝓁}
+update-impl-Client-C-Q-T-take_whole-returns-clause-stores_new generics known archetype update unknown done found_archetype not_0
+    frame_is says =
+    let read = known.read_whole_state-slots.ensures in
+    let made = known.index_for-index.ensures in
+    let traced = known.trace_received.ensures.value in
+    let slots = known.in_ok-slots.field-0 in
+    let at = known.in_ok-index.field-0 in
+    let old = known.args.self.old in
+    let mid = known.borrow-index_for-2.new in
+    let state = known.borrow-read_whole_state-2.new.decoded in
+    let schema_is : known.borrow-trace_received.new.schema ≡ old.schema = traced.1 ∙ made.same.0 ∙ read.same.1 in
+    let decoded_is : known.borrow-trace_received.new.decoded ≡ state = traced.2 ∙ made.same.1 in
+    let kept_at : (index : ℕ) → replica_at known.borrow-trace_received.new.entities index ≡ replica_at mid.entities index =
+          λ index. ap (λ it. replica_at it index) traced.0 in
+    let (absent, (replica, there_now, archetype_is, width, nothing)) =
+          made.new at archetype unknown known.in_ok-index.is
+            (ap (λ it. get_elem? it.archetypes known.args.archetype_id.field-0) read.same.1 ∙ found_archetype) in
+    let (now, is_now, has, others, _, _) = known.take_state.ensures.stores replica archetype (kept_at at ∙ there_now)
+          (ap (λ it. get_elem? it.archetypes replica.archetype.field-0) schema_is
+            ∙ ap (λ it. get_elem? old.schema.archetypes it.field-0) archetype_is ∙ found_archetype) not_0
+          (ap (λ it. length it.words) decoded_is ∙ read.fits slots archetype known.in_ok-slots.is found_archetype) width in
+    (at, state, ap (λ it. replica_at it at) (sym read.same.0) ∙ absent,
+      read.reads slots archetype update known.in_ok-slots.is found_archetype frame_is says,
+      (now, is_now ∙ ap (λ it. Some (it, now)) archetype_is, has ∙ ap Some decoded_is,
+        λ other apart. elim (others other apart) [ | inl same ↦ same ∙ nothing other | inr gone ↦ gone ]))

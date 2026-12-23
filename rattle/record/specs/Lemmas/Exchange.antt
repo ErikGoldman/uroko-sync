@@ -1,0 +1,332 @@
+-- Whatever a link does, all that a reader has of an entity is what was sent of it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.component.specs use Laid, view_of
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, same_or_not
+from Rattle.record.specs use
+    AreChanges, AreThere, CanSendAll, CarriesAll, Received, component_bits, data_of, full_bits, low_bits,
+    no_components, part,
+    part_before, state_bits
+from Rattle.record.specs.Exchange use
+    AgreesOn, Baseline, CanFollow, Held, HoldsAt, IsRelativeTo, Reaches, ReadsDelta, ReadsUpdate, ReadsWhole,
+    SaysDelta, SaysWhole, Step, Update, WasSent, forgets, goes_on, reads_changes, reads_whole,
+    sends, starts
+from Rattle.record.specs.Lemmas.RoundTrip use
+    arrived, arrived_long, arrives_whole, kept_part, received_whole, same_bits_arrive, same_whole, sent_part,
+    tags_same, tags_there,
+    unchanged, whole_can_be_read, zeros_fit
+from native.Bits use test_bit, test_bit-bit_and
+from native.List use get_elem?, length-append, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+some_same : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+some_same same = grind only (same)
+
+no_bits : (i : ℕ) → test_bit 0 i ≡ false
+unfolding test_bit
+no_bits i = grind
+
+-- ---- What is read of an update that was written against a baseline that the reader has in part
+
+-- Two baselines serve alike if they have the same of each component that is sent.
+same_before : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (one other : FrameView) (number_bits : ℕ) (words : List ℕ)
+    (sent i : ℕ) (components : List ArchetypeComponent)
+    → ((k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place → test_bit sent (i + k) ≡ true
+        → part_before (Some one) (i + k) place ≡ part_before (Some other) (i + k) place)
+    → component_bits encoded (Some one) number_bits words sent i components
+      ≡ component_bits encoded (Some other) number_bits words sent i components
+same_before _ _ _ _ _ _ _ [] _ = refl
+same_before encoded one other number_bits words sent i (place ∷ rest) alike =
+    ap (λ it. it ++ component_bits encoded (Some one) number_bits words sent (i + 1) rest) (first (test_bit sent i) refl)
+    ∙ ap (λ it. cond (test_bit sent i) (its (Some other)) [] ++ it)
+        (same_before encoded one other number_bits words sent (i + 1) rest
+          (λ k there found is_sent.
+            subst (λ n. part_before (Some one) n there ≡ part_before (Some other) n there) {x = i + suc k} {y = i + 1 + k} omega
+              (alike (suc k) there found (ap (test_bit sent) {x = i + suc k} {y = i + 1 + k} omega ∙ is_sent))))
+  where
+    its : Option FrameView → List Bool
+    its baseline = low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) (part words place)
+
+    first : (it : Bool) → test_bit sent i ≡ it → cond it (its (Some one)) [] ≡ cond it (its (Some other)) []
+    first false _ = refl
+    first true is = ap (λ it. low_bits number_bits (i + 1) ++ encoded place.index it (part words place))
+        (subst (λ n. part_before (Some one) n place ≡ part_before (Some other) n place) {x = i + 0} {y = i} omega
+          (alike 0 place refl (ap (test_bit sent) {x = i + 0} {y = i} omega ∙ is)))
+
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (held baseline current : FrameView)
+    (mask base_mask tag_count : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+    (laid : Laid 0 0 components end error_end)
+    (current_fits : length current.words.now ≡ end) (baseline_fits : length baseline.words.now ≡ end)
+    (tags_fit : current.tags < 2 ^ tag_count) (baseline_tags_fit : baseline.tags < 2 ^ tag_count)
+    (can : CanSendAll portable (Some baseline) current components)
+    (slots : ℕ) (changed : AreChanges components baseline current mask slots)
+    (agrees : AgreesOn components base_mask (data_of held) (data_of baseline))
+    (less : (i : ℕ) → test_bit mask i ≡ true → test_bit base_mask i ≡ true) (same_there : current.present ≡ baseline.present) where
+  pub held_fits : length held.words.now ≡ end
+  held_fits = agrees.1 ∙ baseline_fits
+
+  -- The words that the reader ends up with: those that are sent, and the others from what it had.
+  abbrev pub held_after : List ℕ
+  held_after = arrived components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits
+
+  is_sent : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit (slots / 2) i ≡ true
+      → (test_bit current.present i ≡ true) × (test_bit mask i ≡ true)
+  is_sent i place found is =
+      let both : test_bit (bit_and current.present mask) i ≡ true =
+            grind only (is, changed.2 i (at_bound components i found)) in
+      (grind only (both, test_bit-bit_and current.present mask i), grind only (both, test_bit-bit_and current.present mask i))
+
+  pub held_can_be_read : CarriesAll portable (Some held) (data_of held) tag_count components slots current.tags held_after
+  held_can_be_read =
+      (arrived_long components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits,
+        tags_there portable encoded baseline current mask tag_count components end error_end laid current_fits baseline_fits
+          tags_fit baseline_tags_fit can slots changed,
+        λ is. tags_same portable encoded baseline current mask tag_count components end error_end laid current_fits baseline_fits
+          tags_fit baseline_tags_fit can slots changed is ∙ sym agrees.0,
+        λ i place found.
+          (λ is.
+            let (there, seen) = is_sent i place found is in
+            let (its, (had, serves)) = can i place found there in
+            let (alike, words) = agrees.2 i place found (less i seen) in
+            (ap (portable place.index)
+                (sent_part components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits i place found is)
+                ∙ its,
+              (alike ∙ had, ap (portable place.index) (words had) ∙ serves)),
+            kept_part components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits i place found))
+
+  pub held_same_state : state_bits encoded (Some baseline) 0 tag_count components slots current.tags current.words.now
+      ≡ state_bits encoded (Some held) 0 tag_count components slots current.tags held_after
+  held_same_state =
+      ap (λ it. cond (test_bit slots 0) (low_bits 0 0 ++ low_bits tag_count current.tags) [] ++ it)
+        (same_bits_arrive components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits
+            encoded (Some baseline) 0
+          ∙ same_before encoded baseline held 0 held_after (slots / 2) 0 components
+              (λ i place found is.
+                let is_at : test_bit (slots / 2) i ≡ true = ap (test_bit (slots / 2)) {x = i} {y = 0 + i} omega ∙ is in
+                let (there, seen) = is_sent i place found is_at in
+                let had : test_bit baseline.present i ≡ true = ap (λ it. test_bit it i) (sym same_there) ∙ there in
+                let (alike, words) = agrees.2 i place found (less i seen) in
+                subst (λ n. part_before (Some baseline) n place ≡ part_before (Some held) n place) {x = i} {y = 0 + i} omega
+                  (grind (had, alike, words had))))
+
+  pub held_agrees : AgreesOn components mask (record { tags = current.tags; present = held.present; words = held_after }) (data_of current)
+  held_agrees =
+      (refl, arrived_long components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits
+          ∙ held_fits ∙ sym current_fits,
+        λ i place found seen.
+          let (alike, words) = agrees.2 i place found (less i seen) in
+          (alike ∙ ap (λ it. test_bit it i) (sym same_there),
+            λ there. go i place found seen there (alike, words) (test_bit (slots / 2) i) refl))
+    where
+      go : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit mask i ≡ true
+          → test_bit current.present i ≡ true
+          → (test_bit held.present i ≡ test_bit baseline.present i)
+            × (test_bit baseline.present i ≡ true → part held.words.now place ≡ part baseline.words.now place)
+          → (it : Bool) → test_bit (slots / 2) i ≡ it → part held_after place ≡ part current.words.now place
+      go i place found seen there _ true is =
+          sent_part components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits i place found is
+      go i place found seen there (_, words) false is =
+          let had : test_bit baseline.present i ≡ true = ap (λ it. test_bit it i) (sym same_there) ∙ there in
+          kept_part components end error_end laid current.words.now held.words.now (slots / 2) current_fits held_fits i place found is
+          ∙ words had
+          ∙ unchanged portable encoded baseline current mask tag_count components end error_end laid current_fits baseline_fits
+              tags_fit baseline_tags_fit can slots changed i place found
+              (test_bit-bit_and current.present mask i ∙ grind only (there, seen)) had is
+
+-- ---- Any number of steps
+
+mod _ (components : List ArchetypeComponent)
+    (Reads : Update → (before : Option FrameData) → (after : FrameData) → Type 0)
+    (whole : (update : Update) (after : FrameData) → update.base ≡ None → Reads update None after
+      → AgreesOn components update.mask after update.state)
+    (changes : (update base : Update) (baseline : Baseline) (before after : FrameData) → update.base ≡ Some baseline
+      → IsRelativeTo update baseline base → AgreesOn components base.mask before base.state → Reads update (Some before) after
+      → AgreesOn components update.mask after update.state) where
+  -- Each state that is held is one that was sent.
+  abbrev pub Holds : List Update → Held → Type 0
+  Holds log held =
+      (frame : ℕ) (state : FrameData) → held frame ≡ Some state
+      → (update : Update) × WasSent log update × (update.frame ≡ frame) × AgreesOn components update.mask state update.state
+
+  abbrev Follow : List Update → Type 0
+  Follow log =
+      ((one other : Update) → WasSent log one → WasSent log other → one.frame ≡ other.frame → one ≡ other)
+      × ((update : Update) (baseline : Baseline) → WasSent log update → update.base ≡ Some baseline
+        → (base : Update) × WasSent log base × IsRelativeTo update baseline base)
+
+  still_sent : (log : List Update) (more it : Update) → WasSent log it → WasSent (log ++ [ more ]) it
+  still_sent log more it (place, found) = (place, at_front log [ more ] place (at_bound log place found) ∙ found)
+
+  sent_before : (log : List Update) (more it : Update) → WasSent (log ++ [ more ]) it → WasSent log it ⊎ (it ≡ more)
+  sent_before log more it (place, found) = elim (same_or_not place (length log)) [
+    | inl last ↦ inr (sym (some_same (sym (at_end log more) ∙ ap (get_elem? (log ++ [ more ])) (sym last) ∙ found)))
+    | inr apart ↦
+        let below : place < length log =
+              omega only (at_bound (log ++ [ more ]) place found, length-append log [ more ], apart) in
+        inl (place, sym (at_front log [ more ] place below) ∙ found)
+    ]
+
+  follow_next : (log : List Update) (update : Update) → Follow log → CanFollow log update → Follow (log ++ [ update ])
+  follow_next log update (one_each, based) (new, relative) =
+      (λ one other was_one was_other same.
+        elim (sent_before log update one was_one) [
+          | inl a ↦ elim (sent_before log update other was_other) [
+              | inl b ↦ one_each one other a b same
+              | inr b ↦ absurd (new one a (same ∙ ap (λ it. it.frame) b))
+              ]
+          | inr a ↦ elim (sent_before log update other was_other) [
+              | inl b ↦ absurd (new other b (sym same ∙ ap (λ it. it.frame) a))
+              | inr b ↦ a ∙ sym b
+              ]
+          ],
+        λ it baseline was is_base. elim (sent_before log update it was) [
+          | inl before ↦
+              let (base, sent, is) = based it baseline before is_base in (base, still_sent log update base sent, is)
+          | inr same ↦
+              let (base, sent, is) = relative baseline (ap (λ it. it.base) (sym same) ∙ is_base) in
+              (base, still_sent log update base sent, subst (λ it. IsRelativeTo it baseline base) (sym same) is)
+          ])
+
+  -- One state more is held, of an update that was sent.
+  holds_more : (log : List Update) (held after : Held) (update : Update) (state : FrameData) → Holds log held
+      → WasSent log update → AgreesOn components update.mask state update.state → HoldsAt update.frame state held after
+      → Holds log after
+  holds_more log held after update state so_far was agrees (there, others) frame it found =
+      elim (same_or_not frame update.frame) [
+        | inl same ↦
+            let is : state ≡ it = some_same (sym there ∙ ap after (sym same) ∙ found) in
+            (update, was, sym same, subst (λ it. AgreesOn components update.mask it update.state) is agrees)
+        | inr apart ↦ so_far frame it (sym (others frame apart) ∙ found)
+        ]
+
+  steps : (old new : List Update) (held after : Held) → Follow old × Holds old held → Step Reads old held new after
+      → Follow new × Holds new after
+  steps _ _ _ _ (follow, holds) (sends log held update can) =
+      (follow_next log update follow can,
+        λ frame state found.
+          let (it, was, at, agrees) = holds frame state found in (it, still_sent log update it was, at, agrees))
+  steps _ _ _ _ (follow, holds) (reads_whole log held after update state was is_whole reads now) =
+      (follow, holds_more log held after update state holds was (whole update state is_whole reads) now)
+  steps _ _ _ _ (follow, holds) (reads_changes log held after update baseline before state was is_base has reads now) =
+      let (base, base_was, relative) = follow.1 update baseline was is_base in
+      let (known, known_was, known_at, agrees) = holds baseline.frame before has in
+      let same : known ≡ base = follow.0 known base known_was base_was (known_at ∙ sym relative.0) in
+      (follow, holds_more log held after update state holds was
+        (changes update base baseline before state is_base relative
+          (subst (λ it. AgreesOn components it.mask before it.state) same agrees) reads) now)
+  steps _ _ _ _ (follow, holds) (forgets log held after less) =
+      (follow, λ frame state found. elim (less frame) [
+        | inl same ↦ holds frame state (sym same ∙ found)
+        | inr gone ↦ absurd (grind only (gone, found))
+        ])
+
+  goes : (log : List Update) (held : Held) → Reaches Reads log held → Follow log × Holds log held
+  goes _ _ starts =
+      ((λ _ _ was _ _. absurd (grind (was)), λ _ _ was _. absurd (grind (was))), λ _ _ found. absurd (grind only found))
+  goes _ _ (goes_on old new held after before step) = steps old new held after (goes old held before) step
+
+  -- Whatever was lost, repeated, late or out of order, a state that the reader has of a frame is what was sent of it.
+  pub all_held_was_sent : (log : List Update) (held : Held) → Reaches Reads log held → Holds log held
+  all_held_was_sent log held reached = (goes log held reached).1
+
+-- ---- With the bits of `write_full` and `write_delta`, as `read_full` and `read_delta` read them
+
+-- `encoded` and `portable` are the codecs' own, and `encoded` is also given the frames of the update and its baseline.
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool)
+    (tag_count : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ) (laid : Laid 0 0 components end error_end) where
+  whole_agrees : (update : Update) (after : FrameData) → ReadsWhole portable encoded tag_count components end update after → AgreesOn components update.mask after update.state
+  whole_agrees update after ((fits, tags_fit), can, slots, there, as_mask, reads) =
+      let current = view_of update.state in
+      let codecs = encoded update.frame 0 in
+      let words = received_whole portable codecs current update.mask tag_count components end error_end laid fits tags_fit can slots there in
+      let (words_are, tags_are, bits) = reads current.tags words
+            (whole_can_be_read portable codecs current update.mask tag_count components end error_end laid fits tags_fit can slots there)
+            (same_whole portable codecs current update.mask tag_count components end error_end laid fits tags_fit can slots there as_mask) in
+      (tags_are,
+        ap length words_are
+          ∙ arrived_long components end error_end laid current.words.now (replicate end 0) (slots / 2) fits
+              (zeros_fit portable codecs current update.mask tag_count components end error_end laid fits tags_fit can slots there)
+          ∙ zeros_fit portable codecs current update.mask tag_count components end error_end laid fits tags_fit can slots there ∙ sym fits,
+        λ i place found seen.
+          let below = at_bound components i found in
+          let both : test_bit (bit_and current.present update.mask) i ≡ test_bit current.present i =
+                grind (test_bit-bit_and current.present update.mask i, seen) in
+          (grind (bits i, there.2 i below, both, below, no_bits i),
+            λ has. ap (λ it. part it place) words_are
+              ∙ arrives_whole portable codecs current update.mask tag_count components end error_end laid fits tags_fit can slots there i place
+                  found (both ∙ has)))
+
+  delta_agrees : (update base : Update) (baseline : Baseline) (before after : FrameData) → IsRelativeTo update baseline base
+      → AgreesOn components base.mask before base.state → ReadsDelta portable encoded tag_count components end update baseline before after
+      → AgreesOn components update.mask after update.state
+  delta_agrees update base baseline before after (_, same_base, same_there, less) agrees
+      ((fits, tags_fit), (base_fits, base_tags_fit), can, slots, changed, reads) =
+      let codecs = encoded update.frame baseline.frame in
+      let held = view_of before in
+      let known = view_of baseline.state in
+      let current = view_of update.state in
+      let agrees_known : AgreesOn components base.mask (data_of held) (data_of known) =
+            subst (AgreesOn components base.mask before) same_base agrees in
+      let present_same : current.present ≡ known.present = same_there ∙ ap (λ it. it.present) same_base in
+      subst (λ it. AgreesOn components update.mask it update.state)
+        (sym (reads current.tags
+          (held_after portable codecs held known current update.mask base.mask tag_count components end error_end laid fits base_fits
+            tags_fit base_tags_fit can slots changed agrees_known less present_same)
+          (held_can_be_read portable codecs held known current update.mask base.mask tag_count components end error_end laid fits
+            base_fits tags_fit base_tags_fit can slots changed agrees_known less present_same)
+          (held_same_state portable codecs held known current update.mask base.mask tag_count components end error_end laid fits
+            base_fits tags_fit base_tags_fit can slots changed agrees_known less present_same)))
+        (held_agrees portable codecs held known current update.mask base.mask tag_count components end error_end laid fits base_fits
+          tags_fit base_tags_fit can slots changed agrees_known less present_same)
+
+  -- Whatever the link loses, repeats, delays or reorders, and whatever the reader forgets: all that the reader has of an
+  -- entity in a frame is what the sender said of it in that frame, for the components that it was told of.
+  pub link_is_safe : (log : List Update) (held : Held) → Reaches (ReadsUpdate portable encoded tag_count components end) log held
+      → (frame : ℕ) (state : FrameData) → held frame ≡ Some state
+      → (update : Update) × WasSent log update × (update.frame ≡ frame) × AgreesOn components update.mask state update.state
+  link_is_safe =
+      all_held_was_sent components (ReadsUpdate portable encoded tag_count components end) (λ update after _ (_, reads). whole_agrees update after reads)
+        λ update base baseline before after is_base relative agrees (other, is_other, reads).
+          delta_agrees update base baseline before after relative agrees
+            (subst (λ it. ReadsDelta portable encoded tag_count components end update it before after) (some_same (sym is_other ∙ is_base)) reads)
+
+-- ---- From the readers' contracts
+
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool)
+    (tag_count : ℕ) (components : List ArchetypeComponent) (end : ℕ) (frame : ℕ) (update : Update) (at : update.frame ≡ frame)
+    (bits : List Bool) (after : FrameData) where
+  -- `reads` is what the contract of `read_full` says.
+  pub whole_was_read :
+      ((as_mask : Bool) (slots tags : ℕ) (words : List ℕ) (rest : List Bool) → slots < 2 ^ (length components + 1)
+        → CarriesAll portable None (no_components 0 end) tag_count components slots tags words
+        → bits ≡ full_bits (encoded frame 0) tag_count components as_mask slots tags words ++ rest
+        → Received (no_components tags end) after words (slots / 2) (length components))
+      → SaysWhole portable encoded tag_count components end update bits
+      → ReadsWhole portable encoded tag_count components end update after
+  whole_was_read reads (fits, can, slots, there, as_mask, rest, are) =
+      (fits, can, slots, there, as_mask, λ tags words carries same.
+        reads as_mask slots tags words rest there.0 carries
+          (are ∙ ap (λ it. it ++ rest) same
+            ∙ ap (λ n. full_bits (encoded n 0) tag_count components as_mask slots tags words ++ rest) at))
+
+  -- And this what the contract of `read_delta` says.
+  pub delta_was_read : (baseline : Baseline) (base_frame : ℕ) (before : FrameData) → baseline.frame ≡ base_frame
+      → ((slots tags : ℕ) (words : List ℕ) (rest : List Bool) → slots < 2 ^ (length components + 1)
+        → CarriesAll portable (Some (view_of before)) before tag_count components slots tags words
+        → bits
+          ≡ (low_bits (length components + 1) slots
+              ++ state_bits (encoded frame base_frame) (Some (view_of before)) 0 tag_count components slots tags words) ++ rest
+        → after ≡ record { tags = tags; present = before.present; words = words })
+      → SaysDelta portable encoded tag_count components end update baseline bits
+      → ReadsDelta portable encoded tag_count components end update baseline before after
+  delta_was_read baseline base_frame before base_at reads (fits, base_fits, can, slots, changed, rest, are) =
+      (fits, base_fits, can, slots, changed, λ tags words carries same.
+        reads slots tags words rest changed.0 carries
+          (are ∙ ap (λ it. (low_bits (length components + 1) slots ++ it) ++ rest) same
+            ∙ (λ i. (low_bits (length components + 1) slots
+                ++ state_bits (encoded (at i) (base_at i)) (Some (view_of before)) 0 tag_count components slots tags words) ++ rest)))

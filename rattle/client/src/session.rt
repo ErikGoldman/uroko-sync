@@ -5,17 +5,19 @@ use std::num::casts::FloatCast;
 use bit_buffer::BitBuffer;
 use clock::TimeSyncSample;
 use component::{ClientId, Components, NO_CLIENT};
-use cue::Cues;
+use cue::PlayCues;
 use registry::Registry;
 use trace::{EventKind, Tracer};
-use wire::{CLIENT_ID_BITS, 
-    ACK_COUNT_BITS, MAX_ACK_COUNT, Message, Moment, Pong, SUBFRAMES, read_flag, read_message, read_number, read_pong,
-    read_text, write_message, write_number, write_text,
+use wire::{
+    ACK_COUNT_BITS, CLIENT_ID_BITS, Message, Moment, Pong, SUBFRAMES, read_flag, read_message, read_number, read_pong,
+    read_text, write_acks, write_message, write_number, write_text,
 };
 
+use crate::acks::Acks;
 use crate::client::Client;
 use crate::float::{plain, plain_single, sum};
 use crate::host::{Connection, Event, Host, PacketProblem};
+use crate::link::Link;
 
 const FIRST_PING: u32 = 1;
 const SEQUENCE_BITS: usize = 32;
@@ -25,10 +27,9 @@ const MAX_PENDING_PINGS: usize = 64;
 /// The connection to the server, apart from what is sent of the game.
 #[derive(Drop)]
 pub(crate) struct Session {
-    pub connection: Connection,
+    pub link: Link,
     received: Vec<BitBuffer>,
-    /// The updates that the server hasn't been told of yet.
-    pub acks: Vec<u32>,
+    pub acks: Acks,
     since_connect: f64,
     has_asked: bool,
     pings: Pings,
@@ -64,11 +65,11 @@ pub(crate) struct ReceiveTimes {
 }
 
 impl Session {
-    pub fn new(connection: Connection) -> Session {
+    pub fn new(link: Link) -> Session {
         Session {
-            connection,
+            link,
             received: Vec::new(),
-            acks: Vec::new(),
+            acks: Acks::new(),
             since_connect: 0.0,
             has_asked: false,
             pings: Pings {
@@ -112,7 +113,7 @@ impl Pings {
     }
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     /// Keeps a packet for the next tick.
     pub fn receive(&mut self, packet: BitBuffer) {
         self.session.received.push(packet);
@@ -175,11 +176,11 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         }
     }
 
-    pub(crate) fn set_connection<H: Host>(&mut self, to: Connection, reason: Vec<u8>, host: &mut H) {
-        let from = self.session.connection;
+    /// Tells the host if the connection isn't as it was.
+    pub(crate) fn report_connection<H: Host>(&mut self, from: Connection, reason: Vec<u8>, host: &mut H) {
+        let to = self.session.link.connection();
         if from != to {
-            self.session.connection = to;
-            host.event(Event::Connection { from, to, client: self.id, reason });
+            host.event(Event::Connection { from, to, client: self.id(), reason });
         }
     }
 
@@ -188,21 +189,22 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         packet: &mut BitBuffer,
         host: &mut H,
     ) -> Result<(), PacketProblem> {
-        if !read_flag(packet)? {
-            let reason = read_text(packet)?;
-            self.id = NO_CLIENT;
-            self.trace_connection(EventKind::ClientDisconnected, &reason);
-            self.set_connection(Connection::Rejected, reason, host);
+        let answer = read_answer(packet)?;
+        let from = self.session.link.connection();
+        if !self.session.link.answer(answer.as_ref().ok().copied()) {
             return Ok(());
         }
-        let id = read_number(packet, CLIENT_ID_BITS)?;
-        if id == NO_CLIENT as u32 {
-            return Err(PacketProblem::Malformed);
+        match answer {
+            Ok(_) => {
+                self.session.since_connect = self.options.connect_resend_seconds;
+                self.report_connection(from, Vec::new(), host);
+                self.trace_connection(EventKind::ClientConnected, &[]);
+            }
+            Err(reason) => {
+                self.trace_connection(EventKind::ClientDisconnected, &reason);
+                self.report_connection(from, reason, host);
+            }
         }
-        self.id = id as ClientId;
-        self.session.since_connect = self.options.connect_resend_seconds;
-        self.set_connection(Connection::Accepted, Vec::new(), host);
-        self.trace_connection(EventKind::ClientConnected, &[]);
         Ok(())
     }
 
@@ -283,7 +285,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let is_due = self.session.since_connect >= self.options.connect_resend_seconds;
         let out = &mut self.session.out;
         out.clear();
-        match self.session.connection {
+        match self.session.link.connection() {
             Connection::Connecting if is_due || !self.session.has_asked => {
                 let Some(token) = &self.options.connect_token else {
                     return;
@@ -293,7 +295,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             }
             Connection::Accepted if is_due => {
                 write_message(out, Message::ConnectAck);
-                write_number(out, self.id as u32, CLIENT_ID_BITS);
+                write_number(out, self.session.link.client() as u32, CLIENT_ID_BITS);
             }
             _ => return,
         }
@@ -304,10 +306,10 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     #[partial]
     fn send_ping<H: Host>(&mut self, registry: &Registry, host: &mut H) {
-        let is_connected = matches!(self.session.connection, Connection::Accepted | Connection::Ready);
+        let is_accepted = self.session.link.is_accepted();
         let pings = &mut self.session.pings;
         let interval = if pings.is_fast { self.options.fast_ping_seconds } else { self.options.ping_seconds };
-        if !is_connected || (pings.next != FIRST_PING && pings.since_last < interval) {
+        if !is_accepted || (pings.next != FIRST_PING && pings.since_last < interval) {
             return;
         }
         let sequence = pings.add(plain(self.clock.local_time_seconds()));
@@ -321,7 +323,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     #[partial]
     fn send_inputs<H: Host>(&mut self, registry: &Registry, host: &mut H) {
-        if self.session.connection != Connection::Ready || !self.clock.is_bootstrapped() {
+        if self.session.link.connection() != Connection::Ready || !self.clock.is_bootstrapped() {
             return;
         }
         let Some(inputs) = &mut self.inputs else {
@@ -332,7 +334,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             &self.schema.components,
             self.options.protocol,
             self.options.mtu_bytes,
-            &self.session.acks,
+            self.session.acks.waiting(),
         );
         let Some(written) = written else {
             return;
@@ -340,7 +342,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         if written.acks != 0 || written.inputs != 0 {
             self.trace_sent(registry);
             host.send(&self.session.out);
-            self.session.acks.drain(..written.acks);
+            self.session.acks.remove_sent(written.acks);
         }
         if written.cut_inputs != 0 {
             self.stats.cut_input_packets = self.stats.cut_input_packets.wrapping_add(1);
@@ -354,21 +356,26 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     pub fn send_acks<H: Host>(&mut self, registry: &Registry, host: &mut H) {
         let id_bits = self.options.protocol.packet_id_bits();
         let most = self.limits.acks_per_packet;
-        let mut acks = std::mem::take(&mut self.session.acks);
+        let acks = self.session.acks.take_all();
         for ids in acks.chunks(most) {
             let out = &mut self.session.out;
             out.clear();
             write_message(out, Message::ClientAck);
-            write_number(out, ids.len().min(MAX_ACK_COUNT) as u32, ACK_COUNT_BITS);
-            for i in 0..ids.len() {
-                write_number(out, ids[i], id_bits);
-            }
+            write_acks(out, ids, id_bits);
             self.trace_sent(registry);
             host.send(&self.session.out);
         }
-        acks.clear();
-        self.session.acks = acks;
+        self.session.acks.reuse(acks);
     }
+}
+
+/// The client's id, or why the server refuses it.
+fn read_answer(packet: &mut BitBuffer) -> Result<Result<ClientId, Vec<u8>>, PacketProblem> {
+    if !read_flag(packet)? {
+        return Ok(Err(read_text(packet)?));
+    }
+    let id = read_number(packet, CLIENT_ID_BITS)? as ClientId;
+    if id == NO_CLIENT { Err(PacketProblem::Malformed) } else { Ok(Ok(id)) }
 }
 
 /// What a packet with acknowledgements starts with.

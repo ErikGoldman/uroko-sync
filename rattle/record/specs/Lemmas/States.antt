@@ -1,0 +1,252 @@
+-- Reading an entity's components one after another. After those before `i`, whose words end at `at`, the frame has the
+-- sender's words up to `at` and its own after that.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Option, Result, Some, [], bit_and, cond, drop, eqb, false, inl, inr, length, ltb, refl, take,
+    true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌
+from Rattle.bit_buffer.specs use Buffer, append
+from Rattle.component.specs use Laid
+from Rattle.component.specs.Lemmas.Laid use laid_grows
+from Rattle.component.specs.Lemmas.Parts use in_back, itself, replaced
+from Rattle.component.specs.Lemmas.Slots use length-between, set_in, shifted_down
+from Rattle.component.types use
+    archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, same_or_not
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.record.specs use Carries, Received, Serves, component_bits, low_bits, part, part_before, with_part
+from Rattle.wire.specs use unread
+from native.Bits use test_bit
+from native.List use
+    drop_left, drop-drop, drop-take, drop_of_length-le, get_elem?, length-take_of_le, take-append-drop,
+    take-append_of_le, take-take, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Words
+
+abbrev pub mixed : (at : ℕ) (words start : List ℕ) → List ℕ
+mixed at words start = take at words ++ drop at start
+
+mod _ (words start : List ℕ) (at end : ℕ) (order : at ≤ end) (fits : end ≤ length words)
+    (same : length words ≡ length start) where
+  front_long : length (take at words) ≡ at
+  front_long = length-take_of_le at words (omega only (order, fits))
+
+  front_of_end : take at (take end words) ≡ take at words
+  front_of_end = take-take at end words ∙ ap (λ n. take n words) (omega only order)
+
+  after_end : drop end (mixed at words start) ≡ drop end start
+  after_end =
+      ap (λ n. drop n (mixed at words start)) {x = end} {y = at + (end - at)} (omega only order)
+      ∙ sym (drop-drop (end - at) at (mixed at words start))
+      ∙ ap (drop (end - at)) (ap (λ n. drop n (mixed at words start)) (sym front_long) ∙ drop_left (take at words)
+          (drop at start))
+      ∙ drop-drop (end - at) at start ∙ ap (λ n. drop n start) {x = at + (end - at)} {y = end} (omega only order)
+
+  front_stays : take at (take end (mixed at words start)) ≡ take at words
+  front_stays =
+      take-take at end (mixed at words start) ∙ ap (λ n. take n (mixed at words start)) (omega only order)
+      ∙ take-append_of_le at (take at words) (drop at start) (omega only front_long)
+      ∙ take_of_length-le (take at words) (omega only front_long)
+
+  pub put_next : replaced (mixed at words start) (between words at end) at end ≡ mixed end words start
+  put_next =
+      ap (λ it. (it ++ between words at end) ++ drop end (mixed at words start)) front_stays
+      ∙ ap (λ it. (take at words ++ between words at end) ++ it) after_end
+      ∙ ap (λ it. (it ++ between words at end) ++ drop end start) (sym front_of_end)
+      ∙ ap (λ it. it ++ drop end start) (take-append-drop at (take end words))
+
+  still_there : between (mixed at words start) at end ≡ between start at end
+  still_there =
+      in_back (take at words) (drop at start) at end (omega only front_long)
+      ∙ ap (λ n. between (drop at start) n (end - length (take at words))) {y = 0} (omega only front_long)
+      ∙ ap (λ n. take n (drop at start)) (omega only front_long)
+      ∙ sym (drop-take at end start)
+
+  pub skip_next : between words at end ≡ between start at end → mixed at words start ≡ mixed end words start
+  skip_next alike =
+      sym (itself (mixed at words start) at end)
+      ∙ ap (λ it. replaced (mixed at words start) it at end) (still_there ∙ sym alike)
+      ∙ put_next
+
+pub all_put : (words start : List ℕ) (at : ℕ) → length words ≡ at → length words ≡ length start → mixed at words start
+    ≡ words
+all_put words start at is same =
+    ap (λ it. it ++ drop at start) (take_of_length-le words (omega only is))
+    ∙ ap (λ it. words ++ it) (drop_of_length-le start (omega only (is, same)))
+    ∙ append-nil words
+
+-- ---- Which components have come
+
+pub is_sent : (sent i : ℕ) → ¬ (bit_and (sent / 2 ^ i) 1 ≡ 0) → test_bit sent i ≡ true
+is_sent sent i some = sym (shifted_down sent i) ∙ grind only (some)
+
+pub isnt_sent : (sent i : ℕ) → bit_and (sent / 2 ^ i) 1 ≡ 0 → test_bit sent i ≡ false
+isnt_sent sent i none = sym (shifted_down sent i) ∙ grind only (none)
+
+pub without_next : (sent i k : ℕ) → test_bit sent i ≡ false
+    → (ltb k i && test_bit sent k) ≡ (ltb k (i + 1) && test_bit sent k)
+without_next sent i k left_out = elim (same_or_not k i) [
+  | inl is ↦ grind (ap (test_bit sent) is, left_out)
+  | inr is_not ↦ grind (is_not)
+  ]
+
+pub with_next : (had : Bool) (sent i k : ℕ) → test_bit sent i ≡ true
+    → ((had || (ltb k i && test_bit sent k)) || eqb k i) ≡ (had || (ltb k (i + 1) && test_bit sent k))
+with_next had sent i k there = elim (same_or_not k i) [
+  | inl is ↦ grind (ap (test_bit sent) is, there, is)
+  | inr is_not ↦ grind (is_not)
+  ]
+
+-- ---- The bits
+
+pub ahead : (components : List ArchetypeComponent) (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡
+    Some place
+    → drop i components ≡ place ∷ drop (i + 1) components
+ahead components i place found =
+    drop_at components i found ∙ ap (λ n. place ∷ drop n components) (let same : suc i ≡ i + 1 = omega in same)
+
+pub append_none : (buffer : Buffer) → append buffer [] ≡ buffer
+append_none buffer = ap (λ it. record buffer { bits = it }) (append-nil buffer.bits)
+
+mod _ (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView) (number_bits : ℕ)
+    (words : List ℕ)
+    (sent : ℕ) (components : List ArchetypeComponent) (i : ℕ) (place : ArchetypeComponent)
+    (found : get_elem? components i ≡ Some place) where
+  abbrev pub later : List Bool
+  later = component_bits encoded baseline number_bits words sent (i + 1) (drop (i + 1) components)
+
+  abbrev pub numbered : List Bool
+  numbered = low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) (part words place)
+
+  either : (it : Bool) → test_bit sent i ≡ it
+      → component_bits encoded baseline number_bits words sent i (drop i components) ≡ cond it numbered [] ++ later
+  either it is =
+      ap (component_bits encoded baseline number_bits words sent i) (ahead components i place found)
+      ∙ ap (λ b. cond b numbered [] ++ later) is
+
+  pub its_bits : test_bit sent i ≡ true
+      → component_bits encoded baseline number_bits words sent i (drop i components) ≡ numbered ++ later
+  its_bits = either true
+
+  pub no_bits : test_bit sent i ≡ false
+      → component_bits encoded baseline number_bits words sent i (drop i components) ≡ later
+  no_bits = either false
+
+-- ---- The loop
+
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView)
+    (number_bits : ℕ) (start : FrameData) (sent : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+        (first : Buffer) where
+
+  -- What has come of a sender's words, if that is what the bits are.
+  abbrev pub SoFar : (at i : ℕ) (input : Buffer) (out : FrameData) (words : List ℕ) (rest : List Bool) → Type 0
+  SoFar at i input out words rest =
+      (unread input ≡ component_bits encoded baseline number_bits words sent i (drop i components) ++ rest)
+      × Received start out (mixed at words start.words) sent i
+
+  abbrev pub IfSent : (List ℕ → List Bool → Type 0) → Type 0
+  IfSent Holds =
+      (words : List ℕ) (rest : List Bool) → length words ≡ length start.words
+      → Carries portable baseline start.words words sent components
+      → unread first ≡ component_bits encoded baseline number_bits words sent 0 components ++ rest → Holds words rest
+
+  abbrev pub Reading : (i : ℕ) (input : Buffer) (out : FrameData) → Type 0
+  Reading i input out =
+      (at error_at : ℕ) × Laid at error_at (drop i components) end error_end × IfSent (SoFar at i input out)
+
+  pub reading_starts : Laid 0 0 components end error_end → Reading 0 first start
+  reading_starts laid = (0, 0, laid, λ words rest _ _ is. (is, (refl, refl, λ k. grind)))
+
+  mod _ (i : ℕ) (place : ArchetypeComponent) (found : get_elem? components i ≡ Some place) (input : Buffer)
+      (out : FrameData)
+      (fits : length start.words ≡ end) (reading : Reading i input out) where
+    laid : Laid reading.0 reading.1 (place ∷ drop (i + 1) components) end error_end
+    laid = subst (λ it. Laid reading.0 reading.1 it end error_end) (ahead components i place found) reading.2
+
+    within : reading.0 + place.words ≤ end
+    within = (laid_grows _ _ (drop (i + 1) components) end error_end laid.6).0
+
+    next_words : (words : List ℕ) → length words ≡ length start.words
+        → replaced (mixed reading.0 words start.words) (part words place) place.offset (place.offset + place.words)
+          ≡ mixed (reading.0 + place.words) words start.words
+    next_words words same =
+        ap (λ at. replaced (mixed reading.0 words start.words) (between words at (at + place.words)) at
+            (at + place.words)) laid.0
+        ∙ put_next words start.words reading.0 (reading.0 + place.words) omega (omega only (within, same, fits)) same
+
+    pub skips : test_bit sent i ≡ false → Reading (i + 1) input out
+    skips left_out =
+        (reading.0 + place.words, reading.1 + place.traits.error_words, laid.6,
+          λ words rest same carries is.
+            let (bits, (words_are, tags_are, marked)) = reading.3 words rest same carries is in
+            let alike = (carries i place found).1 left_out in
+            (bits ∙ ap (λ it. it ++ rest) (no_bits encoded baseline number_bits words sent components i place found
+                left_out),
+              (words_are
+                ∙ skip_next words start.words reading.0 (reading.0 + place.words) omega
+                    (omega only (within, same, fits)) same
+                    (subst (λ at. between words at (at + place.words) ≡ between start.words at (at + place.words))
+                        laid.0 alike),
+                tags_are, λ k. marked k ∙ ap (λ it. test_bit start.present k || it) (without_next sent i k left_out))))
+
+    -- The component's own bits come next.
+    pub comes : (words : List ℕ) (rest : List Bool) → length words ≡ length start.words
+        → Carries portable baseline start.words words sent components
+        → unread first ≡ component_bits encoded baseline number_bits words sent 0 components ++ rest → test_bit sent i
+            ≡ true
+        → unread input
+          ≡ (low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) (part words place))
+            ++ (component_bits encoded baseline number_bits words sent (i + 1) (drop (i + 1) components) ++ rest)
+    comes words rest same carries is there =
+        let its = low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) (part words place) in
+        let more = component_bits encoded baseline number_bits words sent (i + 1) (drop (i + 1) components) in
+        (reading.3 words rest same carries is).0
+        ∙ ap (λ it. it ++ rest) (its_bits encoded baseline number_bits words sent components i place found there)
+        ∙ append_assoc its more rest
+
+    part_long : (words : List ℕ) → length words ≡ length start.words → length (part words place) ≡ place.words
+    part_long words same = length-between words place.offset place.words (omega only (laid.0, within, same, fits))
+
+    -- What `read_component` promises, of the component whose turn it is.
+    pub reads_next : {A E : Type 0} (answer : A) (result : Result A E) (new : Buffer) (after : FrameData) → test_bit
+        sent i ≡ true
+        → ((its : List ℕ) (more : List Bool) → portable place.index its ≡ true → Serves portable baseline i place
+            → length its ≡ place.words
+            → unread input ≡ (low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) its)
+                ++ more
+            → (result ≡ Ok answer) × (after ≡ with_part out i place its) × (unread new ≡ more))
+        → IfSent (λ words rest. (result ≡ Ok answer) × (after ≡ with_part out i place (part words place))
+            × (unread new ≡ component_bits encoded baseline number_bits words sent (i + 1) (drop (i + 1) components)
+                ++ rest))
+    reads_next answer result new after there reads words rest same carries is =
+        let (can, serves) = (carries i place found).0 there in
+        reads (part words place) _ can serves (part_long words same) (comes words rest same carries is there)
+
+    pub takes : (new : Buffer) (after : FrameData) → test_bit sent i ≡ true
+        → IfSent (λ words rest. (after ≡ with_part out i place (part words place))
+            × (unread new ≡ component_bits encoded baseline number_bits words sent (i + 1) (drop (i + 1) components)
+                ++ rest))
+        → Reading (i + 1) new after
+    takes new after there read =
+        (reading.0 + place.words, reading.1 + place.traits.error_words, laid.6,
+          λ words rest same carries is.
+            let (_, (words_are, tags_are, marked)) = reading.3 words rest same carries is in
+            let (now, bits) = read words rest same carries is in
+            (bits,
+              (ap (λ it. it.words) now
+                ∙ ap (λ it. replaced it (part words place) place.offset (place.offset + place.words)) words_are
+                ∙ next_words words same,
+                ap (λ it. it.tags) now ∙ tags_are,
+                λ k. ap (λ it. test_bit it.present k) now ∙ set_in out.present i k ∙ ap (λ it. it || eqb k i) (marked k)
+                  ∙ with_next (test_bit start.present k) sent i k there)))
+
+  pub reading_ends : (input : Buffer) (out : FrameData) → length start.words ≡ end → Reading (length components) input out
+      → IfSent (λ words rest. Received start out words sent (length components) × (unread input ≡ rest))
+  reading_ends input out fits (at, error_at, laid, so_far) words rest same carries is =
+      let over = drop_of_length-le components {i = length components} omega in
+      let (bits, (words_are, tags_are, marked)) = so_far words rest same carries is in
+      let ended : at ≡ end = (subst (λ it. Laid at error_at it end error_end) over laid).0 in
+      ((words_are ∙ all_put words start.words at (omega only (same, fits, ended)) same, tags_are, marked),
+        bits ∙ ap (λ it. component_bits encoded baseline number_bits words sent (length components) it ++ rest) over)

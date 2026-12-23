@@ -1,0 +1,77 @@
+-- Writing a row leaves the others as they are.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Rows ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, inl, inr, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.component.crate.needs use
+    rows-impl-Rows-row_mut-returns-clause-after-goal, rows-impl-Rows-row_mut-returns-clause-others-goal,
+    rows-impl-Rows-row_mut-known-3
+from Rattle.component.specs use row
+from Rattle.component.specs.Lemmas.Parts use replaced, replaced_apart, replaced_here
+from Rattle.component.specs.Lemmas.Slots use length-between
+from Rattle.component.types use rows-Rows as Rows
+from native.Nat use mul-le-mul_right
+from std.Path use ap, ◌∙◌
+
+row_before : (i j width : ℕ) → i < j → i * width + width ≤ j * width
+row_before i j width before =
+    let less : (i + 1) * width ≤ j * width = mul-le-mul_right width (omega (before)) in
+    grind (less)
+
+mod _ (old new : Rows) (i : ℕ) (part : List ℕ) (same_width : new.width ≡ old.width)
+    (fits : i * old.width + old.width ≤ length old.words) (size : length part ≡ old.width)
+    (is : new.words ≡ replaced old.words part (i * old.width) (i * old.width + old.width)) where
+  written : row new i ≡ part
+  written =
+      grind (is, same_width, replaced_here old.words part (i * old.width) (i * old.width + old.width) (omega) (fits)
+        (omega (size)))
+
+  kept : (other : ℕ) → (other ≡ i → ⊥) → row new other ≡ row old other
+  kept other not_it =
+      let beside : (other * old.width + old.width ≤ i * old.width) ⊎ (i * old.width + old.width ≤ other * old.width) =
+            let cases : (other < i) ⊎ (i < other) = omega (not_it) in
+            elim cases [
+              | inl before ↦ inl (row_before other i old.width before)
+              | inr after ↦ inr (row_before i other old.width after)
+            ] in
+      grind (is, same_width, replaced_apart old.words part (i * old.width) (i * old.width + old.width)
+        (other * old.width) (other * old.width + old.width) (omega) (fits) (omega (size)) beside)
+
+-- What `row_mut` knows of the words, for the two facts above.
+mod _ {𝓁} (known : rows-impl-Rows-row_mut-known-3 {𝓁}) where
+  abbrev old_rows : Rows
+  old_rows = known.args.self.old
+
+  fits : known.args.row * old_rows.width + old_rows.width ≤ length old_rows.words
+  fits = omega only (known.start-start.ensures.value, known.start-start.ensures.inside)
+
+  size : length known.borrow-2.new ≡ old_rows.width
+  size =
+      let whole = known.deref_mut.result.old in
+      let same : length whole ≡ length old_rows.words = ap length known.deref_mut.ensures.before in
+      known.borrow-2.length ∙ ap length known.index.ensures.value.0
+      ∙ length-between whole known.start-start.result old_rows.width (omega only (same, known.start-start.ensures.inside))
+
+  is : known.args.self.new.words
+      ≡ replaced old_rows.words known.borrow-2.new (known.args.row * old_rows.width)
+          (known.args.row * old_rows.width + old_rows.width)
+  is =
+      let start = known.start-start.result in
+      let words : known.args.self.new.words ≡ replaced old_rows.words known.borrow-2.new start (start + old_rows.width) =
+            grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
+              known.index.ensures.value, known.end-value, known.end-value-2) in
+      words ∙ ap (λ it. replaced old_rows.words known.borrow-2.new it (it + old_rows.width)) known.start-start.ensures.value
+
+  same_width : known.args.self.new.width ≡ old_rows.width
+  same_width = ap (λ it. it.width) known.end-self
+
+pub rows-impl-Rows-row_mut-returns-clause-after {𝓁} : rows-impl-Rows-row_mut-returns-clause-after-goal {𝓁}
+rows-impl-Rows-row_mut-returns-clause-after known =
+    written known.args.self.old known.args.self.new known.args.row known.borrow-2.new (same_width known) (fits known)
+      (size known) (is known)
+
+pub rows-impl-Rows-row_mut-returns-clause-others {𝓁} : rows-impl-Rows-row_mut-returns-clause-others-goal {𝓁}
+rows-impl-Rows-row_mut-returns-clause-others known =
+    kept known.args.self.old known.args.self.new known.args.row known.borrow-2.new (same_width known) (fits known)
+      (size known) (is known)

@@ -5,7 +5,10 @@ from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.codec.specs.Lemmas.Reading use same_ok
 from Rattle.component.crate.needs use
-    components-impl-Components-for-Entry-C-Rest-quantize-returns-goal, components-impl-Components-for-Entry-C-Rest-deserialize-returns-goal, components-impl-Components-for-Entry-C-Rest-interpolate-returns-goal, components-impl-Components-for-Entry-C-Rest-add_error-returns-goal
+    components-impl-Components-for-Entry-C-Rest-quantize-returns-goal,
+    components-impl-Components-for-Entry-C-Rest-deserialize-returns-goal,
+    components-impl-Components-for-Entry-C-Rest-interpolate-returns-goal,
+    components-impl-Components-for-Entry-C-Rest-add_error-returns-goal
 from Rattle.component.specs use Holds, IfSome, is_stored, mapped, now_of
 from Rattle.component.specs.Lemmas.Stored use holds_value, is_what_it_stores
 from Rattle.registry.contracts use key-Key-read-Hidden, registry-Registry-read-Hidden
@@ -81,7 +84,11 @@ components-impl-Components-for-Entry-C-Rest-interpolate-returns g known =
     let is = holds_value g.C-Quantized-Words.stored g.C-Quantized-Words.loaded known.interpolate-2.result
         known.borrow-store.new (g.C-Quantized-Words.loads_back known.interpolate-2.result known.store.ensures.fits)
         known.store.ensures.value in
-    grind only (known.if-index-ne0.is, known.end-out, is)
+    record {
+      value = grind only (known.if-index-ne0.is, known.end-out, is);
+      interpolates = grind (known.if-index-ne0.is, known.end-out, known.interpolate-2.ensures, known.store.ensures.value,
+        g.C-Quantized-Words.loads_back known.interpolate-2.result known.store.ensures.fits);
+    }
 
 pub components-impl-Components-for-Entry-C-Rest-add_error-returns {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄

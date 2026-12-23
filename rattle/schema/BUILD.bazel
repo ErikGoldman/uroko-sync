@@ -6,6 +6,7 @@ rattle_library(
     deps = [
         "//component",
         "//cue",
+        "//wire",
         "@uroko//bit_buffer",
         "@rattle//library/std",
         "@uroko//registry",

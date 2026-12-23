@@ -1,0 +1,156 @@
+-- What is kept as predicted is what the simulation left in the registry.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Predicted ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.crate.proofs.Joined use still_where_wrong
+from Rattle.client.specs use HasTaken, Replica, now_of, is_some, predicted_at, received_at, replica_at, to_resimulate
+from Rattle.component.specs use test_bit
+from Rattle.component.specs.Lemmas.Slots use every_bit
+from Rattle.component.types use frame-FrameData as FrameData
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from RattleGenerated.Prelude use List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌-◌, ◌^◌, ◌≡◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+is_none : {A : Type 0} {it : Option A} → is_some it ≡ false → it ≡ None
+is_none {it = None} _ = refl
+is_none {it = Some _} is = absurd (grind only is)
+
+pub prediction-impl-Client-C-Q-T-keep_prediction-returns-clause-keeps {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.prediction-impl-Client-C-Q-T-keep_prediction-returns-clause-keeps-goal {𝓁}
+prediction-impl-Client-C-Q-T-keep_prediction-returns-clause-keeps generics known replica archetype entity ring
+    not_0 found at shown ring_is wide =
+    let borrowed = known.in-Some.field-0 in
+    let (was, now_there) = known.get_mut-replica.ensures.borrows borrowed known.in-Some.is in
+    let is : borrowed.old ≡ replica = some_same (sym was ∙ found) in
+    let is_archetype : known.in-Some-sized_archetype.field-0.now ≡ archetype =
+          some_same (ap now_of (sym known.in-Some-sized_archetype.is) ∙ known.sized_archetype-archetype.ensures.at
+            ∙ grind (is, at)) in
+    let is_entity : known.in-Some-shown.field-0 ≡ entity =
+          some_same (sym known.in-Some-shown.is ∙ known.local_alive-shown.ensures.value ∙ shown) in
+    let out = known.write-out.result in
+    let state : FrameData = record { tags = out.tags.new; present = out.present.new; words = out.words.new } in
+    let now : Replica generics.Q-Value.Value = borrowed.new in
+    let there : replica_at known.args.self.new.entities known.args.index ≡ Some now = grind (known.end-self, now_there) in
+    let kept : predicted_at now.following known.args.frame ≡ Some state =
+          grind (known.end-replica, known.end-value, known.in-Predicted.is, known.write-out.ensures.kept not_0) in
+    let has : ℕ → Option (List ℕ) = λ index. generics.C-Components.words_in known.args.self.old.schema.components
+          known.this-call.ends known.args.registry.now index entity in
+    let tags_are : state.tags ≡ known.tags_of-tags.result = grind (known.end-out) in
+    let present_is : state.present ≡ known.quantize_components-present.result = grind (known.end-out) in
+    let words_are : state.words ≡ known.borrow-quantize_components.new = grind (known.end-out) in
+    let taken : HasTaken archetype.components (length archetype.components) state.present state.words has =
+          grind (known.quantize_components-present.ensures.takes, present_is, words_are, is_archetype, is_entity) in
+    (now, state, there, kept,
+      (λ i tag at_i. grind (known.tags_of-tags.ensures.value i tag, tags_are, is_archetype, is_entity, at_i), taken))
+
+pub prediction-impl-Client-C-Q-T-resimulate_frame-returns-clause-runs {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.prediction-impl-Client-C-Q-T-resimulate_frame-returns-clause-runs-goal {𝓁}
+prediction-impl-Client-C-Q-T-resimulate_frame-returns-clause-runs generics known =
+    (known.borrow-set_frame.new, known.borrow-resimulate.new, grind (known.set_frame.ensures.value),
+      grind (known.resimulate.ensures.value, known.match-rollback_scope))
+
+pub prediction-impl-Client-C-Q-T-resimulate_frames-returns-clause-runs {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.prediction-impl-Client-C-Q-T-resimulate_frames-returns-clause-runs-goal {𝓁}
+prediction-impl-Client-C-Q-T-resimulate_frames-returns-clause-runs generics known =
+    grind (known.loop-i.invariant, known.end-host, known.loop-i-test)
+
+pub prediction-impl-Client-C-Q-T-show_whole-returns-clause-shows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.prediction-impl-Client-C-Q-T-show_whole-returns-clause-shows-goal {𝓁}
+prediction-impl-Client-C-Q-T-show_whole-returns-clause-shows generics known replica archetype
+    given found at is_given fits only_applied =
+    known.show.ensures.shows replica archetype given found at is_given fits
+      (λ it entity is_it is_shown i place at_place.
+        let every : test_bit (2 ^ 64 - 1) i ≡ true = every_bit i (omega only (at_bound archetype.components i at_place,
+              known.ranges.self-schema-invariant.few_components replica.archetype.field-0 archetype at)) in
+        (λ _ left_out. absurd (grind only (every, left_out)),
+         λ _ not_applied. only_applied entity is_shown i place at_place
+           (subst (λ its. test_bit its.applied i ≡ false) (some_same (sym is_it ∙ found)) not_applied)))
+
+pub prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows-goal {𝓁}
+prediction-impl-Client-C-Q-T-set_entity_back-returns-clause-shows generics known replica archetype
+    state found at goes_back fits only_applied = elim known.if-not-show_whole.branch [
+      | inl way ↦
+          let no_received : received_at replica.received known.args.from ≡ None =
+                is_none (sym (known.show_whole.ensures.there replica archetype found at) ∙ way.if-not-show_whole.is) in
+          let (same, same_registry) = known.show_whole.ensures.nothing way.if-not-show_whole.is in
+          let predicted : predicted_at replica.following known.args.from ≡ Some state = grind (goes_back, no_received) in
+          let shown = way.show_whole-then-not-show_whole.ensures.shows replica archetype state
+                (ap (λ it. replica_at it known.args.index) same ∙ found)
+                (ap (λ it. get_elem? it.archetypes replica.archetype.field-0) known.show_whole.ensures.same.0 ∙ at) predicted fits in
+          grind (shown, only_applied, same, same_registry, known.show_whole.ensures.same)
+      | inr way ↦
+          let received : received_at replica.received known.args.from ≡ Some state =
+                grind (known.show_whole.ensures.there replica archetype found at, way.if-not-show_whole.is, goes_back) in
+          grind (known.show_whole.ensures.shows replica archetype state found at received fits only_applied, way.end-self, way.end-registry)
+      ]
+
+pub prediction-impl-Client-C-Q-T-correct_past-returns-clause-replays {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.prediction-impl-Client-C-Q-T-correct_past-returns-clause-replays-goal {𝓁}
+prediction-impl-Client-C-Q-T-correct_past-returns-clause-replays generics known last last_is =
+    let begin = known.in-Some.field-0 in
+    let far = known.first_misprediction-begin.ensures.far_enough begin known.in-Some.is in
+    let is_last : known.unwrap_or-last.result ≡ last = grind (known.unwrap_or-last.ensures.chooses, last_is) in
+    let starts = still_where_wrong {scope = known.args.self.old.options.rollback_scope} {entities = known.args.self.old.entities} {begin = begin} known.pick_corrected.ensures.value known.set_back.ensures.starts in
+    elim known.if-not-is_empty.branch [
+      | inl way ↦ elim way.if-last-begin.branch [
+          | inl some_left ↦
+              let ran = some_left.resimulate_frames.ensures.runs in
+              inr (begin, known.borrow-set_back.new, way.borrow-rolled_back.new, far, starts, grind (way, some_left, ran, is_last))
+          | inr none_left ↦
+              let none : last - begin ≡ 0 = omega (none_left.if-last-begin.is, is_last) in
+              inr (begin, known.borrow-set_back.new, way.borrow-rolled_back.new, far, starts, grind (none, none_left, way))
+          ]
+      | inr way ↦ inl (grind (way))
+      ]

@@ -30,7 +30,7 @@ mod _ {𝓁} {State : Type 0} (flushes : State → ℕ × ℕ → sharing-Flushe
   nothing_lent : (dropped : State → Type 𝓁) (state : State) (total : ℕ) {charged : ℕ}
       → dropped state → charged ≡ 0 → IsSplit flushes dropped state total charged
   nothing_lent _ state total is_dropped is_nothing =
-      ([], [], state, record { lower = refl }, is_dropped, is_nothing, omega, tt)
+      ([], state, record { lower = refl }, is_dropped, is_nothing, tt)
 
 sum-one_more : (part : Loan → ℕ) (loans : List Loan) (loan : Loan)
     → sum_of part (loans ++ [ loan ]) ≡ sum_of part loans + part loan
@@ -42,11 +42,6 @@ fits-one_more : (bytes : ℕ) (loans : List Loan) (loan : Loan)
 fits-one_more bytes [] loan fits last = (omega only last, tt)
 fits-one_more bytes (first ∷ rest) loan fits last =
     (fits.0, fits-one_more (bytes - used_in first) rest loan fits.1 (omega last))
-
-fits-in_more : (bytes more : ℕ) (loans : List Loan) → bytes ≤ more → FitsWithin bytes loans → FitsWithin more loans
-fits-in_more bytes more [] fewer fits = tt
-fits-in_more bytes more (first ∷ rest) fewer fits =
-    (omega only (fits.0, fewer), fits-in_more (bytes - used_in first) (more - used_in first) rest (omega only fewer) fits.1)
 
 pub sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns {𝓁} : needs.sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns-goal {𝓁}
 sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns generics known =
@@ -60,68 +55,41 @@ sharing-impl-Sharing-run-returns-then-total_weight-eq0-clause-turns generics kno
 
 pub sharing-impl-Sharing-run-returns-clause-turns {𝓁} : needs.sharing-impl-Sharing-run-returns-clause-turns-goal {𝓁}
 sharing-impl-Sharing-run-returns-clause-turns generics known =
-    let (first, first_runs, enough, first_charged, left, _) = known.run_first_turns-first.ensures.value in
-    let (second, second_runs, second_charged, fits) = known.run_second_turns.ensures.value in
-    let total = known.args.total_bytes in
-    (first, second, known.borrow-run_second_turns.new,
-      runs-append generics.F-FnMut.post first second first_runs second_runs,
-      known.drop-flush,
-      omega (known.and.ensures.value, first_charged, second_charged, sum-append used_in first second),
-      enough,
-      fits-in_more known.run_first_turns-first.result.1 (total - sum_of used_in first) second
-        (omega (left, first_charged, enough)) fits)
+    let (loans, runs, fits, charged, _) = known.run_turns.ensures.value in
+    (loans, known.borrow-run_turns.new, runs, known.drop-flush, charged, fits)
 
-pub sharing-impl-Sharing-run_first_turns-overflow_add-leftover {𝓁} : needs.sharing-impl-Sharing-run_first_turns-overflow_add-leftover-goal {𝓁}
-sharing-impl-Sharing-run_first_turns-overflow_add-leftover generics known =
-    let (_, loans, _, enough, _, left) = known.loop-i.invariant in
-    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value) known.deref-sender.ensures.value known.element-value.is in
-    omega (sum-drop_next allowance_of known.loop-i.self-turns known.loop-i.i found, enough, left)
+pub sharing-impl-Sharing-run_turns-overflow_add-allowance {𝓁} : needs.sharing-impl-Sharing-run_turns-overflow_add-allowance-goal {𝓁}
+sharing-impl-Sharing-run_turns-overflow_add-allowance generics known =
+    let (_, _, _, _, same_turns, enough) = known.loop-i.invariant in
+    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value)
+          (known.deref-sender.ensures.value ∙ same_turns) known.element-value.is in
+    omega (sum-drop_next allowance_of known.args.self.old.turns known.loop-i.i found, enough,
+      known.ranges.total_bytes)
 
-pub sharing-impl-Sharing-run_first_turns-and-all-requires {𝓁} : needs.sharing-impl-Sharing-run_first_turns-and-all-requires-goal {𝓁}
-sharing-impl-Sharing-run_first_turns-and-all-requires generics known =
-    let (_, loans, _, enough, _, left) = known.loop-i.invariant in
-    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value) known.deref-sender.ensures.value known.element-value.is in
-    omega (sum-drop_next allowance_of known.loop-i.self-turns known.loop-i.i found, enough, left, known.lend-flushed.ensures.charged)
+pub sharing-impl-Sharing-run_turns-and-all-requires {𝓁} : needs.sharing-impl-Sharing-run_turns-and-all-requires-goal {𝓁}
+sharing-impl-Sharing-run_turns-and-all-requires generics known =
+    let (_, _, _, _, same_turns, enough) = known.loop-i.invariant in
+    let found = subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-value.value)
+          (known.deref-sender.ensures.value ∙ same_turns) known.element-value.is in
+    omega (sum-drop_next allowance_of known.args.self.old.turns known.loop-i.i found, enough, known.allowance.is, known.lend-flushed.ensures.charged,
+      known.ranges.total_bytes)
 
-pub sharing-impl-Sharing-run_first_turns-loop-i-preserved {𝓁} : needs.sharing-impl-Sharing-run_first_turns-loop-i-preserved-goal {𝓁}
-sharing-impl-Sharing-run_first_turns-loop-i-preserved generics known =
-    let (len, loans, runs, enough, used, left) = known.loop-i.invariant in
+pub sharing-impl-Sharing-run_turns-loop-i-preserved {𝓁} : needs.sharing-impl-Sharing-run_turns-loop-i-preserved-goal {𝓁}
+sharing-impl-Sharing-run_turns-loop-i-preserved generics known =
+    let (loans, runs, fits, used, same_turns, enough) = known.loop-i.invariant in
     let (flushed, call, charged) = known.lend-flushed.ensures.ran in
-    let turns = known.loop-i.self-turns in
+    let turns = known.args.self.old.turns in
     let i = known.loop-i.i in
     let turn = known.element-value.value in
-    let loan : Loan = record { sender = turn.sender; allowance = turn.allowance; flushed = flushed } in
-    let found = subst (λ it. get_elem? it i ≡ Some turn) known.deref-sender.ensures.value known.element-value.is in
-    let new = record known.element-value-2.value { wants_more = known.lend-flushed.result.stopped_for_budget } in
-    let is = written i new known.deref_mut.ensures.before known.deref_mut.ensures.after known.end-value in
+    let loan : Loan = record { sender = turn.sender; allowance = known.allowance.result; flushed = flushed } in
+    let found : get_elem? turns i ≡ Some turn =
+          subst (λ it. get_elem? it i ≡ Some turn) (known.deref-sender.ensures.value ∙ same_turns) known.element-value.is in
     let next : (i + 1) % address_space known.target ≡ i + 1 = grind in
-    let rest = ap (λ n. drop n known.borrow-deref_mut.new) next ∙ ap (drop (i + 1)) is ∙ drop_set turns i new in
-    let lent = sum-one_more lent_in loans loan in
-    let charges = sum-one_more used_in loans loan in
-    (omega (ap length is, length-set turns i new, len),
-      loans ++ [ loan ],
+    let here = sum-drop_next allowance_of turns i found in
+    (loans ++ [ loan ],
       runs-one_more generics.F-FnMut.post loans loan runs call,
-      omega (ap (sum_of allowance_of) rest, sum-drop_next allowance_of turns i found, enough, lent),
-      omega (known.and-all.ensures.value, charged, used, charges),
-      omega (known.and-all.ensures.value, known.leftover.is, known.lend-flushed.ensures.charged, left, lent))
-
-pub sharing-impl-Sharing-run_second_turns-loop-i-preserved {𝓁} : needs.sharing-impl-Sharing-run_second_turns-loop-i-preserved-goal {𝓁}
-sharing-impl-Sharing-run_second_turns-loop-i-preserved generics known =
-    let post = generics.F-FnMut.post in
-    let (loans, runs, fits, used, left) = known.loop-i.invariant in
-    elim known.after-if-wants_more.branch [
-      | inl way ↦
-        let (flushed, call, charged) = way.lend-flushed.ensures.ran in
-        let loan : Loan = record { sender = known.element-value.value.sender; allowance = known.loop-i.leftover; flushed = flushed } in
-        (loans ++ [ loan ],
-          subst (Runs post known.args.flush.old (loans ++ [ loan ])) (sym way.flush-is) (runs-one_more post loans loan runs call),
-          fits-one_more known.args.leftover loans loan fits (omega only (used, left)),
-          omega (ap (λ it. it.charged_bytes) way.all-is, way.and-all.ensures.value, charged, used, sum-one_more used_in loans loan),
-          omega (ap (λ it. it.charged_bytes) way.all-is, way.leftover-is, way.and-all.ensures.value, way.leftover.is, way.lend-flushed.ensures.charged, left))
-      | inr way ↦
-        (loans,
-          subst (Runs post known.args.flush.old loans) (sym way.flush-is) runs,
-          fits,
-          omega (ap (λ it. it.charged_bytes) way.all-is, used),
-          omega (ap (λ it. it.charged_bytes) way.all-is, way.leftover-is, left))
-    ]
+      fits-one_more known.args.total_bytes loans loan fits (omega (known.allowance.is, used, enough, here)),
+      omega (known.and-all.ensures.value, charged, used, sum-one_more used_in loans loan),
+      known.note_need.ensures.value ∙ same_turns,
+      omega (ap (λ n. sum_of allowance_of (drop n turns)) next, known.and-all.ensures.value, known.left.is, known.allowance.is, here, enough,
+        known.lend-flushed.ensures.charged))

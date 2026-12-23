@@ -1,4 +1,4 @@
-use crate::changes::ChangedSlots;
+use crate::slot_set::SlotSet;
 use crate::host::Destroyed;
 use crate::slots::Slots;
 
@@ -12,16 +12,18 @@ pub struct SubscriberId(u32);
 /// for a client until the client acknowledges.
 #[derive(Drop)]
 pub struct Changes {
-    pub destroyed: ChangedSlots,
-    pub changed: ChangedSlots,
+    pub destroyed: SlotSet,
+    pub changed: SlotSet,
 }
 
 impl Changes {
     pub fn new() -> Changes {
-        Changes { destroyed: ChangedSlots::new(), changed: ChangedSlots::new() }
+        Changes { destroyed: SlotSet::new(), changed: SlotSet::new() }
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self)
+        ensures { (self.new.destroyed.listed ≡ []) × (self.new.changed.listed ≡ []) }
+    {
         self.destroyed.clear();
         self.changed.clear();
     }
@@ -109,7 +111,14 @@ impl Subscribers {
 
     /// Swaps the subscriber's changes into `out`, and starts it again with none. Panics if there is no such subscriber.
     #[partial]
-    pub(crate) fn take(&mut self, id: SubscriberId, out: &mut Changes) {
+    pub(crate) fn take(&mut self, id: SubscriberId, out: &mut Changes)
+        ensures {
+            (old : types.subscribers-Changes) → get_elem? self.old.all id.field-0 ≡ Some (Some old)
+            → (out.new ≡ old)
+              × ((new : types.subscribers-Changes) × (get_elem? self.new.all id.field-0 ≡ Some (Some new))
+                × (new.destroyed.listed ≡ []) × (new.changed.listed ≡ []))
+        }
+    {
         let Some(Some(changes)) = self.all.get_mut(id.0 as usize) else {
             panic!("no such subscriber");
         };

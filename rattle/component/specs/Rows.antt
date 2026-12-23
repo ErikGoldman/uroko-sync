@@ -1,0 +1,11 @@
+-- Rows of words that all have the same width.
+
+from RattleGenerated.Prelude use List, ℕ, ◌*◌, ◌+◌, ◌≡◌
+from Rattle.component.types use rows-Rows as Rows
+from Rattle.core.specs.Sequences.Slice use between
+
+abbrev pub row : Rows → ℕ → List ℕ
+row rows i = between rows.words (i * rows.width) (i * rows.width + rows.width)
+
+abbrev pub SameSize : (old new : Rows) → Type 0
+SameSize old new = (new.count ≡ old.count) × (new.width ≡ old.width)

@@ -1,0 +1,78 @@
+-- What a flush sends fits the budget and the MTU.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Budget ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use List, [], inl, inr, length, ℕ, ◌++◌, ◌+◌, ◌≡◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.bit_buffer.specs.Lemmas.Bits use length-low_bits
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.server.specs use AreSendable, Fits, charge, packet_size
+from Rattle.std.contracts use
+    collections-binary_heap-BinaryHeap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+    string-String-read-Hidden
+from Rattle.bit_buffer.specs use Buffer, empty
+from Rattle.wire.specs use append, message, update_header
+from Rattle.wire.types use ServerUpdate, messages-UpdateHeader as UpdateHeader
+from native.List use length-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+header_length : (start named headed : Buffer) (id_bits : ℕ) {header : UpdateHeader} → start ≡ empty
+    → named ≡ append start (message ServerUpdate) → headed ≡ append named (update_header id_bits header)
+    → length headed.bits ≡ id_bits + 83
+header_length start named headed id_bits {header = header} cleared said is =
+    ap (λ it. length it.bits) (is ∙ ap (λ it. append it (update_header id_bits header)) (said ∙ ap (λ it. append it (message ServerUpdate)) cleared))
+    ∙ fields header
+  where
+    fields : (header : UpdateHeader) → length (([] ++ message ServerUpdate) ++ update_header id_bits header) ≡ id_bits + 83
+    fields header = simp (length-append, length-low_bits) (omega)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3 : needs.flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3-goal {𝓁}
+  flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3 generics known =
+      let room = known.borrow-make_room.new in
+      let after = known.borrow-trace_destroy.new in
+      let (same_options, same_remaining, same_records, _, _, _) = known.trace_destroy.ensures.room in
+      let (_, options_so_far, frame_so_far, tracked_so_far, _) = known.loop-i.invariant in
+      let long : length room.buffers.old.records.bits + known.destroy_record_bits.result ≡ length after.buffers.old.records.bits =
+            ap (λ n. length room.buffers.old.records.bits + n) (known.destroy_record_bits.ensures.value known.expect-destroy.result.now.id.version) ∙ sym (length-append room.buffers.old.records.bits _)
+            ∙ ap (λ it. length it.bits) (sym (same_records ∙ known.write_destroy.ensures.value)) in
+      (inr (subst (λ it. Fits it.now after.remaining (length after.buffers.old.records.bits)) (sym same_options)
+          (subst (λ it. Fits room.options.now it (length after.buffers.old.records.bits)) (sym same_remaining)
+            (subst (Fits room.options.now room.remaining) long (known.make_room.ensures.fits known.in-Fits.is)))),
+        same_options ∙ known.make_room.ensures.options ∙ options_so_far,
+        known.trace_destroy.ensures.room.5 ∙ known.make_room.ensures.same_run.1 ∙ frame_so_far,
+        known.make_room.ensures.tracked ∙ tracked_so_far, known.ranges-returned-client.client-invariant.all_queued)
+
+  pub flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends : needs.flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends-goal {𝓁}
+  flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends generics known some =
+      let old = known.args.self.old in
+      let logged = known.borrow-log_sent.new in
+      let bits = length old.buffers.old.records.bits in
+      let id_bits = old.options.now.protocol.packet_id_bits in
+      let (same_options, same_remaining, same_records, _, _, _) = known.log_sent.ensures.room in
+      let total : known.bit_size.result ≡ id_bits + 83 + bits =
+            known.bit_size.ensures.value ∙ ap (λ it. length it.bits) known.write_buffer_bits.ensures.value
+            ∙ length-append known.borrow-write_update_header.new.bits logged.buffers.old.records.bits
+            ∙ ap (λ n. n + length logged.buffers.old.records.bits)
+                (header_length known.borrow-clear.new known.borrow-write_message.new known.borrow-write_update_header.new
+                  logged.options.now.protocol.packet_id_bits known.clear.ensures.value known.write_message.ensures.value
+                  known.write_update_header.ensures.value)
+            ∙ ap (λ it. it.now.protocol.packet_id_bits + 83 + length logged.buffers.old.records.bits) same_options
+            ∙ ap (λ it. id_bits + 83 + length it.bits) same_records in
+      let size : known.div_ceil.result ≡ packet_size old.options.now bits =
+            omega (known.div_ceil.ensures.value, total, known.bit_size.range) in
+      let charged : known.charged_bytes-charged_bytes.result ≡ charge old.options.now (packet_size old.options.now bits) =
+            known.charged_bytes-charged_bytes.ensures.value
+            ∙ ap (λ it. charge it.now known.div_ceil.result) same_options ∙ ap (charge old.options.now) size in
+      elim known.requires.room [
+        | inl none ↦ absurd (some none)
+        | inr (_, within) ↦
+            ap (λ it. it.remaining + charge old.options.now (packet_size old.options.now bits)) known.end-self
+            ∙ omega (known.saturating_sub-remaining.ensures.value, charged, within, same_remaining)
+        ]

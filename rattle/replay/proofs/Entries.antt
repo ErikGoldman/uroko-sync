@@ -8,7 +8,8 @@ from Rattle.component.specs use test_bit
 from Rattle.component.specs.Lemmas.Slots use shifted_down
 from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
 from std.Path use sym, ◌∙◌
-from RattleGenerated.Prelude use ◌%◌, ◌+◌, false, true, Bool, List, None, Some, [], drop, length, refl, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌∷◌
+from RattleGenerated.Prelude use ◌%◌, ◌+◌, false, true, Bool, List, None, Some, [], drop, length, refl, ℕ, ◌++◌, ◌<◌,
+    ◌≡◌, ◌∷◌
 from std.List use append_assoc
 from Rattle.wire.specs use low_bits, unread
 from Rattle.replay.specs use Entry, entries_bits
@@ -16,8 +17,8 @@ from Rattle.wire.specs use Buffer
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?
 use Rattle.replay.crate.needs as needs
-from Rattle.replay.crate.proofs.Frame use kept_then
-from Rattle.replay.crate.proofs.Frame use others_kept
+from Rattle.component.specs.Lemmas.Kept use kept_then
+from Rattle.component.specs.Lemmas.Kept use others_kept
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.std.contracts use string-String-read-Hidden
@@ -42,7 +43,7 @@ drop_at (first ∷ _) zero it found = grind only found
 drop_at (_ ∷ rest) (suc k) it found = drop_at rest k it found
 
 -- The bits left at the `k`th entry are that entry's, and then the rest.
-next_entry : (encoded : ℕ → List ℕ → List Bool) (entries : List Entry) (rest : List Bool) (k : ℕ) (input : Buffer)
+pub next_entry : (encoded : ℕ → List ℕ → List Bool) (entries : List Entry) (rest : List Bool) (k : ℕ) (input : Buffer)
     → k < length entries → unread input ≡ entries_bits encoded (drop k entries) ++ rest
     → (entry : Entry) × (get_elem? entries k ≡ Some entry)
       × (unread input ≡ low_bits 16 entry.0 ++ low_bits 16 (length (encoded entry.1.index entry.2))
@@ -82,7 +83,11 @@ replayed-impl-ReplayedEntities-2-apply_components-loop-_done-preserved generics 
      ]),
   kept_then known.args.archetype.now.components known.args.registry.old known.loop-_done.registry
     known.borrow-apply_component-3.new known.loop-_done.invariant.1
-    (known.apply_component.ensures.storage, known.apply_component.ensures.entities))
+    (known.apply_component.ensures.storage, known.apply_component.ensures.entities, known.apply_component.ensures.users),
+  known.apply_component.ensures.places ∙ known.loop-_done.invariant.2,
+  λ apart other differs index id found.
+    known.apply_component.ensures.beside apart other differs index id found
+    ∙ known.loop-_done.invariant.3 apart other differs index id found)
 
 pub replayed-impl-ReplayedEntities-2-apply_components-returns-in_err-apply_component-clause-reads_back {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄

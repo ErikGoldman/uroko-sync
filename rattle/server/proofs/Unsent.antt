@@ -1,0 +1,67 @@
+-- What the client isn't known to have stays to be sent.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Unsent ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use List, Some, inl, inr, length, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Sequences.Slice use GetsOr, IsKept, LendsAt
+from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
+from Rattle.server.crate.proofs.Queued use lent_records
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.specs use IsUnsent, StaysUnsent
+from Rattle.server.types use tracked-Tracked as Tracked
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub stays_and_stays : {frame : ℕ} {old mid new : List Tracked} → StaysUnsent frame old mid → StaysUnsent frame mid new
+    → StaysUnsent frame old new
+stays_and_stays first second slot tracked there unsent within =
+    let (between, there_then, still, still_within) = first slot tracked there unsent within in
+    second slot between there_then still still_within
+
+-- Only one record changed, and what it had to say still waits.
+pub one_stays : {frame : ℕ} {old new : List Tracked} (slot : ℕ) (was now : Tracked)
+    → get_elem? old slot ≡ Some was → get_elem? new slot ≡ Some now
+    → ((other : ℕ) → (other ≡ slot → ⊥) → get_elem? new other ≡ get_elem? old other)
+    → (IsUnsent was → was.dirty_frame ≤ frame → IsUnsent now × now.dirty_frame ≤ frame)
+    → StaysUnsent frame old new
+one_stays {frame} {old} {new} slot was now was_there now_there others still other tracked there unsent within =
+    elim (same_or_not other slot) [
+      | inl here ↦
+          let same : tracked ≡ was = some_same (sym there ∙ ap (get_elem? old) here ∙ was_there) in
+          let kept = still (subst IsUnsent same unsent) (subst (λ it. it.dirty_frame ≤ frame) same within) in
+          (now, ap (get_elem? new) here ∙ now_there, kept.0, kept.1)
+      | inr apart ↦ (tracked, others other apart ∙ there, unsent, within)
+      ]
+
+pub at_frame : {frame other : ℕ} {old new : List Tracked} → frame ≡ other → StaysUnsent frame old new → StaysUnsent other old new
+at_frame {old} {new} same = subst (λ it. StaysUnsent it old new) same
+
+mod _ {𝓁} where
+  pub replication-impl-Entities-expire_cues-loop-i-preserved : needs.replication-impl-Entities-expire_cues-loop-i-preserved-goal {𝓁}
+  replication-impl-Entities-expire_cues-loop-i-preserved known =
+      let whole = known.deref_mut.result in
+      let gets = known.get_mut.ensures.value in
+      let slot = known.element-value.value in
+      let expired : (at : ℕ) → StaysUnsent at whole.old whole.new = λ at. elim known.after-match-get_mut.branch [
+            | inl way ↦
+                let part = way.in-Some.field-0 in
+                let (was, now) = lent_at whole slot known.get_mut.result part gets way.in-Some.is in
+                one_stays slot part.old part.new was now
+                  (λ other apart. kept_elsewhere whole slot other known.get_mut.result gets apart)
+                  (λ unsent within. grind (way.end-tracked, unsent, within))
+            | inr way ↦
+                subst (StaysUnsent at whole.old)
+                  (sym (subst (GetsOr (slot < length whole.old) (LendsAt whole slot) (IsKept whole)) way.in-None.is gets).1)
+                  (λ slot tracked there unsent within. (tracked, there, unsent, within))
+            ] in
+      (λ at. stays_and_stays (known.loop-i.invariant.0 at)
+        (subst (λ it. StaysUnsent at it known.borrow-deref_mut.new) known.deref_mut.ensures.before
+          (subst (StaysUnsent at whole.old) known.deref_mut.ensures.after (expired at))),
+        λ all. lent_records whole slot known.get_mut.result gets known.deref_mut.ensures.before known.deref_mut.ensures.after
+          (λ part is queued. elim known.after-match-get_mut.branch [
+            | inl way ↦ grind (way.end-tracked, way.in-Some.is, is, queued)
+            | inr way ↦ absurd (grind only (way.in-None.is, is))
+            ]) (known.loop-i.invariant.1 all))

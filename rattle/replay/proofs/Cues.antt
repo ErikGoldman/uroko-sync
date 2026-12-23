@@ -1,0 +1,119 @@
+-- A recorded cue reads back as it was written.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Cues ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from RattleGenerated.Prelude use Bool, List, Ok, true, [], ◌++◌, ◌<◌, ◌∷◌, ◌^◌, ◌≡◌, refl
+from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.component.specs use f32_of_bits, f32_to_bits
+from Rattle.component.specs.Words use f32_back
+from Rattle.replay.specs use CueFits, cue_bits
+from Rattle.replay.types use format-CueHead as CueHead
+from Rattle.wire.specs use Any, append, earlier_frame, low_bits, unread
+from Rattle.wire.specs.Lemmas.Stream use append_then, read_field
+from std.Path use ap, sym, ◌∙◌
+
+pub format-write_cue-returns {𝓁} : needs.format-write_cue-returns-goal {𝓁}
+format-write_cue-returns known =
+    let cue = known.args.cue in
+    let head = append_then known.borrow-write_flag.new (low_bits 32 cue.owner) _ known.write_number.ensures.value
+          (append_then known.borrow-write_number.new (earlier_frame 7 known.args.recorded_frame cue.frame) _ known.write_cue_frame.ensures.value
+            (append_then known.borrow-write_cue_frame.new (low_bits 16 cue.kind) _ known.write_count.ensures.value
+              (append_then known.borrow-write_count.new (low_bits 32 (f32_to_bits cue.relevance_seconds)) _
+                (known.write_number-2.ensures.value
+                  ∙ ap (λ n. append known.borrow-write_count.new (low_bits 32 n)) known.to_bits.ensures.value)
+                (append_then known.borrow-write_number-2.new (cue.only_to_owner ∷ []) (low_bits 16 cue.value_bits)
+                  known.write_flag-2.ensures.value known.write_count-2.ensures.value)))) in
+    append_then known.args.out.old (true ∷ []) _ known.write_flag.ensures.value
+      (append_then known.borrow-write_flag.new _ known.args.value.now.bits head known.write_buffer_bits.ensures.value)
+
+-- Each field is read in turn, and leaves those after it.
+frame_read {𝓁} : (known : needs.format-read_cue-known-4 {𝓁}) (cue : CueHead) (rest : List Bool) → CueFits cue
+    → unread known.args.input.old ≡ cue_bits known.args.recorded_frame cue ++ rest
+    → (known.read_cue_frame-frame.result ≡ Ok cue.frame) × (unread known.borrow-read_cue_frame.new ≡ (low_bits 16 cue.kind ++ (low_bits 32 (f32_to_bits cue.relevance_seconds) ++ ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits)))) ++ rest)
+frame_read known cue rest fits is =
+    let (_, left) = read_field (low_bits 32) (λ value. value < 2 ^ 32) known.args.input.old known.borrow-read_number.new
+          known.read_number-owner.result known.read_number-owner.ensures.reads_back cue.owner (earlier_frame 7 known.args.recorded_frame cue.frame ++ (low_bits 16 cue.kind ++ (low_bits 32 (f32_to_bits cue.relevance_seconds) ++ ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits)))))
+          rest fits.0 is in
+    read_field (earlier_frame 7 known.args.recorded_frame) (λ value. value < 2 ^ 32) known.borrow-read_number.new known.borrow-read_cue_frame.new known.read_cue_frame-frame.result
+      known.read_cue_frame-frame.ensures.reads_back cue.frame (low_bits 16 cue.kind ++ (low_bits 32 (f32_to_bits cue.relevance_seconds) ++ ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits)))) rest fits.1 left
+
+kind_read {𝓁} : (known : needs.format-read_cue-known-7 {𝓁}) (cue : CueHead) (rest : List Bool) → CueFits cue
+    → unread known.args.input.old ≡ cue_bits known.args.recorded_frame cue ++ rest
+    → (known.read_count-kind.result ≡ Ok cue.kind) × (unread known.borrow-read_count.new ≡ (low_bits 32 (f32_to_bits cue.relevance_seconds) ++ ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits))) ++ rest)
+kind_read known cue rest fits is =
+    let (_, left) = frame_read known.before.before cue rest fits is in
+    read_field (low_bits 16) (λ value. value < 2 ^ 16) known.borrow-read_cue_frame.new known.borrow-read_count.new known.read_count-kind.result
+      known.read_count-kind.ensures.reads_back cue.kind (low_bits 32 (f32_to_bits cue.relevance_seconds) ++ ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits))) rest fits.2 left
+
+seconds_read {𝓁} : (known : needs.format-read_cue-known-11 {𝓁}) (cue : CueHead) (rest : List Bool) → CueFits cue
+    → unread known.args.input.old ≡ cue_bits known.args.recorded_frame cue ++ rest
+    → (known.read_number-seconds.result ≡ Ok (f32_to_bits cue.relevance_seconds)) × (unread known.borrow-read_number-2.new ≡ ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits)) ++ rest)
+seconds_read known cue rest fits is =
+    let (_, left) = kind_read known.before.before cue rest fits is in
+    read_field (low_bits 32) (λ value. value < 2 ^ 32) known.borrow-read_count.new known.borrow-read_number-2.new known.read_number-seconds.result
+      known.read_number-seconds.ensures.reads_back (f32_to_bits cue.relevance_seconds) ((cue.only_to_owner ∷ []) ++ (low_bits 16 cue.value_bits)) rest fits.4 left
+
+only_to_owner_read {𝓁} : (known : needs.format-read_cue-known-14 {𝓁}) (cue : CueHead) (rest : List Bool) → CueFits cue
+    → unread known.args.input.old ≡ cue_bits known.args.recorded_frame cue ++ rest
+    → (known.read_flag-only_to_owner.result ≡ Ok cue.only_to_owner) × (unread known.borrow-read_flag.new ≡ (low_bits 16 cue.value_bits) ++ rest)
+only_to_owner_read known cue rest fits is =
+    let (_, left) = seconds_read known.before.before cue rest fits is in
+    read_field (λ flag. flag ∷ []) Any known.borrow-read_number-2.new known.borrow-read_flag.new known.read_flag-only_to_owner.result
+      known.read_flag-only_to_owner.ensures.reads_back cue.only_to_owner (low_bits 16 cue.value_bits) rest (record {}) left
+
+value_bits_read {𝓁} : (known : needs.format-read_cue-known-17 {𝓁}) (cue : CueHead) (rest : List Bool) → CueFits cue
+    → unread known.args.input.old ≡ cue_bits known.args.recorded_frame cue ++ rest
+    → (known.read_count-value_bits.result ≡ Ok cue.value_bits) × (unread known.args.input.new ≡ rest)
+value_bits_read known cue rest fits is =
+    let (_, left) = only_to_owner_read known.before.before cue rest fits is in
+    known.read_count-value_bits.ensures.reads_back cue.value_bits rest (omega fits.5) left
+
+pub format-read_cue-returns-in_err-frame-clause-reads_back {𝓁} : needs.format-read_cue-returns-in_err-frame-clause-reads_back-goal {𝓁}
+format-read_cue-returns-in_err-frame-clause-reads_back known cue rest fits is =
+    absurd (cc (sym known.in_err-frame.is ∙ (frame_read known.before cue rest fits is).0))
+
+pub format-read_cue-returns-in_err-kind-clause-reads_back {𝓁} : needs.format-read_cue-returns-in_err-kind-clause-reads_back-goal {𝓁}
+format-read_cue-returns-in_err-kind-clause-reads_back known cue rest fits is =
+    absurd (cc (sym known.in_err-kind.is ∙ (kind_read known.before cue rest fits is).0))
+
+pub format-read_cue-returns-in_err-seconds-clause-reads_back {𝓁} : needs.format-read_cue-returns-in_err-seconds-clause-reads_back-goal {𝓁}
+format-read_cue-returns-in_err-seconds-clause-reads_back known cue rest fits is =
+    absurd (cc (sym known.in_err-seconds.is ∙ (seconds_read known.before cue rest fits is).0))
+
+pub format-read_cue-returns-in_err-only_to_owner-clause-reads_back {𝓁} : needs.format-read_cue-returns-in_err-only_to_owner-clause-reads_back-goal {𝓁}
+format-read_cue-returns-in_err-only_to_owner-clause-reads_back known cue rest fits is =
+    absurd (cc (sym known.in_err-only_to_owner.is ∙ (only_to_owner_read known.before cue rest fits is).0))
+
+pub format-read_cue-returns-in_err-value_bits-clause-reads_back {𝓁} : needs.format-read_cue-returns-in_err-value_bits-clause-reads_back-goal {𝓁}
+format-read_cue-returns-in_err-value_bits-clause-reads_back known cue rest fits is =
+    absurd (cc (sym known.in_err-value_bits.is ∙ (value_bits_read known.before cue rest fits is).0))
+
+pub format-read_cue-returns-then-value_bits-gt512-clause-reads_back {𝓁} : needs.format-read_cue-returns-then-value_bits-gt512-clause-reads_back-goal {𝓁}
+format-read_cue-returns-then-value_bits-gt512-clause-reads_back known cue rest fits is =
+    let read = (value_bits_read known.before cue rest fits is).0 in
+    let same = same_ok known.in_ok-value_bits.field-0 cue.value_bits known.in_ok-value_bits.is read in
+    absurd (omega (fits.5, same, known.if-value_bits-gt512.is))
+
+pub format-read_cue-returns-clause-reads_back {𝓁} : needs.format-read_cue-returns-clause-reads_back-goal {𝓁}
+format-read_cue-returns-clause-reads_back known cue rest fits is =
+    let at_value_bits = known.before.before in
+    let at_flag = at_value_bits.before.before in
+    let at_seconds = at_flag.before.before in
+    let at_kind = at_seconds.before.before in
+    let at_frame = at_kind.before.before in
+    let (owner_ok, _) = read_field (low_bits 32) (λ value. value < 2 ^ 32) known.args.input.old known.borrow-read_number.new
+          known.read_number-owner.result known.read_number-owner.ensures.reads_back cue.owner _ rest fits.0 is in
+    let owner_is = same_ok known.in_ok-owner.field-0 cue.owner known.in_ok-owner.is owner_ok in
+    let (value_bits_ok, left) = value_bits_read at_value_bits cue rest fits is in
+    let frame_is = same_ok known.in_ok-frame.field-0 cue.frame known.in_ok-frame.is (frame_read at_frame cue rest fits is).0 in
+    let kind_is = same_ok known.in_ok-kind.field-0 cue.kind known.in_ok-kind.is (kind_read at_kind cue rest fits is).0 in
+    let seconds_is = same_ok known.in_ok-seconds.field-0 (f32_to_bits cue.relevance_seconds) known.in_ok-seconds.is
+          (seconds_read at_seconds cue rest fits is).0 in
+    let only_to_owner_is = same_ok known.in_ok-only_to_owner.field-0 cue.only_to_owner known.in_ok-only_to_owner.is
+          (only_to_owner_read at_flag cue rest fits is).0 in
+    let value_bits_is = same_ok known.in_ok-value_bits.field-0 cue.value_bits known.in_ok-value_bits.is value_bits_ok in
+    let relevance_is : known.from_bits.result ≡ cue.relevance_seconds =
+          known.from_bits.ensures.value ∙ ap f32_of_bits seconds_is ∙ f32_back cue.relevance_seconds fits.3 in
+    (grind (owner_is, frame_is, kind_is, relevance_is, only_to_owner_is, value_bits_is), left)

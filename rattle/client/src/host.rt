@@ -7,6 +7,8 @@ use wire::Message;
 
 use crate::options::Mode;
 
+ghost { from Rattle.registry.specs use World };
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Connection {
     Connecting,
@@ -22,6 +24,8 @@ pub enum PacketProblem {
     /// Clients aren't sent such messages.
     WrongMessage,
     Malformed,
+    /// An update came before the server has accepted the client, so it isn't for this connection.
+    NotAccepted,
     /// It answers a ping that wasn't sent, or that was answered already.
     UnknownPing,
     EmptyUpdate,
@@ -93,7 +97,9 @@ impl<'a> NewEntity<'a> {
 
 /// The value that the words stand for. Panics if the codec's values haven't so many words.
 #[partial]
-pub(crate) fn load_value<S: SyncCodec>(codec: &S, words: &[u32]) -> S::Value {
+pub(crate) fn load_value<S: SyncCodec>(codec: &S, words: &[u32]) -> S::Value
+    ensures { result ≡ S-SyncCodec.restored codec.now (S-Quantized-Words.loaded words.now) }
+{
     let size = <S::Quantized as Words>::count();
     assert!(words.len() == size && size < usize::MAX, "the codec is that of the component");
     codec.dequantize(<S::Quantized as Words>::load(words))
@@ -110,6 +116,10 @@ pub struct Rollback<'a> {
 
 /// What the client asks of the program that it runs in.
 pub trait Host {
+    /// What a call of `resimulate` does: how the host and the registry were, the frame, the entities, and how both are
+    /// after it. A game that says it knows that of each frame of a resimulation.
+    ghost Resimulates: { Self → World → ℕ → Option (List specs.Entity) → Self → World → Type 0 } = { λ _ _ _ _ _ _. ⊤ };
+
     fn send(&mut self, packet: &BitBuffer);
 
     /// Runs one frame of the game, ahead of the server.
@@ -117,7 +127,8 @@ pub trait Host {
 
     /// Runs a past frame again, with only those jobs that also run on the server, and only for these entities unless
     /// there are none given. Everything else is where it was in that frame, as far as that is known.
-    fn resimulate(&mut self, registry: &mut Registry, frame: u32, entities: Option<&[Entity]>);
+    fn resimulate(&mut self, registry: &mut Registry, frame: u32, entities: Option<&[Entity]>)
+        ensures { Resimulates self.old registry.old frame (specs.now_of entities) self.new registry.new };
 
     /// How to follow a new entity. None is the default mode. The client panics if this asks to predict an entity with a
     /// component that can't be.

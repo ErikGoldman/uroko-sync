@@ -1,0 +1,244 @@
+-- Slots that each come after their number: what is still to come after some of them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], bit_or, cond, drop, eqb, false, inl, inr, length, ltb, refl,
+    true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌
+from Rattle.component.specs use Laid
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData
+from Rattle.component.specs.Lemmas.Slots use set_in
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.record.specs use
+    Buffer, CarriesAll, Received, bits_for, component_bits, listed_bits, low_bits, sent_count, slot_count,
+    state_bits, unread, with_part
+from Rattle.record.specs.Lemmas.States use
+    Reading, ahead, reading_ends, reading_starts, reads_next, skips, takes, with_next, without_next
+from native.Bits use eq_of_test_bit-eq, test_bit, test_bit-div-two, test_bit-mod-two-pow, zero-test_bit
+from native.List use drop_of_length-le, get_elem?
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+few_sent : (sent i : ℕ) (components : List ArchetypeComponent) → sent_count sent i components ≤ length components
+few_sent _ _ [] = omega
+few_sent sent i (_ ∷ rest) = go (test_bit sent i) (few_sent sent (i + 1) rest)
+  where
+    go : (it : Bool) → sent_count sent (i + 1) rest ≤ length rest → cond it 1 0 + sent_count sent (i + 1) rest ≤ suc
+        (length rest)
+    go true few = omega only few
+    go false few = omega only few
+
+pub few_slots : (slots : ℕ) (components : List ArchetypeComponent) → slot_count slots components ≤ length components + 1
+few_slots slots components = go (test_bit slots 0)
+  where
+    go : (it : Bool) → cond it 1 0 + sent_count (slots / 2) 0 components ≤ length components + 1
+    go true = omega only (few_sent (slots / 2) 0 components)
+    go false = omega only (few_sent (slots / 2) 0 components)
+
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (number_bits tag_count : ℕ)
+    (start : FrameData) (components : List ArchetypeComponent) (end error_end : ℕ) (fits : length start.words ≡ end)
+    (slots tags : ℕ) (words : List ℕ) (rest : List Bool) where
+  abbrev sent : ℕ
+  sent = slots / 2
+
+  abbrev tagged : FrameData
+  tagged = record start { tags = tags }
+
+  bits_from : ℕ → List Bool
+  bits_from i = component_bits encoded None number_bits words sent i (drop i components)
+
+  -- `taken` slots have come, which are those that are set in `known`: of the components, those before the one at `i`.
+  abbrev pub AtComponent : (i taken known : ℕ) (input : Buffer) (out : FrameData) → Type 0
+  AtComponent i taken known input out =
+      (i ≤ length components)
+      × (taken + sent_count sent i (drop i components) ≡ slot_count slots components)
+      × ((k : ℕ) → test_bit known k ≡ (ltb k (i + 1) && test_bit slots k))
+      × (first : Buffer)
+      × (unread first ≡ component_bits encoded None number_bits words sent 0 components ++ rest)
+      × Reading portable encoded None number_bits tagged sent components end error_end first i input out
+
+  abbrev pub AtTags : (taken known : ℕ) (input : Buffer) (out : FrameData) → Type 0
+  AtTags taken known input out =
+      (test_bit slots 0 ≡ true) × (taken ≡ 0) × (known ≡ 0) × (out ≡ start)
+      × (unread input ≡ state_bits encoded None number_bits tag_count components slots tags words ++ rest)
+
+  abbrev pub SomeTaken : (taken known : ℕ) (input : Buffer) (out : FrameData) → Type 0
+  SomeTaken taken known input out =
+      AtTags taken known input out ⊎ ((i : ℕ) × AtComponent i taken known input out)
+
+  -- The next slot to come is that of the component at `i`.
+  abbrev pub ComponentNext : (i taken known : ℕ) (input : Buffer) (out : FrameData) → Type 0
+  ComponentNext i taken known input out =
+      (i < length components) × (test_bit sent i ≡ true) × AtComponent i taken known input out
+
+  one_less : (i : ℕ) → i < length components
+      → sent_count sent i (drop i components) ≡ cond (test_bit sent i) 1 0 + sent_count sent (i + 1)
+          (drop (i + 1) components)
+  one_less i below =
+      let (place, found) = has_some components i below in ap (sent_count sent i) (ahead components i place found)
+
+  none_left : sent_count sent (length components) (drop (length components) components) ≡ 0
+  none_left = ap (sent_count sent (length components)) (drop_of_length-le components {i = length components} omega)
+
+  next_bit : (i : ℕ) → test_bit slots (i + 1) ≡ test_bit sent i
+  next_bit i = ap (test_bit slots) {x = i + 1} {y = 1 + i} omega ∙ sym (test_bit-div-two slots i)
+
+  pass : (i taken known : ℕ) (input : Buffer) (out : FrameData) → i < length components → test_bit sent i ≡ false
+      → AtComponent i taken known input out → AtComponent (i + 1) taken known input out
+  pass i taken known input out below not_sent (_, count, are_known, first, comes, reading) =
+      let (place, found) = has_some components i below in
+      (omega only below,
+        omega only (count, one_less i below, ap {B = ℕ} (λ it. cond it 1 0) not_sent),
+        λ k. are_known k ∙ grind only (without_next slots (i + 1) k (next_bit i ∙ not_sent)),
+        first, comes, skips portable encoded None number_bits tagged sent components end error_end first i place found
+            input out fits reading not_sent)
+
+  advance : (left i taken known : ℕ) (input : Buffer) (out : FrameData) → left + i ≡ length components
+      → AtComponent i taken known input out
+      → ((j : ℕ) × ComponentNext j taken known input out) ⊎ AtComponent (length components) taken known input out
+  advance zero i taken known input out is at =
+      inr (subst (λ n. AtComponent n taken known input out) {x = i} {y = length components} (omega only is) at)
+  advance (suc left) i taken known input out is at =
+      go (test_bit sent i) refl
+        (λ not_sent. advance left (i + 1) taken known input out (omega only is)
+            (pass i taken known input out (omega only is) not_sent at))
+    where
+      Later : Type 0
+      Later = ((j : ℕ) × ComponentNext j taken known input out) ⊎ AtComponent (length components) taken known input out
+
+      go : (it : Bool) → test_bit sent i ≡ it → (test_bit sent i ≡ false → Later) → Later
+      go true there _ = inl (i, (omega only is, there, at))
+      go false not_sent later = later not_sent
+
+  pub begins : (input : Buffer) → CarriesAll portable None start tag_count components slots tags words
+      → Laid 0 0 components end error_end
+      → unread input ≡ state_bits encoded None number_bits tag_count components slots tags words ++ rest
+      → SomeTaken 0 0 input start
+  begins input (_, _, same_tags, _) laid is = go (test_bit slots 0) refl
+    where
+      go : (it : Bool) → test_bit slots 0 ≡ it → SomeTaken 0 0 input start
+      go true there = inl (there, refl, refl, refl, is)
+      go false not_there =
+          let tags_are : start ≡ tagged = ap (λ it. record start { tags = it }) (sym (same_tags not_there)) in
+          let comes : unread input ≡ component_bits encoded None number_bits words sent 0 components ++ rest =
+                is ∙ ap (λ it. (cond it (low_bits number_bits 0 ++ low_bits tag_count tags) []
+                  ++ component_bits encoded None number_bits words sent 0 components) ++ rest) not_there in
+          inr (0, (omega, omega only (ap {B = ℕ} (λ it. cond it 1 0) not_there),
+            λ k. grind only (zero-test_bit k, without_next slots 0 k not_there), input, comes,
+            subst (Reading portable encoded None number_bits tagged sent components end error_end input 0 input)
+                (sym tags_are)
+              (reading_starts portable encoded None number_bits tagged sent components end error_end input laid)))
+
+  -- While fewer slots have come than there are, there is another.
+  pub turn : (taken known : ℕ) (input : Buffer) (out : FrameData) → taken < slot_count slots components
+      → SomeTaken taken known input out
+      → AtTags taken known input out ⊎ ((j : ℕ) × ComponentNext j taken known input out)
+  turn taken known input out more = elim [
+    | inl at ↦ inl at
+    | inr (i, at) ↦ elim (advance (length components - i) i taken known input out (omega only at.0) at) [
+      | inl next ↦ inr next
+      | inr ended ↦ absurd (omega only (more, ended.1, none_left))
+      ]
+    ]
+
+  pub after_tags : (taken known : ℕ) (input new : Buffer) (out : FrameData) → AtTags taken known input out
+      → unread new ≡ component_bits encoded None number_bits words sent 0 components ++ rest
+      → Laid 0 0 components end error_end
+      → SomeTaken (taken + 1) (bit_or known (2 ^ 0)) new tagged
+  after_tags taken known input new out (there, none_taken, none_known, _, _) comes laid =
+      inr (0, (omega, omega only (none_taken, ap {B = ℕ} (λ it. cond it 1 0) there),
+        λ k. set_in known 0 k ∙ grind only (ap (λ n. test_bit n k) none_known, zero-test_bit k, with_next false slots
+            0 k there),
+        new, comes,
+        reading_starts portable encoded None number_bits tagged sent components end error_end new laid))
+
+  pub after_component : (j taken known : ℕ) (input new : Buffer) (out after : FrameData)
+      → ComponentNext j taken known input out
+      → ((first : Buffer) → Reading portable encoded None number_bits tagged sent components end error_end first j
+          input out
+          → Reading portable encoded None number_bits tagged sent components end error_end first (j + 1) new after)
+      → SomeTaken (taken + 1) (bit_or known (2 ^ (j + 1))) new after
+  after_component j taken known input new out after (below, there, (_, count, are_known, first, comes, reading)) read =
+      inr (j + 1, (omega only below, omega only (count, one_less j below, ap {B = ℕ} (λ it. cond it 1 0) there),
+        λ k. set_in known (j + 1) k ∙ ap (λ it. it || eqb k (j + 1)) (are_known k)
+          ∙ grind only (with_next false slots (j + 1) k (next_bit j ∙ there)),
+        first, comes, read first reading))
+
+  -- What `read_numbered` promises, of the slot whose turn it is.
+  pub step : {E : Type 0} (taken known : ℕ) (input new : Buffer) (out after : FrameData) (result : Result ℕ E)
+      → taken < slot_count slots components
+      → CarriesAll portable None start tag_count components slots tags words
+      → Laid 0 0 components end error_end
+      → ((its : ℕ) (more : List Bool) → 0 < tag_count → its < 2 ^ tag_count
+          → unread input ≡ (low_bits number_bits 0 ++ low_bits tag_count its) ++ more
+          → (result ≡ Ok 0) × (after ≡ record { tags = its; present = out.present; words = out.words }) ×
+              (unread new ≡ more))
+      → ((i : ℕ) (place : ArchetypeComponent) (its : List ℕ) (more : List Bool) → get_elem? components i ≡ Some place
+          → portable place.index its ≡ true → length its ≡ place.words
+          → unread input ≡ (low_bits number_bits (i + 1) ++ encoded place.index None its) ++ more
+          → (result ≡ Ok (i + 1)) × (after ≡ with_part out i place its) × (unread new ≡ more))
+      → SomeTaken taken known input out
+      → (slot : ℕ) × (result ≡ Ok slot) × SomeTaken (taken + 1) (bit_or known (2 ^ slot)) new after
+  step taken known input new out after result more (same, are_tags, _, carries) laid reads_tags reads_component state =
+      elim (turn taken known input out more state) [
+      | inl at ↦
+        let (there, _, _, is_start, is) = at in
+        let (some, small) = are_tags there in
+        let its = low_bits number_bits 0 ++ low_bits tag_count tags in
+        let later = component_bits encoded None number_bits words sent 0 components in
+        let (is_ok, now, left) = reads_tags tags (later ++ rest) some small
+              (is ∙ ap (λ it. (cond it its [] ++ later) ++ rest) there ∙ append_assoc its later rest) in
+        (0, is_ok, subst (SomeTaken (taken + 1) (bit_or known (2 ^ 0)) new)
+          (sym (now ∙ ap (λ it. record it { tags = tags }) is_start)) (after_tags taken known input new out at left laid))
+      | inr (j, next) ↦
+        let (below, there, (_, _, _, first, comes, reading)) = next in
+        let (place, found) = has_some components j below in
+        let read_from : (first : Buffer) → Reading portable encoded None number_bits tagged sent components end
+            error_end first j input out → _ =
+              λ first reading. reads_next portable encoded None number_bits tagged sent components end error_end first
+                  j place found
+                input out fits reading (j + 1) result new after there
+                (λ its more can _ long is. reads_component j place its more found can long is) in
+        (j + 1, (read_from first reading words rest same carries comes).0,
+          after_component j taken known input new out after next λ first reading.
+            takes portable encoded None number_bits tagged sent components end error_end first j place found input out
+                fits reading
+              new after there λ words rest same carries is. let (_, now, left) = read_from first reading words rest
+                  same carries is in (now, left))
+      ]
+
+  -- Once as many have come as there are, those were all.
+  pub ends : (taken known : ℕ) (input : Buffer) (out : FrameData) → slots < 2 ^ (length components + 1)
+      → CarriesAll portable None start tag_count components slots tags words → taken ≡ slot_count slots components
+      → SomeTaken taken known input out
+      → (known ≡ slots) × Received tagged out words sent (length components) × (unread input ≡ rest)
+  ends taken known input out small (same, _, _, carries) all = elim [
+    | inl (there, none_taken, _, _, _) ↦ absurd (omega only (all, none_taken, ap {B = ℕ} (λ it. cond it 1 0) there))
+    | inr (i, at) ↦ elim (advance (length components - i) i taken known input out (omega only at.0) at) [
+      | inl (j, (below, there, (_, count, _, _, _, _))) ↦
+        absurd (omega only (all, count, one_less j below, ap {B = ℕ} (λ it. cond it 1 0) there))
+      | inr (_, _, are_known, first, comes, reading) ↦
+        let same_slots : known ≡ slots = eq_of_test_bit-eq known slots λ k.
+              grind only (are_known k, test_bit-mod-two-pow (length components + 1) slots k, ap (λ n. test_bit n k)
+                  (mod-eq_of_lt small)) in
+        let (received, left) = reading_ends portable encoded None number_bits tagged sent components end error_end
+            first input out
+              fits reading words rest same carries comes in
+        (same_slots, received, left)
+      ]
+    ]
+
+-- What a reader of the list has after `taken` of its `count` slots, if that is what the bits are.
+abbrev pub Listing : (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (tag_count : ℕ)
+    (start : FrameData) (components : List ArchetypeComponent) (end error_end : ℕ) (first : Buffer)
+        (count taken known : ℕ)
+    (input : Buffer) (out : FrameData) → Type 0
+Listing portable encoded tag_count start components end error_end first count taken known input out =
+    (fits : length start.words ≡ end) (slots tags : ℕ) (words : List ℕ) (rest : List Bool)
+    → slots < 2 ^ (length components + 1)
+    → CarriesAll portable None start tag_count components slots tags words
+    → unread first ≡ listed_bits encoded tag_count components slots tags words ++ rest
+    → (count ≡ slot_count slots components)
+      × SomeTaken portable encoded (bits_for (length components)) tag_count start components end error_end fits slots
+          tags words rest
+          taken known input out

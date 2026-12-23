@@ -1,0 +1,34 @@
+-- Which of a client's numbers for entities are in use.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, eqb, false, not, ℕ, ◌&&◌, ◌-◌, ◌≡◌
+from Rattle.server.types use network_ids-NetworkIds as NetworkIds, network_ids-Number as Number,
+    clients-Identity as Identity
+from native.List use get_elem?
+
+-- The first number is 1, and is at 0.
+abbrev pub is_used_at : List Number → (place : ℕ) → Bool
+is_used_at numbers place = elim (get_elem? numbers place) [ | Some it ↦ it.is_in_use | None ↦ false ]
+
+abbrev pub is_in_use : NetworkIds → (number : ℕ) → Bool
+is_in_use ids number = not (eqb number 0) && is_used_at ids.numbers (number - 1)
+
+abbrev pub AreUnusedNumbers : List Number → (free : List ℕ) → Type 0
+AreUnusedNumbers numbers free =
+    (at place : ℕ) → get_elem? free at ≡ Some place → (it : Number) × (get_elem? numbers place ≡ Some it) × (it.is_in_use ≡ false)
+
+-- Whatever the list has is at one place.
+abbrev pub HasOnce : List ℕ → Type 0
+HasOnce list = (at other it : ℕ) → get_elem? list at ≡ Some it → get_elem? list other ≡ Some it → at ≡ other
+
+-- ---- The clients
+
+abbrev pub IsPeerAt : List Identity → (place : ℕ) → (peer : Option ℕ) → Type 0
+IsPeerAt identities place peer = (who : Identity) × (get_elem? identities place ≡ Some who) × (who.peer ≡ peer)
+
+abbrev pub IsNobody : List Identity → (peer : Option ℕ) → Type 0
+IsNobody identities peer = (place : ℕ) → IsPeerAt identities place peer → ⊥
+
+-- No two clients have the same peer, and no two play on the server itself.
+abbrev pub HaveOwnPeers : List Identity → Type 0
+HaveOwnPeers identities =
+    (place other : ℕ) (peer : Option ℕ) → IsPeerAt identities place peer → IsPeerAt identities other peer → place ≡ other

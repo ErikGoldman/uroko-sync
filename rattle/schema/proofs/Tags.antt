@@ -1,0 +1,104 @@
+-- Setting an entity's tags as a state's bits say, without touching anything else.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tags ⦃this_target : ThisTarget⦄ where
+
+use Rattle.schema.crate.needs as needs
+from RattleGenerated.Prelude use Bool, Some, bit_or, cond, false, inl, inr, length, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from Rattle.component.specs.Lemmas.Kept use contains_kept
+from Rattle.component.specs.Lemmas.Slots use no_bits, set_next, shifted_down
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.registry.specs use alive
+from Rattle.std.contracts use string-String-read-Hidden
+from RattleLanguage.Target use address_space
+from native.Bits use test_bit
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, ◌∙◌
+
+pub guarded-set_tags-loop-i-preserved {𝓁} : needs.guarded-set_tags-loop-i-preserved-goal {𝓁}
+guarded-set_tags-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let inv = known.loop-i.invariant in
+    let tags = known.args.archetype.now.tags in
+    let current = known.loop-i.registry in
+    let after = known.borrow-set_tag.new in
+    let tag_i = known.element-replicated.value in
+    let at_i : get_elem? tags i ≡ Some tag_i = grind (known.element-replicated.is, known.tags-replicated.ensures.value) in
+    let apart = known.ranges.archetype-invariant.tags_apart in
+    let same_entities : after.entities ≡ known.args.registry.old.entities = known.set_tag.ensures.entities ∙ inv.2 in
+    (λ place tag below found was_alive.
+       let cases : (place < i) ⊎ (place ≡ i) = omega (below, known.wide_words.address_space, known.loop-i-test.is,
+             known.len.ensures.value) in
+       elim cases [
+         | inl before ↦
+             let other : tag.tag.index ≡ tag_i.tag.index → ⊥ =
+                   λ same. absurd (omega only (before, apart place i tag tag_i found at_i same)) in
+             contains_kept current after tag.tag known.args.entity (known.set_tag.ensures.others tag.tag.index other)
+               known.set_tag.ensures.entities
+             ∙ inv.0 place tag before found was_alive
+         | inr here ↦
+             let is_i : tag ≡ tag_i = grind (found, here, at_i) in
+             let alive_now : alive current known.args.entity ≡ true = grind (inv.2, was_alive) in
+             grind (is_i, here, known.set_tag.ensures.sets alive_now, shifted_down known.args.tags i)
+       ],
+     λ at not_tag. known.set_tag.ensures.others at (λ same. not_tag i tag_i at_i same) ∙ inv.1 at not_tag,
+     same_entities, λ one is. known.set_tag.ensures.users one (inv.3 one is),
+     λ other tag_id differs. known.set_tag.ensures.beside other tag_id differs ∙ inv.4 other tag_id differs)
+
+pub guarded-set_tags-returns-clause-sets {𝓁} : needs.guarded-set_tags-returns-clause-sets-goal {𝓁}
+guarded-set_tags-returns-clause-sets known place tag found was_alive =
+    let same_length : length known.tags-replicated.result.now ≡ length known.args.archetype.now.tags =
+          grind (known.tags-replicated.ensures.value) in
+    let below : place < known.loop-i.i =
+          omega (at_bound known.args.archetype.now.tags place found, known.loop-i-test.is, known.len.ensures.value,
+            same_length) in
+    grind (known.loop-i.invariant.0 place tag below found was_alive, known.end-registry)
+
+pub guarded-tags_of-loop-i-init {𝓁} : needs.guarded-tags_of-loop-i-init-goal {𝓁}
+guarded-tags_of-loop-i-init known = (λ place tag below. absurd (omega only below), λ place _. no_bits place)
+
+pub guarded-tags_of-loop-i-preserved {𝓁} : needs.guarded-tags_of-loop-i-preserved-goal {𝓁}
+guarded-tags_of-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let (so_far, none_yet) = known.loop-i.invariant in
+    let tags = known.args.archetype.now.tags in
+    let at_i : get_elem? tags i ≡ Some known.element-tags.value = grind (known.element-tags.is, known.tags-tags.ensures.value) in
+    let few : i < 64 = omega (known.loop-i-test.is, known.len.ensures.value, ap length known.tags-tags.ensures.value,
+          known.ranges.archetype-invariant.few_tags) in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (few, known.wide_words.address_space)) in
+    let found_is : known.if-has.found ≡ cond known.has.result (bit_or known.loop-i.found (2 ^ i)) known.loop-i.found =
+          elim known.if-has.branch [
+            | inl way ↦ grind (way, one_shifted i 64 few)
+            | inr way ↦ grind (way)
+            ] in
+    let (here, beside) = set_next known.loop-i.found i known.has.result none_yet in
+    (λ place tag below found.
+       let cases : (place < i) ⊎ (place ≡ i) = omega only (below, next) in
+       elim cases [
+         | inl before ↦
+             ap (λ it. test_bit it place) found_is ∙ beside place (λ same. absurd (omega only (same, before)))
+             ∙ so_far place tag before found
+         | inr same ↦ grind (found_is, here, same, at_i, found, known.has.ensures.value)
+         ],
+     λ place above.
+       ap (λ it. test_bit it place) found_is ∙ beside place (λ same. absurd (omega only (same, above, next)))
+       ∙ none_yet place (omega only (above, next)))
+
+pub guarded-tags_of-returns {𝓁} : needs.guarded-tags_of-returns-goal {𝓁}
+guarded-tags_of-returns known place tag found =
+    known.loop-i.invariant.0 place tag
+      (omega (at_bound known.args.archetype.now.tags place found, known.loop-i-test.is, known.len.ensures.value,
+        ap length known.tags-tags.ensures.value)) found
+
+pub impl-Schema-C-Q-set_frame-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → needs.impl-Schema-C-Q-set_frame-returns-goal {𝓁}
+impl-Schema-C-Q-set_frame-returns generics known =
+    let changes = known.write_singleton.ensures.writes in
+    grind (changes.holds, changes.world_is, changes.found, changes.same, known.end-value, known.deref-frame)

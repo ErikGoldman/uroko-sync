@@ -2,20 +2,56 @@
 
 mod Local where
 
-from RattleGenerated.Prelude use List, None, Option, Some, cond, refl, ℕ, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use List, None, Option, Some, cond, false, refl, ℕ, ◌∷◌, ◌≡◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?
 from std.Path use ap, sym, ◌∙◌
 from RattleOwnership.Ends use Ends
-from Rattle.registry.specs use KeyValue, World, alive, value_of
+from Rattle.registry.specs use IsRegistry, KeyValue, UsersKept, World, alive, value_of, values_if_some
+from Rattle.registry.specs.Components use Component
+from Rattle.registry.specs.Worlds use if_is
+from Rattle.storage.specs.Handles use Creates
+from Rattle.storage.specs.Lists use IsIn
+from Rattle.storage.specs.Lemmas.Lists use no_place
 from Rattle.storage.types use entity-Entity as Entity
 from Rattle.component.specs.Codecs use first_or, mapped_some
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ReplicateTag as ReplicateTag
 
 abbrev pub ReadsOwn : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → Type 0
 ReadsOwn ids words_in =
     (ends : Ends) (old new : World) (index : ℕ) (id entity : Entity) → get_elem? ids index ≡ Some id
     → new.components id.index ≡ old.components id.index → alive new entity ≡ alive old entity
     → words_in ends new index entity ≡ words_in ends old index entity
+
+-- An entity that was just created has none of the components.
+abbrev pub NewHasNone : (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → Type 0
+NewHasNone words_in =
+    (ends : Ends) (old new : World) (index : ℕ) (entity : Entity) → IsRegistry old
+    → Creates old.entities entity new.entities → new.components ≡ old.components → words_in ends new index entity ≡ None
+
+-- Only the storage of the archetype's components changed, and no entity was made or destroyed, or became a component.
+abbrev pub KeptOutside : List ArchetypeComponent → (old new : World) → Type 0
+KeptOutside components old new =
+    ((at : ℕ) → ((place : ℕ) (one : ArchetypeComponent) → get_elem? components place ≡ Some one → at ≡ one.id.index → ⊥)
+      → new.components at ≡ old.components at)
+    × (new.entities ≡ old.entities) × UsersKept old new
+
+-- No component is there twice, to be sent in two ways.
+abbrev pub IdsApart : List Entity → Type 0
+IdsApart ids = (i j : ℕ) (one other : Entity) → get_elem? ids i ≡ Some one → get_elem? ids j ≡ Some other
+    → one.index ≡ other.index → i ≡ j
+
+-- None of the tags keeps its values where a component does.
+abbrev pub TagsOutside : List ReplicateTag → List Entity → Type 0
+TagsOutside tags ids = (i j : ℕ) (tag : ReplicateTag) (id : Entity) → get_elem? tags i ≡ Some tag → get_elem? ids j ≡ Some id
+    → id.index ≡ tag.tag.index → ⊥
+
+-- What every other entity has of the components is as it was.
+abbrev pub SameBeside : (ids : List Entity) (words_in : World → ℕ → Entity → Option (List ℕ)) → Entity → (old new : World) → Type 0
+SameBeside ids words_in entity old new =
+    IdsApart ids → (other : Entity) → (other.index ≡ entity.index → ⊥)
+    → (index : ℕ) (id : Entity) → get_elem? ids index ≡ Some id → words_in new index other ≡ words_in old index other
 
 -- A value of the key reads only the key's storage and whether the entity is alive.
 pub value_local : {T : Type 0} (key : KeyValue T) (ends : Ends) (old new : World) (entity : Entity)
@@ -32,3 +68,28 @@ pair_local key stored rest_ids rest rest_local ends old new zero id entity found
     ap (mapped_some stored) (value_local key ends old new entity (grind (same, is)) alive)
 pair_local key stored rest_ids rest rest_local ends old new (suc index) id entity found same alive =
     rest_local ends old new index id entity found same alive
+
+no_value_at : {T : Type 0} (key : KeyValue T) (ends : Ends) (world : World) (entity : Entity) → IsRegistry world
+    → (world.entities.entities entity.index).is_live ≡ false → (at : Option Component) → world.components key.id.index ≡ at
+    → (values_if_some key ends (if_is key.id at)).value entity.index ≡ None
+no_value_at key ends world entity valid dead None _ = refl
+no_value_at key ends world entity valid dead (Some component) found =
+    let out : IsIn entity.index component.entities.members → ⊥ =
+          λ member. absurd (grind only (valid.members_live key.id.index entity.index component found member, dead)) in
+    let nowhere = no_place component.entities.members entity.index out in
+    grind (nowhere)
+
+new_has_no_value : {T : Type 0} (key : KeyValue T) (ends : Ends) (old new : World) (entity : Entity) → IsRegistry old
+    → Creates old.entities entity new.entities → new.components ≡ old.components → value_of key ends new entity ≡ None
+new_has_no_value key ends old new entity valid creates same =
+    let nothing = no_value_at key ends old entity valid (ap (λ it. it.is_live) creates.was_free)
+          (old.components key.id.index) refl in
+    grind (nothing, same)
+
+pub pair_new : {T : Type 0} (key : KeyValue T) (stored : T → List ℕ) (rest : Ends → World → ℕ → Entity → Option (List ℕ))
+    → NewHasNone rest
+    → NewHasNone (λ ends world. first_or (λ entity. mapped_some stored (value_of key ends world entity)) (rest ends world))
+pair_new key stored rest rest_new ends old new zero entity valid creates same =
+    ap (mapped_some stored) (new_has_no_value key ends old new entity valid creates same)
+pair_new key stored rest rest_new ends old new (suc index) entity valid creates same =
+    rest_new ends old new index entity valid creates same

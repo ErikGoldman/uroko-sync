@@ -1,0 +1,22 @@
+-- Which entities stand for those of a recording.
+
+mod Standing where
+
+from RattleGenerated.Prelude use List, Some, true, ℕ, ◌≡◌
+from native.List use get_elem?
+from Rattle.registry.specs use IsUser, World
+from Rattle.replay.types use replayed-Replayed as Replayed
+from Rattle.storage.types use entity-Entity as Entity
+
+-- What `Entity::default()` is: no entity is ever made with it.
+abbrev pub default_entity : Entity
+default_entity = record { version = 0; index = 0 }
+
+abbrev pub IsNone : Entity → Type 0
+IsNone entity = entity ≡ record { version = 0; index = 0 }
+
+-- Each is alive and no component of the registry, and none stands for two ids.
+pub record Stand (world : World) (entities : List Replayed) : Type 0 where
+  pub users : (id : ℕ) (one : Replayed) → get_elem? entities id ≡ Some one → (IsNone one.entity → ⊥) → IsUser world one.entity
+  pub apart : (id other_id : ℕ) (one other : Replayed) → get_elem? entities id ≡ Some one
+      → get_elem? entities other_id ≡ Some other → (IsNone one.entity → ⊥) → one.entity ≡ other.entity → id ≡ other_id

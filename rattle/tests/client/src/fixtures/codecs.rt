@@ -154,16 +154,23 @@ impl SyncCodec for WalkCodec {
         Walk { dx: quantized }
     }
 
-    fn serialize<R: References>(&self, frames: Frames, _: Option<i32>, current: i32, _: &mut R, out: &mut BitBuffer) {
+    fn serialize<R: References>(
+        &self,
+        frames: Frames,
+        baseline: Option<i32>,
+        current: i32,
+        _: &mut R,
+        out: &mut BitBuffer,
+    ) {
         out.write_unsigned_bits(frames.current as u64, 32);
         out.write_unsigned_bits(frames.baseline as u64, 32);
-        write_word(out, current);
+        write_word(out, current.wrapping_sub(baseline.unwrap_or(0)));
     }
 
     fn deserialize<R: References>(
         &self,
         frames: Frames,
-        _: Option<i32>,
+        baseline: Option<i32>,
         _: &R,
         input: &mut BitBuffer,
     ) -> Result<i32, DecodeError> {
@@ -172,7 +179,7 @@ impl SyncCodec for WalkCodec {
         if written != frames {
             return Err(DecodeError::Invalid);
         }
-        read_word(input)
+        Ok(read_word(input)?.wrapping_add(baseline.unwrap_or(0)))
     }
 
     fn should_roll_back(&self, predicted: i32, authoritative: i32) -> bool {

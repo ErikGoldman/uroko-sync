@@ -8,28 +8,24 @@ ghost { from native.List use get_elem? };
 
 /// The archetype with this id, whose components have as many words as the schema's codecs say.
 pub(crate) fn sized_archetype<C: Components, Q: Cues>(schema: &Schema<C, Q>, id: ArchetypeId) -> Option<&Archetype>
+    ensures at { specs.now_of result ≡ get_elem? schema.now.archetypes id.field-0 }
     ensures {
         (archetype : _) → result ≡ Some archetype
         → specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components
+    }
+    ensures are_of {
+        (archetype : _) → result ≡ Some archetype
+        → specs.AreOf (C-Components.ids schema.now.components) C-Components.sizes C-Components.error_sizes
+            archetype.now.components
     }
 {
     schema.archetype(id)
 }
 
-/// The component at this place of the archetype.
-pub(crate) fn component_at(archetype: &Archetype, i: usize) -> Option<&ArchetypeComponent>
-    ensures at { (place : _) → result ≡ Some place → get_elem? archetype.now.components i ≡ Some place.now }
-    ensures few { (place : _) → result ≡ Some place → i < 63 }
-    ensures listed { (place : _) → result ≡ Some place → i < length archetype.now.components }
-    ensures within { (place : _) → result ≡ Some place → specs.IsWithin archetype.now place.now }
-{
-    let components = archetype.components();
-    if i < components.len() { Some(&components[i]) } else { None }
-}
-
-/// The same, with the sizes that the schema's codec for it has.
+/// The component at this place of the archetype, with the sizes that the schema's codec for it has.
 pub(crate) fn place_of<C: Components>(archetype: &Archetype, i: usize) -> Option<&ArchetypeComponent>
     requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    ensures there { specs.now_of result ≡ get_elem? archetype.now.components i }
     ensures at { (place : _) → result ≡ Some place → get_elem? archetype.now.components i ≡ Some place.now }
     ensures few { (place : _) → result ≡ Some place → i < 63 }
     ensures listed { (place : _) → result ≡ Some place → i < length archetype.now.components }
@@ -39,15 +35,7 @@ pub(crate) fn place_of<C: Components>(archetype: &Archetype, i: usize) -> Option
     }
     ensures indexed { (place : _) → result ≡ Some place → place.now.index < length C-Components.sizes }
 {
-    component_at(archetype, i)
-}
-
-/// How many words a state of the archetype has, which is far from the end of a `u32`.
-pub(crate) fn stride_of(archetype: &Archetype) -> usize
-    ensures { result ≡ archetype.now.words }
-    ensures few { result ≤ 18900 }
-{
-    archetype.words()
+    archetype.component(i)
 }
 
 /// Takes the lowest bit out of the mask, and gives its place, which is 64 if there is none.

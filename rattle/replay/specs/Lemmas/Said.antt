@@ -1,0 +1,51 @@
+-- The cues that a recorder noted are ones that playback can read, with the values that they were emitted with.
+
+mod Said where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, [], length, refl, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.component.specs use Each
+from Rattle.cue.types use queue-Emitted as Emitted
+from Rattle.replay.specs use AreNoted, CanBeSaid, CueIsShort, Said, SaysCue, cue_bits, cues_bits, said_bits
+from Rattle.replay.specs.Lemmas.Mirrored use each_with
+from Rattle.replay.types use recorder-PendingCue as PendingCue
+from Rattle.server.types use slots-Slots as Slots
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub HasValues : {Value : Type 0} → List (Emitted Value) → List (Said Value) → Type 0
+HasValues emitted saids =
+    (k : ℕ) (one : Emitted _) → get_elem? emitted k ≡ Some one
+    → (said : Said _) × (get_elem? saids k ≡ Some said) × (said.1 ≡ one.value)
+
+with_value : {Value : Type 0} (first : Emitted Value) (rest : List (Emitted Value)) (cue : PendingCue) (saids : List (Said Value))
+    → HasValues rest saids → HasValues (first ∷ rest) ((cue, first.value) ∷ saids)
+with_value first rest cue saids values zero one at_k =
+    let same : first ≡ one = grind only at_k in
+    ((cue, first.value), refl, ap (λ (it : Emitted _). it.value) same)
+with_value first rest cue saids values (suc k) one at_k = values k one at_k
+
+pub noted_said : {Value : Type 0} (encoded : Value → List Bool) (portable : Value → Bool) (kind_of : Value → ℕ) (slots : Slots)
+    (frame : ℕ) (emitted : List (Emitted Value)) (noted : List PendingCue)
+    → AreNoted encoded portable kind_of slots emitted noted → Each (λ (it : PendingCue). CueIsShort it.head it.value) noted
+    → Each (λ (it : Emitted Value). portable it.value ≡ true) emitted
+    → (saids : List (Said Value)) × (said_bits frame saids ≡ cues_bits frame noted)
+      × Each (CanBeSaid encoded portable kind_of) saids × HasValues emitted saids
+noted_said encoded portable kind_of slots frame [] [] _ _ _ =
+    ([], refl, λ i one at_i. absurd (grind only at_i), λ k one at_k. absurd (grind only at_k))
+noted_said encoded portable kind_of slots frame [] (_ ∷ _) (as_many, _) _ _ = absurd (omega only as_many)
+noted_said encoded portable kind_of slots frame (_ ∷ _) [] (as_many, _) _ _ = absurd (omega only as_many)
+noted_said {Value} encoded portable kind_of slots frame (first ∷ rest) (cue ∷ more) (as_many, are) short all_portable =
+    let (its_cue, at_first, says) = are 0 first refl in
+    let same : its_cue ≡ cue = grind only at_first in
+    let (_, _, kind_is, _, _, bits_are) = subst (SaysCue encoded portable kind_of slots first) same says in
+    let (fits, size) = short 0 cue refl in
+    let is_portable = all_portable 0 first refl in
+    let said : Said Value = (cue, first.value) in
+    let can : CanBeSaid encoded portable kind_of said = (fits, size, bits_are is_portable, is_portable, sym kind_is) in
+    let (saids, bits, all_can, values) = noted_said encoded portable kind_of slots frame rest more
+          (omega only as_many, λ k one at_k. are (suc k) one at_k) (λ k one at_k. short (suc k) one at_k)
+          (λ k one at_k. all_portable (suc k) one at_k) in
+    (said ∷ saids, ap (λ it. (true ∷ cue_bits frame cue.head ++ cue.value.bits) ++ it) bits,
+      each_with said saids can all_can,
+      with_value first rest cue saids values)

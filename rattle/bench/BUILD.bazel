@@ -23,6 +23,7 @@ rattle_binary(
 
 # The C++ programs beside the benchmarks: each has its own root in src/, and shares that folder's modules.
 PROGRAM_DEPS = [
+    "//bandwidth",
     "//client",
     "//clock",
     "//component",
@@ -65,6 +66,16 @@ rattle_binary(
     o3 = True,
     proved = False,
     root = "src/ball_stress.rt",
+    whole_program = True,
+    deps = PROGRAM_DEPS,
+)
+
+# What a server that shares its bandwidth gets once the other one goes quiet.
+rattle_binary(
+    name = "sharing_stress",
+    o3 = True,
+    proved = False,
+    root = "src/sharing_stress.rt",
     whole_program = True,
     deps = PROGRAM_DEPS,
 )

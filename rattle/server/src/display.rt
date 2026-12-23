@@ -1,4 +1,6 @@
-use component::{Archetype, ArchetypeId, ClientId, Components, Interpolation, SyncCodec, Words, audience_includes};
+use component::{
+    Archetype, ArchetypeId, ClientId, Components, Interpolation, Samples, SyncCodec, Words, audience_includes,
+};
 use cue::Cues;
 use storage::Entity;
 
@@ -31,13 +33,8 @@ pub struct Shown {
 struct Snapshot {
     /// 0 before there is one.
     frame: u32,
-    entities: Vec<Shown>,
-    words: Vec<u32>,
-    /// Where the entity in each slot is.
-    places: Vec<u32>,
+    samples: Samples<Shown>,
 }
-
-const NOWHERE: u32 = u32::MAX;
 
 impl Display {
     pub fn new() -> Display {
@@ -53,7 +50,7 @@ impl Display {
     }
 
     pub fn entities(&self) -> &[Shown] {
-        &self.current.entities
+        self.current.samples.all()
     }
 
     /// The moment to show, in frames, if so much of the next frame's time has passed: `Server::frame_fraction`.
@@ -87,25 +84,20 @@ impl Display {
     }
 
     fn find_before(&self, shown: &Shown) -> Option<&Shown> {
-        let place = *self.previous.places.get(shown.entity.index() as usize)?;
-        let before = self.previous.entities.get(place as usize)?;
+        let before = self.previous.samples.at(shown.entity.index())?;
         if before.entity == shown.entity && before.archetype == shown.archetype { Some(before) } else { None }
     }
 }
 
 impl Snapshot {
     fn new() -> Snapshot {
-        Snapshot { frame: 0, entities: Vec::new(), words: Vec::new(), places: Vec::new() }
+        Snapshot { frame: 0, samples: Samples::new() }
     }
 
     #[partial]
     fn take<C: Components, Q: Cues>(&mut self, frame: &SimulatedFrame<'_, C, Q>, viewer: ClientId) {
         self.frame = frame.frame;
-        self.entities.clear();
-        self.words.clear();
-        for place in self.places.iter_mut() {
-            *place = NOWHERE;
-        }
+        self.samples.clear();
         for slot in 0..frame.slots.len() as u32 {
             if let Some((entity, archetype)) = frame.slots.entity_in(slot) {
                 self.add(frame, entity, archetype, viewer);
@@ -123,29 +115,21 @@ impl Snapshot {
     ) {
         let archetype = frame.schema.archetype(id).expect("a slot's archetype is the schema's");
         let owner = frame.schema.owner_of(frame.registry, entity);
-        let offset = self.words.len();
-        self.words.resize(offset.checked_add(archetype.words()).expect("the words fit in memory"), 0);
+        let (offset, words) = self.samples.add_words(archetype.words());
         let mut present = 0;
         for i in 0..archetype.components().len() {
-            let place = &archetype.components()[i];
+            let Some(place) = archetype.component(i) else {
+                break;
+            };
             if archetype.displayed() >> i & 1 == 0 || !audience_includes(place.audience, owner, viewer) {
                 continue;
             }
-            let start = offset.checked_add(place.offset).expect("the words fit in memory");
-            let end = start.checked_add(place.words).expect("the words fit in memory");
-            assert!(end <= self.words.len(), "an archetype's components are among its words");
-            let words = &mut self.words[start..end];
-            if frame.schema.components.quantize(place.index, frame.registry, entity, words) {
+            let value = &mut words[place.offset..place.offset + place.words];
+            if frame.schema.components.quantize(place.index, frame.registry, entity, value) {
                 present |= 1 << i;
             }
         }
-        let place = entity.index() as usize;
-        if place >= self.places.len() {
-            self.places.resize(place + 1, NOWHERE);
-        }
-        assert!(self.entities.len() < NOWHERE as usize, "fewer entities are shown than there are places");
-        self.places[place] = self.entities.len() as u32;
-        self.entities.push(Shown { entity, archetype: id, present, offset });
+        self.samples.add(entity.index(), Shown { entity, archetype: id, present, offset });
     }
 
     /// None if the component isn't shown, or if the codec's values haven't its size.
@@ -155,10 +139,6 @@ impl Snapshot {
             return None;
         }
         let start = shown.offset.checked_add(place.offset)?;
-        let end = start.checked_add(place.words)?;
-        if end > self.words.len() {
-            return None;
-        }
-        Some(<S::Quantized as Words>::load(&self.words[start..end]))
+        Some(<S::Quantized as Words>::load(self.samples.words(start, place.words)?))
     }
 }

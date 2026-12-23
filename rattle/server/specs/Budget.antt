@@ -1,0 +1,23 @@
+-- What a packet takes of the budget, and what fits in one.
+
+from RattleGenerated.Prelude use List, None, Some, length, min, ℕ, ◌+◌, ◌-◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.bit_buffer.specs use Buffer, bytes_for
+from Rattle.server.types use options-ServerOptions as ServerOptions
+
+-- The bytes of an update packet whose records have so many bits.
+abbrev pub packet_size : ServerOptions → (bits : ℕ) → ℕ
+packet_size options bits = bytes_for (min (min (options.protocol.packet_id_bits + 83 + bits) (2 ^ 64 - 1)) (2 ^ 64 - 1))
+
+abbrev pub charge : ServerOptions → (packet_bytes : ℕ) → ℕ
+charge options packet_bytes = elim options.bandwidth [
+  | Some it ↦ min (packet_bytes + it.transport_overhead_bytes_per_packet) (2 ^ 64 - 1)
+  | None ↦ packet_bytes
+  ]
+
+abbrev pub Fits : ServerOptions → (remaining bits : ℕ) → Type 0
+Fits options remaining bits =
+    (packet_size options bits ≤ options.mtu_bytes) × (charge options (packet_size options bits) ≤ remaining)
+
+-- The records that were collected can go in one packet, as far as the budget and the MTU go.
+abbrev pub AreSendable : ServerOptions → (remaining : ℕ) → Buffer → Type 0
+AreSendable options remaining records = (length records.bits ≡ 0) ⊎ Fits options remaining (length records.bits)

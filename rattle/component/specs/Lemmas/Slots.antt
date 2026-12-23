@@ -1,11 +1,13 @@
 -- Masks of components, bit by bit, and the length of a component's words.
 
 from RattleGenerated.Prelude use
-    List, Some, bit_and, bit_or, cond, eqb, length, ltb, not, refl, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌||◌
+    Bool, List, Some, bit_and, bit_or, cond, eqb, false, length, ltb, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌||◌
 from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use low_bit, one_shifted
 from Rattle.core.specs.Sequences.Slice use between
 from native.Bits use
-    test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, test_bit-mod-two-pow, test_bit-two-pow, test_bit_def
+    test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, test_bit-mod-two-pow, test_bit-two-pow,
+    test_bit_def, zero-test_bit
 from native.List use get_elem?, length-drop, length-take, take
 from native.Nat use mod-eq_of_lt
 from std.Path use ap, sym, ◌∙◌
@@ -31,6 +33,21 @@ cleared_in mask i k small below =
       ap (λ it. test_bit it k) (let same : 1 * 2 ^ i ≡ 2 ^ i = omega only in same) ∙ test_bit-two-pow i k in
     grind only (short, one, test_bit-bit_and mask (2 ^ 64 - 1 - 1 * 2 ^ i % 2 ^ 64) k, test_bit-bit_not 64 (1 * 2 ^ i) k)
 
+-- `u64::MAX`
+pub every_bit : (i : ℕ) → i < 64 → test_bit (2 ^ 64 - 1) i ≡ true
+every_bit i below = grind only (test_bit-bit_not 64 0 i, zero-test_bit i, below)
+
 pub same_part : {A : Type 0} {part : List ℕ} (list : List A) (i : ℕ) (one other : A) (size_of : A → ℕ)
     → get_elem? list i ≡ Some one → get_elem? list i ≡ Some other → length part ≡ size_of one → length part ≡ size_of other
 same_part list i one other size_of is is' size = size ∙ ap size_of (grind only (is, is'))
+
+-- A bit is set, or not, in a mask that has none from there on.
+pub set_next : (mask i : ℕ) (is_on : Bool) → ((k : ℕ) → i ≤ k → test_bit mask k ≡ false)
+    → (test_bit (cond is_on (bit_or mask (2 ^ i)) mask) i ≡ is_on)
+      × ((k : ℕ) → (k ≡ i → ⊥) → test_bit (cond is_on (bit_or mask (2 ^ i)) mask) k ≡ test_bit mask k)
+set_next mask i is_on none_yet =
+    (grind (set_in mask i i, none_yet i (omega), is_on), λ k apart. grind (set_in mask i k, apart, is_on))
+
+pub no_bits : (i : ℕ) → test_bit 0 i ≡ false
+unfolding test_bit
+no_bits i = grind

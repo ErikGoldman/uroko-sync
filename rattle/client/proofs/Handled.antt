@@ -1,0 +1,169 @@
+-- Every cue that doesn't wait is given to the game's `play`, unless it was played before or its entity isn't there.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Handled ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.specs use AreHandled, HandledUpTo, IsHandled, PlaysCue, all_due, frames_played, is_due, local_of,
+    played_at
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Unbounded, end_index, first_index
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
+from Rattle.client.types use replica-PlayedCue as PlayedCue
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.record.types use cues-ReceivedCue as ReceivedCue
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.registry.specs use World
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from native.List use drop, get_elem?, set, take
+from std.Bool use cond, false, true
+from std.Path use ap, subst, sym, ◌∙◌
+
+frames_of_more : {V : Type 0} (played : List (PlayedCue V)) (more : PlayedCue V)
+    → frames_played (played ++ (more ∷ [])) ≡ frames_played played ++ (more.frame ∷ [])
+frames_of_more [] _ = refl
+frames_of_more (first ∷ rest) more = ap (λ it. first.frame ∷ it) (frames_of_more rest more)
+
+frame_at : {V : Type 0} (played : List (PlayedCue V)) (place : ℕ) (it : PlayedCue V) → get_elem? played place ≡ Some it
+    → get_elem? (frames_played played) place ≡ Some it.frame
+frame_at [] _ _ found = absurd (grind only found)
+frame_at (first ∷ _) zero it found = grind only found
+frame_at (_ ∷ rest) (suc place) it found = frame_at rest place it found
+
+-- Hearing of a cue again doesn't change its frame.
+same_frames : {V : Type 0} (played : List (PlayedCue V)) (place : ℕ) (was now : PlayedCue V) → get_elem? played place ≡ Some was
+    → now.frame ≡ was.frame → frames_played (set played place now) ≡ frames_played played
+same_frames [] _ _ _ _ _ = refl
+same_frames (first ∷ rest) zero was now found same = grind only (found, same)
+same_frames (first ∷ rest) (suc place) was now found same = ap (λ it. first.frame ∷ it) (same_frames rest place was now found same)
+
+take_all : {A : Type 0} (list : List A) → take (length list) list ≡ list
+take_all [] = refl
+take_all (first ∷ rest) = ap (λ it. first ∷ it) (take_all rest)
+
+-- What `drain(..)` gives.
+pub all_drained : {A : Type 0} {left all : List A} {first last : Bound ℕ}
+    → left ≡ drop (first_index first) (take (end_index (length all) last) all) → first ≡ Unbounded → last ≡ Unbounded → left ≡ all
+all_drained {all = all} {last = last} cut starts ends =
+    cut ∙ ap (λ it. drop (first_index it) (take (end_index (length all) last) all)) starts
+    ∙ ap (λ it. take (end_index (length all) it) all) ends ∙ take_all all
+
+mod _ {V : Type 0} (Plays : PlaysCue V) (entity : Option Entity) (all : List (ReceivedCue V)) (known : List ℕ) (world : World) where
+  pub none_handled : {left : List (ReceivedCue V)} → left ≡ all → HandledUpTo Plays entity all left known world known world
+  none_handled same known_after after handled =
+      subst (λ it. AreHandled Plays entity it known world known_after after) same handled
+
+  pub one_handled : {left : List (ReceivedCue V)} (cue : ReceivedCue V) (rest : List (ReceivedCue V)) {mid next : List ℕ}
+      {between now : World} {plays : PlaysCue V} {here : Option Entity}
+      → left ≡ cue ∷ rest → HandledUpTo Plays entity all left known world mid between → plays ≡ Plays → here ≡ entity
+      → IsHandled plays here cue.frame cue.value mid between next now
+      → HandledUpTo Plays entity all rest known world next now
+  one_handled cue rest {mid = mid} {next = next} {between = between} {now = now} {here = here} is_first upto same_plays stands one
+      known_after after others =
+      let same_entity = subst (λ it. IsHandled Plays it cue.frame cue.value mid between next now) stands
+            (subst (λ it. IsHandled it here cue.frame cue.value mid between next now) same_plays one) in
+      upto known_after after
+        (subst (λ it. AreHandled Plays entity it mid between known_after after) (sym is_first) (next, now, same_entity, others))
+
+  pub all_handled : {left : List (ReceivedCue V)} {known_after : List ℕ} {after : World} → left ≡ []
+      → HandledUpTo Plays entity all left known world known_after after
+      → AreHandled Plays entity all known world known_after after
+  all_handled {known_after = known_after} {after = after} none_left upto =
+      upto known_after after (subst (λ it. AreHandled Plays entity it known_after after known_after after) (sym none_left) (refl, refl))
+
+pub taking_due_one : {V : Type 0} (shown : Option ℕ) (cue : ReceivedCue V) (rest : List (ReceivedCue V))
+    → is_due shown cue.frame ≡ true → all_due shown (cue ∷ rest) ≡ cue ∷ all_due shown rest
+taking_due_one shown cue rest due = ap (λ it. cond it (cue ∷ all_due shown rest) (all_due shown rest)) due
+
+pub leaving_later : {V : Type 0} (shown : Option ℕ) (cue : ReceivedCue V) (rest : List (ReceivedCue V))
+    → is_due shown cue.frame ≡ false → all_due shown (cue ∷ rest) ≡ all_due shown rest
+leaving_later shown cue rest later = ap (λ it. cond it (cue ∷ all_due shown rest) (all_due shown rest)) later
+
+pub replica-impl-Replica-V-play_cue-returns-clause-handles {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replica-impl-Replica-V-play_cue-returns-clause-handles-goal {𝓁}
+replica-impl-Replica-V-play_cue-returns-clause-handles generics known =
+    let more : frames_played known.args.self.new.played ≡ frames_played known.args.self.old.played ++ (known.args.cue.frame ∷ []) =
+          ap (λ it. frames_played it.played) known.end-self ∙ ap frames_played known.push.ensures.value
+          ∙ frames_of_more known.args.self.old.played (record {
+            frame = known.args.cue.frame; value = known.args.cue.value; is_confirmed = known.args.is_confirmed;
+            seen_in = known.args.resimulation }) in
+    inr (inr (known.in-Some-entity.field-0, known.args.late_seconds, known.in-Some-entity.is,
+      grind only (known.if-not-is_alive.is, known.is_alive.ensures.value), known.play.ensures.value, inr more))
+
+pub replica-impl-Replica-V-play_cue-returns-in-Some-clause-handles {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → needs.replica-impl-Replica-V-play_cue-returns-in-Some-clause-handles-goal {𝓁}
+replica-impl-Replica-V-play_cue-returns-in-Some-clause-handles generics known =
+    let place = known.in-Some.field-0 in
+    let (was, at_was, frame_is) = known.place_of_cue.ensures.there place known.in-Some.is in
+    let there = subst (λ it. get_elem? it place ≡ Some known.element-value.value) known.deref_mut-played.ensures.before
+          known.element-value.is in
+    inl (place,
+      frame_at known.args.self.old.played place was at_was ∙ ap Some frame_is,
+      ap (λ it. frames_played it.played) known.end-self ∙ ap frames_played (sym known.deref_mut-played.ensures.after ∙ known.end-value
+        ∙ ap (λ it. set it place known.borrow-played.new) known.deref_mut-played.ensures.before)
+      ∙ same_frames known.args.self.old.played place known.element-value.value known.borrow-played.new there
+          (ap (λ it. it.frame) known.end-played),
+      known.end-registry)
+
+mod _ {𝓁}
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ where
+
+  pub update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-preserved : needs.update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-preserved-goal {𝓁}
+  update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-preserved generics known =
+      let (received, schema_is, (there, stands), handled) = known.loop-cue.invariant in
+      let cue = known.in-Some.field-0 in
+      let before = played_at known.args.self.old.entities known.args.index in
+      let entity = local_of known.args.self.old.entities.names known.args.index in
+      let plays = generics.Q-PlayCues.Plays known.args.self.old.schema.cues in
+      let next = known.next.ensures.value.lower.0 in
+      let rest = known.borrow-next.new.left in
+      let is_first : known.loop-cue.cue-iterator.left ≡ cue ∷ rest =
+            subst (λ it. YieldsFirst known.loop-cue.cue-iterator.left it rest) known.in-Some.is next in
+      let (still_there, still_stands) = known.play_cue.ensures.there in
+      (λ at. known.play_cue.ensures.received at ∙ received at, known.play_cue.ensures.same.0 ∙ schema_is,
+        (still_there ∙ there, still_stands ∙ stands),
+        λ is_there. one_handled plays entity known.args.self.old.decoded_cues before known.args.registry.old
+          cue rest is_first (handled is_there) (ap (λ it. generics.Q-PlayCues.Plays it.cues) schema_is) stands
+          (known.play_cue.ensures.handles (there ∙ is_there)))
+
+  pub update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-init :
+      needs.update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-init-goal {𝓁}
+  update-impl-Client-C-Q-T-play_decoded_cues-loop-cue-init generics known =
+      let (_, _, starts, ends, _, _, (cut, _)) = known.drain.ensures.cuts in
+      let entities = known.args.self.old.entities in
+      (λ _. refl, refl, (refl, refl),
+        λ _. none_handled (generics.Q-PlayCues.Plays known.args.self.old.schema.cues) (local_of entities.names known.args.index)
+          known.args.self.old.decoded_cues (played_at entities known.args.index) known.args.registry.old
+          (all_drained cut starts ends ∙ known.take-cues.ensures.taken))
+
+  pub update-impl-Client-C-Q-T-play_decoded_cues-returns-clause-plays :
+      needs.update-impl-Client-C-Q-T-play_decoded_cues-returns-clause-plays-goal {𝓁}
+  update-impl-Client-C-Q-T-play_decoded_cues-returns-clause-plays generics known is_there =
+      let (_, _, _, handled) = known.loop-cue.invariant in
+      let entity = local_of known.args.self.old.entities.names known.args.index in
+      let plays = generics.Q-PlayCues.Plays known.args.self.old.schema.cues in
+      let before = played_at known.args.self.old.entities known.args.index in
+      let none_left : known.loop-cue.cue-iterator.left ≡ [] =
+            (subst (λ it. YieldsFirst known.loop-cue.cue-iterator.left it known.borrow-next.new.left) known.in-None.is
+              known.next.ensures.value.lower.0).0 in
+      let handles = all_handled plays entity known.args.self.old.decoded_cues before known.args.registry.old none_left
+            (handled is_there) in
+      subst (λ it. AreHandled plays entity known.args.self.old.decoded_cues before known.args.registry.old
+          (played_at it.entities known.args.index) known.args.registry.new) (sym known.end-self)
+        (subst (λ it. AreHandled plays entity known.args.self.old.decoded_cues before known.args.registry.old
+            (played_at known.loop-cue.self.entities known.args.index) it) (sym known.end-registry) handles)

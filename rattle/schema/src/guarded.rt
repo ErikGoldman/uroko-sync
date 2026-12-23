@@ -1,0 +1,131 @@
+//! Registry calls whose preconditions hold if the registry is the one that the schema was made for. Each panics if it
+//! isn't, as that is a mistake of the caller's.
+
+use component::Archetype;
+use registry::Registry;
+use storage::{Entity, SparseSet};
+
+ghost { from Rattle.component.specs use test_bit };
+ghost { from Rattle.component.types use archetype-ReplicateTag as ReplicateTag };
+ghost { from Rattle.registry.specs use Destroys, IsComponent, IsUser, UsersKept, alive, contains, members_at };
+ghost { from native.List use get_elem? };
+ghost { from Rattle.storage.types use entity-Entity as EntityModel };
+
+#[partial]
+fn check(registry: &Registry, id: Entity)
+    ensures { IsComponent registry.now id }
+{
+    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
+}
+
+/// Whether the entity has the schema's component or tag.
+#[partial]
+pub fn has(registry: &Registry, id: Entity, entity: Entity) -> bool
+    ensures { result ≡ contains registry.now id entity }
+{
+    check(registry, id);
+    registry.contains(id, entity)
+}
+
+/// The members of the schema's component or tag.
+#[partial]
+pub fn entities_with(registry: &Registry, id: Entity) -> &SparseSet
+    ensures { Some result.now ≡ members_at registry.now id }
+{
+    check(registry, id);
+    registry.entities_with(id)
+}
+
+/// The entity at this position among those that have the schema's component, unless there are fewer.
+#[partial]
+pub fn member_at(registry: &Registry, id: Entity, position: usize) -> Option<Entity> {
+    check(registry, id);
+    if position < registry.entities_with(id).len() { Some(registry.member_entity(id, position)) } else { None }
+}
+
+/// The name that the schema's component or tag was registered under.
+#[partial]
+pub fn name_of(registry: &Registry, id: Entity) -> &[u8] {
+    check(registry, id);
+    registry.name_of(id).as_bytes()
+}
+
+/// Forgets which entities' values of the schema's component have changed.
+#[partial]
+pub fn clear_all_dirty(registry: &mut Registry, id: Entity) {
+    check(registry, id);
+    registry.clear_all_dirty(id);
+}
+
+/// The tags of the archetype that the entity has, by place.
+#[partial]
+pub fn tags_of(registry: &Registry, archetype: &Archetype, entity: Entity) -> u64
+    ensures {
+        (place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag
+        → test_bit result place ≡ contains registry.now tag.tag entity
+    }
+{
+    let tags = archetype.tags();
+    let mut found = 0;
+    for i in 0..tags.len() {
+        if has(registry, tags[i].tag, entity) {
+            found |= 1 << i;
+        }
+    }
+    found
+}
+
+/// Gives the entity the schema's tag, or takes it away.
+#[partial]
+pub fn set_tag(registry: &mut Registry, tag: Entity, entity: Entity, is_on: bool)
+    ensures others { (at : ℕ) → (at ≡ tag.index → ⊥) → registry.new.components at ≡ registry.old.components at }
+    ensures entities { registry.new.entities ≡ registry.old.entities }
+    ensures users { UsersKept registry.old registry.new }
+    ensures sets { alive registry.old entity ≡ true → contains registry.new tag entity ≡ is_on }
+    ensures beside {
+        (other tag_id : EntityModel) → (other.index ≡ entity.index → ⊥)
+        → contains registry.new tag_id other ≡ contains registry.old tag_id other
+    }
+{
+    assert!(registry.is_tag(tag), "the registry isn't the one that the schema was made for");
+    registry.show_valid();
+    if is_on {
+        registry.add_tag(tag, entity);
+    } else {
+        registry.remove_by_id(tag, entity);
+    }
+}
+
+/// Gives the entity the archetype's tags whose bits are set, and takes away the others.
+#[partial]
+pub fn set_tags(registry: &mut Registry, archetype: &Archetype, entity: Entity, tags: u64)
+    ensures sets {
+        (place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag → alive registry.old entity ≡ true
+          → contains registry.new tag.tag entity ≡ test_bit tags place
+    }
+    ensures others {
+        (at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
+          → registry.new.components at ≡ registry.old.components at
+    }
+    ensures entities { registry.new.entities ≡ registry.old.entities }
+    ensures users { UsersKept registry.old registry.new }
+    ensures beside {
+        (other tag_id : EntityModel) → (other.index ≡ entity.index → ⊥)
+        → contains registry.new tag_id other ≡ contains registry.old tag_id other
+    }
+{
+    let replicated = archetype.tags();
+    for i in 0..replicated.len() {
+        set_tag(registry, replicated[i].tag, entity, tags >> i & 1 != 0);
+    }
+}
+
+/// Destroys an entity that is none of the registry's components.
+#[partial]
+pub fn destroy(registry: &mut Registry, entity: Entity)
+    ensures { Destroys registry entity }
+    ensures users { (other : EntityModel) → (other ≡ entity → ⊥) → IsUser registry.old other → IsUser registry.new other }
+{
+    assert!(!registry.is_component(entity), "a replicated entity is not a component");
+    registry.destroy(entity);
+}

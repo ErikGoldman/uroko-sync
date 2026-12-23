@@ -1,0 +1,29 @@
+use std::cell::RefCell;
+use std::marker::Unconditional;
+use std::rc::Rc;
+
+use crate::{BandwidthOptions, Budget};
+
+/// A budget with several owners: the servers that send to one client.
+#[derive(Clone, Drop)]
+pub struct SharedBudget {
+    budget: Rc<RefCell<Budget>>,
+}
+
+impl SharedBudget {
+    pub fn new(options: &BandwidthOptions) -> SharedBudget {
+        SharedBudget { budget: Rc::new(RefCell::new(Budget::new(options))) }
+    }
+
+    /// Lends the budget to `use_it`. Nothing else can hold it meanwhile, so the answer is None only in a call from
+    /// within another one.
+    pub fn with<R, F>(&self, use_it: F) -> Option<R>
+    where
+        F: FnOnce(&mut Budget) -> R + Unconditional + Drop,
+    {
+        match self.budget.try_borrow_mut() {
+            Ok(mut budget) => Some(use_it(&mut budget)),
+            Err(_) => None,
+        }
+    }
+}

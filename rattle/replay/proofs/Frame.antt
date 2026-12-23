@@ -1,35 +1,165 @@
--- Changing one of an archetype's components leaves what the entity has of the others.
+-- A frame's records follow each other: one for each slot whose entity is gone, and then one for each that has changed.
 
-mod Frame where
+from RattleGenerated.Prelude use ThisTarget
+mod Frame ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use List, Option, Some, refl, ℕ, ◌≡◌
-from std.Path use ◌∙◌
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], drop, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from RattleLanguage.Target use address_space
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.bit_buffer.specs use empty, overwrite
+from Rattle.bit_buffer.specs.Lemmas.Bits use length-low_bits
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.proofs.Entries use drop_at
+from Rattle.replay.crate.proofs.Recorded use append_none, none_left
+from Rattle.replay.specs use AreRecordsOf, HasNone, IsRecordOfSlot, gone_bits, low_bits
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.wire.specs use Buffer, append
+from Rattle.wire.specs.Lemmas.Stream use append_twice
 from native.List use get_elem?
-from RattleOwnership.Ends use Ends
-from Rattle.registry.specs use World
-from Rattle.storage.types use entity-Entity as Entity
-from Rattle.component.specs use Apart, ReadsOwn
-from Rattle.replay.specs use KeptOutside
-from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
 
--- `changed` is the component at `place`, and only its storage changed; `ids` and `words_in` are the components'.
-pub others_kept : (ids : List Entity) (words_in : Ends → World → ℕ → Entity → Option (List ℕ)) → ReadsOwn ids words_in
-    → (components : List ArchetypeComponent) → Apart components
-    → ((p : ℕ) (one : ArchetypeComponent) → get_elem? components p ≡ Some one → get_elem? ids one.index ≡ Some one.id)
-    → (place : ℕ) (changed : ArchetypeComponent) → get_elem? components place ≡ Some changed
-    → (ends : Ends) (old new : World)
-    → ((at : ℕ) → (at ≡ changed.id.index → ⊥) → new.components at ≡ old.components at) → new.entities ≡ old.entities
-    → (entity : Entity) (p : ℕ) (one : ArchetypeComponent) → get_elem? components p ≡ Some one → (p ≡ place → ⊥)
-    → words_in ends new one.index entity ≡ words_in ends old one.index entity
-others_kept ids words_in local components apart id_of place changed at_place ends old new storage alive
-    entity p one found apart_place =
-  let apart_ids : one.id.index ≡ changed.id.index → ⊥ = λ same. apart_place (apart p place one changed found at_place same) in
-  local ends old new one.index one.id entity (id_of p one found) (storage one.id.index apart_ids) (grind (alive))
+after_front : (front rest : List Bool) → drop (length front) (front ++ rest) ≡ rest
+after_front [] _ = refl
+after_front (_ ∷ front) rest = after_front front rest
 
-pub kept_same : (components : List ArchetypeComponent) (world : World) → KeptOutside components world world
-kept_same components world = (λ _ _. refl, refl)
+-- Writing the count over the one that was there leaves what comes after it.
+counted_again : (was now : ℕ) (rest : List Bool)
+    → (overwrite (append (append empty (low_bits 16 was)) rest) 0 (low_bits 16 now)).bits ≡ low_bits 16 now ++ rest
+counted_again was now rest =
+    let as_long : length (low_bits 16 now) ≡ length (low_bits 16 was) = length-low_bits 16 now ∙ sym (length-low_bits 16 was) in
+    ap (λ n. low_bits 16 now ++ drop n (low_bits 16 was ++ rest)) as_long
+    ∙ ap (λ it. low_bits 16 now ++ it) (after_front (low_bits 16 was) rest)
 
-pub kept_then : (components : List ArchetypeComponent) (first second third : World) → KeptOutside components first second
-    → KeptOutside components second third → KeptOutside components first third
-kept_then components first second third (storage, alive) (storage', alive') =
-    (λ at outside. storage' at outside ∙ storage at outside, alive' ∙ alive)
+-- `written` holds the records of the slots before the one at `i`: with those of the rest after it, it holds all.
+abbrev pub StartsWith : (IsOf : ℕ → List Bool → Type 0) (IsEmpty : ℕ → Type 0) (list : List ℕ) (i : ℕ)
+    (written : List Bool) (count : ℕ) → Type 0
+StartsWith IsOf IsEmpty list i written count =
+    (later : List Bool) (others : ℕ) → AreRecordsOf IsOf IsEmpty (drop i list) later others
+    → AreRecordsOf IsOf IsEmpty list (written ++ later) (count + others)
+
+with_record : (IsOf : ℕ → List Bool → Type 0) (IsEmpty : ℕ → Type 0) (list : List ℕ) (i slot : ℕ) (written bits : List Bool)
+    (count : ℕ) → get_elem? list i ≡ Some slot → IsOf slot bits → StartsWith IsOf IsEmpty list i written count
+    → StartsWith IsOf IsEmpty list (suc i) (written ++ bits) (count + 1)
+with_record IsOf IsEmpty list i slot written bits count found is_of so_far later others are =
+    subst (λ n. AreRecordsOf IsOf IsEmpty list ((written ++ bits) ++ later) n) {x = count + suc others} {y = count + 1 + others} omega
+      (subst (λ it. AreRecordsOf IsOf IsEmpty list it (count + suc others)) (sym (append_assoc written bits later))
+        (so_far (bits ++ later) (suc others)
+          (subst (λ it. AreRecordsOf IsOf IsEmpty it (bits ++ later) (suc others)) (sym (drop_at list i slot found))
+            (inr (bits, later, others, refl, refl, is_of, are)))))
+
+without_record : (IsOf : ℕ → List Bool → Type 0) (IsEmpty : ℕ → Type 0) (list : List ℕ) (i slot : ℕ) (written : List Bool)
+    (count : ℕ) → get_elem? list i ≡ Some slot → IsEmpty slot → StartsWith IsOf IsEmpty list i written count
+    → StartsWith IsOf IsEmpty list (suc i) written count
+without_record IsOf IsEmpty list i slot written count found none so_far later others are =
+    so_far later others
+      (subst (λ it. AreRecordsOf IsOf IsEmpty it later others) (sym (drop_at list i slot found)) (inl (none, are)))
+
+all_written : {IsOf : ℕ → List Bool → Type 0} {IsEmpty : ℕ → Type 0} (list : List ℕ) (i : ℕ) (written : List Bool) (count : ℕ)
+    → [] ≡ drop i list → StartsWith IsOf IsEmpty list i written count → AreRecordsOf IsOf IsEmpty list written count
+all_written {IsOf} {IsEmpty} list i written count ends starts =
+    subst (AreRecordsOf IsOf IsEmpty list written) {x = count + 0} {y = count} omega
+      (subst (λ it. AreRecordsOf IsOf IsEmpty list it (count + 0)) (append-nil written)
+        (starts [] 0 (subst (λ it. AreRecordsOf IsOf IsEmpty it [] 0) ends (refl, refl))))
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub recorder-impl-Recorder-T-write_records-loop-i-preserved : needs.recorder-impl-Recorder-T-write_records-loop-i-preserved-goal {𝓁}
+  recorder-impl-Recorder-T-write_records-loop-i-preserved generics known =
+      let i = known.loop-i.i in
+      let gone = known.args.self.old.changes.destroyed.listed in
+      let slot = known.element-value.value in
+      let (records_is, _, so_far) = known.loop-i.invariant in
+      let next : (i + 1) % address_space known.target ≡ suc i =
+            mod-eq_of_lt (omega (known.loop-i-test.is, known.len.range)) ∙ omega in
+      let found : get_elem? gone i ≡ Some slot =
+            ap (λ it. get_elem? it i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+      let record_is = known.write_destroyed.ensures.value
+            ∙ ap (λ id. append known.loop-i.out (true ∷ low_bits 32 id)) known.id_of_slot.ensures.value in
+      (omega (known.records.is, records_is, next), omega (known.records.is, known.assert!if-records-lt65535.is),
+        ap (λ n. append known.borrow-write_destroyed.new (gone_bits (drop n gone))) next
+        ∙ ap (λ it. append it (gone_bits (drop (suc i) gone))) record_is
+        ∙ append_twice known.loop-i.out (true ∷ low_bits 32 ((slot + 1) % 2 ^ 32)) (gone_bits (drop (suc i) gone))
+        ∙ ap (λ it. append known.loop-i.out (gone_bits it)) (sym (drop_at gone i slot found))
+        ∙ so_far)
+
+  pub recorder-impl-Recorder-T-write_records-loop-i-2-init : needs.recorder-impl-Recorder-T-write_records-loop-i-2-init-goal {𝓁}
+  recorder-impl-Recorder-T-write_records-loop-i-2-init generics known =
+      (known.loop-i.invariant.1, (refl, refl), λ _. ([], 0, sym (append_none known.loop-i.out), omega, λ later others are.
+        subst (AreRecordsOf _ _ known.args.self.old.changes.changed.listed later) {x = others} {y = 0 + others} omega are))
+
+  pub recorder-impl-Recorder-T-write_records-loop-i-2-preserved : needs.recorder-impl-Recorder-T-write_records-loop-i-2-preserved-goal {𝓁}
+  recorder-impl-Recorder-T-write_records-loop-i-2-preserved generics known =
+      let i = known.loop-i-2.i in
+      let changed = known.args.self.old.changes.changed.listed in
+      let (_, same_changes, so_far) = known.loop-i-2.invariant in
+      let simulated = known.args.simulated.now in
+      let codecs = simulated.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = simulated.frame; baseline = 0 }) None in
+      let slots = simulated.slots.now.slots in
+      let archetypes = simulated.schema.now.archetypes in
+      let IsOf : ℕ → List Bool → Type 0 = IsRecordOfSlot encoded (generics.C-Components.portable codecs)
+            (generics.C-Components.words_in codecs known.this-call.ends simulated.registry.now) simulated.registry.now slots archetypes in
+      let IsEmpty : ℕ → Type 0 = HasNone slots archetypes in
+      let slot = known.element-value.value in
+      let start = known.loop-i.out in
+      let next : (i + 1) % address_space known.target ≡ suc i =
+            mod-eq_of_lt (omega (known.loop-i-2-test.is, known.len-2.range)) ∙ omega in
+      let found : get_elem? changed i ≡ Some slot =
+            ap (λ it. get_elem? it.changed.listed i) (sym same_changes.0) ∙ ap (λ it. get_elem? it i) (sym known.deref-slot.ensures.value)
+            ∙ known.element-value.is in
+      (elim known.if-write_entity.branch [
+          | inl way ↦ omega (way.records-is, way.records.is, known.assert!if-records-lt65535-2.is)
+          | inr way ↦ omega (way.records-is, known.assert!if-records-lt65535-2.is)
+        ],
+        (known.write_entity.ensures.keeps_changes.0 ∙ same_changes.0, known.write_entity.ensures.keeps_changes.1 ∙ same_changes.1),
+        λ all_portable.
+          let (written, count, out_is, records_is, starts) = so_far all_portable in
+          elim known.if-write_entity.branch [
+            | inl way ↦
+                let (bits, longer, is_of) = known.write_entity.ensures.writes way.if-write_entity.is all_portable in
+                (written ++ bits, count + 1,
+                  longer ∙ ap (λ it. append it bits) out_is ∙ append_twice start written bits,
+                  omega (way.records-is, way.records.is, records_is),
+                  subst (λ n. StartsWith IsOf IsEmpty changed n (written ++ bits) (count + 1)) (sym next)
+                    (with_record IsOf IsEmpty changed i slot written bits count found is_of starts))
+            | inr way ↦
+                let (same, none) = known.write_entity.ensures.leaves_out way.if-write_entity.is in
+                (written, count, same ∙ out_is, omega (way.records-is, records_is),
+                  subst (λ n. StartsWith IsOf IsEmpty changed n written count) (sym next)
+                    (without_record IsOf IsEmpty changed i slot written count found none starts))
+            ])
+
+  pub recorder-impl-Recorder-T-write_records-returns-clause-writes : needs.recorder-impl-Recorder-T-write_records-returns-clause-writes-goal {𝓁}
+  recorder-impl-Recorder-T-write_records-returns-clause-writes generics known = λ all_portable.
+      let gone = known.args.self.old.changes.destroyed.listed in
+      let changed = known.args.self.old.changes.changed.listed in
+      let (few, _, so_far) = known.loop-i-2.invariant in
+      let (written, count, out_is, records_is, starts) = so_far all_portable in
+      let (gone_is, _, gone_written) = known.loop-i.invariant in
+      let gone_ends : drop known.loop-i.i gone ≡ [] = none_left gone known.loop-i.i (omega (known.loop-i-test.is, known.len.ensures.value)) in
+      let ends : [] ≡ drop known.loop-i-2.i changed =
+            sym (none_left changed known.loop-i-2.i (omega (known.loop-i-2-test.is, known.len-2.ensures.value))) in
+      let total : known.loop-i-2.records ≡ length gone + count =
+            omega (records_is, gone_is, known.loop-i.is-between, known.loop-i-test.is, known.len.ensures.value) in
+      let after_gone : known.loop-i.out ≡ append (append empty (low_bits 16 0)) (gone_bits gone) =
+            sym (append_none known.loop-i.out) ∙ ap (λ it. append known.loop-i.out (gone_bits it)) (sym gone_ends)
+            ∙ gone_written
+            ∙ ap (λ it. append it (gone_bits gone)) (known.write_count.ensures.value ∙ ap (λ it. append it (low_bits 16 0)) known.new-out.ensures.value) in
+      let whole : known.loop-i-2.out ≡ append (append empty (low_bits 16 0)) (gone_bits gone ++ written) =
+            out_is ∙ ap (λ it. append it written) after_gone
+            ∙ append_twice (append empty (low_bits 16 0)) (gone_bits gone) written in
+      let replaced = known.overwrite_unsigned_bits.ensures.replaces in
+      (ap (λ it. it.cursor) (replaced ∙ ap (λ it. overwrite it 0 (low_bits 16 known.loop-i-2.records)) whole),
+        (written, count, omega (few, total),
+        ap (λ it. it.bits) replaced
+          ∙ ap (λ it. (overwrite it 0 (low_bits 16 known.loop-i-2.records)).bits) whole
+          ∙ counted_again 0 known.loop-i-2.records (gone_bits gone ++ written)
+          ∙ ap (λ n. low_bits 16 n ++ gone_bits gone ++ written) total,
+        all_written changed known.loop-i-2.i written count ends starts))

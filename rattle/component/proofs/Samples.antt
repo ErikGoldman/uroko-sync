@@ -1,0 +1,106 @@
+-- Adding a sample leaves those of the other entities.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Samples ⦃this_target : ThisTarget⦄ where
+
+use Rattle.component.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌,
+    ◌∷◌, ◌⊎◌
+from Rattle.component.crate.needs use
+    samples-impl-Samples-S-add-invariant_of-self-goal, samples-impl-Samples-S-add-returns-clause-others-goal,
+    samples-impl-Samples-S-add-returns-clause-there-goal
+from Rattle.component.specs use sample_at
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_end, at_front
+from Rattle.storage.specs.Lemmas.Lists use updated_at, updated_other, updated_same
+from Rattle.storage.specs.Lists use updated
+from Rattle.storage.specs.Sets use IndexMap
+from native.List use get_elem?, length-append
+from Rattle.component.specs.Lemmas.Parts use whole_part
+from native.List use take
+from std.Path use ap, sym, ◌∙◌
+
+mod _ {S : Type 0} (all : List S) (places : IndexMap) (sample : S)
+    (within : (index place : ℕ) → places index ≡ Some place → place < length all) where
+  still : (index : ℕ) → sample_at (all ++ [ sample ]) places index ≡ sample_at all places index
+  still index = go (places index) refl
+    where
+      go : (at : Option ℕ) → places index ≡ at
+          → sample_at (all ++ [ sample ]) places index ≡ sample_at all places index
+      go None is = grind (is)
+      go (Some place) is = grind (is, at_front all [ sample ] place (within index place is))
+
+  placed_within : (index : ℕ) → (other place : ℕ) → updated places index (Some (length all)) other ≡ Some place
+      → place < length (all ++ [ sample ])
+  placed_within index other place is =
+      let longer = length-append all [ sample ] in
+      elim (updated_at places index (Some (length all)) other is) [
+        | inl (_, last) ↦ grind (last, longer)
+        | inr (_, before) ↦ omega (within other place before, longer)
+        ]
+
+  others : (index other : ℕ) → (other ≡ index → ⊥)
+      → sample_at (all ++ [ sample ]) (updated places index (Some (length all))) other ≡ sample_at all places other
+  others index other apart =
+      grind (updated_other places index (Some (length all)) other apart, still other)
+
+  there : (index : ℕ) → sample_at (all ++ [ sample ]) (updated places index (Some (length all))) index ≡ Some sample
+  there index = grind (updated_same places index (Some (length all)), at_end all sample)
+
+take_all : {A : Type 0} (list : List A) (n : ℕ) → length list ≤ n → take n list ≡ list
+take_all [] zero _ = refl
+take_all [] (suc n) _ = refl
+take_all (one ∷ rest) zero past = absurd (omega (past))
+take_all (one ∷ rest) (suc n) past = ap (λ it. one ∷ it) (take_all rest n (omega (past)))
+
+pub samples-impl-Samples-S-add-invariant_of-self {𝓁} : samples-impl-Samples-S-add-invariant_of-self-goal {𝓁}
+samples-impl-Samples-S-add-invariant_of-self generics known = record {
+  within = λ other place is.
+    let old = known.args.self.old in
+    let within = known.ranges.self-invariant.within in
+    elim known.if-place.branch [
+      | inl way ↦
+          let inside = placed_within old.all old.places known.args.sample within known.args.index other place
+                (grind (is, way.self-places-is, way.set.ensures.value, known.len-place.ensures.value)) in
+          grind (inside, known.push.ensures.value)
+      | inr way ↦
+          let before = within other place (grind (is, way.self-places-is)) in
+          omega (before, ap length known.push.ensures.value, length-append old.all [ known.args.sample ])
+      ];
+}
+
+pub samples-impl-Samples-S-add-returns-clause-there {𝓁} : samples-impl-Samples-S-add-returns-clause-there-goal {𝓁}
+samples-impl-Samples-S-add-returns-clause-there generics known few =
+    let old = known.args.self.old in
+    elim known.if-place.branch [
+      | inl way ↦
+          grind (there old.all old.places known.args.sample known.ranges.self-invariant.within known.args.index,
+            way.self-places-is, way.set.ensures.value, known.len-place.ensures.value, known.push.ensures.value,
+            known.end-self)
+      | inr way ↦ absurd (omega (few, way.if-place.is, known.len-place.ensures.value))
+      ]
+
+pub samples-impl-Samples-S-add-returns-clause-others {𝓁} : samples-impl-Samples-S-add-returns-clause-others-goal {𝓁}
+samples-impl-Samples-S-add-returns-clause-others generics known other apart =
+    let old = known.args.self.old in
+    let within = known.ranges.self-invariant.within in
+    elim known.if-place.branch [
+      | inl way ↦
+          grind (others old.all old.places known.args.sample within known.args.index other apart,
+            way.self-places-is, way.set.ensures.value, known.len-place.ensures.value, known.push.ensures.value,
+            known.end-self)
+      | inr way ↦
+          grind (still old.all old.places known.args.sample within other, way.self-places-is, known.push.ensures.value,
+            known.end-self)
+      ]
+
+pub samples-impl-Samples-S-add_words-returns-clause-lends {𝓁} : needs.samples-impl-Samples-S-add_words-returns-clause-lends-goal {𝓁}
+samples-impl-Samples-S-add_words-returns-clause-lends generics known =
+    let old = known.args.self.old.words in
+    let offset = known.len-offset.ensures.value in
+    let (added, _, longer) = known.resize.ensures.value in
+    let before : known.borrow-resize.new ≡ old ++ added =
+          grind (longer, take_all old (known.len-offset.result + known.args.count), offset) in
+    (offset,
+      grind (known.end-self, known.end-value, known.index.ensures.value, known.deref_mut.ensures.before,
+        known.deref_mut.ensures.after, before, whole_part old added known.len-offset.result offset))

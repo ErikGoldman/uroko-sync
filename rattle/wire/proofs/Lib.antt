@@ -1,10 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Acks
 pub mod Bits
 pub mod Fields
 pub mod Messages
 
+pub from Acks use
+    acks-write_acks-loop-i-init, acks-write_acks-loop-i-preserved, acks-write_acks-returns,
+    acks-read_acks-loop-input-preserved,
+    acks-read_acks-returns-in_err-read_number-2-clause-reads_back
 pub from Bits use
     bits-read_flag-returns-clause-reads_back, bits-read_number-cast-result, bits-read_number-returns-clause-fits,
     bits-read_number-returns-clause-reads_back, bits-read_number-returns-in_err-read_unsigned_bits-clause-reads_back
@@ -15,8 +20,9 @@ pub from Fields use
     network_id-write_network_id-returns
 pub from Messages use
     messages-bits_for-returns-clause-holds,
+    messages-bits_for-returns-clause-is,
     messages-impl-Protocol-max_packet_id-returns,
-    messages-impl-Protocol-update_header_bits-returns,
+    messages-impl-Protocol-update_header_bits-returns-clause-is,
     messages-read_text-returns-clause-reads_back,
     messages-read_text-returns-then-remaining_bits-count-clause-reads_back,
     messages-read_update_header-returns-clause-reads_back,

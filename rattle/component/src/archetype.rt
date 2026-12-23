@@ -3,6 +3,8 @@ use storage::Entity;
 
 use crate::{Components, Traits};
 
+ghost { from native.List use get_elem? };
+
 pub const MAX_ARCHETYPE_TAGS: usize = 64;
 /// One less than the bits of a word, since the tags take the first slot of a mask.
 pub const MAX_ARCHETYPE_COMPONENTS: usize = 63;
@@ -234,9 +236,21 @@ impl Archetype {
         &self.components
     }
 
+    /// The component at this place, which is one of the bits in a frame's mask.
+    pub fn component(&self, i: usize) -> Option<&ArchetypeComponent>
+        ensures there { specs.now_of result ≡ get_elem? self.now.components i }
+        ensures at { (place : _) → result ≡ Some place → get_elem? self.now.components i ≡ Some place.now }
+        ensures few { (place : _) → result ≡ Some place → i < 63 }
+        ensures listed { (place : _) → result ≡ Some place → i < length self.now.components }
+        ensures within { (place : _) → result ≡ Some place → specs.IsWithin self.now place.now }
+    {
+        if i < self.components.len() { Some(&self.components[i]) } else { None }
+    }
+
     /// How many words a frame of all its components has.
     pub fn words(&self) -> usize
         ensures { result ≡ self.now.words }
+        ensures few { result ≤ 18900 }
     {
         self.words
     }

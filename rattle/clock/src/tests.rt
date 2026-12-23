@@ -198,7 +198,7 @@ fn client_clock_caps_predicted_accumulator_backlog_when_configured() {
     assert!(clock.buffered_frame() == 8);
     assert!(clock.predicted_frame() == 15);
     assert!(is_about(clock.buffered_subframe(), 0.0));
-    assert!(is_about(clock.predicted_subframe(), 0.0));
+    assert!(is_about(clock.predicted_subframe().into(), 0.0));
     assert!(clock.stats().dropped_input_frames == 1);
 }
 

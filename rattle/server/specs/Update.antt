@@ -1,0 +1,73 @@
+-- The bits of one entity's update.
+
+from RattleGenerated.Prelude use Bool, List, [], length, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.component.specs use view_of
+from Rattle.component.types use codec-Frames as Frames, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.record.specs use data_of, update_start
+from Rattle.record.specs.Exchange use Baseline, SaysDelta, SaysWhole, Update
+from Rattle.record.types use DeltaFrom, Full, write-Sent as Sent
+from Rattle.server.types use update-About as About
+from Rattle.wire.specs use Buffer, append
+from Rattle.server.specs.Exchange use IsBasedOn
+from Rattle.server.specs.Frames use Pooled, frame_in
+from Rattle.record.specs use CanSendAll
+from Rattle.server.types use frames-FrameId as FrameId, frames-FramePool as FramePool, tracked-Tracked as Tracked
+from Rattle.codec.specs use mapped
+from std.Option use Option, none, some
+
+-- A codec's bits, which it writes for the frames of a value and of its baseline, as `Exchange` has them.
+abbrev pub encoded_at : (ℕ → Frames → Option (List ℕ) → List ℕ → List Bool) → (current baseline : ℕ) → ℕ → Option (List ℕ)
+    → List ℕ → List Bool
+encoded_at encoded current baseline index = encoded index (record { current = current; baseline = baseline })
+
+abbrev pub update_of : About → FrameView → Option Baseline → Update
+update_of about state base = record { frame = about.frame; state = data_of state; mask = about.mask; base = base }
+
+abbrev pub baseline_of : Sent → Baseline
+baseline_of known = record { frame = known.frame; state = data_of known.«data» }
+
+-- The tags are of the archetype.
+abbrev pub TagsFit : About → FrameView → Type 0
+TagsFit about state = state.tags < 2 ^ length about.archetype.now.tags
+
+-- The start of a whole update was written, and then what a reader takes for this one, whatever comes after it.
+abbrev pub WritesWhole : (portable : ℕ → List ℕ → Bool)
+    (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool) → About → FrameView → (old new : Buffer) → Type 0
+WritesWhole portable encoded about state old new =
+    (body : List Bool)
+    × (new ≡ append old (update_start about.width.bits about.archetype_bits about.wire_id about.frame (Full about.archetype_id) ++ body))
+    × (TagsFit about state → (rest : List Bool)
+      → SaysWhole portable encoded (length about.archetype.now.tags) about.archetype.now.components about.archetype.now.words
+          (update_of about state none) (body ++ rest))
+
+-- The same of an update that is relative to a baseline.
+abbrev pub WritesDelta : (portable : ℕ → List ℕ → Bool)
+    (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool) → About → FrameView → Sent → (old new : Buffer)
+    → Type 0
+WritesDelta portable encoded about state known old new =
+    (body : List Bool)
+    × (new ≡ append old (update_start about.width.bits about.archetype_bits about.wire_id about.frame (DeltaFrom known.frame) ++ body))
+    × (TagsFit about state → TagsFit about known.«data» → (rest : List Bool)
+      → SaysDelta portable encoded (length about.archetype.now.tags) about.archetype.now.components about.archetype.now.words
+          (update_of about state (some (baseline_of known))) (baseline_of known) (body ++ rest))
+
+abbrev pub Writes : (portable : ℕ → List ℕ → Bool)
+    (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool) → About → FrameView → Option Sent
+    → (old new : Buffer) → Type 0
+Writes portable encoded about state none old new =
+    state.present < 2 ^ length about.archetype.now.components → CanSendAll portable none state about.archetype.now.components
+    → WritesWhole portable encoded about state old new
+Writes portable encoded about state (some known) old new =
+    CanSendAll portable (some known.«data») state about.archetype.now.components → WritesDelta portable encoded about state known old new
+
+-- The update of the pooled frame with this id, which is of the frame that is sent, was written to an empty buffer, relative
+-- to the client's own baseline or whole, and with something after it, which is its cues. This is what `sends` takes in
+-- `Exchange`.
+abbrev pub Serializes : (portable : ℕ → List ℕ → Bool)
+    (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool) → FramePool → Tracked → (frame : ℕ) → FrameId
+    → Buffer → Type 0
+Serializes portable encoded pool tracked frame id new =
+    (about : About) × (it : Pooled) × (known : Option Sent) × (written : Buffer) × (cues : List Bool)
+    × (about.frame ≡ frame) × (about.mask ≡ tracked.component_mask) × (frame_in pool id ≡ some it) × (it.frame ≡ frame)
+    × IsBasedOn pool tracked it.state (mapped baseline_of known) × (new ≡ append written cues)
+    × Writes portable encoded about (view_of it.state) known (record { bits = []; cursor = 0 }) written

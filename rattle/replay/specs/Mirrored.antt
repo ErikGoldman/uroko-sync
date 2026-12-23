@@ -1,0 +1,50 @@
+-- What a player sees of a recording: the entities that the recorder saw.
+
+mod Mirrored where
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, ℕ, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.component.specs use mapped_some
+from Rattle.component.types use
+    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ArchetypeId as ArchetypeId,
+    archetype-ReplicateTag as ReplicateTag
+from Rattle.registry.specs use World, contains
+from Rattle.replay.specs.Entries use HasEntity, HeadFits, SaysWhatIs
+from Rattle.replay.specs.Records use Told
+from Rattle.replay.specs.Standing use IsNone
+from Rattle.replay.types use State, format-StateHead as StateHead, replayed-Replayed as Replayed
+from Rattle.server.types use slots-Slot as Slot
+from Rattle.storage.types use entity-Entity as Entity
+from native.List use get_elem?
+
+-- Playback has ids below 2 ^ 20, and the entity in a slot has the next number as its id.
+abbrev pub CanBeNamed : (slot : ℕ) → Type 0
+CanBeNamed slot = suc slot < 2 ^ 20
+
+-- The record is the state of the entity in this slot.
+abbrev pub IsStateOf : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool)
+    (words_in : ℕ → Entity → Option (List ℕ)) → World → List Slot → List Archetype → (slot : ℕ) → Told → Type 0
+IsStateOf encoded portable words_in world slots archetypes slot told =
+    (head : StateHead) × (entity : Entity) × (id : ArchetypeId) × (archetype : Archetype) × (told.0 ≡ State head)
+    × HasEntity slots archetypes slot entity id archetype × (head.id ≡ suc slot) × (head.archetype ≡ id.field-0) × HeadFits head
+    × SaysWhatIs encoded portable (λ index. words_in index entity) (λ it. contains world it entity) archetype head told.1
+
+-- `copy` has just the tags and components in `played` that `entity` has in `world`, each component as its codec restores it.
+abbrev pub IsCopy : (words_in words_played : ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ)
+    (world played : World) → Archetype → (entity copy : Entity) → Type 0
+IsCopy words_in words_played requantized world played archetype entity copy =
+    ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags place ≡ Some tag
+        → contains played tag.tag copy ≡ contains world tag.tag entity)
+    × ((place : ℕ) (component : ArchetypeComponent) → get_elem? archetype.components place ≡ Some component
+        → words_played component.index copy
+          ≡ cond (contains world component.id entity)
+              (mapped_some (requantized component.index) (words_in component.index entity)) None)
+
+-- The entity in this slot, if there is one, has a copy that stands for it.
+abbrev pub HasCopy : (words_in words_played : ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ)
+    (world played : World) → List Slot → List Archetype → List Replayed → (slot : ℕ) → Type 0
+HasCopy words_in words_played requantized world played slots archetypes entities slot =
+    (entity : Entity) (id : ArchetypeId) (archetype : Archetype) → HasEntity slots archetypes slot entity id archetype
+    → (one : Replayed) × (get_elem? entities (suc slot) ≡ Some one) × (IsNone one.entity → ⊥)
+      × IsCopy words_in words_played requantized world played archetype entity one.entity

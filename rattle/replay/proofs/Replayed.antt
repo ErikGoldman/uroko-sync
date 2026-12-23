@@ -10,9 +10,6 @@ from std.Path use ap, subst, sym, ◌∙◌
 use Rattle.replay.crate.needs as needs
 from Rattle.core.specs.Sequences.Slice use Gets
 from Rattle.replay.crate.proofs.Entries use inside
-from Rattle.replay.crate.proofs.Tagging use changed_contains, removed_out, tagged_in
-from Rattle.registry.specs.Lemmas.Merging use paired_distinct
-from Rattle.registry.specs.Lemmas.Worlds use found_at
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.component.specs use AreSized, IfSome
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
@@ -41,27 +38,12 @@ replayed-remove_absent-remove-requires generics known =
           ∙ known.element-components.is in
     at_bound sizes known.element-components.value.index (known.requires.unnamed-1 known.loop-i.i known.element-components.value found).0
 
-pub replayed-set_tag-returns-clause-sets {𝓁} : needs.replayed-set_tag-returns-clause-sets-goal {𝓁}
-replayed-set_tag-returns-clause-sets known was_alive = elim known.if-on.branch [
-  | inl way ↦
-      let changes = way.add_tag.ensures.when_alive was_alive in
-      changed_contains known.args.entity changes
-      ∙ grind (was_alive, tagged_in changes.old.entities known.args.entity, changes.holds) ∙ sym way.if-on.is
-  | inr way ↦
-      let changes = way.remove_by_id.ensures.when_alive was_alive in
-      let (at, _) = found_at known.args.registry.old known.args.tag changes.old changes.found in
-      let paired = known.show_valid.ensures.paired known.args.tag.index changes.old at in
-      let distinct = paired_distinct changes.old.entities changes.old.values paired in
-      changed_contains known.args.entity changes
-      ∙ grind (removed_out changes.old.entities known.args.entity false distinct, changes.holds) ∙ sym way.if-on.is
-  ]
-
 -- What `get` promises, once its result is known.
-gets_some : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} {it : A} → result ≡ Some it
+pub gets_some : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} {it : A} → result ≡ Some it
     → Gets Fits Picks result → Fits × Picks it
 gets_some {A} {Fits} {Picks} is gets = subst (Gets Fits Picks) is gets
 
-gets_none : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} → result ≡ None
+pub gets_none : {A : Type 0} {Fits : Type 0} {Picks : A → Type 0} {result : Option A} → result ≡ None
     → Gets Fits Picks result → Fits → ⊥
 gets_none {A} {Fits} {Picks} is gets = subst (Gets Fits Picks) is gets
 

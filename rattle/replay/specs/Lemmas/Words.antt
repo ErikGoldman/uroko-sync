@@ -1,0 +1,31 @@
+-- Looking up the words of an entry by its place.
+
+mod Words where
+
+from Prim.Native.Nat use pred, suc, zero
+from RattleGenerated.Prelude use List, None, Some, [], eqb, false, refl, ℕ, ◌≡◌, ◌∷◌
+from Rattle.replay.specs use Entry, PlacesApart, words_at
+from native.List use get_elem?
+from std.Path use ap
+
+-- The entry at a place is the one that `words_at` finds there, since no other has that place.
+pub words_at_found : (entries : List Entry) → PlacesApart entries → (k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry
+    → words_at entries entry.0 ≡ Some entry.2
+words_at_found [] _ k entry found = absurd (grind only found)
+words_at_found (first ∷ rest) apart zero entry found =
+    let same : first ≡ entry = grind only found in
+    grind (same)
+words_at_found (first ∷ rest) apart (suc k) entry found =
+    let apart_rest : PlacesApart rest = λ i j one other at_i at_j same. ap pred (apart (suc i) (suc j) one other at_i at_j same) in
+    let apart_first : first.0 ≡ entry.0 → ⊥ = λ same. absurd {A = ⊥} (omega only (apart zero (suc k) first entry refl found same)) in
+    let not_first : eqb first.0 entry.0 ≡ false = grind (apart_first) in
+    grind (not_first, words_at_found rest apart_rest k entry found)
+
+-- No entry has this place, so `words_at` finds nothing.
+pub words_at_none : (entries : List Entry) (place : ℕ)
+    → ((k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry → entry.0 ≡ place → ⊥) → words_at entries place ≡ None
+words_at_none [] _ _ = refl
+words_at_none (first ∷ rest) place none =
+    let apart_first : first.0 ≡ place → ⊥ = λ same. none zero first refl same in
+    let not_first : eqb first.0 place ≡ false = grind (apart_first) in
+    grind (not_first, words_at_none rest place (λ k entry at same. none (suc k) entry at same))

@@ -1,0 +1,286 @@
+-- Applying a frame's states one after another: each entity gets its own, and keeps it while the others get theirs.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Told ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, Ok, Option, Result, Some, [], drop, inl, inr, length, None, refl, ℕ, ◌%◌,
+    ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.codec.types use error-DecodeError as DecodeError
+from Rattle.component.specs use Each
+from Rattle.component.types use
+    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ReplicateTag as ReplicateTag
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.proofs.Entries use drop_at
+from Rattle.registry.specs use IsUser, World, contains
+from Rattle.registry.specs.Lemmas.Worlds use one_alive
+from Rattle.replay.crate.proofs.Recorded use none_left
+from Rattle.replay.specs use CanBeTold, CoversPresent, Entry, HasStandIn, HasState, IsNone, PlacesApart, Readable,
+    RecordFits, Told, entries_bits, record_bits, told_bits
+from Rattle.replay.types use
+    Destroyed, State, format-Record as Record, format-StateHead as StateHead, replayed-Replayed as Replayed
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.wire.specs use Buffer, ReadsBack, unread
+from native.List use get_elem?
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+append_told : (encoded : ℕ → List ℕ → List Bool) (told : Told) (after rest : List Bool)
+    → (record_bits told.0 ++ entries_bits encoded told.1 ++ after) ++ rest
+      ≡ record_bits told.0 ++ (entries_bits encoded told.1 ++ (after ++ rest))
+append_told encoded told after rest =
+    append_assoc (record_bits told.0 ++ entries_bits encoded told.1) after rest
+    ∙ append_assoc (record_bits told.0) (entries_bits encoded told.1) (after ++ rest)
+
+-- The next record's bits are followed by its entries' and then by those of the records after it.
+next_told : (encoded : ℕ → List ℕ → List Bool) (tolds : List Told) (rest : List Bool) (k : ℕ) (told : Told)
+    → get_elem? tolds k ≡ Some told
+    → told_bits encoded (drop k tolds) ++ rest
+      ≡ record_bits told.0 ++ (entries_bits encoded told.1 ++ (told_bits encoded (drop (suc k) tolds) ++ rest))
+next_told encoded tolds rest k told found =
+    let after = told_bits encoded (drop (suc k) tolds) in
+    ap (λ it. told_bits encoded it ++ rest) (drop_at tolds k told found)
+    ∙ append_told encoded told after rest
+
+-- An entity keeps the state that it was given if what changes leaves its tags and components.
+kept_state : (words_in : World → ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ) (old new : World)
+    (archetypes : List Archetype) (entities : List Replayed) (what : Record) (entries : List Entry)
+    → ((head : StateHead) (archetype : Archetype) (one : Replayed) → what ≡ State head
+        → get_elem? archetypes head.archetype ≡ Some archetype → get_elem? entities head.id ≡ Some one
+        → ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags place ≡ Some tag
+            → contains new tag.tag one.entity ≡ contains old tag.tag one.entity)
+          × ((place : ℕ) (component : ArchetypeComponent) → get_elem? archetype.components place ≡ Some component
+            → words_in new component.index one.entity ≡ words_in old component.index one.entity))
+    → HasState (words_in old) requantized old archetypes entities (what, entries)
+    → HasState (words_in new) requantized new archetypes entities (what, entries)
+kept_state words_in requantized old new archetypes entities (Destroyed _) entries same had = tt
+kept_state words_in requantized old new archetypes entities (State head) entries same had =
+    λ archetype one at_archetype at_one.
+    let (tags, words) = had archetype one at_archetype at_one in
+    let (same_tags, same_words) = same head archetype one refl at_archetype at_one in
+    (λ place tag found. same_tags place tag found ∙ tags place tag found,
+      λ place component found. same_words place component found ∙ words place component found)
+
+-- Reading the next record gives it, and leaves its entries and the records after it.
+pub read_next : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (archetypes : List Archetype) (tolds : List Told)
+    (rest : List Bool) (k : ℕ) (old new : Buffer) (result : Result Record DecodeError)
+    → Each (CanBeTold encoded portable archetypes) tolds → k < length tolds → unread old ≡ told_bits encoded (drop k tolds) ++ rest
+    → ReadsBack record_bits RecordFits old new result
+    → (told : Told) × (get_elem? tolds k ≡ Some told) × (result ≡ Ok told.0)
+      × (unread new ≡ entries_bits encoded told.1 ++ (told_bits encoded (drop (suc k) tolds) ++ rest))
+read_next encoded portable archetypes tolds rest k old new result can below left reads =
+    let (told, found) = has_some tolds k below in
+    let (ok, after) = reads told.0 _ (can k told found).0 (left ∙ next_told encoded tolds rest k told found) in
+    (told, found, ok, after)
+
+-- What `apply_state` asks for, of a record that is a state.
+abbrev pub IsReady : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) → List Archetype → List Replayed → StateHead
+    → List Entry → Type 0
+IsReady encoded portable archetypes entities head entries =
+    (archetype : Archetype) × (one : Replayed) × (get_elem? archetypes head.archetype ≡ Some archetype)
+    × (get_elem? entities head.id ≡ Some one) × (IsNone one.entity → ⊥) × (length entries ≡ head.components)
+    × Readable encoded portable archetype.components entries × PlacesApart entries
+    × CoversPresent archetype.components head.present entries
+
+pub ready : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (archetypes : List Archetype)
+    (entities : List Replayed) (what : Record) (entries : List Entry) (head : StateHead) → what ≡ State head
+    → CanBeTold encoded portable archetypes (what, entries) → HasStandIn entities (what, entries)
+    → IsReady encoded portable archetypes entities head entries
+ready encoded portable archetypes entities (Destroyed id) entries head is can has = absurd (cc is)
+ready encoded portable archetypes entities (State it) entries head is (_, (archetype, at_archetype, count, readable, apart, covers)) (one, at_one, some) =
+    let same : it ≡ head = cc is in
+    subst (λ (it : StateHead). IsReady encoded portable archetypes entities it entries) same
+      (archetype, one, at_archetype, at_one, some, count, readable, apart, covers)
+
+stands_in : (entities : List Replayed) (what : Record) (entries : List Entry) (head : StateHead) (one : Replayed) → what ≡ State head
+    → HasStandIn entities (what, entries) → get_elem? entities head.id ≡ Some one → IsNone one.entity → ⊥
+stands_in entities (Destroyed id) entries head one is has at_one = absurd (cc is)
+stands_in entities (State it) entries head one is (other, at_other, some) at_one =
+    λ none.
+    let same : other ≡ one = grind (is, at_other, at_one) in
+    some (ap (λ it. it.entity) same ∙ none)
+
+-- A record of a destroyed entity has no entries and says nothing of what any entity has.
+pub of_gone : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (archetypes : List Archetype) (entities : List Replayed)
+    (words_in : World → ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ) (world : World)
+    (what : Record) (entries : List Entry) (id : ℕ) → what ≡ Destroyed id → CanBeTold encoded portable archetypes (what, entries)
+    → (entries ≡ []) × HasState (words_in world) requantized world archetypes entities (what, entries)
+of_gone encoded portable archetypes entities words_in requantized world (Destroyed _) entries id is (_, alone) = (alone, tt)
+of_gone encoded portable archetypes entities words_in requantized world (State _) entries id is can = absurd (cc is)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub replayed-impl-ReplayedEntities-apply_states-loop-_done-preserved :
+      needs.replayed-impl-ReplayedEntities-apply_states-loop-_done-preserved-goal {𝓁}
+  replayed-impl-ReplayedEntities-apply_states-loop-_done-preserved generics known =
+      let k = known.loop-_done._done in
+      let ((users, places, alive_as), so_far) = known.loop-_done.invariant in
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+      let portable = generics.C-Components.portable codecs in
+      let archetypes = known.args.schema.now.archetypes in
+      let entities = known.args.self.old.entities in
+      let words_in : World → ℕ → Entity → Option (List ℕ) = generics.C-Components.words_in codecs known.this-call.ends in
+      let requantized = generics.C-Components.requantized codecs in
+      let next : (k + 1) % 2 ^ 32 ≡ suc k = omega (known.loop-_done-test.is, known.ranges-value-field-0) in
+      let before = known.loop-_done.registry in
+      elim known.after-try-read_record.branch [
+        | inl way ↦
+            let after = way.borrow-apply_state-in-State-2.new in
+            let applies = way.apply_state.ensures in
+            let head = way.in-State.field-0 in
+            ((λ entity is_user. subst (λ it. IsUser it entity) (sym way.registry-is) (applies.users entity (users entity is_user)),
+                ap (λ it. it.entities) way.self-is ∙ applies.places ∙ places,
+                ap (λ it. it.entities) way.registry-is ∙ applies.entities ∙ alive_as),
+              λ tolds rest can has apart few stands ids_apart tags_outside initial.
+                let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+                let (left, all) = so_far tolds rest can has apart few stands ids_apart tags_outside initial in
+                let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+                let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input known.borrow-read_record.new
+              known.read_record.result can below left
+                      known.read_record.ensures.reads_back in
+                let is : told.0 ≡ State head = cc (sym ok ∙ known.in_ok-read_record.is, way.in-State.is) in
+                let (archetype, one, at_archetype, at_one, some, count, readable, entries_apart, covers) =
+                      ready encoded portable archetypes entities told.0 told.1 head is (can k told found) (has k told found) in
+                let at_one_now : get_elem? known.loop-_done.self.entities head.id ≡ Some one =
+                      ap (λ it. get_elem? it head.id) places ∙ at_one in
+                let lives = (users one.entity (stands.users head.id one at_one some)).0 in
+                let (_, unread_after, tags_are, words_are) = applies.reads_back archetype one told.1 _ at_archetype at_one_now some
+                      lives count readable entries_apart covers unread_now in
+                let given : HasState (words_in after) requantized after archetypes entities (State head, told.1) =
+                      λ archetype' one' at_archetype' at_one'.
+                        let same_archetype : archetype ≡ archetype' = grind only (at_archetype, at_archetype') in
+                        let same_one : one ≡ one' = grind only (at_one, at_one') in
+                        (λ place tag at_tag.
+                            ap (λ (it : Replayed). contains after tag.tag it.entity) (sym same_one)
+                            ∙ tags_are place tag
+                                (subst (λ (it : Archetype). get_elem? it.tags place ≡ Some tag) (sym same_archetype) at_tag),
+                          λ place component at_component.
+                            ap (λ (it : Replayed). words_in after component.index it.entity) (sym same_one)
+                            ∙ words_are place component
+                                (subst (λ (it : Archetype). get_elem? it.components place ≡ Some component) (sym same_archetype)
+                                  at_component)) in
+                let kept : (at : ℕ) (earlier : Told) → at < k → get_elem? tolds at ≡ Some earlier
+                      → HasState (words_in after) requantized after archetypes entities earlier =
+                      λ at earlier sooner at_earlier.
+                        kept_state words_in requantized before after archetypes entities earlier.0 earlier.1
+                          (λ its_head its_archetype its_one its at_its_archetype at_its_one.
+                            let its_some = stands_in entities earlier.0 earlier.1 its_head its_one its (has at earlier at_earlier) at_its_one in
+                            let its_lives = (users its_one.entity (stands.users its_head.id its_one at_its_one its_some)).0 in
+                            let differs : its_one.entity.index ≡ one.entity.index → ⊥ =
+                                  λ same.
+                                    let same_id = stands.apart its_head.id head.id its_one one at_its_one at_one its_some
+                                          (one_alive before.entities.entities its_one.entity one.entity same its_lives lives) in
+                                    absurd (omega only (sooner,
+                                      apart at k earlier told its_head head at_earlier found its is same_id)) in
+                            (λ place tag at_tag.
+                                applies.beside_tags one at_one_now some its_one.entity tag.tag differs
+                                  (λ index id at_id same. tags_outside its_head.archetype its_archetype at_its_archetype place index tag id
+                                    at_tag at_id (sym same)),
+                              λ place component at_component.
+                                applies.beside archetype one at_archetype at_one_now some
+                                  (tags_outside head.archetype archetype at_archetype) ids_apart its_one.entity differs component.index
+                                  component.id
+                                  (known.ranges.schema-invariant.of_components its_head.archetype its_archetype at_its_archetype place
+                                    component at_component).0))
+                          (all at earlier sooner at_earlier) in
+                (ap unread way.input-is ∙ unread_after ∙ ap (λ n. told_bits encoded (drop n tolds) ++ rest) (sym next),
+                  λ at it below_next at_it.
+                    subst (λ world. HasState (words_in world) requantized world archetypes entities it) (sym way.registry-is)
+                      (let cases : (at < k) ⊎ (at ≡ k) = omega only (below_next, next) in
+                       elim cases [
+                         | inl sooner ↦ kept at it sooner at_it
+                         | inr here ↦
+                             let same : told ≡ it = grind only (found, at_it, here) in
+                             subst (HasState (words_in after) requantized after archetypes entities) same
+                               (subst (λ what. HasState (words_in after) requantized after archetypes entities (what, told.1)) (sym is) given)
+                         ])))
+        | inr way ↦
+            ((λ entity is_user. subst (λ it. IsUser it entity) (sym way.registry-is) (users entity is_user),
+                ap (λ it. it.entities) way.self-is ∙ places, ap (λ it. it.entities) way.registry-is ∙ alive_as),
+              λ tolds rest can has apart few stands ids_apart tags_outside initial.
+                let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+                let (left, all) = so_far tolds rest can has apart few stands ids_apart tags_outside initial in
+                let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+                let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input
+                      known.borrow-read_record.new known.read_record.result can below left known.read_record.ensures.reads_back in
+                let is : told.0 ≡ Destroyed way.in-Destroyed.id = cc (sym ok ∙ known.in_ok-read_record.is, way.in-Destroyed.is) in
+                let (alone, nothing) = of_gone encoded portable archetypes entities words_in requantized before told.0 told.1
+                      way.in-Destroyed.id is (can k told found) in
+                (ap unread way.input-is ∙ unread_now
+                    ∙ ap (λ it. entries_bits encoded it ++ (told_bits encoded (drop (suc k) tolds) ++ rest)) alone
+                    ∙ ap (λ n. told_bits encoded (drop n tolds) ++ rest) (sym next),
+                  λ at it below_next at_it.
+                    subst (λ world. HasState (words_in world) requantized world archetypes entities it) (sym way.registry-is)
+                      (let cases : (at < k) ⊎ (at ≡ k) = omega only (below_next, next) in
+                       elim cases [
+                         | inl sooner ↦ all at it sooner at_it
+                         | inr here ↦
+                             let same : told ≡ it = grind only (found, at_it, here) in
+                             subst (HasState (words_in before) requantized before archetypes entities) same nothing
+                         ])))
+        ]
+
+  pub replayed-impl-ReplayedEntities-apply_states-returns-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-apply_states-returns-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-apply_states-returns-clause-reads_back generics known tolds rest can has apart few stands ids_apart tags_outside initial =
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+      let portable = generics.C-Components.portable codecs in
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (left, all) = known.loop-_done.invariant.1 tolds rest can has apart few stands ids_apart tags_outside initial in
+      let done : length tolds ≤ known.loop-_done._done = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      (refl,
+        ap unread known.end-input ∙ left ∙ ap (λ it. told_bits encoded it ++ rest) (none_left tolds known.loop-_done._done done),
+        λ at told found.
+          subst (λ world. HasState (generics.C-Components.words_in codecs known.this-call.ends world)
+              (generics.C-Components.requantized codecs) world known.args.schema.now.archetypes known.args.self.old.entities told)
+            (sym known.end-registry) (all at told (omega only (at_bound tolds at found, done)) found))
+
+  pub replayed-impl-ReplayedEntities-apply_states-returns-in_err-apply_state-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-apply_states-returns-in_err-apply_state-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-apply_states-returns-in_err-apply_state-clause-reads_back generics known
+      tolds rest can has apart few stands ids_apart tags_outside initial =
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+      let portable = generics.C-Components.portable codecs in
+      let archetypes = known.args.schema.now.archetypes in
+      let k = known.loop-_done._done in
+      let ((users, places, _), so_far) = known.loop-_done.invariant in
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (left, _) = so_far tolds rest can has apart few stands ids_apart tags_outside initial in
+      let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      let (told, found, ok, after) = read_next encoded portable archetypes tolds rest k known.loop-_done.input known.borrow-read_record.new
+              known.read_record.result can below left
+            known.read_record.ensures.reads_back in
+      let head = known.in-State.field-0 in
+      let is : told.0 ≡ State head = cc (sym ok ∙ known.in_ok-read_record.is, known.in-State.is) in
+      let (archetype, one, at_archetype, at_one, some, count, readable, entries_apart, covers) =
+            ready encoded portable archetypes known.args.self.old.entities told.0 told.1 head is (can k told found) (has k told found) in
+      let at_one_now : get_elem? known.loop-_done.self.entities head.id ≡ Some one =
+            ap (λ it. get_elem? it head.id) places ∙ at_one in
+      let (applied, _, _, _) = known.apply_state.ensures.reads_back archetype one told.1 _ at_archetype at_one_now some
+            (users one.entity (stands.users head.id one at_one some)).0 count readable entries_apart covers after in
+      absurd (cc (sym known.in_err-apply_state.is ∙ applied))
+
+  pub replayed-impl-ReplayedEntities-apply_states-returns-in_err-read_record-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-apply_states-returns-in_err-read_record-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-apply_states-returns-in_err-read_record-clause-reads_back generics known
+      tolds rest can has apart few stands ids_apart tags_outside initial =
+      let codecs = known.args.schema.now.components in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index known.args.frames None in
+      let portable = generics.C-Components.portable codecs in
+      let archetypes = known.args.schema.now.archetypes in
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (left, _) = known.loop-_done.invariant.1 tolds rest can has apart few stands ids_apart tags_outside initial in
+      let below : known.loop-_done._done < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      let (_, _, ok, _) = read_next encoded portable archetypes tolds rest known.loop-_done._done known.loop-_done.input
+            known.borrow-read_record.new known.read_record.result can below left
+            known.read_record.ensures.reads_back in
+      absurd (cc (sym known.in_err-read_record.is ∙ ok))

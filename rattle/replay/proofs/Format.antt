@@ -45,7 +45,7 @@ format-read_mask-returns-clause-reads_back known mask rest small is =
     (ap Ok (same_ok known.in_ok-read_unsigned_bits.field-0 mask known.in_ok-read_unsigned_bits.is is_ok), left)
 
 -- A component head read off the front of what `write_component` wrote leaves its value and the rest unread.
-head_read : (old new : Buffer) (result : Result ComponentHead DecodeError)
+pub head_read : (old new : Buffer) (result : Result ComponentHead DecodeError)
     → ReadsBack component_head_bits ComponentHeadFits old new result
     → ((head : ComponentHead) → result ≡ Ok head → new.cursor ≤ length new.bits)
     → (index : ℕ) (bits rest : List Bool) → index < 2 ^ 16 → length bits < 2 ^ 16

@@ -1,0 +1,735 @@
+-- What the client's contracts say of archetypes, options and entities.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Err, List, [], ◌++◌, None, Ok, Result, Some, length, max, min, ◌∷◌, ℕ, ⊤, ◌%◌, ◌*◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.client.types use options-ClientOptions as ClientOptions
+pub from Rattle.component.specs use
+    AreInverse, AreOf, AreSized, IfSome, IsSize, IsWithin, KeptOutside, no_position, now_of, test_bit
+pub from Rattle.record.specs use part
+pub from Rattle.record.specs.Exchange use ReadsDelta, ReadsWhole, SaysDelta, SaysWhole
+pub from Rattle.wire.specs use acks, append, message, unread
+pub from Rattle.schema.specs use IsInput, frames_of, input_of, input_packet, inputs_bits, previous
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ArchetypeId as ArchetypeId,
+    archetype-ReplicateTag as ReplicateTag
+pub from Rattle.registry.specs use Creates, IsRegistry, destroys
+from Rattle.registry.specs use World, alive, contains
+from native.List use drop, get_elem?, take
+from Rattle.record.types use cues-ReceivedCue as ReceivedCue
+from Rattle.cue.types use codec-Played as Played
+from RattleIeee.Float use Float
+pub from Rattle.client.types use replica-Replica as Replica
+from Rattle.client.types use
+    options-RollbackScope as RollbackScope, prediction-Corrected as Corrected, All, Affected,
+    host-Connection as Connection, link-Link as Link, entities-Entities as Entities, names-Identity as Identity,
+    names-LocalSlot as LocalSlot, names-Names as Names, names-ReceivedReferences as ReceivedReferences, names-Wire
+    as Wire, members-Members as Members, replica-Following as Following, replica-Received as Received,
+    predicted-Displayed as Displayed, replica-StateOf as StateOf, replica-PlayedCue as PlayedCue, ring-Kept as Kept,
+    ring-Ring as Ring, ring-Written as Written, Snap, Buffered,
+    Predicted
+pub from Rattle.component.specs use is_some
+pub from Rattle.component.specs use Entity
+from Rattle.component.specs use EntityReference, network_id, row, wire_id_of
+from Rattle.component.types use codec-Frames as Frames, frame-FrameData as FrameData, frame-FrameView as FrameView
+from Rattle.std.specs.Collections.Hashed use Map, lookup
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- A component of the archetype has its words, and those of its error, among the archetype's, and as many as the
+-- schema's codec for it has.
+abbrev pub IsPlace : (sizes error_sizes : List ℕ) → Archetype → ArchetypeComponent → Type 0
+IsPlace sizes error_sizes archetype place =
+    IsWithin archetype place × (get_elem? sizes place.index ≡ Some place.words)
+    × (get_elem? error_sizes place.index ≡ Some place.traits.error_words)
+
+-- An MTU of 2^61 bytes or more counts as unlimited.
+abbrev pub mtu_bits : ℕ → ℕ
+mtu_bits bytes = min (bytes * 8) (2 ^ 64 - 1)
+
+-- A packet has room for its message, the count of acknowledgements (8 bits together), and one acknowledgement.
+abbrev pub HasRoomForAcks : ClientOptions → Type 0
+HasRoomForAcks options = 8 + options.protocol.packet_id_bits ≤ mtu_bits options.mtu_bytes
+
+-- ---- Lists of members
+
+abbrev pub is_member : Members → ℕ → Bool
+is_member it n = is_some (it.places n)
+
+abbrev pub SameMembersBut : (member : ℕ) (old new : Members) → Type 0
+SameMembersBut member old new = (other : ℕ) → (other ≡ member → ⊥) → is_member new other ≡ is_member old other
+
+-- ---- What the client calls the entities that an update refers to
+
+-- A replica's index while there is none.
+abbrev pub no_index : ℕ
+no_index = 2 ^ 32 - 1
+
+abbrev pub unused_wire : Wire
+unused_wire = record { version = 0; index = no_index; destroyed = 0 }
+
+-- The entry of a wire id, which is unused past those that are kept.
+abbrev pub wire_in : List Wire → ℕ → Wire
+wire_in wires wire_id = elim (get_elem? wires wire_id) [ | some wire ↦ wire | none ↦ unused_wire ]
+
+abbrev pub wire_at : Names → ℕ → Wire
+wire_at names wire_id = wire_in names.wires wire_id
+
+-- How often a wire id was used, counting the entity that has it now, or that will next. An unused one's entry has 0.
+abbrev pub version_of : Names → ℕ → ℕ
+version_of names wire_id = max 1 (wire_at names wire_id).version
+
+-- What the client calls the entity that has a wire id now: 0 for an id out of range.
+abbrev pub id_of_wire : Names → (client wire_id : ℕ) → ℕ
+id_of_wire names client wire_id =
+    cond (eqb wire_id 0 || leb (2 ^ 20) wire_id) 0
+      (network_id (cond (eqb client 255) 0 client) wire_id (version_of names wire_id))
+
+-- What a list of places, of which some are empty, has at an index.
+abbrev pub filled_at : {A : Type 0} → List (Option A) → ℕ → Option A
+filled_at places index = elim (get_elem? places index) [ | some place ↦ place | none ↦ none ]
+
+abbrev pub identity_at : Names → ℕ → Option Identity
+identity_at names index = filled_at names.identities index
+
+abbrev pub has_id : Names → (index id : ℕ) → Bool
+has_id names index id = elim (identity_at names index) [ | some who ↦ eqb who.id id | none ↦ false ]
+
+-- The index of an entity: the one that its wire id stands for, or one that the server destroyed and that is still
+-- shown.
+abbrev pub found : Names → ℕ → Option ℕ
+found names id =
+    let index : ℕ = (wire_at names (wire_id_of id)).index in
+    cond (not (eqb index no_index) && has_id names index id) (some index) (lookup names.outlived (eqb id))
+
+abbrev pub local_of : Names → ℕ → Option Entity
+local_of names index = elim (identity_at names index) [ | some who ↦ who.local | none ↦ none ]
+
+abbrev pub resolved : ReceivedReferences → ℕ → EntityReference
+resolved it wire_id =
+    let id : ℕ = id_of_wire it.names.now it.client wire_id in
+    let entity : Option Entity =
+      elim (found it.names.now id) [ | some index ↦ local_of it.names.now index | none ↦ none ] in
+    record {
+      entity = elim entity [ | some local ↦ local | none ↦ record { version = 0; index = 0 } ];
+      network_id = id;
+    }
+
+-- ---- Every name leads to an entity that has it
+
+-- `who` is the entity with the index.
+abbrev pub IsNamed : List (Option Identity) → (index : ℕ) → Identity → Type 0
+IsNamed identities index who = get_elem? identities index ≡ Some (Some who)
+
+-- If a wire id leads anywhere, it is to an entity that has it.
+abbrev pub IsLeadTo : List (Option Identity) → (wire_id : ℕ) → Wire → Type 0
+IsLeadTo identities wire_id wire =
+    (wire.index ≡ no_index → ⊥) → (who : Identity) × IsNamed identities wire.index who × (wire_id_of who.id ≡ wire_id)
+
+abbrev pub WiresLead : List (Option Identity) → List Wire → Type 0
+WiresLead identities wires = (wire_id : ℕ) → IsLeadTo identities wire_id (wire_in wires wire_id)
+
+abbrev pub OutlivedLead : List (Option Identity) → Map ℕ ℕ → Type 0
+OutlivedLead identities outlived =
+    (id index : ℕ) → lookup outlived (eqb id) ≡ Some index
+    → (who : Identity) × IsNamed identities index who × (who.id ≡ id)
+
+abbrev pub Forgets : (key : ℕ) (old new : Map ℕ ℕ) → Type 0
+Forgets key old new = (id : ℕ) → lookup new (eqb id) ≡ cond (eqb key id) None (lookup old (eqb id))
+
+-- A local entity's place leads to the entity that it stands for, unless it leads nowhere.
+abbrev pub LocalsLead : List (Option Identity) → List LocalSlot → Type 0
+LocalsLead identities by_local =
+    (place : ℕ) (slot : LocalSlot) → get_elem? by_local place ≡ Some slot → (slot.index ≡ no_index → ⊥)
+    → IsNamed identities slot.index (record { id = slot.id; local = Some slot.entity }) × (slot.entity.index ≡ place)
+
+-- A slot that leads anywhere was there before.
+abbrev pub LeadsNoFurther : (old new : List LocalSlot) → Type 0
+LeadsNoFurther old new =
+    (place : ℕ) (slot : LocalSlot) → get_elem? new place ≡ Some slot → (slot.index ≡ no_index → ⊥)
+    → get_elem? old place ≡ Some slot
+
+-- The free indices are different ones that no entity has.
+abbrev pub AreVacant : List (Option Identity) → List ℕ → Type 0
+AreVacant identities free =
+    ((place index : ℕ) → get_elem? free place ≡ Some index → get_elem? identities index ≡ Some None)
+    × ((one other index : ℕ) → get_elem? free one ≡ Some index → get_elem? free other ≡ Some index → one ≡ other)
+
+abbrev pub HasId : Names → (index id : ℕ) → Type 0
+HasId names index id = (who : Identity) × (identity_at names index ≡ Some who) × (who.id ≡ id)
+
+abbrev pub HasWire : Names → (index wire_id : ℕ) → Type 0
+HasWire names index wire_id = (who : Identity) × (identity_at names index ≡ Some who) × (wire_id_of who.id ≡ wire_id)
+
+-- No name leads from this local entity.
+abbrev pub IsUnnamed : List LocalSlot → Entity → Type 0
+IsUnnamed by_local entity =
+    (slot : LocalSlot) → get_elem? by_local entity.index ≡ Some slot → (slot.index ≡ no_index → ⊥)
+    → slot.entity ≡ entity → ⊥
+
+abbrev pub SameIdentitiesBut : ℕ → (old new : Names) → Type 0
+SameIdentitiesBut index old new = (other : ℕ) → (other ≡ index → ⊥) → identity_at new other ≡ identity_at old other
+
+-- The same indices have entities.
+abbrev pub SameThere : (old new : Names) → Type 0
+SameThere old new = (index : ℕ) → is_some (identity_at new index) ≡ is_some (identity_at old index)
+
+abbrev pub SameButWires : (old new : Names) → Type 0
+SameButWires old new =
+    (new.identities ≡ old.identities) × (new.free ≡ old.free) × (new.outlived ≡ old.outlived)
+    × (new.by_local ≡ old.by_local)
+
+-- The index was unused, and is the next one if it is new.
+abbrev pub IsNewIndex : (old new : Names) → (index : ℕ) → Type 0
+IsNewIndex old new index =
+    ((index < length old.identities) × (length new.identities ≡ length old.identities))
+    ⊎ ((index ≡ length old.identities) × (length new.identities ≡ length old.identities + 1))
+
+abbrev pub Adds : (old new : Names) → (index id : ℕ) → Type 0
+Adds old new index id =
+    (identity_at old index ≡ None) × (identity_at new index ≡ Some (record { id = id; local = None }))
+    × SameIdentitiesBut index old new × IsNewIndex old new index
+
+abbrev pub TakesVacant : (old new : Names) → (index : ℕ) → Type 0
+TakesVacant old new index =
+    (get_elem? new.identities index ≡ Some None) × ((place : ℕ) → get_elem? new.free place ≡ Some index → ⊥)
+    × (identity_at old index ≡ None) × SameIdentitiesBut index old new × IsNewIndex old new index
+
+abbrev pub ClearsLocal : ℕ → (old new : Names) → Type 0
+ClearsLocal index old new =
+    (local_of new index ≡ None) × SameThere old new × SameIdentitiesBut index old new
+    × (length new.identities ≡ length old.identities) × (new.wires ≡ old.wires) × (new.outlived ≡ old.outlived)
+    × (new.free ≡ old.free)
+    × ((who : Identity) → identity_at old index ≡ Some who
+        → identity_at new index ≡ Some (record { id = who.id; local = None }))
+
+abbrev pub replica_at : {V : Type 0} → Entities V → ℕ → Option (Replica V)
+replica_at entities index = filled_at entities.replicas index
+
+-- There is a replica for each entity that has a name, and for no other index.
+abbrev pub ArePaired : {V : Type 0} → Names → List (Option (Replica V)) → Type 0
+ArePaired names replicas =
+    (length replicas ≡ length names.identities)
+    × ((index : ℕ) → is_some (filled_at replicas index) ≡ is_some (identity_at names index))
+
+abbrev pub AreThere : {V : Type 0} → List (Option (Replica V)) → Members → Type 0
+AreThere replicas list = (index : ℕ) → is_member list index ≡ true → is_some (filled_at replicas index) ≡ true
+
+-- The local entity of the one with this index, while it is alive.
+abbrev pub shown_in : {V : Type 0} → Entities V → World → (index : ℕ) → Option Entity
+shown_in entities world index = elim (local_of entities.names index) [
+  | some entity ↦ cond (alive world entity) (some entity) none
+  | none ↦ none
+  ]
+
+-- The frame that an entity has to go back to, or 0.
+abbrev pub rollback_in : {V : Type 0} → Entities V → ℕ → ℕ
+rollback_in entities index = elim (replica_at entities index) [
+  | some replica ↦ elim replica.following [ | Snap ↦ 0 | Buffered _ ↦ 0 | Predicted it ↦ it.rollback ]
+  | none ↦ 0
+  ]
+
+-- No entity among the first `count` that are to be corrected has to go back further than to this frame.
+abbrev pub GoesBackFor : {V : Type 0} → Entities V → (count frame : ℕ) → Type 0
+GoesBackFor entities count frame =
+    (place index : ℕ) → place < count → get_elem? entities.to_correct.members place ≡ Some index
+    → frame ≤ rollback_in entities index
+
+-- The earliest of the frames that the first `count` have to go back to, once there is one.
+abbrev pub IsEarliest : {V : Type 0} → Entities V → (count : ℕ) → Option ℕ → Type 0
+IsEarliest _ count none = count ≡ 0
+IsEarliest entities count (some frame) = GoesBackFor entities count frame
+
+-- The entities that a frame is simulated again for: those that start from an earlier one.
+abbrev pub joined_by : List Corrected → (frame : ℕ) → List Entity
+joined_by [] _ = []
+joined_by (first ∷ rest) frame = elim first.entity [
+  | some entity ↦ cond (ltb first.from frame) (entity ∷ joined_by rest frame) (joined_by rest frame)
+  | none ↦ joined_by rest frame
+  ]
+
+-- The entities that a frame's resimulation is limited to, if it is.
+abbrev pub to_resimulate : RollbackScope → List Corrected → (frame : ℕ) → Option (List Entity)
+to_resimulate = elim [ | All ↦ λ _ _. none | Affected ↦ λ corrected frame. some (joined_by corrected frame) ]
+
+-- Each entity that is simulated again starts from the frame that it was predicted wrongly in, or all from the earliest.
+abbrev pub StartWhereWrong : {V : Type 0} → RollbackScope → Entities V → (begin : ℕ) → List Corrected → Type 0
+StartWhereWrong scope entities begin corrected =
+    (place : ℕ) (one : Corrected) → get_elem? corrected place ≡ some one
+    → one.from ≡ elim scope [ | All ↦ begin | Affected ↦ rollback_in entities one.index ]
+
+abbrev pub SameStarts : List Corrected → List Corrected → Type 0
+SameStarts old new = (length new ≡ length old) ×
+    ((place : ℕ) (one : Corrected) → get_elem? new place ≡ some one
+    → (was : Corrected) × (get_elem? old place ≡ some was) × (one.index ≡ was.index) × (one.from ≡ was.from))
+
+-- The host was run for `count` frames from `first` on, one after another, and for nothing else in between. `Runs` is what it
+-- does in one, and `IsAt` that a registry says which frame is simulated.
+abbrev pub RanFrames : {H : Type 0} → (Runs : H → World → (frame : ℕ) → H → World → Type 0) → (IsAt : World → ℕ → Type 0)
+    → (first count : ℕ) → (old new : H) → Type 0
+RanFrames _ _ _ zero old new = new ≡ old
+RanFrames {H} Runs IsAt first (suc count) old new =
+    (mid : H) × (start : World) × (end : World) × RanFrames Runs IsAt first count old mid × IsAt start (first + count)
+    × Runs mid start (first + count) new end
+
+-- ---- What a ring keeps
+
+-- What is kept of a frame: whether there is an entity, its state, and what else is to be known.
+pub record KeptState (M : Type 0) : Type 0 where
+  pub exists : Bool
+  pub tags : ℕ
+  pub present : ℕ
+  pub words : List ℕ
+  pub extra : M
+
+abbrev pub kept_in : {M : Type 0} → Ring M → (frame : ℕ) → Option (KeptState M)
+kept_in ring frame =
+    let place : ℕ = frame % ring.capacity.frames in
+    elim (get_elem? ring.entries place) [
+    | none ↦ none
+    | some entry ↦
+        cond (not (eqb frame 0) && eqb entry.frame frame)
+          (some (record {
+            exists = entry.exists; tags = entry.tags; present = entry.present; words = row ring.words place;
+            extra = entry.extra
+          })) none
+    ]
+
+abbrev pub kept_of : {M : Type 0} → Option (Kept M) → Option (KeptState M)
+kept_of none = none
+kept_of (some kept) = some (record {
+  exists = kept.exists; tags = kept.state.tags; present = kept.state.present; words = kept.state.words.now;
+  extra = kept.extra
+})
+
+abbrev pub present_as : {M : Type 0} → FrameView → M → KeptState M
+present_as state extra = record {
+  exists = true; tags = state.tags; present = state.present; words = state.words.now; extra = extra
+}
+
+-- The state that a borrow of it leaves.
+abbrev pub written_as : {M : Type 0} → (exists : Bool) → Written M → KeptState M
+written_as exists out = record {
+  exists = exists; tags = out.tags.new; present = out.present.new; words = out.words.new; extra = out.extra.new
+}
+
+-- It is known that there is no entity.
+abbrev pub is_absent : {M : Type 0} → Option (KeptState M) → Bool
+is_absent none = false
+is_absent (some kept) = not kept.exists
+
+abbrev pub SameShape : {M : Type 0} → (old new : Ring M) → Type 0
+SameShape old new = (new.capacity ≡ old.capacity) × (new.words.width ≡ old.words.width)
+
+-- What was kept of the frames nearer to this one than the capacity still is.
+abbrev pub KeepsNear : {M : Type 0} → (old new : Ring M) → (frame : ℕ) → Type 0
+KeepsNear old new frame =
+    (other : ℕ) → (other ≡ frame → ⊥) → other < frame + old.capacity.frames → frame < other + old.capacity.frames
+    → kept_in new other ≡ kept_in old other
+
+-- The frame that is kept where this one goes, or 0.
+abbrev pub occupant : {M : Type 0} → Ring M → (frame : ℕ) → Option ℕ
+occupant ring frame = elim (get_elem? ring.entries (frame % ring.capacity.frames)) [
+  | none ↦ none
+  | some entry ↦ some entry.frame
+  ]
+
+-- Whatever else was kept still is, except for a frame that has the same place as this one.
+abbrev pub DisplacesOne : {M : Type 0} → (old new : Ring M) → (frame : ℕ) → Type 0
+DisplacesOne old new frame =
+    (other : ℕ) → (other ≡ frame → ⊥)
+    → (kept_in new other ≡ kept_in old other)
+      ⊎ ((kept_in new other ≡ none) × (other % old.capacity.frames ≡ frame % old.capacity.frames))
+
+abbrev pub buffered_of : {V : Type 0} → Following V → Option (Ring ℕ)
+buffered_of = elim [ | Snap ↦ none | Buffered it ↦ some it.states | Predicted _ ↦ none ]
+
+abbrev pub predicted_of : {V : Type 0} → Following V → Option (Ring ⊤)
+predicted_of = elim [ | Snap ↦ none | Buffered _ ↦ none | Predicted it ↦ some it.states ]
+
+-- The state is in the ring now, or that there is none.
+abbrev pub IsBuffered : Option FrameView → (old new : Ring ℕ) → (frame : ℕ) → Type 0
+IsBuffered none _ new frame = is_absent (kept_in new frame) ≡ true
+IsBuffered (some state) old new frame =
+    length state.words.now ≡ old.words.width → (changed : ℕ) × (kept_in new frame ≡ some (present_as state changed))
+
+abbrev pub AllKept : Ring ℕ → (first past : ℕ) → Type 0
+AllKept ring first past =
+    (between : ℕ) → (between ≡ 0 → ⊥) → first ≤ between → between < past → is_some (kept_in ring between) ≡ true
+
+-- It is known of each frame between these two what is to be shown, as far back as the ring goes from the second.
+abbrev pub HasNoGaps : Ring ℕ → (last frame : ℕ) → Type 0
+HasNoGaps ring last frame =
+    (between : ℕ) → last < between → between < frame → frame < between + ring.capacity.frames
+    → is_some (kept_in ring between) ≡ true
+
+abbrev pub state_of : {M : Type 0} → KeptState M → FrameData
+state_of kept = record { tags = kept.tags; present = kept.present; words = kept.words }
+
+-- What is kept, if the entity was there.
+abbrev pub existing_of : {M : Type 0} → Option (KeptState M) → Option FrameData
+existing_of none = none
+existing_of (some kept) = cond kept.exists (some (state_of kept)) none
+
+abbrev pub existing_in : {M : Type 0} → Ring M → (frame : ℕ) → Option FrameData
+existing_in ring frame = existing_of (kept_in ring frame)
+
+-- What was displayed of a frame is what is predicted for it, unless it is known to be apart from that.
+abbrev pub AgreeUnlessApart : Ring ⊤ → Ring Displayed → Type 0
+AgreeUnlessApart states displayed =
+    (frame : ℕ) (kept : KeptState ⊤) (shown : KeptState Displayed) → kept_in states frame ≡ some kept
+    → kept_in displayed frame ≡ some shown → shown.extra.is_apart ≡ false
+    → existing_of (some shown) ≡ existing_of (some kept)
+
+-- The components of `next` that aren't in the mask are in `before` too, with the same words.
+abbrev pub CoversChanges : Archetype → (before next : FrameData) → (mask : ℕ) → Type 0
+CoversChanges archetype before next mask =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ some place
+    → test_bit next.present i ≡ true → test_bit mask i ≡ false
+    → (test_bit before.present i ≡ true) × (part before.words place ≡ part next.words place)
+
+-- As `CoversChanges` if there is a state before, and otherwise the mask has every component.
+abbrev pub CoversSince : Archetype → (before : Option FrameData) → (next : FrameData) → (mask : ℕ) → Type 0
+CoversSince archetype before next mask =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ some place
+    → test_bit next.present i ≡ true → test_bit mask i ≡ false
+    → (last : FrameData) × (before ≡ some last) × (test_bit last.present i ≡ true)
+      × (part last.words place ≡ part next.words place)
+
+-- The ring keeps with each state what is different from the frame before, if it keeps that too. It has none of the
+-- frames from `past` on.
+abbrev pub KnowsChanges : Archetype → Ring ℕ → (past : ℕ) → Type 0
+KnowsChanges archetype ring past =
+    (frame : ℕ) (kept : KeptState ℕ) → kept_in ring frame ≡ some kept
+    → (frame < past)
+      × ((before : FrameData) → kept.exists ≡ true → existing_in ring (frame - 1) ≡ some before
+          → CoversChanges archetype before (state_of kept) kept.extra)
+
+-- ---- What came from the server
+
+-- The state that came with a frame, if it is still there.
+abbrev pub received_at : Received → (frame : ℕ) → Option FrameData
+received_at received frame = elim (kept_in received.states frame) [
+  | some kept ↦ cond kept.exists (some (state_of kept)) none
+  | none ↦ cond (not (eqb frame 0) && eqb frame received.saved_frame) (some received.saved) none
+  ]
+
+abbrev pub data_of : FrameView → FrameData
+data_of state = record { tags = state.tags; present = state.present; words = state.words.now }
+
+abbrev pub data_in : Option FrameView → Option FrameData
+data_in = elim [ | some state ↦ some (data_of state) | none ↦ none ]
+
+-- The state that the server may still refer to outlasts the frames that come after it.
+abbrev pub KeepsReferred : (old new : Received) → (frame : ℕ) → Type 0
+KeepsReferred old new frame =
+    (state : FrameData) → (frame ≡ old.referred → ⊥)
+    → received_at old old.referred ≡ some state → received_at new old.referred ≡ some state
+
+-- Every state in the history stays, except for the one whose place this frame takes.
+abbrev pub KeepsUnshared : (old new : Received) → (frame : ℕ) → Type 0
+KeepsUnshared old new frame =
+    (other : ℕ) → (other % 64 ≡ frame % 64 → ⊥) → kept_in new.states other ≡ kept_in old.states other
+
+-- What it has of the other frames is what it had, or nothing any more.
+abbrev pub KeepsOrForgets : (old new : Received) → (frame : ℕ) → Type 0
+KeepsOrForgets old new frame =
+    (other : ℕ) → (other ≡ frame → ⊥)
+    → (received_at new other ≡ received_at old other) ⊎ (received_at new other ≡ none)
+
+abbrev pub is_error : {A E : Type 0} → Result A E → Bool
+is_error = elim [ | Ok _ ↦ false | Err _ ↦ true ]
+
+-- None of the first `count` cues that were played is this one: they are of other frames, or its codec tells them apart.
+abbrev pub IsNews : {V : Type 0} (differ : V → V → Bool) → List (PlayedCue V) → (frame : ℕ) → V → (count : ℕ) → Type 0
+IsNews differ played frame value count =
+    (k : ℕ) (it : PlayedCue _) → k < count → get_elem? played k ≡ some it → it.frame ≡ frame → differ it.value value ≡ true
+
+-- What came from the server of the entity with an index, and its archetype.
+abbrev pub received_of : {V : Type 0} → Entities V → (index : ℕ) → Option (ArchetypeId × Received)
+received_of entities index = elim (replica_at entities index) [
+  | some replica ↦ some (replica.archetype, replica.received)
+  | none ↦ none
+  ]
+
+abbrev pub cues_of : {V : Type 0} → Following V → List (ReceivedCue V)
+cues_of = elim [ | Snap ↦ [] | Buffered it ↦ it.cues | Predicted _ ↦ [] ]
+
+abbrev pub is_buffered : {V : Type 0} → Following V → Bool
+is_buffered = elim [ | Snap ↦ false | Buffered _ ↦ true | Predicted _ ↦ false ]
+
+-- The cues of an entity that wait for their frame to be shown.
+abbrev pub waiting_at : {V : Type 0} → Entities V → (index : ℕ) → List (ReceivedCue V)
+waiting_at entities index = elim (replica_at entities index) [ | some replica ↦ cues_of replica.following | none ↦ [] ]
+
+abbrev pub is_buffered_at : {V : Type 0} → Entities V → (index : ℕ) → Bool
+is_buffered_at entities index =
+    elim (replica_at entities index) [ | some replica ↦ is_buffered replica.following | none ↦ false ]
+
+abbrev pub SameWaiting : {V : Type 0} → (index : ℕ) → (old new : Entities V) → Type 0
+SameWaiting index old new =
+    (waiting_at new index ≡ waiting_at old index) × (is_buffered_at new index ≡ is_buffered_at old index)
+
+abbrev pub NoneDue : {V : Type 0} → List (ReceivedCue V) → (frame : ℕ) → Type 0
+NoneDue waiting frame = (place : ℕ) (cue : ReceivedCue _) → get_elem? waiting place ≡ some cue → frame < cue.frame
+
+abbrev pub is_due : (shown : Option ℕ) → (frame : ℕ) → Bool
+is_due shown frame = elim shown [ | some last ↦ leb frame last | none ↦ false ]
+
+-- The cues that aren't due yet, in their order, once `shown` is the last frame that was shown.
+abbrev pub not_due : {V : Type 0} → (shown : Option ℕ) → List (ReceivedCue V) → List (ReceivedCue V)
+not_due _ [] = []
+not_due shown (cue ∷ rest) = cond (is_due shown cue.frame) (not_due shown rest) (cue ∷ not_due shown rest)
+
+-- Those that are due, in their order.
+abbrev pub all_due : {V : Type 0} → (shown : Option ℕ) → List (ReceivedCue V) → List (ReceivedCue V)
+all_due _ [] = []
+all_due shown (cue ∷ rest) = cond (is_due shown cue.frame) (cue ∷ all_due shown rest) (all_due shown rest)
+
+abbrev pub frames_played : {V : Type 0} → List (PlayedCue V) → List ℕ
+frames_played [] = []
+frames_played (cue ∷ rest) = cue.frame ∷ frames_played rest
+
+-- The frames of the cues that an entity is known to have played.
+abbrev pub played_at : {V : Type 0} → Entities V → (index : ℕ) → List ℕ
+played_at entities index = elim (replica_at entities index) [ | some replica ↦ frames_played replica.played | none ↦ [] ]
+
+-- What a game says of its `Cues::play`.
+abbrev pub PlaysCue : Type 0 → Type 1
+PlaysCue V = World → Entity → V → Played → World → Type 0
+
+-- A cue was given to `play`, unless one of its frame was played before that is the same, or the entity isn't there.
+-- `known` are the frames of the cues that were played, and `entity` is what stands for the cue's.
+abbrev pub IsHandled : {V : Type 0} → PlaysCue V → (entity : Option Entity) → (frame : ℕ) → V
+    → (known : List ℕ) → World → (known_after : List ℕ) → World → Type 0
+IsHandled Plays entity frame value known world known_after after =
+    ((place : ℕ) × (get_elem? known place ≡ some frame) × (known_after ≡ known) × (after ≡ world))
+    ⊎ (((here : Entity) → entity ≡ some here → alive world here ≡ false) × (known_after ≡ known) × (after ≡ world))
+    ⊎ ((here : Entity) × (late : Float) × (entity ≡ some here) × (alive world here ≡ true)
+      × Plays world here value (record { frame = frame; late_seconds = late }) after
+      × ((known_after ≡ known) ⊎ (known_after ≡ known ++ [ frame ])))
+
+-- The same of several cues, one after another, with nothing else in between.
+abbrev pub AreHandled : {V : Type 0} → PlaysCue V → (entity : Option Entity) → List (ReceivedCue V)
+    → (known : List ℕ) → World → (known_after : List ℕ) → World → Type 0
+AreHandled _ _ [] known world known_after after = (known_after ≡ known) × (after ≡ world)
+AreHandled Plays entity (cue ∷ rest) known world known_after after =
+    (mid : List ℕ) × (between : World) × IsHandled Plays entity cue.frame cue.value known world mid between
+    × AreHandled Plays entity rest mid between known_after after
+
+-- Whatever handles the cues that are left, from how things are now, has handled all of them from how they were.
+abbrev pub HandledUpTo : {V : Type 0} → PlaysCue V → (entity : Option Entity) → (all left : List (ReceivedCue V))
+    → (known : List ℕ) → World → (known_now : List ℕ) → World → Type 0
+HandledUpTo Plays entity all left known world known_now now =
+    (known_after : List ℕ) (after : World) → AreHandled Plays entity left known_now now known_after after
+    → AreHandled Plays entity all known world known_after after
+
+-- The entity is still what it was to a cue: it is there, and the same stands for it.
+abbrev pub SameSubject : {V : Type 0} → (index : ℕ) → (old new : Entities V) → Type 0
+SameSubject index old new =
+    (is_some (replica_at new index) ≡ is_some (replica_at old index)) × (local_of new.names index ≡ local_of old.names index)
+
+-- The first cue that is due was taken, and the others stay in their order.
+abbrev pub TakesFirstDue : {V : Type 0} → (frame : ℕ) → (old : List (ReceivedCue V)) → ReceivedCue V → (new : List (ReceivedCue V))
+    → Type 0
+TakesFirstDue frame old cue new =
+    (place : ℕ) × (get_elem? old place ≡ some cue) × (new ≡ take place old ++ drop (place + 1) old)
+    × (length old ≡ length new + 1) × (cue.frame ≤ frame) × NoneDue (take place old) frame
+
+abbrev pub SameReceivedBut : {V : Type 0} → (index : ℕ) → (old new : Entities V) → Type 0
+SameReceivedBut index old new = (other : ℕ) → (other ≡ index → ⊥) → received_of new other ≡ received_of old other
+
+abbrev pub SameReceived : {V : Type 0} → (old new : Entities V) → Type 0
+SameReceived old new = (index : ℕ) → received_of new index ≡ received_of old index
+
+-- A state of this frame went into the history. It took the place of another one, but the one of the frame `base` stays,
+-- in the history or beside it.
+abbrev pub TakesInOver : (base : ℕ) → (old new : Received) → (frame : ℕ) → FrameData → Type 0
+TakesInOver base old new frame state =
+    (new.frame ≡ frame) × (existing_in new.states frame ≡ some state) × KeepsUnshared old new frame
+    × ((kept : FrameData) → (frame ≡ base → ⊥) → received_at old base ≡ some kept → received_at new base ≡ some kept)
+
+-- The state is what the client has of the entity in the frame now. Of the other frames it has what it had, or nothing,
+-- but it still has that of the frame `base`.
+abbrev pub Stores : {V : Type 0} → Replica V → (base frame : ℕ) → FrameData → Entities V → (index : ℕ) → Type 0
+Stores replica base frame state entities index =
+    (now : Received) × (received_of entities index ≡ some (replica.archetype, now)) × (received_at now frame ≡ some state)
+    × KeepsOrForgets replica.received now frame × (now.states.words.width ≡ replica.received.states.words.width)
+    × TakesInOver base replica.received now frame state
+
+-- The last frame that anything came of is as it was, or this one, for this entity.
+abbrev pub MovesTo : {V : Type 0} → (index frame : ℕ) → (old new : Entities V) → Type 0
+MovesTo index frame old new =
+    (before now : ArchetypeId × Received) → received_of old index ≡ some before → received_of new index ≡ some now
+    → (now.1.frame ≡ before.1.frame) ⊎ (now.1.frame ≡ frame)
+
+-- The client may know more entities than before. Of those it knew, it has what it had.
+abbrev pub KeepsKnown : {V : Type 0} → (old new : Entities V) → Type 0
+KeepsKnown old new =
+    (index : ℕ) (before : ArchetypeId × Received) → received_of old index ≡ some before → received_of new index ≡ some before
+
+-- The last frame that anything came of doesn't go back, for any entity that the client goes on to know.
+abbrev pub NeverGoesBack : {V : Type 0} → (old new : Entities V) → Type 0
+NeverGoesBack old new =
+    (index : ℕ) (before now : ArchetypeId × Received) → received_of old index ≡ some before → received_of new index ≡ some now
+    → before.1.frame ≤ now.1.frame
+
+-- The state is the first that the client has of the entity.
+abbrev pub StoresFirst : {V : Type 0} → ArchetypeId → (frame : ℕ) → FrameData → Entities V → (index : ℕ) → Type 0
+StoresFirst archetype frame state entities index =
+    (now : Received) × (received_of entities index ≡ some (archetype, now)) × (received_at now frame ≡ some state)
+    × ((other : ℕ) → (other ≡ frame → ⊥) → received_at now other ≡ none)
+
+-- The client has just learned of the entity, and has no state of it.
+abbrev pub IsNewEntity : {V : Type 0} → (old new : Entities V) → (index : ℕ) → ArchetypeId → (words : ℕ) → Type 0
+IsNewEntity {V} old new index archetype words =
+    (replica_at old index ≡ none)
+    × ((replica : Replica V) × (replica_at new index ≡ some replica) × (replica.archetype ≡ archetype)
+      × (replica.received.states.words.width ≡ words) × ((frame : ℕ) → received_at replica.received frame ≡ none))
+
+-- A codec's bits, which it writes for the frames of a value and of its baseline, as `Exchange` has them.
+abbrev pub encoded_at : (ℕ → Frames → Option (List ℕ) → List ℕ → List Bool) → (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ
+    → List Bool
+encoded_at encoded current baseline index = encoded index (record { current = current; baseline = baseline })
+
+-- ---- What the registry has
+
+-- What an entity has of a component after it was given a state: the state's words as they are once they are restored and
+-- quantized again. A component that isn't among `components` stays as it was, and so does one that the state lacks and
+-- that isn't in `applied`.
+abbrev pub applied_words : (requantized : ℕ → List ℕ → List ℕ) (state : FrameData) (components applied i : ℕ)
+    → ArchetypeComponent → (before : Option (List ℕ)) → Option (List ℕ)
+applied_words requantized state components applied i place before =
+    cond (test_bit state.present i)
+      (cond (test_bit components i) (some (requantized place.index (part state.words place))) before)
+      (cond (test_bit applied i) none before)
+
+-- One of the states that a replica has.
+abbrev pub state_in : {V : Type 0} → Received → Following V → StateOf → Option FrameData
+state_in received following = elim [
+  | StateOf.Received frame ↦ received_at received frame
+  | StateOf.Buffered frame ↦ elim (buffered_of following) [ | some ring ↦ existing_in ring frame | none ↦ none ]
+  | StateOf.Predicted frame ↦ elim (predicted_of following) [ | some ring ↦ existing_in ring frame | none ↦ none ]
+  ]
+
+-- The predicted state of a frame, if there is an entity in it.
+abbrev pub predicted_at : {V : Type 0} → Following V → (frame : ℕ) → Option FrameData
+predicted_at following frame = elim (predicted_of following) [ | some ring ↦ existing_in ring frame | none ↦ none ]
+
+-- What an entity starts from when it is simulated again: what the server says of the frame, or else what was predicted.
+abbrev pub to_go_back_to : {V : Type 0} → Replica V → (from : ℕ) → Option FrameData
+to_go_back_to replica from = elim (received_at replica.received from) [
+  | some state ↦ some state
+  | none ↦ predicted_at replica.following from
+  ]
+
+-- What an entity has of its archetype's components is this state. `words` is what it has of the component at an index,
+-- and `requantized` what is left of words once they were restored and are quantized again.
+abbrev pub HasComponents : (requantized : ℕ → List ℕ → List ℕ) → Archetype → FrameData
+    → (words : ℕ → Option (List ℕ)) → Type 0
+HasComponents requantized archetype state words =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ some place
+    → words place.index ≡ cond (test_bit state.present i) (some (requantized place.index (part state.words place))) none
+
+-- Of the first `count` components, a state has just those that the entity has, with its words. It has none of the others.
+abbrev pub HasTaken : List ArchetypeComponent → (count present : ℕ) → (words : List ℕ) → (has : ℕ → Option (List ℕ)) → Type 0
+HasTaken components count present words has =
+    ((i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ some place → i < count
+      → has place.index ≡ cond (test_bit present i) (some (part words place)) none)
+    × ((i : ℕ) → count ≤ i → test_bit present i ≡ false)
+
+-- A state is just what an entity has of its archetype.
+abbrev pub IsTakenFrom : Archetype → FrameData → World → Entity → (has : ℕ → Option (List ℕ)) → Type 0
+IsTakenFrom archetype state world entity has =
+    ((i : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags i ≡ some tag
+      → test_bit state.tags i ≡ contains world tag.tag entity)
+    × HasTaken archetype.components (length archetype.components) state.present state.words has
+
+-- As `HasComponents`, and the entity's tags are those of the state too.
+abbrev pub HasState : (requantized : ℕ → List ℕ → List ℕ) → Archetype → FrameData → World → Entity
+    → (words : ℕ → Option (List ℕ)) → Type 0
+HasState requantized archetype state world entity words =
+    ((i : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags i ≡ some tag
+      → contains world tag.tag entity ≡ test_bit state.tags i)
+    × HasComponents requantized archetype state words
+
+-- Every other entity still has what it had of the archetype's components. `old` and `new` are what each entity had, and has,
+-- of the component at an index.
+abbrev pub KeepsOthers : List ArchetypeComponent → Entity → (old new : ℕ → Entity → Option (List ℕ)) → Type 0
+KeepsOthers components entity old new =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ some place
+    → (other : Entity) → (other.index ≡ entity.index → ⊥) → new place.index other ≡ old place.index other
+
+-- An entity has no component that the client didn't give it.
+abbrev pub HasOnlyApplied : Archetype → (applied : ℕ) → (words : ℕ → Option (List ℕ)) → Type 0
+HasOnlyApplied archetype applied words =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ some place
+    → test_bit applied i ≡ false → words place.index ≡ none
+
+abbrev pub shown_frame_of : {V : Type 0} → Following V → ℕ
+shown_frame_of = elim [ | Snap ↦ 0 | Buffered it ↦ it.applied_frame | Predicted _ ↦ 0 ]
+
+-- The local entity is as the client left it when it showed the last buffered frame. That matters to `frame` if it is the
+-- next one, since then only what is different is shown.
+abbrev pub IsAsLeft : {V : Type 0} → (requantized : ℕ → List ℕ → List ℕ) → Archetype → Replica V → Ring ℕ → (frame : ℕ)
+    → (words : ℕ → Option (List ℕ)) → Type 0
+IsAsLeft requantized archetype replica ring frame words =
+    HasOnlyApplied archetype replica.applied words
+    × (shown_frame_of replica.following + 1 ≡ frame
+      → (before : FrameData) × (existing_in ring (frame - 1) ≡ some before)
+        × HasComponents requantized archetype before words)
+
+-- The components that are left alone, since they aren't among `components` or, for those that the state lacks, aren't in
+-- `applied`, are as the state says already.
+abbrev pub IsRightElsewhere : (requantized : ℕ → List ℕ → List ℕ) → Archetype → FrameData → (components applied : ℕ)
+    → (words : ℕ → Option (List ℕ)) → Type 0
+IsRightElsewhere requantized archetype state components applied words =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ some place
+    → (test_bit state.present i ≡ true → test_bit components i ≡ false
+        → words place.index ≡ some (requantized place.index (part state.words place)))
+      × (test_bit state.present i ≡ false → test_bit applied i ≡ false → words place.index ≡ none)
+
+-- The local entity is as the client left it when it showed the last state that came.
+abbrev pub HasLastReceived : {V : Type 0} → (requantized : ℕ → List ℕ → List ℕ) → Archetype → Replica V
+    → (words : ℕ → Option (List ℕ)) → Type 0
+HasLastReceived requantized archetype replica words =
+    HasOnlyApplied archetype replica.applied words
+    × ((before : FrameData) → received_at replica.received replica.received.frame ≡ some before
+      → HasComponents requantized archetype before words)
+
+-- The entity with this index is shown in this state. `words` is what each local entity has of the component at an index.
+abbrev pub IsShownAs : {V : Type 0} → (requantized : ℕ → List ℕ → List ℕ) → (words : Entity → ℕ → Option (List ℕ))
+    → Archetype → FrameData → Entities V → World → (index : ℕ) → Type 0
+IsShownAs requantized words archetype state entities world index =
+    (entity : Entity) × (shown_in entities world index ≡ Some entity)
+    × HasState requantized archetype state world entity (words entity)
+
+-- Whatever the entity with this index is shown with is right already where showing the state would leave it alone.
+abbrev pub NeedsOnly : {V : Type 0} → (requantized : ℕ → List ℕ → List ℕ) → (words : Entity → ℕ → Option (List ℕ))
+    → Archetype → FrameData → (components : ℕ) → Entities V → World → (index : ℕ) → Type 0
+NeedsOnly {V} requantized words archetype state components entities world index =
+    (replica : Replica V) (entity : Entity) → replica_at entities index ≡ Some replica
+    → shown_in entities world index ≡ Some entity
+    → IsRightElsewhere requantized archetype state components replica.applied (words entity)
+
+-- ---- Connecting
+
+abbrev pub Connecting : Connection
+Connecting = Connection.Connecting
+
+abbrev pub Accepted : Connection
+Accepted = Connection.Accepted
+
+abbrev pub Ready : Connection
+Ready = Connection.Ready
+
+abbrev pub Rejected : Connection
+Rejected = Connection.Rejected
+
+-- The server has accepted the client.
+abbrev pub IsAccepted : Connection → Type 0
+IsAccepted connection = (connection ≡ Accepted) ⊎ (connection ≡ Ready)
+
+abbrev pub IsReadyAs : ℕ → Link → Type 0
+IsReadyAs client link = (link.connection ≡ Ready) × (link.client ≡ client)

@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 use bit_buffer::BitBuffer;
 
+ghost { from native.List use get_elem?, length };
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameKind {
     /// It has all entities.
@@ -43,29 +45,52 @@ pub struct Recording {
     /// Shared with the playbacks, which may still show frames that are dropped here.
     frames: VecDeque<Rc<RecordedFrame>>,
     max_frames: usize,
+    /// The last frame that isn't kept any more.
+    dropped_until: Option<u32>,
+    ghost ordered: { specs.AreInOrder frames },
+    ghost kept: { specs.AreAllAfter dropped_until frames },
 }
 
 impl Recording {
     /// Keeps at most so many frames, or all of them if that is 0.
     pub fn new(max_frames: usize) -> Recording {
-        Recording { frames: VecDeque::new(), max_frames }
+        Recording { frames: VecDeque::new(), max_frames, dropped_until: None }
     }
 
     /// Adds the next frame. One that isn't later than the last starts a new recording, and drops all others.
     pub fn push(&mut self, frame: RecordedFrame) {
-        if let Some(last) = self.frames.back() {
-            if frame.frame <= last.frame {
+        if let Some(last) = self.last_pushed() {
+            if frame.frame <= last {
                 self.frames.clear();
+                self.dropped_until = None;
             }
         }
         if self.max_frames != 0 && self.frames.len() >= self.max_frames {
-            let _ = self.frames.pop_front();
+            if let Some(dropped) = self.frames.pop_front() {
+                self.dropped_until = Some(dropped.frame);
+            }
         }
         self.frames.push_back(Rc::new(frame));
     }
 
     pub fn clear(&mut self) {
+        self.dropped_until = self.last_pushed();
         self.frames.clear();
+    }
+
+    /// The number of the last frame, even if it isn't kept any more.
+    fn last_pushed(&self) -> Option<u32>
+        ensures frames {
+            (last : _) → result ≡ Some last
+            → (place : ℕ) (it : _) → get_elem? self.now.frames place ≡ Some it → it.frame ≤ last
+        }
+        ensures dropped { (last dropped : _) → result ≡ Some last → self.now.dropped_until ≡ Some dropped → dropped ≤ last }
+        ensures none { result ≡ None → (length self.now.frames ≡ 0) × (self.now.dropped_until ≡ None) }
+    {
+        match self.frames.back() {
+            Some(last) => Some(last.frame),
+            None => self.dropped_until,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -77,7 +102,9 @@ impl Recording {
     }
 
     /// The last full frame up to and including this one.
-    pub(crate) fn last_full(&self, latest: u32) -> Option<&Rc<RecordedFrame>> {
+    pub(crate) fn last_full(&self, latest: u32) -> Option<&Rc<RecordedFrame>>
+        ensures { (found : _) → result ≡ Some found → found.now.frame ≤ latest × (found.now.kind ≡ specs.Full) }
+    {
         let mut place = self.first_after(latest);
         while place > 0 {
             place -= 1;
@@ -88,8 +115,39 @@ impl Recording {
         None
     }
 
+    /// Whether a frame after this one was recorded, but isn't kept any more.
+    pub(crate) fn has_dropped_after(&self, frame: u32) -> bool
+        ensures { (dropped : _) → self.now.dropped_until ≡ Some dropped → result ≡ false → dropped ≤ frame }
+    {
+        match self.dropped_until {
+            Some(dropped) => dropped > frame,
+            None => false,
+        }
+    }
+
+    /// The number of the first full frame after `after`, if it is no later than `until`.
+    pub(crate) fn first_full_between(&self, after: u32, until: u32) -> Option<u32>
+        ensures {
+            (found : _) → result ≡ Some found
+            → (after < found × found ≤ until)
+              × ((place : ℕ) × (it : _) × (get_elem? self.now.frames place ≡ Some it) × (it.frame ≡ found) × (it.kind ≡ specs.Full))
+        }
+    {
+        for place in self.first_after(after)..self.first_after(until) {
+            if self.frames[place].kind == FrameKind::Full {
+                return Some(self.frames[place].frame);
+            }
+        }
+        None
+    }
+
     /// Adds the frames after `after`, up to and including `until`, to `out`.
-    pub(crate) fn share_between(&self, after: u32, until: u32, out: &mut VecDeque<Rc<RecordedFrame>>) {
+    pub(crate) fn share_between(&self, after: u32, until: u32, out: &mut VecDeque<Rc<RecordedFrame>>)
+        ensures {
+            (place : ℕ) (it : _) → get_elem? out.new place ≡ Some it
+            → (get_elem? out.old place ≡ Some it) ⊎ (after < it.frame × it.frame ≤ until)
+        }
+    {
         for place in self.first_after(after)..self.first_after(until) {
             out.push_back(self.frames[place].clone());
         }
@@ -98,6 +156,12 @@ impl Recording {
     /// The position of the first frame that is later than this one. Playbacks mostly ask near the end.
     fn first_after(&self, frame: u32) -> usize
         ensures { result ≤ length self.now.frames }
+        ensures before {
+            (place : ℕ) (it : _) → place < result → get_elem? self.now.frames place ≡ Some it → it.frame ≤ frame
+        }
+        ensures after {
+            (place : ℕ) (it : _) → result ≤ place → get_elem? self.now.frames place ≡ Some it → frame < it.frame
+        }
     {
         let mut place = self.frames.len();
         while place > 0 && self.frames[place - 1].frame > frame {

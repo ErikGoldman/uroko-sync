@@ -5,7 +5,7 @@ use codec::DecodeError;
 use component::{Archetype, Components, EntityReference, FrameView, Frames, NetworkId, References};
 use cue::Cues;
 use registry::Registry;
-use schema::Schema;
+use schema::{Schema, guarded};
 use storage::Entity;
 use trace::Capture;
 use wire::{NetworkIdWidth, bits_for, read_baseline_frame, read_cue_frame, read_flag, read_network_id, read_number};
@@ -13,7 +13,6 @@ use wire::{NetworkIdWidth, bits_for, read_baseline_frame, read_cue_frame, read_f
 
 ghost { from Rattle.component.specs use network_id };
 
-const ARCHETYPE_BITS: usize = 32;
 const COUNT_BITS: usize = 16;
 const KIND_BITS: usize = 16;
 
@@ -89,7 +88,7 @@ impl<'a, 'b, C: Components, Q: Cues> Dissector<'a, 'b, C, Q> {
         parts.end(scope);
         let is_full = parts.flag(b"full_state")?;
         let baseline = if is_full {
-            let _ = parts.number(b"archetype", ARCHETYPE_BITS)?;
+            let _ = parts.number(b"archetype", self.schema.archetype_bits())?;
             0
         } else {
             let scope = parts.begin(b"baseline_frame");
@@ -199,8 +198,7 @@ impl<'a, 'b, C: Components, Q: Cues> Dissector<'a, 'b, C, Q> {
         let before = parts.position();
         let mut words = vec![0; component.words];
         let references = Unresolved { width: self.width };
-        assert!(self.registry.is_component(component.id), "the registry isn't the one that the schema was made for");
-        let scope = parts.begin(self.registry.name_of(component.id).as_bytes());
+        let scope = parts.begin(guarded::name_of(self.registry, component.id));
         self.schema.components.deserialize(component.index, frames, baseline, &references, &mut parts.input, &mut words)?;
         parts.end(scope);
         Ok(DissectedComponent { place, bits: parts.position().saturating_sub(before) })

@@ -1,8 +1,15 @@
 use component::{ArchetypeId, FrameData, FrameView};
 
-/// Names a frame of the pool for as long as someone has a reference to it.
+ghost { from native.List use get_elem?, length };
+
+/// Names a frame of the pool for as long as someone has a reference to it, and nothing after that: never another frame
+/// that took its place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct FrameId(u32);
+pub(crate) struct FrameId {
+    place: u32,
+    /// How many frames had the place before.
+    life: u32,
+}
 
 /// An entity's quantized values in one frame, as some clients may see them.
 #[derive(Drop)]
@@ -13,14 +20,23 @@ pub(crate) struct PooledFrame {
     pub data: FrameData,
     /// How often each sync slot had changed when this was made. The slots that the clients may not see are 0.
     pub generations: Vec<u64>,
+    /// How many frames had this place before.
+    life: u32,
     references: u32,
 }
+
+const NO_LIFE_LEFT: u32 = u32::MAX;
 
 /// The frames that clients may still name as a baseline, each once however many clients got it.
 #[derive(Drop)]
 pub(crate) struct FramePool {
     frames: Vec<PooledFrame>,
+    /// The places that can be used again.
     free: Vec<u32>,
+    ghost free_are_unused: { specs.AreUnused frames free },
+    ghost free_are_there: { (at place : ℕ) → get_elem? free at ≡ Some place → place < length frames },
+    ghost free_once: { specs.Distinct free },
+    ghost used_live: { specs.UsedLive frames },
 }
 
 impl PooledFrame {
@@ -32,7 +48,12 @@ impl PooledFrame {
         archetype: ArchetypeId,
         data: &mut FrameData,
         generations: &mut Vec<u64>,
-    ) {
+    )
+        ensures {
+            (specs.content_of self.new ≡ record { slot = slot; frame = frame; archetype = archetype; state = data.old })
+            × (self.new.references ≡ 1) × (self.new.life ≡ self.old.life)
+        }
+    {
         self.slot = slot;
         self.frame = frame;
         self.archetype = archetype;
@@ -57,59 +78,103 @@ impl FramePool {
         archetype: ArchetypeId,
         data: &mut FrameData,
         generations: &mut Vec<u64>,
-    ) -> FrameId {
-        if let Some(index) = self.free.pop() {
-            if let Some(pooled) = self.frames.get_mut(index as usize) {
-                pooled.refill(slot, frame, archetype, data, generations);
-                return FrameId(index);
-            }
+    ) -> FrameId
+        ensures named {
+            specs.frame_in self.new result ≡ Some (record { slot = slot; frame = frame; archetype = archetype; state = data.old })
         }
-        let index = self.frames.len();
-        assert!(index < u32::MAX as usize, "frame ids have 32 bits");
-        let mut pooled =
-            PooledFrame { slot, frame, archetype, data: FrameData::new(), generations: Vec::new(), references: 0 };
+        ensures unborn { (specs.frame_in self.old result ≡ None) × (specs.has_passed self.old result ≡ false) }
+        ensures others { specs.KeepsNamed self.old self.new }
+    {
+        if let Some(place) = self.free.pop() {
+            let pooled = &mut self.frames[place as usize];
+            pooled.refill(slot, frame, archetype, data, generations);
+            return FrameId { place, life: pooled.life };
+        }
+        let place = self.frames.len();
+        assert!(place < u32::MAX as usize, "frame ids have 32 bits");
+        let mut pooled = PooledFrame {
+            slot,
+            frame,
+            archetype,
+            data: FrameData::new(),
+            generations: Vec::new(),
+            life: 0,
+            references: 0,
+        };
         pooled.refill(slot, frame, archetype, data, generations);
         self.frames.push(pooled);
-        FrameId(index as u32)
+        FrameId { place: place as u32, life: 0 }
     }
 
-    /// None if the id names no frame, which a caller that keeps its references never sees.
-    pub fn get(&self, id: FrameId) -> Option<&PooledFrame> {
-        self.frames.get(id.0 as usize)
+    /// None if the id names no frame any more, which a caller that keeps its references never sees.
+    pub fn get(&self, id: FrameId) -> Option<&PooledFrame>
+        ensures { specs.mapped specs.content_of (specs.now_of result) ≡ specs.frame_in self.now id }
+    {
+        Some(&self.frames[self.place_of(id)?])
     }
 
-    pub fn view(&self, id: FrameId) -> Option<FrameView<'_>> {
+    /// Whether the id still names a frame, and one of this time.
+    pub fn is_of(&self, id: FrameId, frame: u32) -> bool
+        ensures {
+            result ≡ true → (it : _) × (specs.frame_in self.now id ≡ Some it) × (it.frame ≡ frame)
+        }
+    {
+        match self.get(id) {
+            Some(pooled) => pooled.frame == frame,
+            None => false,
+        }
+    }
+
+    fn place_of(&self, id: FrameId) -> Option<usize>
+        ensures {
+            (place : ℕ) → result ≡ Some place
+            → (place ≡ id.place)
+              × ((it : _) × (get_elem? self.now.frames place ≡ Some it) × (it.life ≡ id.life) × (it.references ≡ 0 → ⊥))
+        }
+        ensures none { result ≡ None → specs.frame_in self.now id ≡ None }
+    {
+        let place = id.place as usize;
+        if place < self.frames.len() && self.frames[place].life == id.life && self.frames[place].references != 0 {
+            Some(place)
+        } else {
+            None
+        }
+    }
+
+    pub fn view(&self, id: FrameId) -> Option<FrameView<'_>>
+        ensures { result ≡ specs.mapped (λ it. specs.view_of it.state) (specs.frame_in self.now id) }
+    {
         match self.get(id) {
             Some(pooled) => Some(pooled.data.view()),
             None => None,
         }
     }
 
-    /// Whether the id still names a frame of this entity at this time, rather than one that took its place.
-    pub fn is_of(&self, id: FrameId, slot: u32, frame: u32) -> bool {
-        match self.get(id) {
-            Some(pooled) => pooled.references != 0 && pooled.slot == slot && pooled.frame == frame,
-            None => false,
+    /// Does nothing if the id names no frame any more.
+    pub fn retain(&mut self, id: FrameId)
+        ensures { specs.KeepsNamed self.old self.new }
+    {
+        if let Some(place) = self.place_of(id) {
+            let references = self.frames[place].references;
+            self.frames[place].references = references.saturating_add(1);
         }
     }
 
-    pub fn retain(&mut self, id: FrameId) {
-        if let Some(pooled) = self.frames.get_mut(id.0 as usize) {
-            pooled.references = pooled.references.saturating_add(1);
-        }
-    }
-
-    /// Does nothing to a frame that has no references, which a caller that keeps its references never sees.
-    pub fn release(&mut self, id: FrameId) {
-        let Some(pooled) = self.frames.get_mut(id.0 as usize) else {
+    /// Does nothing if the id names no frame any more. A place is given up once its lives can't be counted any longer.
+    pub fn release(&mut self, id: FrameId)
+        ensures { specs.KeepsOrDrops self.old self.new }
+    {
+        let Some(place) = self.place_of(id) else {
             return;
         };
-        if pooled.references == 0 {
+        let pooled = &mut self.frames[place];
+        pooled.references -= 1;
+        if pooled.references != 0 {
             return;
         }
-        pooled.references -= 1;
-        if pooled.references == 0 {
-            self.free.push(id.0);
+        pooled.life += 1;
+        if pooled.life != NO_LIFE_LEFT {
+            self.free.push(id.place);
         }
     }
 

@@ -1,0 +1,78 @@
+-- What a ring gives back for a frame.
+
+from RattleGenerated.Prelude use ThisTarget
+mod InputRing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Some, [], inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌∷◌
+from Rattle.component.specs.Lemmas.Places use apart_when_near
+from Rattle.schema.crate.needs use
+    input_ring-impl-InputRing-frame_in_place_of-returns-goal, input_ring-impl-InputRing-put-returns-clause-kept-goal,
+    input_ring-impl-InputRing-put-returns-clause-others-goal, input_ring-impl-InputRing-put-returns-clause-none_new-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.schema.specs use place_in
+from native.List use get_elem?, get_or, length-set, set
+from std.Path use ap, sym, ◌∙◌
+
+found : (list : List ℕ) (i one default : ℕ) → get_elem? list i ≡ Some one → get_or list i default ≡ one
+found [] i one default is = absurd (cc is)
+found (_ ∷ _) zero one default is = grind (is)
+found (_ ∷ rest) (suc i) one default is = grind (found rest i one default is)
+
+set_here : (list : List ℕ) (i one default : ℕ) → i < length list → get_or (set list i one) i default ≡ one
+set_here [] i one default inside = absurd (omega (inside))
+set_here (_ ∷ _) zero one default _ = grind
+set_here (_ ∷ rest) (suc i) one default inside = grind (set_here rest i one default (omega (inside)))
+
+set_elsewhere : (list : List ℕ) (i other one default : ℕ) → (other ≡ i → ⊥)
+    → get_or (set list i one) other default ≡ get_or list other default
+set_elsewhere [] i other one default _ = refl
+set_elsewhere (_ ∷ _) zero zero one default apart = absurd (apart refl)
+set_elsewhere (_ ∷ _) zero (suc other) one default _ = grind
+set_elsewhere (_ ∷ _) (suc i) zero one default _ = grind
+set_elsewhere (_ ∷ rest) (suc i) (suc other) one default apart =
+    grind (set_elsewhere rest i other one default (λ same. apart (ap suc same)))
+
+pub input_ring-impl-InputRing-frame_in_place_of-returns {𝓁} : input_ring-impl-InputRing-frame_in_place_of-returns-goal {𝓁}
+input_ring-impl-InputRing-frame_in_place_of-returns known =
+    let frames = known.args.self.now.frames in
+    let is : get_elem? frames known.place_of.result ≡ Some known.element-value.value =
+          grind (known.element-value.is, known.deref.ensures.value) in
+    sym (found frames known.place_of.result known.element-value.value 0 is)
+    ∙ ap (λ it. get_or frames it 0) known.place_of.ensures.value
+
+pub input_ring-impl-InputRing-put-returns-clause-kept {𝓁} : input_ring-impl-InputRing-put-returns-clause-kept-goal {𝓁}
+input_ring-impl-InputRing-put-returns-clause-kept known not_0 =
+    let frames = known.args.self.old.frames in
+    let place = known.place_of-place.result in
+    grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+      known.row_mut.ensures.after, known.end-value-2, known.copy_from_slice.ensures.value, known.place_of-place.ensures.value,
+      set_here frames place known.args.frame 0 (grind (known.place_of-place.ensures.inside)), length-set frames place known.args.frame,
+      not_0)
+
+pub input_ring-impl-InputRing-put-returns-clause-others {𝓁} : input_ring-impl-InputRing-put-returns-clause-others-goal {𝓁}
+input_ring-impl-InputRing-put-returns-clause-others known other not_it after before =
+    let frames = known.args.self.old.frames in
+    let place = known.place_of-place.result in
+    let there = place_in known.args.self.old other in
+    let apart : there ≡ place → ⊥ =
+          λ same. apart_when_near known.args.frame other known.args.self.old.capacity.frames not_it after before
+            (same ∙ known.place_of-place.ensures.value) in
+    grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+      known.row_mut.ensures.others there apart, set_elsewhere frames place there known.args.frame 0 apart,
+      length-set frames place known.args.frame)
+
+pub input_ring-impl-InputRing-put-returns-clause-none_new {𝓁} : input_ring-impl-InputRing-put-returns-clause-none_new-goal {𝓁}
+input_ring-impl-InputRing-put-returns-clause-none_new known other not_it =
+    let frames = known.args.self.old.frames in
+    let place = known.place_of-place.result in
+    let there = place_in known.args.self.old other in
+    let same_length = length-set frames place known.args.frame in
+    elim (same_or_not there place) [
+      | inl same ↦
+          inr (grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, same, not_it,
+            set_here frames place known.args.frame 0 (grind (known.place_of-place.ensures.inside)), same_length))
+      | inr apart ↦
+          inl (grind (known.end-self, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value,
+            known.row_mut.ensures.others there apart, set_elsewhere frames place there known.args.frame 0 apart, same_length))
+      ]

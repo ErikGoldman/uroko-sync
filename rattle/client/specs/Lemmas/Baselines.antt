@@ -1,0 +1,46 @@
+-- What storing a state does is a step of the client's side of `Rattle.record.specs.Baselines`, whatever the
+-- server does.
+
+from RattleGenerated.Prelude use None, Option, Some, cond, false, inl, inr, refl, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.client.specs.State use KeptState, TakesInOver, existing_of, kept_in, received_at, state_of
+from Rattle.client.types use replica-Received as Received
+from Rattle.component.types use frame-FrameData as FrameData
+from Rattle.record.specs.Baselines use ClientSide, LinkStep, ServerSide, between, takes_in
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub HasInHistory : Received → ℕ → Type 0
+HasInHistory received frame = (state : FrameData) × (existing_of (kept_in received.states frame) ≡ Some state)
+
+abbrev pub HasState : Received → ℕ → Type 0
+HasState received frame = (state : FrameData) × (received_at received frame ≡ Some state)
+
+abbrev pub client_side : Received → (got : ℕ → Type 0) → ClientSide
+client_side received got =
+    record { got = got; last = received.frame; in_history = HasInHistory received; has = HasState received }
+
+-- What `received_at` answers, by what the history has.
+abbrev answer : Option (KeptState ⊤) → Option FrameData → Option FrameData
+answer kept saved = elim kept [ | Some it ↦ cond it.exists (Some (state_of it)) None | None ↦ saved ]
+
+history_first : (kept : Option (KeptState ⊤)) (saved : Option FrameData) (state : FrameData) → existing_of kept ≡ Some state
+    → answer kept saved ≡ Some state
+history_first None _ _ is = absurd (grind only is)
+history_first (Some _) _ _ is = is
+
+-- From `Stores`, which `Client::take_whole` and `Client::take_changes` ensure. `over` is what the update is relative to, if it
+-- isn't whole.
+pub stores_takes_in : (old now : Received) (over frame : ℕ) (state : FrameData) (base : Option ℕ) (got : ℕ → Type 0) (server : ServerSide)
+    → server.sent frame base → old.frame < frame → TakesInOver over old now frame state
+    → ((it : ℕ) → base ≡ Some it → (over ≡ it) × it < frame × HasState old it)
+    → LinkStep (between server (client_side old got)) (between server (client_side now (λ it. got it ⊎ (it ≡ frame))))
+stores_takes_in old now over frame state base got server was newer (last, there, unshared, stays) based =
+    takes_in frame base (was, newer,
+      λ it is.
+        let (same, before, (kept, has)) = based it is in
+        ((kept, has),
+          (kept, ap (received_at now) (sym same)
+            ∙ stays kept (λ at. absurd (omega only (at, same, before))) (ap (received_at old) same ∙ has))),
+      (state, there),
+      λ it (kept, was_there) apart. (kept, ap existing_of (unshared it apart) ∙ was_there),
+      λ it (kept, here). (kept, history_first (kept_in now.states it) _ kept here),
+      last, λ _ gets. gets, (refl, refl, refl, refl))

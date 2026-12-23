@@ -1,8 +1,7 @@
 use clock::ClockConfig;
-use component::{ClientId, NO_CLIENT};
+use component::{Capacity, ClientId, NO_CLIENT};
 use wire::{MAX_ACK_COUNT, Protocol};
 
-use crate::ring::MAX_CAPACITY;
 use crate::session::ACK_HEADER_BITS;
 
 /// How a client follows an entity.
@@ -80,14 +79,11 @@ impl ClientOptions {
         }
     }
 
-    /// The clock's own options are checked when it is made, but for how many frames it keeps.
-    pub(crate) fn is_valid(&self) -> bool
-        ensures { result ≡ true → specs.AreValid self.now }
+    /// The clock's own options are checked when it is made, and the capacities when they are made into `Limits`.
+    fn is_valid(&self) -> bool
+        ensures { result ≡ true → specs.HasRoomForAcks self.now }
     {
         self.has_room_for_requests()
-            && is_capacity(self.predicted_capacity)
-            && is_capacity(self.clock.buffered_lag.capacity)
-            && is_capacity(self.clock.prediction_lead.capacity)
             && is_interval(self.connect_resend_seconds)
             && is_interval(self.ping_seconds)
             && is_interval(self.fast_ping_seconds)
@@ -113,13 +109,10 @@ impl ClientOptions {
 /// they are checked.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
-    pub buffered_capacity: usize,
-    pub predicted_capacity: usize,
-    pub input_capacity: usize,
+    pub buffered_capacity: Capacity,
+    pub predicted_capacity: Capacity,
+    pub input_capacity: Capacity,
     pub acks_per_packet: usize,
-    ghost buffered: { specs.IsCapacity buffered_capacity },
-    ghost predicted: { specs.IsCapacity predicted_capacity },
-    ghost inputs: { specs.IsCapacity input_capacity },
     ghost acks: { 0 < acks_per_packet },
 }
 
@@ -130,9 +123,9 @@ impl Limits {
             return None;
         }
         Some(Limits {
-            buffered_capacity: options.clock.buffered_lag.capacity,
-            predicted_capacity: options.predicted_capacity,
-            input_capacity: options.clock.prediction_lead.capacity,
+            buffered_capacity: Capacity::of(options.clock.buffered_lag.capacity)?,
+            predicted_capacity: Capacity::of(options.predicted_capacity)?,
+            input_capacity: Capacity::of(options.clock.prediction_lead.capacity)?,
             acks_per_packet: acks_per_packet(options.mtu_bytes, options.protocol.packet_id_bits()),
         })
     }
@@ -151,12 +144,6 @@ pub(crate) fn mtu_bits(mtu_bytes: usize) -> usize
     ensures { result ≡ specs.mtu_bits mtu_bytes }
 {
     mtu_bytes.saturating_mul(8)
-}
-
-fn is_capacity(frames: usize) -> bool
-    ensures { result ≡ true → specs.IsCapacity frames }
-{
-    frames.is_power_of_two() && frames <= MAX_CAPACITY
 }
 
 /// The message and the length before a token.

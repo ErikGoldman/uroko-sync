@@ -10,7 +10,7 @@ mod queue;
 mod tests;
 
 pub use codec::{CueCodec, Played};
-pub use cues::{CueValue, Cues, NoCue};
+pub use cues::{CueValue, Cues, NoCue, PlayCues};
 pub use queue::{CueError, CueQueue, Emitted, expiry};
 
 /// The most bits that a cue may take, without its frame and its type.

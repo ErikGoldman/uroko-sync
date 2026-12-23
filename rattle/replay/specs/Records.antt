@@ -1,0 +1,102 @@
+-- A frame's records, as they are written and as playback reads them.
+
+mod Records where
+
+from RattleGenerated.Prelude use Bool, List, Option, Some, [], false, length, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.component.specs use Each, IdsApart, TagsOutside, mapped_some, test_bit
+from Rattle.component.types use
+    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ReplicateTag as ReplicateTag
+from Rattle.registry.specs use World, contains
+from Rattle.replay.specs.Entries use CoversPresent, Entry, HeadFits, PlacesApart, Readable, entries_bits, state_bits,
+    words_at
+from Rattle.replay.specs.Standing use IsNone
+from Rattle.replay.types use
+    Destroyed, State, format-Record as Record, format-StateHead as StateHead, replayed-Replayed as Replayed
+from Rattle.storage.types use entity-Entity as Entity
+from Rattle.wire.specs use Buffer, low_bits
+from native.List use get_elem?
+
+abbrev pub IsId : ℕ → Type 0
+IsId id = (0 < id) × (id < 2 ^ 20)
+
+abbrev pub StateFits : StateHead → Type 0
+StateFits it =
+    IsId it.id × HeadFits it
+
+abbrev pub record_bits : Record → List Bool
+record_bits = elim [
+  | Destroyed id ↦ true ∷ low_bits 32 id
+  | State it ↦ false ∷ state_bits it
+  ]
+
+abbrev pub RecordFits : Record → Type 0
+RecordFits = elim [
+  | Destroyed id ↦ IsId id
+  | State it ↦ StateFits it
+  ]
+
+-- A record, and the entries that follow it.
+abbrev pub Told : Type 0
+Told = Record × List Entry
+
+abbrev pub told_bits : (encoded : ℕ → List ℕ → List Bool) → List Told → List Bool
+told_bits _ [] = []
+told_bits encoded (told ∷ rest) = record_bits told.0 ++ entries_bits encoded told.1 ++ told_bits encoded rest
+
+-- Playback can read it.
+abbrev pub CanBeTold : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) → List Archetype → Told → Type 0
+CanBeTold encoded portable archetypes told =
+    RecordFits told.0
+    × elim told.0 [
+        | Destroyed _ ↦ told.1 ≡ []
+        | State head ↦
+            (archetype : Archetype) × (get_elem? archetypes head.archetype ≡ Some archetype)
+            × (length told.1 ≡ head.components) × Readable encoded portable archetype.components told.1 × PlacesApart told.1
+            × CoversPresent archetype.components head.present told.1
+        ]
+
+-- Something stands for the entity that it is a state of.
+abbrev pub HasStandIn : List Replayed → Told → Type 0
+HasStandIn entities told = elim told.0 [
+  | Destroyed _ ↦ ⊤
+  | State head ↦ (one : Replayed) × (get_elem? entities head.id ≡ Some one) × (IsNone one.entity → ⊥)
+  ]
+
+-- What stands for the entity has just the tags and components of the state, each as its codec restores it.
+abbrev pub HasState : (words_in : ℕ → Entity → Option (List ℕ)) (requantized : ℕ → List ℕ → List ℕ) → World → List Archetype
+    → List Replayed → Told → Type 0
+HasState words_in requantized world archetypes entities told = elim told.0 [
+  | Destroyed _ ↦ ⊤
+  | State head ↦
+      (archetype : Archetype) (one : Replayed) → get_elem? archetypes head.archetype ≡ Some archetype
+      → get_elem? entities head.id ≡ Some one
+      → ((place : ℕ) (tag : ReplicateTag) → get_elem? archetype.tags place ≡ Some tag
+          → contains world tag.tag one.entity ≡ test_bit head.tags place)
+        × ((place : ℕ) (component : ArchetypeComponent) → get_elem? archetype.components place ≡ Some component
+          → words_in component.index one.entity
+            ≡ mapped_some (requantized component.index) (words_at told.1 place))
+  ]
+
+-- No two are states of the same entity.
+abbrev pub StatesApart : List Told → Type 0
+StatesApart tolds =
+    (i j : ℕ) (one other : Told) (head other_head : StateHead) → get_elem? tolds i ≡ Some one → get_elem? tolds j ≡ Some other
+    → one.0 ≡ State head → other.0 ≡ State other_head → head.id ≡ other_head.id → i ≡ j
+
+-- No entity is destroyed after its state.
+abbrev pub GoneFirst : List Told → Type 0
+GoneFirst tolds =
+    (i j : ℕ) (one other : Told) (head : StateHead) (id : ℕ) → i < j → get_elem? tolds i ≡ Some one
+    → get_elem? tolds j ≡ Some other → one.0 ≡ State head → other.0 ≡ Destroyed id → head.id ≡ id → ⊥
+
+-- A frame's payload starts with these records, which playback can read, and `rest` comes after them.
+abbrev pub Tells : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) → List Archetype → (payload : Buffer)
+    → List Told → (rest : List Bool) → Type 0
+Tells encoded portable archetypes payload tolds rest =
+    (payload.cursor ≡ 0) × (payload.bits ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest)
+    × (length tolds < 2 ^ 16) × Each (CanBeTold encoded portable archetypes) tolds × GoneFirst tolds × StatesApart tolds
+
+-- No component is sent in two ways, and none is also a tag of an archetype.
+abbrev pub AllApart : List Archetype → (ids : List Entity) → Type 0
+AllApart archetypes ids = IdsApart ids × Each (λ (it : Archetype). TagsOutside it.tags ids) archetypes

@@ -1,0 +1,127 @@
+-- Whatever the link does, all that a client has of an entity is what the server sent of it.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.component.specs use Laid, test_bit
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameData as FrameData
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front
+from Rattle.record.specs.Exchange use AgreesOn, Baseline, CanFollow, Held, Reaches, ReadsUpdate, Step, Update, WasSent
+use Rattle.record.specs.Exchange as Link
+from Rattle.record.specs.Lemmas.Exchange use link_is_safe
+from Rattle.server.specs.Exchange use
+    ClientStep, Exchanged, IsBasedOn, SeesNoMore, ServerStep, changes, client, forgets, reads_changes, reads_whole,
+    sends, server, starts
+from Rattle.server.specs.Frames use IsUsable, KeepsOrDrops, Pooled, frame_in, has_passed
+from Rattle.server.types use frames-FrameId as FrameId, frames-FramePool as FramePool, tracked-Tracked as Tracked
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+some_same : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+some_same same = grind only (same)
+
+-- An id that has passed names nothing.
+passed_names_nothing : (pool : FramePool) (id : FrameId) (it : Pooled) → has_passed pool id ≡ true → frame_in pool id ≡ Some it → ⊥
+passed_names_nothing pool id it passed named = grind (passed, named)
+
+-- The id names what was sent in some frame, of components that are no fewer than those in `mask`, or it has passed.
+abbrev IsBacked : List Update → (mask : ℕ) → FramePool → FrameId → Type 0
+IsBacked log mask pool id =
+    (has_passed pool id ≡ true)
+    ⊎ ((it : Pooled) × (update : Update) × (frame_in pool id ≡ Some it) × WasSent log update × (update.frame ≡ it.frame)
+      × (update.state ≡ it.state) × ((i : ℕ) → test_bit mask i ≡ true → test_bit update.mask i ≡ true))
+
+abbrev AllBacked : List Update → FramePool → Tracked → Type 0
+AllBacked log pool tracked = (id : FrameId) → IsUsable tracked id → IsBacked log tracked.component_mask pool id
+
+still_sent : (log : List Update) (more it : Update) → WasSent log it → WasSent (log ++ [ more ]) it
+still_sent log more it (place, found) = (place, at_front log [ more ] place (at_bound log place found) ∙ found)
+
+backed_after : (log : List Update) (mask : ℕ) (pool after : FramePool) (id : FrameId) → KeepsOrDrops pool after
+    → IsBacked log mask pool id → IsBacked log mask after id
+backed_after log mask pool after id (_, passes) (inl passed) = inl (passes id passed)
+backed_after log mask pool after id (names, _) (inr (it, update, named, was, at, state, more)) = elim (names id it named) [
+  | inl still ↦ inr (it, update, still, was, at, state, more)
+  | inr passed ↦ inl passed
+  ]
+
+backed_by_more : (log : List Update) (more : Update) (mask : ℕ) (pool : FramePool) (id : FrameId)
+    → IsBacked log mask pool id → IsBacked (log ++ [ more ]) mask pool id
+backed_by_more log more mask pool id (inl passed) = inl passed
+backed_by_more log new mask pool id (inr (it, update, named, was, at, state, more)) =
+    inr (it, update, named, still_sent log new update was, at, state, more)
+
+-- An update relative to a baseline that is backed is relative to something that was said.
+can_follow : (log : List Update) (pool : FramePool) (tracked : Tracked) (it : Pooled) (base : Option Baseline)
+    → AllBacked log pool tracked → ((other : Update) → WasSent log other → other.frame ≡ it.frame → ⊥)
+    → IsBasedOn pool tracked it.state base
+    → CanFollow log (record { frame = it.frame; state = it.state; mask = tracked.component_mask; base = base })
+can_follow log pool tracked it None _ new _ = (new, λ _ never. absurd (grind only never))
+can_follow log pool tracked it (Some base) backed new (id, known, is_baseline, named, base_is, same_there) =
+    (new, λ baseline is. elim (backed id (inl is_baseline)) [
+      | inl passed ↦ absurd (passed_names_nothing pool id known passed named)
+      | inr (other, update, other_named, was, at, state, more) ↦
+          let same : other ≡ known = some_same (sym other_named ∙ named) in
+          let is_base : baseline ≡ record { frame = known.frame; state = known.state } = some_same (sym is) ∙ base_is in
+          (update, was,
+            (at ∙ ap (λ it. it.frame) same ∙ ap (λ it. it.frame) (sym is_base),
+            state ∙ ap (λ it. it.state) same ∙ ap (λ it. it.state) (sym is_base),
+            same_there ∙ ap (λ it. it.state.present) (sym same) ∙ ap (λ it. it.present) (sym state), more))
+      ])
+
+mod _ (Reads : Update → (before : Option FrameData) → (after : FrameData) → Type 0) where
+  after_server : (log log_after : List Update) (pool pool_after : FramePool) (tracked after : Tracked) (held : Held)
+      → Reaches Reads log held × AllBacked log pool tracked → ServerStep log pool tracked log_after pool_after after
+      → Reaches Reads log_after held × AllBacked log_after pool_after after
+  after_server _ _ _ _ _ _ held (reached, backed) (changes log pool pool_after tracked after moves fewer) =
+      (reached, λ id usable.
+        let (was_usable, sees) = fewer id usable in
+        elim (backed_after log tracked.component_mask pool pool_after id moves (backed id was_usable)) [
+          | inl passed ↦ inl passed
+          | inr (it, update, named, was, at, state, more) ↦ inr (it, update, named, was, at, state, λ i has. more i (sees i has))
+          ])
+  after_server _ _ _ _ _ _ held (reached, backed) (sends log pool pool_after tracked after id it base named new based moves usable_is same_mask) =
+      let update : Update = record { frame = it.frame; state = it.state; mask = tracked.component_mask; base = base } in
+      let less : (i : ℕ) → test_bit after.component_mask i ≡ true → test_bit tracked.component_mask i ≡ true =
+            λ i has. ap (λ mask. test_bit mask i) (sym same_mask) ∙ has in
+      (Link.goes_on log (log ++ [ update ]) held held reached
+          (Link.sends log held update (can_follow log pool tracked it base backed new based)),
+        λ other usable.
+          let backed_now : IsBacked (log ++ [ update ]) tracked.component_mask pool other = elim (usable_is other usable) [
+                | inl before ↦ backed_by_more log update tracked.component_mask pool other (backed other before)
+                | inr same ↦
+                    inr (it, update, ap (frame_in pool) same ∙ named, (length log, at_end log update), refl, refl, λ _ has. has)
+                ] in
+          elim (backed_after (log ++ [ update ]) tracked.component_mask pool pool_after other moves backed_now) [
+            | inl passed ↦ inl passed
+            | inr (one, sent, one_named, was, at, state, more) ↦ inr (one, sent, one_named, was, at, state, λ i has. more i (less i has))
+            ])
+
+  as_link_step : (log : List Update) (held after : Held) → ClientStep Reads log held after → Step Reads log held log after
+  as_link_step log _ _ (reads_whole held after update state was is_whole reads now) =
+      Link.reads_whole log held after update state was is_whole reads now
+  as_link_step log _ _ (reads_changes held after update baseline before state was is_base has reads now) =
+      Link.reads_changes log held after update baseline before state was is_base has reads now
+  as_link_step log _ _ (forgets held after less) = Link.forgets log held after less
+
+  both : (log : List Update) (pool : FramePool) (tracked : Tracked) (held : Held) → Exchanged Reads log pool tracked held
+      → Reaches Reads log held × AllBacked log pool tracked
+  both _ _ _ _ (starts pool tracked none) = (Link.starts, λ id usable. absurd (none id usable))
+  both _ _ _ _ (server log log_after pool pool_after tracked after held before step) =
+      after_server log log_after pool pool_after tracked after held (both log pool tracked held before) step
+  both _ _ _ _ (client log pool tracked held after before step) =
+      let (reached, backed) = both log pool tracked held before in
+      (Link.goes_on log log held after reached (as_link_step log held after step), backed)
+
+-- `encoded` and `portable` are the codecs' own. Whatever is lost, repeated, late or out of order in either direction, and
+-- whichever packets the client says that it got: a state that the client has of an entity in a frame is what the server sent
+-- of it in that frame, for the components that the client may see.
+pub client_has_what_was_sent : (portable : ℕ → List ℕ → Bool)
+    (encoded : (current baseline : ℕ) → ℕ → Option (List ℕ) → List ℕ → List Bool) (tag_count : ℕ)
+    (components : List ArchetypeComponent) (end error_end : ℕ) (laid : Laid 0 0 components end error_end)
+    → (log : List Update) (pool : FramePool) (tracked : Tracked) (held : Held)
+    → Exchanged (ReadsUpdate portable encoded tag_count components end) log pool tracked held
+    → (frame : ℕ) (state : FrameData) → held frame ≡ Some state
+    → (update : Update) × WasSent log update × (update.frame ≡ frame) × AgreesOn components update.mask state update.state
+client_has_what_was_sent portable encoded tag_count components end error_end laid log pool tracked held exchanged =
+    link_is_safe portable encoded tag_count components end error_end laid log held
+      (both (ReadsUpdate portable encoded tag_count components end) log pool tracked held exchanged).0

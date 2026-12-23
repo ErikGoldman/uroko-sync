@@ -1,0 +1,253 @@
+-- What the client's display shows.
+
+from RattleGenerated.Prelude use List, [], bit_and, length, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≡◌, ◌≤◌,
+    ◌⊎◌
+from RattleIeee.Compare use le, lt
+from RattleIeee.Float use Float, binary32, down, fin, up
+from RattleIeee.Round use round
+from RattleIntegers.Integer use pos
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from Rattle.client.specs.State use AgreeUnlessApart, buffered_of, data_in, data_of, existing_in, identity_at, kept_in,
+    part, received_at, replica_at, shown_in
+from Rattle.client.types use
+    sampling-Between as Between, display-Sample as Sample, entities-Entities as Entities, errors-Errors as Errors,
+    client-Client as Client, predicted-Predicted as PredictedStates, Predicted, display-Moment as Moment,
+    display-SampleSource as SampleSource, names-Identity as Identity, names-Names as Names,
+    replica-Received as Received, replica-Replica as Replica, ring-Ring as Ring
+pub from Rattle.component.specs use Entity, sample_at
+from Rattle.component.specs use is_some, test_bit
+from Rattle.component.types use
+    Interpolate, Step, archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-Interpolation as Interpolation, frame-FrameData as FrameData, frame-FrameView as FrameView,
+    samples-Samples as Samples
+from Rattle.storage.specs.Sets use IndexMap
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.registry.specs use World
+from native.Bool use eqb
+from native.List use get_elem?
+
+-- ---- The moment
+
+abbrev pub IsBetweenFrames : (alpha : Float) → Type 0
+IsBetweenFrames alpha = (le (fin false 0 (pos 0)) alpha ≡ true) × (le alpha (fin false 1 (pos 0)) ≡ true)
+
+-- The target is the fraction m * up e / down e. The frame is its whole part, and `alpha` the single float that is
+-- nearest to the rest of it.
+abbrev pub IsMoment : (target : Float) → (frame : ℕ) → (alpha : Float) → Type 0
+IsMoment (fin _ m e) frame alpha =
+    (frame ≡ m * up e / down e) × (alpha ≡ round binary32 false (m * up e % down e) (down e))
+IsMoment _ _ _ = ⊥
+
+abbrev pub is_frame : (target : Float) → Bool
+is_frame target = le (fin false 0 (pos 0)) target && le target (fin false (2 ^ 32 - 1) (pos 0))
+
+-- The moment to show for a target, which there is if a frame can have it.
+abbrev pub IsAt : (target : Float) → Option Moment → Type 0
+IsAt target none = is_frame target ≡ false
+IsAt target (some it) = IsMoment target it.frame it.alpha × IsBetweenFrames it.alpha
+
+-- The value that is displayed of a component was made of the words of the sample, and the sample has the component.
+abbrev pub IsShownValue : (archetypes : List Archetype) → Samples Sample IndexMap → Sample → (component : ℕ) → (Made : List ℕ → Type 0)
+    → Type 0
+IsShownValue archetypes samples sample component Made =
+    (archetype : Archetype) × (i : ℕ) × (place : ArchetypeComponent) × (get_elem? archetypes sample.archetype.field-0 ≡ some archetype)
+    × (get_elem? archetype.components i ≡ some place) × (place.index ≡ component) × (test_bit sample.present i ≡ true)
+    × Made (between samples.words (sample.offset + place.offset) (sample.offset + place.offset + place.words))
+
+-- ---- Between two states
+
+abbrev pub is_interpolated : Interpolation → Bool
+is_interpolated = elim [ | Step ↦ false | Interpolate ↦ true ]
+
+abbrev pub FitBetween : Archetype → Between → Type 0
+FitBetween archetype it =
+    (length it.from.words.now ≡ archetype.words)
+    × ((to : FrameView) → it.to ≡ some to → length to.words.now ≡ archetype.words)
+
+-- The words of a component are those of the first state, unless there is a second one to interpolate it to.
+abbrev pub IsBetween : (interpolates : (from to : List ℕ) → (alpha : Float) → List ℕ → Bool) → Between → (i : ℕ)
+    → ArchetypeComponent → (words : List ℕ) → Type 0
+IsBetween interpolates it i place words =
+    ((to : FrameView) → it.to ≡ some to → (test_bit to.present i && is_interpolated place.interpolation) ≡ true
+      → interpolates (part it.from.words.now place) (part to.words.now place) it.alpha words ≡ true)
+    × (((to : FrameView) → it.to ≡ some to → (test_bit to.present i && is_interpolated place.interpolation) ≡ false)
+      → words ≡ part it.from.words.now place)
+
+abbrev pub has_error : Option Errors → (i : ℕ) → Bool
+has_error errors i = elim errors [ | some it ↦ test_bit it.present i | none ↦ false ]
+
+-- Each of the first `count` components that is present is shown between the states, unless it has an error, which is
+-- added to it until it has faded.
+abbrev pub ShowsBetween : (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    → List ArchetypeComponent → Between → Option Errors → (count present : ℕ) → (words : List ℕ) → Type 0
+ShowsBetween interpolates components it errors count present words =
+    (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ some place → i < count
+    → test_bit present i ≡ true → has_error errors i ≡ false
+    → IsBetween (interpolates place.index) it i place (part words place)
+
+-- ---- The samples
+
+-- One sample was added at most, with its words. `Holds` is so of both.
+abbrev pub AddsMostly : (Holds : Sample → (words : List ℕ) → Type 0) → (old new : Samples Sample IndexMap) → Type 0
+AddsMostly Holds old new =
+    ((new.all ≡ old.all) × (new.words ≡ old.words))
+    ⊎ ((sample : Sample) × (added : List ℕ) × (new.all ≡ old.all ++ [ sample ]) × (new.words ≡ old.words ++ added)
+      × (sample.offset ≡ length old.words) × Holds sample added)
+
+-- The sample is of the entity with this index, and shows it between two states.
+pub record IsSampled {V : Type 0} (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    (archetypes : List Archetype) (entities : Entities V) (index : ℕ) (it : Between) (errors : Option Errors)
+    (sample : Sample) (words : List ℕ) : Type 0 where
+  pub who : Identity
+  pub named : identity_at entities.names index ≡ some who
+  pub id : sample.id ≡ who.id
+  pub entity : sample.entity ≡ who.local
+  pub replica : Replica V
+  pub kept : replica_at entities index ≡ some replica
+  pub same_archetype : sample.archetype ≡ replica.archetype
+  pub archetype : Archetype
+  pub at : get_elem? archetypes sample.archetype.field-0 ≡ some archetype
+  pub size : length words ≡ archetype.words
+  pub present : sample.present ≡ bit_and it.from.present archetype.displayed
+  pub has_next : sample.has_next ≡ is_some it.to
+  pub alpha : sample.alpha ≡ cond (is_some it.to) it.alpha (fin false 0 (pos 0))
+  pub shows : ShowsBetween interpolates archetype.components it errors (length archetype.components) sample.present words
+
+-- ---- Buffered entities
+
+-- The state after a frame, if some of it is to be shown.
+abbrev pub next_in : Ring ℕ → (frame : ℕ) → (alpha : Float) → Option FrameData
+next_in ring frame alpha =
+    cond (lt (fin false 0 (pos 0)) alpha && not (eqb frame (2 ^ 32 - 1))) (existing_in ring (frame + 1)) none
+
+abbrev pub ShowsMoment : {V : Type 0} (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    → (archetypes : List Archetype) → Entities V → (index : ℕ) → Ring ℕ → Moment → Sample → (words : List ℕ) → Type 0
+ShowsMoment interpolates archetypes entities index ring moment sample words =
+    (sample.source ≡ SampleSource.Buffered) × (sample.frame ≡ moment.frame)
+    × (it : Between) × (existing_in ring moment.frame ≡ some (data_of it.from))
+    × (data_in it.to ≡ next_in ring moment.frame moment.alpha) × (it.alpha ≡ moment.alpha)
+    × IsSampled interpolates archetypes entities index it none sample words
+
+-- The ring says nothing of the moment, not even that there is no entity.
+abbrev pub IsUnknown : Ring ℕ → Option Moment → Type 0
+IsUnknown ring moment = (it : Moment) → moment ≡ some it → kept_in ring it.frame ≡ none
+
+abbrev pub Previous : SampleSource
+Previous = SampleSource.Previous
+
+abbrev pub with_source : Sample → SampleSource → (offset : ℕ) → Sample
+with_source it source offset = record {
+  id = it.id; entity = it.entity; archetype = it.archetype; mode = it.mode; source = source; frame = it.frame;
+  alpha = it.alpha; has_next = it.has_next; present = it.present; offset = offset
+}
+
+-- The sample is the one that is shown now, if that is of the same entity.
+abbrev pub ShowsPrevious : (shown : Samples Sample IndexMap) → Names → (index : ℕ) → Sample → (words : List ℕ) → Type 0
+ShowsPrevious shown names index sample words =
+    (previous : Sample) × (sample_at shown.all shown.places index ≡ some previous)
+    × ((who : Identity) × (identity_at names index ≡ some who) × (previous.id ≡ who.id))
+    × (sample ≡ with_source previous Previous sample.offset)
+    × (words ≡ between shown.words previous.offset (previous.offset + length words))
+
+-- The last state that there is of the entity: what the server last said, or what was left in the ring once it was
+-- destroyed.
+abbrev pub IsLatest : Received → Ring ℕ → (frame : ℕ) → FrameData → Type 0
+IsLatest received ring frame state =
+    ((received.exists ≡ true) × (frame ≡ received.frame) × (received_at received frame ≡ some state))
+    ⊎ ((received.exists ≡ false) × (existing_in ring frame ≡ some state))
+
+abbrev pub ShowsLatest : {V : Type 0} (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    → (archetypes : List Archetype) → Entities V → (index : ℕ) → Received → Ring ℕ → Sample → (words : List ℕ) → Type 0
+ShowsLatest interpolates archetypes entities index received ring sample words =
+    (sample.source ≡ SampleSource.LatestBuffered) × (state : FrameView)
+    × IsLatest received ring sample.frame (data_of state)
+    × IsSampled interpolates archetypes entities index (record { from = state; to = none; alpha = fin false 0 (pos 0) }) none
+        sample words
+
+-- A buffered entity is shown as it is at the moment. Only if nothing is known of that is it left as it was, or else shown
+-- in the last state that there is.
+abbrev pub ShowsBuffered : {V : Type 0} (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    → (archetypes : List Archetype) → Entities V → (shown : Samples Sample IndexMap) → Option Moment → (index : ℕ)
+    → Sample → (words : List ℕ) → Type 0
+ShowsBuffered {V} interpolates archetypes entities shown moment index sample words =
+    (replica : Replica V) × (ring : Ring ℕ) × (replica_at entities index ≡ some replica)
+    × (buffered_of replica.following ≡ some ring)
+    × (((it : Moment) × (moment ≡ some it) × ShowsMoment interpolates archetypes entities index ring it sample words)
+      ⊎ (IsUnknown ring moment
+        × (ShowsPrevious shown entities.names index sample words
+          ⊎ ShowsLatest interpolates archetypes entities index replica.received ring sample words)))
+
+-- ---- Predicted entities
+
+-- The first state is of the frame before the last one that was predicted, and the second of the last one. The time to
+-- show, which the clock has in `alpha`, is between them. If there is none of the frame before, the only one is of the last.
+abbrev pub IsOfLastTwo : PredictedStates → (last frame : ℕ) → Between → Type 0
+IsOfLastTwo predicted last frame it =
+    ((to : FrameView) × (it.to ≡ some to) × (frame + 1 ≡ last) × IsBetweenFrames it.alpha
+      × (existing_in predicted.displayed frame ≡ some (data_of it.from))
+      × (existing_in predicted.displayed last ≡ some (data_of to)))
+    ⊎ ((it.to ≡ none) × (frame ≡ last) × (existing_in predicted.displayed last ≡ some (data_of it.from)))
+
+abbrev pub ShowsPredicted : {V : Type 0} (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    → (archetypes : List Archetype) → Entities V → (last : Option ℕ) → (index : ℕ) → Sample → (words : List ℕ) → Type 0
+ShowsPredicted {V} interpolates archetypes entities last index sample words =
+    (sample.source ≡ SampleSource.Predicted)
+    × (replica : Replica V) × (predicted : PredictedStates) × (end : ℕ) × (it : Between) × (errors : Option Errors)
+    × (replica_at entities index ≡ some replica) × (replica.following ≡ Predicted predicted) × (last ≡ some end)
+    × IsOfLastTwo predicted end sample.frame it × AgreeUnlessApart predicted.states predicted.displayed
+    × ((it : Errors) → errors ≡ some it → it ≡ replica.errors)
+    × IsSampled interpolates archetypes entities index it errors sample words
+
+-- ---- Entities that are shown as the registry has them
+
+abbrev pub ShowsRegistry : Archetype → (has : ℕ → Option (List ℕ)) → Errors → (count present : ℕ) → (words : List ℕ) → Type 0
+ShowsRegistry archetype has errors count present words =
+    ((i : ℕ) (place : ArchetypeComponent) → get_elem? archetype.components i ≡ some place → i < count
+      → (test_bit present i ≡ (test_bit archetype.displayed i && is_some (has place.index)))
+        × (test_bit present i ≡ true → test_bit errors.present i ≡ false → has place.index ≡ some (part words place)))
+    × ((i : ℕ) → count ≤ i → test_bit present i ≡ false)
+
+pub record ShowsLive {V : Type 0} (has : ℕ → Option (List ℕ)) (archetypes : List Archetype) (entities : Entities V)
+    (index : ℕ) (entity : Entity) (sample : Sample) (words : List ℕ) : Type 0 where
+  pub source : sample.source ≡ SampleSource.Live
+  pub who : Identity
+  pub named : identity_at entities.names index ≡ some who
+  pub id : sample.id ≡ who.id
+  pub is_entity : sample.entity ≡ some entity
+  pub replica : Replica V
+  pub kept : replica_at entities index ≡ some replica
+  pub same_archetype : sample.archetype ≡ replica.archetype
+  pub archetype : Archetype
+  pub at : get_elem? archetypes sample.archetype.field-0 ≡ some archetype
+  pub size : length words ≡ archetype.words
+  pub no_next : sample.has_next ≡ false
+  pub alpha : sample.alpha ≡ fin false 0 (pos 0)
+  pub shows : ShowsRegistry archetype has replica.errors (length archetype.components) sample.present words
+
+-- ---- All of them
+
+-- Nothing was changed of the entities but the replica of one of them.
+abbrev pub ChangesOnly : {V : Type 0} → (index : ℕ) → (old new : Entities V) → Type 0
+ChangesOnly index old new =
+    (new.names ≡ old.names) × (new.all ≡ old.all)
+    × ((other : ℕ) → (other ≡ index → ⊥) → replica_at new other ≡ replica_at old other)
+
+-- The entity with this index is shown in one of the three ways, by how it is followed.
+abbrev pub ShowsEntity : {V : Type 0} (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+    (words_in : Entity → ℕ → Option (List ℕ)) → (archetypes : List Archetype) → Entities V → World
+    → (shown : Samples Sample IndexMap) → Option Moment → (last : Option ℕ) → (index : ℕ) → Sample → (words : List ℕ) → Type 0
+ShowsEntity interpolates words_in archetypes entities world shown moment last index sample words =
+    ShowsBuffered interpolates archetypes entities shown moment index sample words
+    ⊎ (ShowsPredicted interpolates archetypes entities last index sample words
+      ⊎ ((entity : Entity) × (shown_in entities world index ≡ some entity)
+        × ShowsLive (words_in entity) archetypes entities index entity sample words))
+
+-- Each sample is of one of the first `count` members, and `Holds` is so of it and of its words, which are where it says.
+abbrev pub AreAllOf : (Holds : (index : ℕ) → Sample → (words : List ℕ) → Type 0) → (members : List ℕ) → (count : ℕ)
+    → Samples Sample IndexMap → Type 0
+AreAllOf Holds members count samples =
+    (k : ℕ) (sample : Sample) → get_elem? samples.all k ≡ some sample
+    → (place : ℕ) × (index : ℕ) × (before : List ℕ) × (words : List ℕ) × (after : List ℕ)
+      × place < count × (get_elem? members place ≡ some index) × (samples.words ≡ (before ++ words) ++ after)
+      × (length before ≡ sample.offset) × Holds index sample words

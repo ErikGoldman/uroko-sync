@@ -1,43 +1,102 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use Bool, List, None, drop, length, ℕ, ◌++◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, List, [], None, drop, length, ℕ, ◌++◌, ◌≡◌, ◌≤◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.storage.specs.Lists use is_some, place_of
 from Rattle.replay.crate.given use
+    recorder-impl-Recorder-T-change_every_slot-given, recorder-present_components-given, recorder-write_cues-given,
+    recorder-impl-Recorder-T-note_cues-given,
     recorder-impl-Recorder-T-write_entity-given, recorder-impl-Recorder-T-write_records-given,
-    replayed-impl-ReplayedEntities-2-apply_components-given, replayed-remove_absent-given, replayed-apply_tags-given,
-    recording-impl-Recording-first_after-given, recording-impl-Recording-last_full-given
+    replayed-impl-ReplayedEntities-destroy_those_without_state-given,
+    replayed-impl-ReplayedEntities-forget_states-given,
+    replayed-impl-ReplayedEntities-match_entities-given, replayed-impl-ReplayedEntities-apply_states-given,
+    replayed-impl-ReplayedEntities-emit_cues-given, replayed-impl-ReplayedEntities-2-apply_components-given,
+    replayed-remove_absent-given, replayed-skip_components-given,
+    recording-impl-Recording-first_after-given, recording-impl-Recording-last_full-given,
+    recording-impl-Recording-share_between-given
+from Rattle.cue.types use queue-CueQueue as CueQueue, queue-Emitted as Emitted
+from Rattle.replay.types use recorder-PendingCue as PendingCue, format-StateHead as StateHead,
+    replayed-Replayed as Replayed
+from Rattle.replay.types use State
 from Rattle.std.contracts use string-String-read-Hidden
-from Rattle.component.specs use test_bit
-from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+from Rattle.component.specs use Each, IdsApart, KeptOutside, SameBeside, TagsOutside, test_bit
+from Rattle.component.types use archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent
 from native.List use get_elem?
-from RattleGenerated.Prelude use Option, Some, ◌<◌, true, false
-from Rattle.replay.specs use AppliedUpTo, Entry, KeptOutside, PlacesApart, Readable, entries_bits
-from Rattle.wire.specs use unread
-from Rattle.registry.specs use alive, contains
+from RattleGenerated.Prelude use ◌∷◌, ◌⊎◌, Option, Some, ◌<◌, true, false, ◌^◌, ◌+◌
+from Rattle.replay.specs use AreEmitted, CanBeSaid, CueIsShort, Said, queue_in, said_bits, GoneFirst, AllPortable,
+    AppliedUpTo, ArePortable, AreRecordsOf, HasNone, IsNone, IsRecordOfSlot, SaysCue, cues_bits, gone_bits, Entry,
+    PlacesApart, Readable, Stand, CanBeTold, HasStandIn, HasState, StatesApart, Told, told_bits, entries_bits,
+    entries_from
+from Rattle.registry.specs use UsersKept, contains
+from Rattle.wire.specs use append, low_bits, unread
 
 abbrev pub recording-impl-Recording-first_after {𝓁} : recording-impl-Recording-first_after-given {𝓁, _}
 recording-impl-Recording-first_after = record {
-  loop-place = λ now. now.place ≤ length now.self.now.frames;
+  loop-place = λ now.
+    now.place ≤ length now.self.now.frames
+    × ((place : ℕ) (it : _) → now.place ≤ place → get_elem? now.self.now.frames place ≡ Some it → now.frame < it.frame);
   loop-place-measure = λ now. now.place;
 }
 
 abbrev pub recording-impl-Recording-last_full {𝓁} : recording-impl-Recording-last_full-given {𝓁, _}
 recording-impl-Recording-last_full = record {
-  loop-place = λ now. now.place ≤ length now.self.now.frames;
+  loop-place = λ now.
+    now.place ≤ length now.self.now.frames
+    × ((place : ℕ) (it : _) → place < now.place → get_elem? now.self.now.frames place ≡ Some it → it.frame ≤ now.latest);
   loop-place-measure = λ now. now.place;
 }
 
 abbrev pub recorder-impl-Recorder-T-write_records {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → recorder-impl-Recorder-T-write_records-given {𝓁, _} generics
 recorder-impl-Recorder-T-write_records generics = record {
-  loop-slot = λ now. now.records ≤ 65535;
-  loop-i = λ now. (now.records ≤ 65535) × (now.self.old.changes ≡ now.self-initial.old.changes);
+  loop-i = λ now.
+    let gone = now.self.old.changes.destroyed.listed in
+    (now.records ≡ now.i) × (now.records ≤ 65535)
+    × (append now.out (gone_bits (drop now.i gone)) ≡ append now.out-initial (gone_bits gone));
+  loop-i-2 = λ now.
+    let simulated = now.simulated.now in
+    let codecs = simulated.schema.now.components in
+    let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+          (record { current = simulated.frame; baseline = 0 }) None in
+    let portable = generics.C-Components.portable codecs in
+    let words_in = generics.C-Components.words_in codecs now.this-call.ends simulated.registry.now in
+    let slots = simulated.slots.now.slots in
+    let archetypes = simulated.schema.now.archetypes in
+    let changed = now.args.self.old.changes.changed.listed in
+    let AreRecordsHere : List ℕ → List Bool → ℕ → Type 0 =
+          AreRecordsOf (IsRecordOfSlot encoded portable words_in simulated.registry.now slots archetypes) (HasNone slots archetypes) in
+    (now.records ≤ 65535) × ((now.self.old.changes ≡ now.args.self.old.changes) × (now.self.old.cues ≡ now.args.self.old.cues))
+    × (AllPortable portable words_in slots archetypes
+      → (written : List Bool) × (count : ℕ) × (now.out ≡ append now.out-initial written)
+        × (now.records ≡ now.records-initial + count)
+        × ((later : List Bool) (others : ℕ) → AreRecordsHere (drop now.i changed) later others
+            → AreRecordsHere changed (written ++ later) (count + others)));
 }
 
 abbrev pub recorder-impl-Recorder-T-write_entity {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → recorder-impl-Recorder-T-write_entity-given {𝓁, _} generics
 recorder-impl-Recorder-T-write_entity generics = record {
-  loop-i = λ now. now.self.old.changes ≡ now.self-initial.old.changes;
+  loop-i = λ now.
+    let codecs = now.simulated.now.schema.now.components in
+    let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index now.frames None in
+    let words_in : ℕ → Option (List ℕ) = λ index.
+          generics.C-Components.words_in codecs now.this-call.ends now.simulated.now.registry.now index now.entity in
+    let components = now.archetype.now.components in
+    ((now.self.old.changes ≡ now.self-initial.old.changes) × (now.self.old.cues ≡ now.self-initial.old.cues))
+    × (ArePortable (generics.C-Components.portable codecs) words_in components
+      → (append now.out.old (entries_bits encoded (entries_from words_in now.present now.i (drop now.i components)))
+          ≡ append now.out-initial.old (entries_bits encoded (entries_from words_in now.present 0 components)))
+        × ((place : ℕ) (component : ArchetypeComponent) → place < now.i → get_elem? components place ≡ Some component
+          → test_bit now.present place ≡ true
+          → (words : List ℕ) × (words_in component.index ≡ Some words) × (length (encoded component.index words) < 2 ^ 16)));
+}
+
+abbrev pub recorder-present_components {𝓁} : recorder-present_components-given {𝓁, _}
+recorder-present_components = record {
+  loop-i = λ now.
+    ((place : ℕ) (component : ArchetypeComponent) → place < now.i → get_elem? now.archetype.now.components place ≡ Some component
+      → test_bit now.present place ≡ contains now.registry.now component.id now.entity)
+    × ((place : ℕ) → now.i ≤ place → test_bit now.present place ≡ false) × (now.present < 2 ^ now.i);
 }
 
 abbrev pub replayed-impl-ReplayedEntities-2-apply_components {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-impl-ReplayedEntities-2-apply_components-given {𝓁, _} generics
@@ -51,7 +110,10 @@ replayed-impl-ReplayedEntities-2-apply_components generics = record {
     → (unread now.input.old ≡ entries_bits encoded (drop now._done entries) ++ rest)
       × AppliedUpTo (λ index. generics.C-Components.words_in codecs now.this-call.ends now.registry.old index now.entity)
           (generics.C-Components.requantized codecs) entries now._done)
-    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old;
+    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old
+    × (now.self.old.entities ≡ now.args.self.old.entities)
+    × SameBeside (generics.C-Components.ids codecs) (generics.C-Components.words_in codecs now.this-call.ends) now.entity
+        now.args.registry.old now.registry.old;
 }
 
 abbrev pub replayed-remove_absent {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-remove_absent-given {𝓁, _} generics
@@ -64,16 +126,119 @@ replayed-remove_absent generics = record {
       → place < now.i → test_bit now.present place ≡ false → words_now component.index ≡ None)
     × ((place : ℕ) (component : ArchetypeComponent) → get_elem? now.archetype.now.components place ≡ Some component
       → test_bit now.present place ≡ true → words_now component.index ≡ words_before component.index))
-    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old;
+    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old
+    × SameBeside (generics.C-Components.ids codecs) (generics.C-Components.words_in codecs now.this-call.ends) now.entity
+        now.args.registry.old now.registry.old;
 }
 
--- The tags before `i` are set as their bits say; nothing else that the archetype doesn't tag has changed.
-abbrev pub replayed-apply_tags {𝓁} : replayed-apply_tags-given {𝓁, _}
-replayed-apply_tags = record {
+abbrev pub recording-impl-Recording-share_between {𝓁} : recording-impl-Recording-share_between-given {𝓁, _}
+recording-impl-Recording-share_between = record {
+  loop-place = λ now. (place : ℕ) (it : _) → get_elem? now.out.old place ≡ Some it
+    → (get_elem? now.args.out.old place ≡ Some it) ⊎ (now.after < it.frame × it.frame ≤ now.until);
+}
+
+abbrev pub recorder-impl-Recorder-T-change_every_slot {𝓁} : ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → (generics : _) → recorder-impl-Recorder-T-change_every_slot-given {𝓁, _} generics
+recorder-impl-Recorder-T-change_every_slot generics = record {
+  loop-slot = λ now.
+    (now.self.old.cues ≡ now.args.self.old.cues) × (now.self.old.changes.destroyed.listed ≡ [])
+    × ((slot : ℕ) → slot < now.slot → is_some (place_of now.self.old.changes.changed.listed slot) ≡ true);
+}
+
+abbrev pub recorder-write_cues {𝓁} : recorder-write_cues-given {𝓁, _}
+recorder-write_cues = record {
   loop-i = λ now.
-    ((place : ℕ) (tag : ReplicateTag) → place < now.i → get_elem? now.archetype.now.tags place ≡ Some tag
-      → alive now.args.registry.old now.entity ≡ true → contains now.registry.old tag.tag now.entity ≡ test_bit now.tags place)
-    × ((at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? now.archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
-      → now.registry.old.components at ≡ now.args.registry.old.components at)
-    × (now.registry.old.entities ≡ now.args.registry.old.entities);
+    append now.out.old (cues_bits now.recorded_frame (drop now.i now.cues.now))
+    ≡ append now.args.out.old (cues_bits now.recorded_frame now.cues.now);
+}
+
+abbrev pub recorder-impl-Recorder-T-note_cues {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → recorder-impl-Recorder-T-note_cues-given {𝓁, _} generics
+recorder-impl-Recorder-T-note_cues generics = record {
+  loop-i = λ now.
+    Each (λ (cue : PendingCue). CueIsShort cue.head cue.value) now.self.old.cues
+    × (let cues = now.simulated.now.schema.now.cues in
+    (noted : List _) × (now.self.old.cues ≡ now.args.self.old.cues ++ noted) × (length noted ≡ now.i)
+    × ((k : ℕ) (one : Emitted generics.Q-Value.Value) → k < now.i → get_elem? now.simulated.now.cues.now k ≡ Some one
+        → (cue : PendingCue) × (get_elem? noted k ≡ Some cue)
+          × SaysCue (generics.Q-Cues.encoded cues) (generics.Q-Cues.portable cues) generics.Q-Cues.kind_of
+              now.simulated.now.slots.now one cue));
+}
+
+abbrev pub replayed-impl-ReplayedEntities-match_entities {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-impl-ReplayedEntities-match_entities-given {𝓁, _} generics
+replayed-impl-ReplayedEntities-match_entities generics = record {
+  loop-_done = λ now.
+    (Stand now.args.registry.old now.args.self.old.entities → Stand now.registry.old now.self.old.entities)
+    × (now.input.old.bits ≡ now.args.input.old.bits)
+    × ((encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (tolds : List Told) (rest : List Bool)
+      → Each (CanBeTold encoded portable now.schema.now.archetypes) tolds → GoneFirst tolds → length tolds < 2 ^ 16
+      → Stand now.args.registry.old now.args.self.old.entities
+      → unread now.args.input.old ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest
+      → (unread now.input.old ≡ told_bits encoded (drop now._done tolds) ++ rest)
+        × ((k : ℕ) (told : Told) (head : StateHead) → k < now._done → get_elem? tolds k ≡ Some told → told.0 ≡ State head
+          → (one : Replayed) × (get_elem? now.self.old.entities head.id ≡ Some one) × (one.has_state ≡ true)
+            × (IsNone one.entity → ⊥)));
+}
+
+abbrev pub replayed-impl-ReplayedEntities-forget_states {𝓁} : replayed-impl-ReplayedEntities-forget_states-given {𝓁, _}
+replayed-impl-ReplayedEntities-forget_states = record {
+  loop-id = λ now. (length now.self.old.entities ≡ length now.args.self.old.entities)
+    × ((id : ℕ) (one : Replayed) → get_elem? now.self.old.entities id ≡ Some one
+    → (was : Replayed) × (get_elem? now.args.self.old.entities id ≡ Some was) × (was.entity ≡ one.entity));
+}
+
+abbrev pub replayed-impl-ReplayedEntities-destroy_those_without_state {𝓁} : replayed-impl-ReplayedEntities-destroy_those_without_state-given {𝓁, _}
+replayed-impl-ReplayedEntities-destroy_those_without_state = record {
+  loop-id = λ now.
+    (length now.self.old.entities ≡ length now.args.self.old.entities)
+    × (Stand now.args.registry.old now.args.self.old.entities → Stand now.registry.old now.self.old.entities)
+    × ((id : ℕ) (one : Replayed) → id < now.id → get_elem? now.self.old.entities id ≡ Some one → one.has_state ≡ false
+        → IsNone one.entity)
+    × ((id : ℕ) (one : Replayed) → get_elem? now.args.self.old.entities id ≡ Some one → one.has_state ≡ true
+        → get_elem? now.self.old.entities id ≡ Some one);
+}
+
+abbrev pub replayed-impl-ReplayedEntities-apply_states {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-impl-ReplayedEntities-apply_states-given {𝓁, _} generics
+replayed-impl-ReplayedEntities-apply_states generics = record {
+  loop-_done = λ now.
+    let codecs = now.schema.now.components in
+    let archetypes = now.schema.now.archetypes in
+    let entities = now.args.self.old.entities in
+    let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index now.frames None in
+    (UsersKept now.args.registry.old now.registry.old × (now.self.old.entities ≡ entities)
+      × (now.registry.old.entities ≡ now.args.registry.old.entities))
+    × ((tolds : List Told) (rest : List Bool)
+      → Each (CanBeTold encoded (generics.C-Components.portable codecs) archetypes) tolds → Each (HasStandIn entities) tolds
+      → StatesApart tolds → length tolds < 2 ^ 16 → Stand now.args.registry.old entities
+      → IdsApart (generics.C-Components.ids codecs)
+      → Each (λ (it : Archetype). TagsOutside it.tags (generics.C-Components.ids codecs)) archetypes
+      → unread now.args.input.old ≡ low_bits 16 (length tolds) ++ told_bits encoded tolds ++ rest
+      → (unread now.input.old ≡ told_bits encoded (drop now._done tolds) ++ rest)
+        × ((k : ℕ) (told : Told) → k < now._done → get_elem? tolds k ≡ Some told
+          → HasState (generics.C-Components.words_in codecs now.this-call.ends now.registry.old)
+              (generics.C-Components.requantized codecs) now.registry.old archetypes entities told));
+}
+
+abbrev pub replayed-impl-ReplayedEntities-emit_cues {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄ ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ → (generics : _) → replayed-impl-ReplayedEntities-emit_cues-given {𝓁, _} generics
+replayed-impl-ReplayedEntities-emit_cues generics = record {
+  loop-self = λ now.
+    (UsersKept now.args.registry.old now.registry.old × (now.self.old.entities ≡ now.args.self.old.entities))
+    × ((saids : List (Said generics.Q-Value.Value)) (rest : List Bool) (before : CueQueue)
+      → Each (CanBeSaid (generics.Q-Cues.encoded now.schema.now.cues) (generics.Q-Cues.portable now.schema.now.cues)
+          generics.Q-Cues.kind_of) saids
+      → unread now.args.input.old ≡ said_bits now.args.frame saids ++ (false ∷ rest)
+      → queue_in now.schema.now.emitted now.this-call.ends now.args.registry.old ≡ Some before
+      → (played later : List (Said generics.Q-Value.Value)) × (between : CueQueue) × (saids ≡ played ++ later)
+        × (unread now.input.old ≡ said_bits now.args.frame later ++ (false ∷ rest))
+        × (queue_in now.schema.now.emitted now.this-call.ends now.registry.old ≡ Some between)
+        × AreEmitted generics.Q-Cues.kind_of generics.Q-Cues.stored now.args.self.old.entities played before between);
+}
+
+abbrev pub replayed-skip_components {𝓁} : replayed-skip_components-given {𝓁, _}
+replayed-skip_components = record {
+  loop-_done = λ now.
+    (now.input.old.bits ≡ now.args.input.old.bits)
+    × ((encoded : ℕ → List ℕ → List Bool) (entries : List Entry) (rest : List Bool) → length entries ≡ now.count
+      → Each (λ (it : Entry). (it.0 < 2 ^ 16) × (length (encoded it.1.index it.2) < 2 ^ 16)) entries
+      → unread now.args.input.old ≡ entries_bits encoded entries ++ rest
+      → unread now.input.old ≡ entries_bits encoded (drop now._done entries) ++ rest);
 }

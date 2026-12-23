@@ -2,7 +2,8 @@
 
 from RattleGenerated.Prelude use Bool, List, Some, [], length, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
 from Rattle.component.types use
-    archetype-ArchetypeComponent as ArchetypeComponent, archetype-ReplicateTag as ReplicateTag
+    archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,
+    archetype-ReplicateTag as ReplicateTag
 from Rattle.registry.specs use IsTag, World
 from Rattle.storage.types use entity-Entity as Entity
 from native.List use get_elem?
@@ -58,3 +59,8 @@ abbrev pub TagsNotComponents : List ReplicateTag → List ArchetypeComponent →
 TagsNotComponents tags components =
     (i j : ℕ) (tag : ReplicateTag) (component : ArchetypeComponent) → get_elem? tags i ≡ Some tag
     → get_elem? components j ≡ Some component → tag.tag.index ≡ component.id.index → ⊥
+
+-- A component of the archetype has its words, and those of its error, among the archetype's.
+abbrev pub IsWithin : Archetype → ArchetypeComponent → Type 0
+IsWithin archetype place =
+    (place.offset + place.words ≤ archetype.words) × (place.error_offset + place.traits.error_words ≤ archetype.error_words)

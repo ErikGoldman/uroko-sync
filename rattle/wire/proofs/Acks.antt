@@ -1,0 +1,93 @@
+-- The ids that a client says it got are the ids that the server reads.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Acks ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wire.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Ok, Result, Some, [], length, refl, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.wire.specs use AllBelow, Buffer, acks, append, low_bits, packet_ids, unread
+from RattleLanguage.Target use address_space
+from native.List use drop, get_elem?, take
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Path use Path, ap, subst, sym, ◌∙◌
+
+ok_same : {A E : Type 0} {x y : A} → Path (Result A E) (Ok x) (Ok y) → x ≡ y
+ok_same same = grind only (same)
+
+one_more_id : (id_bits : ℕ) (ids : List ℕ) (id : ℕ) → packet_ids id_bits (ids ++ (id ∷ [])) ≡ packet_ids id_bits ids ++ low_bits id_bits id
+one_more_id id_bits [] id = append-nil (low_bits id_bits id)
+one_more_id id_bits (first ∷ ids) id =
+    ap (λ it. low_bits id_bits first ++ it) (one_more_id id_bits ids id)
+    ∙ sym (append_assoc (low_bits id_bits first) (packet_ids id_bits ids) (low_bits id_bits id))
+
+take_all : (list : List ℕ) → take (length list) list ≡ list
+take_all [] = refl
+take_all (one ∷ rest) = ap (λ it. one ∷ it) (take_all rest)
+
+-- What is left from a place on starts with what is there.
+left_from : (list : List ℕ) (i end : ℕ) → i < length list → AllBelow end list
+    → (one : ℕ) × (get_elem? list i ≡ Some one) × (drop i list ≡ one ∷ drop (i + 1) list) × one < end
+left_from [] i _ inside _ = absurd (omega only inside)
+left_from (one ∷ rest) zero _ _ (small, _) = (one, refl, refl, small)
+left_from (first ∷ rest) (suc i) end inside (_, below) =
+    let (one, there, is, small) = left_from rest i end (omega only inside) below in
+    (one, there, is ∙ ap (λ n. one ∷ drop n (first ∷ rest)) {x = suc (i + 1)} omega, small)
+
+pub acks-write_acks-loop-i-init {𝓁} : needs.acks-write_acks-loop-i-init-goal {𝓁}
+acks-write_acks-loop-i-init known =
+    known.write_number.ensures.value
+    ∙ ap (λ it. record (append known.args.out.old (low_bits 5 known.min-count.result)) { bits = it }) (sym (append-nil _))
+
+pub acks-write_acks-loop-i-preserved {𝓁} : needs.acks-write_acks-loop-i-preserved-goal {𝓁}
+acks-write_acks-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let id = known.element-ids.value in
+    let ids = known.args.ids.now in
+    let id_bits = known.args.id_bits in
+    let start = append known.args.out.old (low_bits 5 known.min-count.result) in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (known.loop-i-test.is, known.min-count.range)) in
+    known.write_number-2.ensures.value ∙ ap (λ it. append it (low_bits id_bits id)) known.loop-i.invariant
+    ∙ ap (λ it. record start { bits = it })
+        (append_assoc start.bits (packet_ids id_bits (take i ids)) (low_bits id_bits id)
+        ∙ ap (λ it. start.bits ++ it) (sym (one_more_id id_bits (take i ids) id)
+          ∙ ap (packet_ids id_bits) (sym (take_next ids i known.element-ids.is) ∙ ap (λ n. take n ids) (sym next))))
+
+pub acks-write_acks-returns {𝓁} : needs.acks-write_acks-returns-goal {𝓁}
+acks-write_acks-returns known few =
+    let ids = known.args.ids.now in
+    let all : known.min-count.result ≡ length ids = omega (known.min-count.ensures.value, known.len.ensures.value, few) in
+    let out = known.args.out.old in
+    known.end-out ∙ known.loop-i.invariant
+    ∙ ap (λ n. append (append out (low_bits 5 known.min-count.result)) (packet_ids known.args.id_bits (take n ids)))
+        {y = length ids} (omega (all, known.loop-i-test.is, known.loop-i.is-between))
+    ∙ ap (λ it. append (append out (low_bits 5 known.min-count.result)) (packet_ids known.args.id_bits it)) (take_all ids)
+    ∙ ap (λ n. append (append out (low_bits 5 n)) (packet_ids known.args.id_bits ids)) all
+    ∙ ap (λ it. record out { bits = it }) (append_assoc out.bits (low_bits 5 (length ids)) (packet_ids known.args.id_bits ids))
+
+pub acks-read_acks-loop-input-preserved {𝓁} : needs.acks-read_acks-loop-input-preserved-goal {𝓁}
+acks-read_acks-loop-input-preserved known written rest few below bits =
+    let i = known.loop-input.for-counter in
+    let (end, so_far, left) = known.loop-input.invariant written rest few below bits in
+    let next : (i + 1) % 2 ^ 32 ≡ i + 1 = mod-eq_of_lt (omega (known.loop-input-test.is, end, few)) in
+    let (one, there, is, small) = left_from written i (2 ^ known.args.id_bits) (omega (known.loop-input-test.is, end)) below in
+    let (ok, after) = known.read_number-2.ensures.reads_back one (packet_ids known.args.id_bits (drop (i + 1) written) ++ rest) small
+          (left ∙ ap (λ it. packet_ids known.args.id_bits it ++ rest) is
+            ∙ append_assoc (low_bits known.args.id_bits one) (packet_ids known.args.id_bits (drop (i + 1) written)) rest) in
+    let id_is = ok_same (sym known.in_ok-read_number-2.is ∙ ok) in
+    (end, known.push.ensures.value ∙ ap (λ it. it ++ (known.in_ok-read_number-2.field-0 ∷ [])) so_far
+        ∙ ap (λ it. take i written ++ (it ∷ [])) id_is ∙ sym (take_next written i there) ∙ ap (λ n. take n written) (sym next),
+      after ∙ ap (λ n. packet_ids known.args.id_bits (drop n written) ++ rest) (sym next))
+
+pub acks-read_acks-returns-in_err-read_number-2-clause-reads_back {𝓁} :
+    needs.acks-read_acks-returns-in_err-read_number-2-clause-reads_back-goal {𝓁}
+acks-read_acks-returns-in_err-read_number-2-clause-reads_back known written rest few below bits =
+    let i = known.loop-input.for-counter in
+    let (end, _, left) = known.loop-input.invariant written rest few below bits in
+    let (one, there, is, small) = left_from written i (2 ^ known.args.id_bits) (omega (known.loop-input-test.is, end)) below in
+    let (ok, _) = known.read_number-2.ensures.reads_back one (packet_ids known.args.id_bits (drop (i + 1) written) ++ rest) small
+          (left ∙ ap (λ it. packet_ids known.args.id_bits it ++ rest) is
+            ∙ append_assoc (low_bits known.args.id_bits one) (packet_ids known.args.id_bits (drop (i + 1) written)) rest) in
+    absurd (grind only (ok, known.in_err-read_number-2.is))

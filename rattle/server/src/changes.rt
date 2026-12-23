@@ -1,16 +1,17 @@
 use component::{Archetype, Audience, Components, Replicated};
 use cue::Cues;
 use registry::Registry;
-use schema::Schema;
+use schema::{Schema, guarded};
 use storage::{Entity, SparseSet};
 
+use crate::slot_set::SlotSet;
 use crate::slots::Slots;
+use crate::world::entity_at;
 
 ghost { from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of };
 ghost { from native.List use get_elem?, get_or };
 ghost { from Rattle.storage.specs.Sets use is_dirty, is_dirty_at };
 ghost { from Rattle.registry.specs use members_at, value_of };
-use crate::world::{entities_with, entity_at};
 
 const NOT_SENT: u8 = u8::MAX;
 
@@ -108,7 +109,7 @@ impl Watch {
         registry: &Registry,
         schema: &Schema<C, Q>,
         slots: &mut Slots,
-        changed: &mut ChangedSlots,
+        changed: &mut SlotSet,
     )
         ensures watched {
             (k : ℕ) (watched : types.changes-Watched) → get_elem? self.now.watched k ≡ Some watched
@@ -124,28 +125,22 @@ impl Watch {
     {
         for i in 0..self.watched.len() {
             let watched = &self.watched[i];
-            each_changed(entities_with(registry, watched.id), &SentChange { sync_slots: &watched.sync_slots }, slots, changed);
+            let change = SentChange { sync_slots: &watched.sync_slots };
+            each_changed(guarded::entities_with(registry, watched.id), &change, slots, changed);
         }
         let owner = OwnerChange { seen_by_some: &self.seen_by_some };
-        each_changed(entities_with(registry, schema.owner.id()), &owner, slots, changed);
+        each_changed(guarded::entities_with(registry, schema.owner.id()), &owner, slots, changed);
     }
 
     /// Forgets the changes, so that they aren't counted again.
     #[partial]
     pub fn clear<C: Components, Q: Cues>(&self, registry: &mut Registry, schema: &Schema<C, Q>) {
         for watched in &self.watched {
-            clear_all_dirty(registry, watched.id);
+            guarded::clear_all_dirty(registry, watched.id);
         }
-        clear_all_dirty(registry, schema.owner.id());
-        clear_all_dirty(registry, schema.replicated.id());
+        guarded::clear_all_dirty(registry, schema.owner.id());
+        guarded::clear_all_dirty(registry, schema.replicated.id());
     }
-}
-
-/// Panics if the registry hasn't the component, as it has if the schema was made for it.
-#[partial]
-fn clear_all_dirty(registry: &mut Registry, id: Entity) {
-    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
-    registry.clear_all_dirty(id);
 }
 
 /// What `each_changed` does with the index of an entity whose component or tag changed.
@@ -153,7 +148,7 @@ trait CountChange {
     /// Whether a change counts for the slot, given each slot's archetype.
     ghost counts: { Self → specs.Archetypes → ℕ → Bool };
 
-    fn count(&self, slots: &mut Slots, changed: &mut ChangedSlots, index: u32)
+    fn count(&self, slots: &mut Slots, changed: &mut SlotSet, index: u32)
         ensures listed {
             (slot : ℕ) → specs.slot_of_index slots.old.by_entity_index index ≡ Some slot
             → counts self.now (specs.archetypes_of slots.old.slots) slot ≡ true → specs.IsListed changed.new.listed slot
@@ -172,7 +167,7 @@ struct SentChange<'a> {
 impl CountChange for SentChange<'_> {
     ghost counts = { λ it archetypes slot. specs.sends it.sync_slots.now archetypes slot };
 
-    fn count(&self, slots: &mut Slots, changed: &mut ChangedSlots, index: u32) {
+    fn count(&self, slots: &mut Slots, changed: &mut SlotSet, index: u32) {
         let Some(slot) = slots.of_entity_index(index) else {
             return;
         };
@@ -206,7 +201,7 @@ struct OwnerChange<'a> {
 impl CountChange for OwnerChange<'_> {
     ghost counts = { λ _ archetypes slot. specs.has_slot archetypes slot };
 
-    fn count(&self, slots: &mut Slots, changed: &mut ChangedSlots, index: u32) {
+    fn count(&self, slots: &mut Slots, changed: &mut SlotSet, index: u32) {
         let Some(slot) = slots.of_entity_index(index) else {
             return;
         };
@@ -239,53 +234,8 @@ fn slots_seen_by_some(archetype: &Archetype) -> Vec<u8> {
     slots
 }
 
-/// Slots, each listed once.
-#[derive(Drop)]
-pub struct ChangedSlots {
-    pub listed: Vec<u32>,
-    is_listed: Vec<bool>,
-    ghost once: { NoneTwice listed },
-    ghost marks: { (slot : ℕ) → get_or is_listed slot false ≡ is_some (place_of listed slot) },
-}
-
-impl ChangedSlots {
-    pub fn new() -> ChangedSlots
-        ensures { result.listed ≡ [] }
-    {
-        ChangedSlots { listed: Vec::new(), is_listed: Vec::new() }
-    }
-
-    pub fn add(&mut self, slot: u32)
-        ensures { self.new.listed ≡ cond (is_some (place_of self.old.listed slot)) self.old.listed (self.old.listed ++ [ slot ]) }
-    {
-        let place = slot as usize;
-        while self.is_listed.len() <= place {
-            self.is_listed.push(false);
-        }
-        if !self.is_listed[place] {
-            self.is_listed[place] = true;
-            self.listed.push(slot);
-        }
-    }
-
-    pub fn contains(&self, slot: u32) -> bool
-        ensures { result ≡ is_some (place_of self.now.listed slot) }
-    {
-        self.is_listed.get(slot as usize).copied().unwrap_or(false)
-    }
-
-    pub fn clear(&mut self)
-        ensures { self.new.listed ≡ [] }
-    {
-        for &slot in &self.listed {
-            self.is_listed[slot as usize] = false;
-        }
-        self.listed.clear();
-    }
-}
-
 /// Counts the change of each entity whose value was written, added or removed.
-fn each_changed<C: CountChange>(entities: &SparseSet, change: &C, slots: &mut Slots, changed: &mut ChangedSlots)
+fn each_changed<C: CountChange>(entities: &SparseSet, change: &C, slots: &mut Slots, changed: &mut SlotSet)
     ensures listed {
         (index slot : ℕ) → is_dirty entities.now index ≡ true → specs.slot_of_index slots.old.by_entity_index index ≡ Some slot
         → C-CountChange.counts change.now (specs.archetypes_of slots.old.slots) slot ≡ true
@@ -337,7 +287,7 @@ impl Arrivals {
         self.gone.clear();
         self.marked.clear();
         assert!(registry.owns(&schema.replicated), "the registry isn't the one that the schema was made for");
-        let entities = entities_with(registry, schema.replicated.id());
+        let entities = guarded::entities_with(registry, schema.replicated.id());
         let removals = entities.removals();
         for i in 0..removals.len() {
             self.gone.push(removals[i].entity.index());

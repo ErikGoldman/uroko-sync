@@ -1,0 +1,209 @@
+//! What is predicted of an entity, and what was displayed of that.
+
+use component::{Archetype, ArchetypeComponent, Capacity, Components, FrameView};
+
+use crate::layout::place_of;
+use crate::replica::existing;
+use crate::ring::{Kept, Ring, Written};
+
+ghost { from native.List use get_elem?, length };
+
+#[derive(Drop)]
+pub(crate) struct Predicted {
+    /// What was last predicted for each frame, since frames are predicted again.
+    states: Ring<()>,
+    /// What was displayed of each frame. It stays, even if the frame is predicted again.
+    displayed: Ring<Displayed>,
+    /// Go back to this frame before the next one is predicted. 0 if there is nothing to correct.
+    pub rollback: u32,
+    ghost shape: { (displayed.capacity ≡ states.capacity) × (displayed.words.width ≡ states.words.width) },
+    ghost agree: { specs.AgreeUnlessApart states displayed },
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Displayed {
+    /// It isn't the predicted state, but leads there from what was displayed before, or the frame was predicted again
+    /// since.
+    is_apart: bool,
+}
+
+impl Predicted {
+    pub fn new(capacity: Capacity, archetype: &Archetype) -> Predicted {
+        Predicted {
+            states: Ring::new(capacity, archetype.words()),
+            displayed: Ring::new(capacity, archetype.words()),
+            rollback: 0,
+        }
+    }
+
+    pub fn predicted(&self, frame: u32) -> Option<Kept<'_, ()>>
+        ensures { specs.kept_of result ≡ specs.kept_in self.now.states frame }
+    {
+        self.states.get(frame)
+    }
+
+    pub fn displayed(&self, frame: u32) -> Option<Kept<'_, Displayed>>
+        ensures { specs.kept_of result ≡ specs.kept_in self.now.displayed frame }
+    {
+        self.displayed.get(frame)
+    }
+
+    /// Whether what was displayed of a frame isn't what is predicted for it now.
+    pub fn is_apart(&self, frame: u32) -> bool
+        ensures {
+            (shown : _) → specs.existing_in self.now.displayed frame ≡ Some shown → result ≡ false
+            → specs.existing_in self.now.states frame ≡ Some shown
+        }
+    {
+        self.states.get(frame).is_none() || self.displayed.get(frame).is_none_or(|shown| shown.extra.is_apart)
+    }
+
+    /// Does nothing with a state of another size.
+    pub fn predict(&mut self, frame: u32, state: FrameView<'_>) {
+        self.outdate(frame);
+        self.states.put(frame, state, ());
+    }
+
+    pub fn predict_nothing(&mut self, frame: u32) {
+        self.outdate(frame);
+        self.states.put_nothing(frame, ());
+    }
+
+    /// Lends the place of a frame's prediction, to write it there.
+    pub fn write(&mut self, frame: u32) -> Written<'_, ()>
+        ensures size { length result.words.old ≡ self.old.states.words.width }
+        ensures kept {
+            (frame ≡ 0 → ⊥) → specs.kept_in self.new.states frame ≡ Some (specs.written_as true result)
+        }
+    {
+        self.outdate(frame);
+        self.states.write(frame)
+    }
+
+    fn outdate(&mut self, frame: u32)
+        ensures states { self.new.states ≡ self.old.states }
+        ensures apart {
+            (shown : _) → specs.kept_in self.new.displayed frame ≡ Some shown → shown.extra.is_apart ≡ true
+        }
+    {
+        if self.displayed.get(frame).is_some() {
+            self.displayed.rewrite(frame).extra.is_apart = true;
+        }
+    }
+
+    /// Copies the predicted state of a frame to be displayed, unless there is a copy already. With an `anchor`, which is
+    /// the frame before, a new copy leads on from what was displayed of that.
+    pub fn display<C: Components>(
+        &mut self,
+        components: &C,
+        archetype: &Archetype,
+        seconds_per_frame: f32,
+        frame: u32,
+        anchor: Option<u32>,
+        error: &mut Vec<u32>,
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        ensures states { self.new.states ≡ self.old.states }
+    {
+        if self.displayed.get(frame).is_some() {
+            return;
+        }
+        let Some(kept) = self.states.get(frame) else {
+            return;
+        };
+        if !kept.exists {
+            self.displayed.put_nothing(frame, Displayed { is_apart: false });
+            return;
+        }
+        self.displayed.put(frame, kept.state, Displayed { is_apart: false });
+        if let Some(anchor) = anchor {
+            self.lead_on(components, archetype, seconds_per_frame, anchor, frame, error);
+        }
+    }
+
+    /// Moves what will be displayed of a frame toward what was displayed of the one before.
+    fn lead_on<C: Components>(
+        &mut self,
+        components: &C,
+        archetype: &Archetype,
+        seconds_per_frame: f32,
+        anchor: u32,
+        frame: u32,
+        error: &mut Vec<u32>,
+    )
+        requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+        requires there { specs.is_some (specs.kept_in self.old.displayed frame) ≡ true }
+        ensures states { self.new.states ≡ self.old.states }
+    {
+        for i in 0..archetype.components().len() {
+            let Some(place) = place_of::<C>(archetype, i) else {
+                continue;
+            };
+            if archetype.displayed() >> i & 1 == 0 || !place.traits.blends_errors {
+                continue;
+            }
+            error.clear();
+            error.resize(place.traits.error_words, 0);
+            if self.error_shown_of(components, archetype, place, i, anchor, error) {
+                components.blend_out(place.index, error, seconds_per_frame);
+                self.add_to_displayed(components, archetype, place, i, frame, error);
+            }
+        }
+    }
+
+    /// Moves a component of what will be displayed by the error, if it is there.
+    fn add_to_displayed<C: Components>(
+        &mut self,
+        components: &C,
+        archetype: &Archetype,
+        place: &ArchetypeComponent,
+        component: usize,
+        frame: u32,
+        error: &[u32],
+    )
+        requires is_place { specs.IsPlace C-Components.sizes C-Components.error_sizes archetype.now place.now }
+        requires few { component < 64 }
+        requires size { length error.now ≡ place.now.traits.error_words }
+        requires there { specs.is_some (specs.kept_in self.old.displayed frame) ≡ true }
+        ensures states { self.new.states ≡ self.old.states }
+        ensures there { specs.is_some (specs.kept_in self.new.displayed frame) ≡ true }
+    {
+        let next = self.displayed.rewrite(frame);
+        if *next.present >> component & 1 != 0 && next.words.len() == archetype.words() {
+            components.add_error(place.index, error, &mut next.words[place.offset..place.offset + place.words]);
+            // Even without an error left, as that is where the frame before leads.
+            next.extra.is_apart = true;
+        }
+    }
+
+    /// How far what was displayed of a component is from what is predicted now. False if it isn't in both.
+    fn error_shown_of<C: Components>(
+        &self,
+        components: &C,
+        archetype: &Archetype,
+        place: &ArchetypeComponent,
+        component: usize,
+        frame: u32,
+        error: &mut [u32],
+    ) -> bool
+        requires is_place { specs.IsPlace C-Components.sizes C-Components.error_sizes archetype.now place.now }
+        requires listed { component < length archetype.now.components }
+        requires at { get_elem? archetype.now.components component ≡ Some place.now }
+        requires size { length error.old ≡ place.now.traits.error_words }
+    {
+        let (Some(shown), Some(actual)) = (existing(self.displayed.get(frame)), existing(self.states.get(frame)))
+        else {
+            return false;
+        };
+        if shown.words.len() != archetype.words() || actual.words.len() != archetype.words() {
+            return false;
+        }
+        match (shown.component(archetype, component), actual.component(archetype, component)) {
+            (Some(shown), Some(actual)) => {
+                components.error_between(place.index, shown, actual, error);
+                true
+            }
+            _ => false,
+        }
+    }
+}

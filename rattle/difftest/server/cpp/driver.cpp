@@ -252,6 +252,8 @@ int main(int argc, char** argv) {
     const std::uint32_t first_index = ashiato::Registry::entity_index(registry.create());
     std::vector<std::pair<PeerId, ashiato::BitBuffer>> sent;
     ReplicationServerOptions options;
+    options.protocol.max_pending_packet_acks_per_client = std::vector<std::size_t>{255, 4095}[steps.below(2U)];
+    const std::size_t packet_id_bits = protocol::packet_id_bits(options.protocol);
     options.bandwidth_limit_bytes_per_tick = std::vector<std::size_t>{200, 600, 2000, 100000}[steps.below(4U)];
     options.mtu_bytes = std::vector<std::size_t>{150, 500, 1200}[steps.below(3U)];
     options.entity_replication_decision_interval_frames = static_cast<SyncFrame>(steps.below(5U));
@@ -369,11 +371,11 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 (void)copy.read_unsigned_bits(32U);
-                const std::uint64_t id = copy.read_unsigned_bits(protocol::server_packet_id_bits);
+                const std::uint64_t id = copy.read_unsigned_bits(packet_id_bits);
                 ashiato::BitBuffer ack;
                 ack.write_unsigned_bits(1U, 3U);
                 ack.write_unsigned_bits(1U, 5U);
-                ack.write_unsigned_bits(id, protocol::server_packet_id_bits);
+                ack.write_unsigned_bits(id, packet_id_bits);
                 if (steps.below(4U) == 0U) {
                     server.receive_packet(peer, ack);
                 } else {

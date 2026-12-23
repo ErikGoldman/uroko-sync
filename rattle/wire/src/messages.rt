@@ -3,7 +3,6 @@ use codec::DecodeError;
 
 use crate::{NetworkIdWidth, read_number, write_number};
 
-
 const MESSAGE_BITS: usize = 3;
 const FRAME_BITS: usize = 32;
 const COUNT_BITS: usize = 16;
@@ -62,39 +61,31 @@ pub fn read_message(input: &mut BitBuffer) -> Result<Message, DecodeError>
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Protocol {
     network_ids: NetworkIdWidth,
-    max_pending_acks: u32,
     packet_id_bits: usize,
     ghost some: { 0 < packet_id_bits },
     ghost fits: { packet_id_bits ≤ 32 },
 }
 
 impl Protocol {
-    /// `max_pending_acks` is how many packets the server remembers per client until they are acknowledged. None if
-    /// it is 0.
-    pub fn new(network_ids: NetworkIdWidth, max_pending_acks: u32) -> Option<Protocol>
+    /// An acknowledgement names a packet by its id, so one that comes after as many more packets as there are ids is
+    /// taken for that of a later packet. None unless the ids have 1 to 32 bits.
+    pub fn new(network_ids: NetworkIdWidth, packet_id_bits: usize) -> Option<Protocol>
         ensures {
             (protocol : _) → result ≡ Some protocol
-            → (protocol.network_ids ≡ network_ids) × (protocol.max_pending_acks ≡ max_pending_acks)
-              × (max_pending_acks < 2 ^ protocol.packet_id_bits)
+            → (protocol.network_ids ≡ network_ids) × (protocol.packet_id_bits ≡ packet_id_bits)
         }
-        ensures refuses { result ≡ None → max_pending_acks ≡ 0 }
+        ensures refuses { result ≡ None → (packet_id_bits ≡ 0) ⊎ (32 < packet_id_bits) }
     {
-        if max_pending_acks == 0 {
+        if packet_id_bits == 0 || packet_id_bits > 32 {
             return None;
         }
-        Some(Protocol { network_ids, max_pending_acks, packet_id_bits: bits_for(max_pending_acks) })
+        Some(Protocol { network_ids, packet_id_bits })
     }
 
     pub fn network_ids(self) -> NetworkIdWidth
         ensures { result ≡ self.network_ids }
     {
         self.network_ids
-    }
-
-    pub fn max_pending_acks(self) -> u32
-        ensures { result ≡ self.max_pending_acks }
-    {
-        self.max_pending_acks
     }
 
     pub fn packet_id_bits(self) -> usize
@@ -112,7 +103,8 @@ impl Protocol {
 
     /// How many bits come before the records of an update.
     pub fn update_header_bits(self) -> usize
-        ensures {
+        ensures size { result ≡ self.packet_id_bits + 83 }
+        ensures is {
             (message : _) (header : _)
             → result ≡ length (specs.message message ++ specs.update_header self.packet_id_bits header)
         }
@@ -121,14 +113,13 @@ impl Protocol {
     }
 }
 
-const DEFAULT_PENDING_ACKS: u32 = 255;
+const DEFAULT_PACKET_ID_BITS: usize = 12;
 
 impl Default for Protocol {
     fn default() -> Protocol {
         Protocol {
             network_ids: NetworkIdWidth::standard(),
-            max_pending_acks: DEFAULT_PENDING_ACKS,
-            packet_id_bits: bits_for(DEFAULT_PENDING_ACKS),
+            packet_id_bits: DEFAULT_PACKET_ID_BITS,
         }
     }
 }
@@ -137,6 +128,7 @@ impl Default for Protocol {
 pub fn bits_for(max: u32) -> usize
     ensures width { (0 < result) × (result ≤ 32) }
     ensures holds { max < 2 ^ result }
+    ensures is { result ≡ specs.bits_for max }
 {
     if max == 0 { 1 } else { (32 - max.leading_zeros()) as usize }
 }

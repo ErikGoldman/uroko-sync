@@ -1,0 +1,25 @@
+-- What the client keeps of the player's inputs, to send them.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, not, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌||◌
+from Rattle.client.types use inputs-Inputs as Inputs
+from Rattle.schema.specs use input_of
+from native.List use length, replicate
+
+-- An input component's codec can carry whatever the player does, and frame 0 has nothing.
+abbrev pub CanSend : (portable : List ℕ → Bool) → (size : ℕ) → (made : ℕ → List ℕ) → Type 0
+CanSend portable size made = ((frame : ℕ) → portable (made frame) ≡ true) × (made 0 ≡ replicate size 0)
+
+-- What is kept of each frame is what the player did in it, and so is the input that others are written after.
+abbrev pub KeepsWhatWasMade : {C : Type 0} → (made : ℕ → List ℕ) → Inputs C → Type 0
+KeepsWhatWasMade made inputs =
+    ((frame : ℕ) (input : List ℕ) → input_of inputs.kept frame ≡ Some input → input ≡ made frame)
+    × (inputs.has_baseline ≡ true → inputs.baseline ≡ made inputs.acknowledged)
+
+-- Every frame from `first` on, so many, has an input.
+abbrev pub HasRun : {C : Type 0} → Inputs C → (first count : ℕ) → Type 0
+HasRun inputs first count =
+    (frame : ℕ) → first ≤ frame → frame < first + count → (input : List ℕ) × (input_of inputs.kept frame ≡ Some input)
+
+-- Whether a packet can't start with this frame's input written after another.
+abbrev pub starts_full : {C : Type 0} → Inputs C → (first : ℕ) → Bool
+starts_full inputs first = inputs.has_gap || not (eqb first (inputs.acknowledged + 1)) || not inputs.has_baseline

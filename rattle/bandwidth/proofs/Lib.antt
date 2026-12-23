@@ -19,10 +19,8 @@ pub from Loans use
     sharing-impl-Sharing-run-returns-then-total_bytes-eq0-clause-turns,
     sharing-impl-Sharing-run-returns-then-total_weight-eq0-clause-turns,
     sharing-impl-Sharing-run-returns-clause-turns,
-    sharing-impl-Sharing-run_first_turns-overflow_add-leftover,
-    sharing-impl-Sharing-run_first_turns-and-all-requires,
-    sharing-impl-Sharing-run_first_turns-loop-i-preserved,
-    sharing-impl-Sharing-run_second_turns-loop-i-preserved
+    sharing-impl-Sharing-run_turns-overflow_add-allowance, sharing-impl-Sharing-run_turns-and-all-requires,
+    sharing-impl-Sharing-run_turns-loop-i-preserved
 pub from Rates use budget-impl-Budget-set_target-returns-clause-rate
 pub from Windows use window-impl-DeliveryWindow-push-invariant_of-self
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

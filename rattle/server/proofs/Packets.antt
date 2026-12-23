@@ -1,0 +1,156 @@
+-- An acknowledgement counts for the last packet that had its id, and once.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Packets ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌⊎◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_same, same_or_not
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
+from Rattle.server.specs use id_ago
+from native.List use drop, drop-drop, get_elem?, length-append, length-drop, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+at_dropped : {A : Type 0} (all : List A) (gone place : ℕ) → get_elem? (drop gone all) place ≡ get_elem? all (gone + place)
+at_dropped all zero place = let same : place ≡ 0 + place = omega in ap (get_elem? all) same
+at_dropped [] (suc _) _ = refl
+at_dropped (one ∷ rest) (suc gone) place =
+    let same : suc (gone + place) ≡ suc gone + place = omega in
+    at_dropped rest gone place ∙ ap (get_elem? (one ∷ rest)) same
+
+-- What `add` leaves of the last id.
+abbrev IsNext : (next max now : ℕ) → Type 0
+IsNext next max now = ((next < max) × (now ≡ next + 1)) ⊎ ((max ≤ next) × (now ≡ 1))
+
+ago_this_round : (next max age : ℕ) → age < next → id_ago next max age ≡ next - age
+ago_this_round next max age recent = grind (recent)
+
+ago_last_round : (next max age : ℕ) → next ≤ age → id_ago next max age ≡ max + next - age
+ago_last_round next max age before = grind (before)
+
+-- One packet later, a packet was sent one packet longer ago.
+one_longer_ago : (next max now age : ℕ) → next ≤ max → IsNext next max now → 0 < age → age < max
+    → id_ago now max (age + 1) ≡ id_ago next max age
+one_longer_ago next max now age within step older few =
+  let cases : (age < next) ⊎ (next ≤ age) = omega in
+  elim cases [
+  | inl recent ↦ elim step [
+    | inl (_, is) ↦ ago_this_round now max (age + 1) (omega only (is, recent)) ∙ omega only (is, recent) ∙ sym (ago_this_round next max age recent)
+    | inr (last, is) ↦ ago_last_round now max (age + 1) (omega only (is, older)) ∙ omega only (is, recent, last, within, few) ∙ sym (ago_this_round next max age recent)
+    ]
+  | inr before ↦ elim step [
+    | inl (_, is) ↦ ago_last_round now max (age + 1) (omega only (is, before)) ∙ omega only (is, before) ∙ sym (ago_last_round next max age before)
+    | inr (last, is) ↦ absurd (omega only (before, last, few))
+    ]
+  ]
+
+last_id : (next max now : ℕ) → 0 < next → next ≤ max → IsNext next max now → id_ago now max 1 ≡ next
+last_id next max now some within step = elim step [
+  | inl (_, is) ↦ ago_this_round now max 1 (omega only (is, some)) ∙ omega only is
+  | inr (last, is) ↦ ago_last_round now max 1 (omega only is) ∙ omega only (is, last, within)
+  ]
+
+pub packets-impl-SentPackets-forget_oldest_taken-loop-self-preserved {𝓁} :
+    needs.packets-impl-SentPackets-forget_oldest_taken-loop-self-preserved-goal {𝓁}
+packets-impl-SentPackets-forget_oldest_taken-loop-self-preserved known =
+    let ((gone, is), same_next, same_max, same_most) = known.loop-self.invariant in
+    ((gone + 1, known.pop_front.ensures.rest ∙ ap (drop 1) is ∙ drop-drop 1 gone known.args.self.old.window), same_next, same_max, same_most)
+
+pub packets-impl-SentPackets-take_at-returns-clause-gone {𝓁} : needs.packets-impl-SentPackets-take_at-returns-clause-gone-goal {𝓁}
+packets-impl-SentPackets-take_at-returns-clause-gone known packet there =
+    let (_, now) = lent_at _ known.args.place known.get_mut.result known.in_ok-get_mut.field-0 known.get_mut.ensures.value known.in_ok-get_mut.is in
+    absurd (grind (sym now ∙ ap (λ it. get_elem? it.window known.args.place) (sym known.end-self) ∙ there, known.take.ensures))
+
+pub packets-impl-SentPackets-take_at-returns-in_err-get_mut-clause-gone {𝓁} :
+    needs.packets-impl-SentPackets-take_at-returns-in_err-get_mut-clause-gone-goal {𝓁}
+packets-impl-SentPackets-take_at-returns-in_err-get_mut-clause-gone known packet there =
+    absurd (grind (known.get_mut.ensures.value, known.in_err-get_mut.is,
+      at_bound known.borrow-get_mut.new known.args.place (ap (λ it. get_elem? it.window known.args.place) (sym known.end-self) ∙ there)))
+
+pub packets-impl-SentPackets-take_at-returns-clause-others {𝓁} : needs.packets-impl-SentPackets-take_at-returns-clause-others-goal {𝓁}
+packets-impl-SentPackets-take_at-returns-clause-others known other packet there = elim (same_or_not other known.args.place) [
+  | inl same ↦ absurd (packets-impl-SentPackets-take_at-returns-clause-gone known packet
+      (ap (get_elem? known.args.self.new.window) (sym same) ∙ there))
+  | inr apart ↦
+      sym (kept_elsewhere _ known.args.place other known.get_mut.result known.get_mut.ensures.value apart)
+        ∙ ap (λ it. get_elem? it.window other) (sym known.end-self) ∙ there
+  ]
+
+pub packets-impl-SentPackets-take-returns-clause-waited_for {𝓁} : needs.packets-impl-SentPackets-take-returns-clause-waited_for-goal {𝓁}
+packets-impl-SentPackets-take-returns-clause-waited_for known packet is =
+    (known.in_ok-place.field-0, known.place_of-place.ensures.right _ known.in_ok-place.is, known.take_at.ensures.was packet is)
+
+-- What `add` puts the packet after: all that is still waited for, less than `max_pending` packets.
+before_added {𝓁} : (known : needs.packets-impl-SentPackets-add-known-8 {𝓁})
+    → let kept = known.if-len-max_pending.self-window in
+      ((gone : ℕ) × (kept ≡ drop gone known.args.self.old.window)) × length kept < known.args.self.old.max_pending
+      × IsNext known.args.self.old.next_id known.args.self.old.max_id known.args.self.new.next_id
+before_added known =
+    let forgotten = known.borrow-forget_oldest_taken.new in
+    let old = known.args.self.old in
+    let (gone, is) = known.forget_oldest_taken.ensures.suffix in
+    let (same_next, same_max, same_most) = known.forget_oldest_taken.ensures.same_ids in
+    let all_few : length forgotten.window ≤ old.max_pending =
+          omega only (ap length is ∙ length-drop gone old.window, known.ranges.self-invariant.few) in
+    let step : IsNext old.next_id old.max_id known.args.self.new.next_id = elim known.if-next_id-max_id.branch [
+          | inl way ↦ inr (omega only (way.if-next_id-max_id.is, same_next, same_max), ap (λ it. it.next_id) known.end-self ∙ way.value-is)
+          | inr way ↦ inl (omega only (way.if-next_id-max_id.is, same_next, same_max),
+              ap (λ it. it.next_id) known.end-self ∙ way.value-is ∙ ap (λ n. n + 1) same_next)
+          ] in
+    elim known.if-len-max_pending.branch [
+      | inl way ↦
+          let cut = way.self-window-is ∙ way.pop_front.ensures.rest in
+          ((gone + 1, cut ∙ ap (drop 1) is ∙ drop-drop 1 gone old.window),
+            omega only (ap length cut ∙ length-drop 1 forgotten.window, all_few, known.ranges.self-invariant.ids_differ.0), step)
+      | inr way ↦
+          ((gone, way.self-window-is ∙ is),
+            omega only (ap length way.self-window-is, way.if-len-max_pending.is, known.len.ensures.value, same_most), step)
+      ]
+
+pub packets-impl-SentPackets-add-returns-clause-added {𝓁} : needs.packets-impl-SentPackets-add-returns-clause-added-goal {𝓁}
+packets-impl-SentPackets-add-returns-clause-added known =
+    let kept = known.if-len-max_pending.self-window in
+    let old = known.args.self.old in
+    let (_, few, step) = before_added known in
+    let window : known.args.self.new.window ≡ kept ++ [ Some _ ] = ap (λ it. it.window) known.end-self ∙ known.push_back.ensures.value in
+    let longer : length known.args.self.new.window ≡ length kept + 1 = ap length window ∙ length-append kept _ in
+    let same_max : known.args.self.new.max_id ≡ old.max_id =
+          ap (λ it. it.max_id) known.end-self ∙ known.forget_oldest_taken.ensures.same_ids.1 in
+    let age : length known.args.self.new.window - length kept ≡ 1 = omega only longer in
+    let is : old.next_id ≡ id_ago known.args.self.new.next_id known.args.self.new.max_id (length known.args.self.new.window - length kept) =
+          sym (ap (id_ago known.args.self.new.next_id known.args.self.new.max_id) age
+            ∙ ap (λ max. id_ago known.args.self.new.next_id max 1) same_max
+            ∙ last_id _ _ _ known.ranges.self-invariant.is_id.0 known.ranges.self-invariant.is_id.1 step) in
+    (_, (length kept, (omega only longer, is), ap (λ it. get_elem? it (length kept)) window ∙ at_end kept _), refl,
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (λ it. it ++ known.args.records.now) known.clear.ensures.empties)
+
+pub packets-impl-SentPackets-add-returns-clause-others {𝓁} : needs.packets-impl-SentPackets-add-returns-clause-others-goal {𝓁}
+packets-impl-SentPackets-add-returns-clause-others known id packet apart (place, (below, is), found) =
+    let kept = known.if-len-max_pending.self-window in
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let ((gone, cut), few, step) = before_added known in
+    let window : new.window ≡ kept ++ [ Some _ ] = ap (λ it. it.window) known.end-self ∙ known.push_back.ensures.value in
+    let longer : length new.window ≡ length kept + 1 = ap length window ∙ length-append kept _ in
+    let same_max : new.max_id ≡ old.max_id =
+          ap (λ it. it.max_id) known.end-self ∙ known.forget_oldest_taken.ensures.same_ids.1 in
+    let ago : (age : ℕ) → length new.window - place ≡ age → id ≡ id_ago new.next_id old.max_id age =
+          λ age same. is ∙ ap (λ max. id_ago new.next_id max (length new.window - place)) same_max ∙ ap (id_ago new.next_id old.max_id) same in
+    elim (same_or_not place (length kept)) [
+      | inl last ↦ absurd (apart (ago 1 (omega only (last, longer))
+          ∙ last_id _ _ _ known.ranges.self-invariant.is_id.0 known.ranges.self-invariant.is_id.1 step))
+      | inr earlier ↦
+          let there : place < length kept = omega only (below, longer, earlier) in
+          let shorter : length kept ≡ length old.window - gone = ap length cut ∙ length-drop gone old.window in
+          let age = length old.window - (gone + place) in
+          (gone + place,
+            (omega only (there, shorter),
+              ago (age + 1) (omega only (longer, there, shorter))
+                ∙ one_longer_ago _ _ _ age known.ranges.self-invariant.is_id.1 step (omega only (there, shorter))
+                    (omega only (there, shorter, few, known.ranges.self-invariant.ids_differ.1))),
+            sym (ap (λ it. get_elem? it place) window ∙ at_front kept _ place there ∙ ap (λ it. get_elem? it place) cut
+                ∙ at_dropped old.window gone place) ∙ found)
+      ]

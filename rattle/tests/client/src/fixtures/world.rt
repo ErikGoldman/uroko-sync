@@ -70,6 +70,10 @@ pub const ROCK: ArchetypeId = ArchetypeId(1);
 pub const POINTER: ArchetypeId = ArchetypeId(2);
 /// Shows its health only to its owner, and its walk only to the others.
 pub const SECRET: ArchetypeId = ArchetypeId(3);
+/// Nothing is one. With it there are 5 archetypes, whose ids take 3 bits, so that some that can be sent are unknown.
+const SPARE: ArchetypeId = ArchetypeId(4);
+/// How many bits a packet has for an archetype's id.
+pub const ARCHETYPE_BITS: usize = 3;
 
 pub type All =
     (Entry<PosCodec>, (Entry<HpCodec>, (Entry<WalkCodec>, (Entry<LinkCodec>, (Entry<OwnerCodec>, ())))));
@@ -259,6 +263,8 @@ pub fn new_world() -> (World, GameSchema) {
         Replicate::to_all(OWNER),
     ];
     assert_eq!(schema.define(&registry, "Secret", &tags, &secret).unwrap(), SECRET);
+    assert_eq!(schema.define(&registry, "Spare", &[], &rock).unwrap(), SPARE);
+    assert_eq!(schema.archetype_bits(), ARCHETYPE_BITS);
     schema.set_input(WALK);
     let keys = Keys { pos, hp, walk, link, owner, red, blue, bangs: schema.emitted.clone() };
     (World { registry, keys, cues }, schema)

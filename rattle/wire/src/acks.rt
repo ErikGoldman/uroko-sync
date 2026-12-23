@@ -1,0 +1,34 @@
+use bit_buffer::BitBuffer;
+use codec::DecodeError;
+
+use crate::{ACK_COUNT_BITS, MAX_ACK_COUNT, read_number, write_number};
+
+ghost { from native.List use length, take };
+
+/// Writes the ids of the packets that are acknowledged, the first `MAX_ACK_COUNT` if there are more.
+pub fn write_acks(out: &mut BitBuffer, ids: &[u32], id_bits: usize)
+    requires { (0 < id_bits) × (id_bits ≤ 32) }
+    ensures { length ids.now < 32 → out.new ≡ specs.append out.old (specs.acks id_bits ids.now) }
+{
+    let count = ids.len().min(MAX_ACK_COUNT);
+    write_number(out, count as u32, ACK_COUNT_BITS);
+    for i in 0..count {
+        write_number(out, ids[i], id_bits);
+    }
+}
+
+/// Reads what `write_acks` wrote into `ids`. If the packet ends too early, those before that are there.
+pub fn read_acks(input: &mut BitBuffer, id_bits: usize, ids: &mut Vec<u32>) -> Result<(), DecodeError>
+    requires { (0 < id_bits) × (id_bits ≤ 32) }
+    ensures reads_back {
+        (written : List ℕ) (rest : _) → length written < 32 → specs.AllBelow (2 ^ id_bits) written
+        → specs.unread input.old ≡ specs.acks id_bits written ++ rest
+        → (result ≡ Ok tt) × (ids.new ≡ written) × (specs.unread input.new ≡ rest)
+    }
+{
+    ids.clear();
+    for _ in 0..read_number(input, ACK_COUNT_BITS)? {
+        ids.push(read_number(input, id_bits)?);
+    }
+    Ok(())
+}

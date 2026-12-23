@@ -7,6 +7,7 @@
 #![targets("x86_64-linux")]
 #![total]
 
+mod acks;
 mod bits;
 mod frames;
 mod messages;
@@ -14,6 +15,7 @@ mod network_id;
 #[cfg(test)]
 mod tests;
 
+pub use acks::{read_acks, write_acks};
 pub use bits::{read_flag, read_number, write_flag, write_number};
 pub use frames::{read_baseline_frame, read_cue_frame, write_baseline_frame, write_cue_frame};
 pub use messages::{

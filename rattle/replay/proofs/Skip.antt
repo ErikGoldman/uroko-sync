@@ -1,0 +1,75 @@
+-- Playback passes over an entity's components while it makes sure that the frame's entities are there.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Skip ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, drop, length, refl, ℕ, ⊤, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.replay.crate.proofs.Entries use next_entry
+from Rattle.replay.crate.proofs.Format use head_read
+from Rattle.replay.crate.proofs.Recorded use none_left
+from Rattle.replay.specs use entries_bits
+from Rattle.wire.specs.Lemmas.Stream use read_unread_within
+from std.Path use ap, sym, ◌∙◌
+
+pub replayed-skip_component-returns-clause-reads_back {𝓁} : needs.replayed-skip_component-returns-clause-reads_back-goal {𝓁}
+replayed-skip_component-returns-clause-reads_back known index bits rest small short is =
+    let (head, ok, _, at_bits, left, within) = head_read known.args.input.old known.borrow-read_component_head.new
+          known.read_component_head-head.result known.read_component_head-head.ensures.reads_back
+          known.read_component_head-head.ensures.within index bits rest small short is in
+    let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+    let count : length bits ≡ known.in_ok-head.field-0.bits = grind (same, at_bits) in
+    let (_, _, _, left_after) = read_unread_within (λ _ _. ⊤) bits rest known.in_ok-head.field-0.bits
+          known.borrow-read_component_head.new known.args.input.new known.skip_bits.result left count within
+          known.skip_bits.ensures.value in
+    (refl, left_after)
+
+pub replayed-skip_component-returns-in_err-head-clause-reads_back {𝓁} :
+    needs.replayed-skip_component-returns-in_err-head-clause-reads_back-goal {𝓁}
+replayed-skip_component-returns-in_err-head-clause-reads_back known index bits rest small short is =
+    let (_, ok, _, _, _, _) = head_read known.args.input.old known.borrow-read_component_head.new
+          known.read_component_head-head.result known.read_component_head-head.ensures.reads_back
+          known.read_component_head-head.ensures.within index bits rest small short is in
+    absurd (cc (sym known.in_err-head.is ∙ ok))
+
+pub replayed-skip_component-returns-in_err-skip_bits-clause-reads_back {𝓁} :
+    needs.replayed-skip_component-returns-in_err-skip_bits-clause-reads_back-goal {𝓁}
+replayed-skip_component-returns-in_err-skip_bits-clause-reads_back known index bits rest small short is =
+    let (head, ok, _, at_bits, left, within) = head_read known.args.input.old known.borrow-read_component_head.new
+          known.read_component_head-head.result known.read_component_head-head.ensures.reads_back
+          known.read_component_head-head.ensures.within index bits rest small short is in
+    let same : known.in_ok-head.field-0 ≡ head = same_ok known.in_ok-head.field-0 head known.in_ok-head.is ok in
+    let count : length bits ≡ known.in_ok-head.field-0.bits = grind (same, at_bits) in
+    let (_, read_ok, _, _) = read_unread_within (λ _ _. ⊤) bits rest known.in_ok-head.field-0.bits
+          known.borrow-read_component_head.new known.args.input.new known.skip_bits.result left count within
+          known.skip_bits.ensures.value in
+    absurd (cc (sym known.in_err-skip_bits.is ∙ read_ok))
+
+pub replayed-skip_components-loop-_done-preserved {𝓁} : needs.replayed-skip_components-loop-_done-preserved-goal {𝓁}
+replayed-skip_components-loop-_done-preserved known =
+    let k = known.loop-_done._done in
+    let (same_bits, so_far) = known.loop-_done.invariant in
+    (known.skip_component.ensures.keeps_bits ∙ same_bits,
+      λ encoded entries rest as_many fit initial.
+        let below : k < length entries = omega (known.loop-_done-test.is, as_many) in
+        let next : (k + 1) % 2 ^ 32 ≡ suc k = omega (known.loop-_done-test.is, known.ranges.count) in
+        let (entry, found, split) = next_entry encoded entries rest k known.loop-_done.input below
+              (so_far encoded entries rest as_many fit initial) in
+        let (small, short) = fit k entry found in
+        let (_, left) = known.skip_component.ensures.reads_back entry.0 (encoded entry.1.index entry.2)
+              (entries_bits encoded (drop (suc k) entries) ++ rest) small short split in
+        left ∙ ap (λ n. entries_bits encoded (drop n entries) ++ rest) (sym next))
+
+pub replayed-skip_components-returns-in_err-skip_component-clause-reads_back {𝓁} :
+    needs.replayed-skip_components-returns-in_err-skip_component-clause-reads_back-goal {𝓁}
+replayed-skip_components-returns-in_err-skip_component-clause-reads_back known encoded entries rest as_many fit initial =
+    let k = known.loop-_done._done in
+    let below : k < length entries = omega (known.loop-_done-test.is, as_many) in
+    let (entry, found, split) = next_entry encoded entries rest k known.loop-_done.input below
+          (known.loop-_done.invariant.1 encoded entries rest as_many fit initial) in
+    let (small, short) = fit k entry found in
+    let (ok, _) = known.skip_component.ensures.reads_back entry.0 (encoded entry.1.index entry.2)
+          (entries_bits encoded (drop (suc k) entries) ++ rest) small short split in
+    absurd (cc (sym known.in_err-skip_component.is ∙ ok))

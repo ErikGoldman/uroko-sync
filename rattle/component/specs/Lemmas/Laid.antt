@@ -1,7 +1,8 @@
 -- What `Laid` says of each component, and that it and `Each` stay so as more is added.
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, refl, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Rattle.component.specs.Archetypes use Each, Laid
 from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
 from native.List use get_elem?
@@ -56,3 +57,21 @@ each_push _ [] _ _ _ (suc _) _ found = absurd (grind only found)
 each_push _ (_ ∷ _) _ each _ zero one found = each 0 one found
 each_push Holds (_ ∷ rest) last each holds (suc i) one found =
     each_push Holds rest last (λ k. each (suc k)) holds i one found
+
+-- No two components share a word.
+pub laid_apart : (at error_at : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+    → Laid at error_at components end error_end → (i j : ℕ) (one other : ArchetypeComponent)
+    → get_elem? components i ≡ Some one → get_elem? components j ≡ Some other → (i ≡ j → ⊥)
+    → (one.offset + one.words ≤ other.offset) ⊎ (other.offset + other.words ≤ one.offset)
+laid_apart at error_at [] end error_end _ i _ one _ found _ _ = absurd (grind only found)
+laid_apart at error_at (first ∷ rest) end error_end laid zero zero one other _ _ apart = absurd (apart refl)
+laid_apart at error_at (first ∷ rest) end error_end laid zero (suc j) one other found found' apart =
+    let within = laid_within _ _ rest end error_end laid.6 j other found' in
+    let same : first ≡ one = grind only found in
+    inl (grind (same, laid.0, within))
+laid_apart at error_at (first ∷ rest) end error_end laid (suc i) zero one other found found' apart =
+    let within = laid_within _ _ rest end error_end laid.6 i one found in
+    let same : first ≡ other = grind only found' in
+    inr (grind (same, laid.0, within))
+laid_apart at error_at (first ∷ rest) end error_end laid (suc i) (suc j) one other found found' apart =
+    laid_apart (at + first.words) (error_at + first.traits.error_words) rest end error_end laid.6 i j one other found found' (λ same. apart (ap suc same))

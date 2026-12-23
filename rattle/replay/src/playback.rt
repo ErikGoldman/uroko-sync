@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use codec::DecodeError;
 use component::Components;
-use cue::Cues;
+use cue::PlayCues;
 use registry::Registry;
 use server::{Host, Server};
 use trace::Tracer;
@@ -59,7 +59,7 @@ pub struct Playback {
 impl Playback {
     /// Shows the first frame, but sends nothing yet, so that clients can connect to the server first.
     #[partial]
-    pub fn begin<C: Components, Q: Cues, T: Tracer>(
+    pub fn begin<C: Components, Q: PlayCues, T: Tracer>(
         recording: &Recording,
         focus_frame: u32,
         options: PlaybackOptions,
@@ -73,17 +73,18 @@ impl Playback {
         };
         let mut entities = ReplayedEntities::new();
         entities.show(registry, server.schema(), server.options().protocol.network_ids(), first)?;
-        server.restart_at(registry, first.frame);
+        server.skip_to(registry, first.frame);
         // The first tick shows it again, now with its cues.
         let mut waiting = VecDeque::new();
         waiting.push_back(first.clone());
         Ok(Playback { entities, waiting, taken_until: first.frame, end_frame, next_frame: Some(first.frame) })
     }
 
-    /// Shows the next frame and lets the server send it. False, with nothing done, if the playback is over, as it is
-    /// after an error.
+    /// Shows the next frame and lets the server send it. After a pause in which the recording has dropped frames that
+    /// weren't shown yet, that is the next full one that it has. False, with nothing done, if the playback is over, as it
+    /// is after an error, or if there is no such full frame.
     #[partial]
-    pub fn tick<C: Components, Q: Cues, T: Tracer, H: Host>(
+    pub fn tick<C: Components, Q: PlayCues, T: Tracer, H: Host>(
         &mut self,
         recording: &Recording,
         registry: &mut Registry,
@@ -93,7 +94,9 @@ impl Playback {
         let Some(frame) = self.next_frame.take() else {
             return Ok(false);
         };
-        self.take_new_frames(recording);
+        let Some(frame) = self.take_new_frames(recording, frame) else {
+            return Ok(false);
+        };
         while self.is_due(frame) {
             if let Some(due) = self.waiting.pop_front() {
                 self.entities.play(registry, server.schema(), server.options().protocol.network_ids(), &due)?;
@@ -116,11 +119,23 @@ impl Playback {
         &self.entities
     }
 
-    fn take_new_frames(&mut self, recording: &Recording) {
+    /// Returns the frame to show, which is `frame` unless some before it are missing. None if there is nothing to go on
+    /// from.
+    fn take_new_frames(&mut self, recording: &Recording, frame: u32) -> Option<u32>
+        ensures { (shown : _) → result ≡ Some shown → frame ≤ shown }
+    {
+        let mut shown = frame;
+        if self.taken_until < self.end_frame && recording.has_dropped_after(self.taken_until) {
+            let full = recording.first_full_between(self.taken_until, self.end_frame)?;
+            self.waiting.clear();
+            self.taken_until = full - 1;
+            shown = shown.max(full);
+        }
         recording.share_between(self.taken_until, self.end_frame, &mut self.waiting);
         if let Some(last) = self.waiting.back() {
             self.taken_until = last.frame;
         }
+        Some(shown)
     }
 
     fn is_due(&self, frame: u32) -> bool {

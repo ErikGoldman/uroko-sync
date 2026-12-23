@@ -284,14 +284,11 @@ fn an_update_too_big_for_any_packet_is_reported_and_its_frame_given_up() {
     assert_eq!(net.events, [too_big]);
 }
 
-fn protocol_with_pending_acks(count: u32) -> Protocol {
-    Protocol::new(NetworkIdWidth::standard(), count).unwrap()
-}
-
-/// A server whose entity moves in every tick, and whose client remembers this many packets.
-fn moving_with_pending_acks(count: u32) -> (World, GameServer, Net, Entity) {
-    let protocol = protocol_with_pending_acks(count);
-    let (mut world, mut server, moving) = moving_server(ServerOptions::new(protocol));
+/// A server whose entity moves in every tick, and which waits for the acknowledgement of so many packets.
+fn moving_with_pending_acks(packet_id_bits: usize, max_pending_acks: u32) -> (World, GameServer, Net, Entity) {
+    let protocol = Protocol::new(NetworkIdWidth::standard(), packet_id_bits).unwrap();
+    let (mut world, mut server, moving) =
+        moving_server(ServerOptions { max_pending_acks, ..ServerOptions::new(protocol) });
     let mut net = Net::with_protocol(protocol);
     assert!(server.add_client(1, &mut net));
     let entity = world.spawn(server.schema(), moving, 0, 0);
@@ -300,7 +297,7 @@ fn moving_with_pending_acks(count: u32) -> (World, GameServer, Net, Entity) {
 
 #[test]
 fn packet_ids_start_again_at_1_after_the_largest_that_the_protocol_has() {
-    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(3);
+    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(2, 3);
     let mut ids = Vec::new();
     for i in 1..=5 {
         world.move_to(entity, i, i);
@@ -312,7 +309,7 @@ fn packet_ids_start_again_at_1_after_the_largest_that_the_protocol_has() {
 
 #[test]
 fn an_acknowledged_packet_id_means_the_last_packet_that_had_it() {
-    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(3);
+    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(2, 3);
     for i in 1..=4 {
         world.move_to(entity, i, i);
         step(&mut server, &mut world, &mut net);
@@ -327,7 +324,7 @@ fn an_acknowledged_packet_id_means_the_last_packet_that_had_it() {
 
 #[test]
 fn only_the_newest_packets_that_a_client_may_leave_unacknowledged_can_be_acknowledged() {
-    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(4);
+    let (mut world, mut server, mut net, entity) = moving_with_pending_acks(3, 4);
     for i in 1..=6 {
         world.move_to(entity, i, i);
         step(&mut server, &mut world, &mut net);
@@ -335,4 +332,17 @@ fn only_the_newest_packets_that_a_client_may_leave_unacknowledged_can_be_acknowl
     let protocol = server.options().protocol;
     assert!(!server.process(1, &mut ack(&[2], protocol), &mut net));
     assert!(server.process(1, &mut ack(&[3], protocol), &mut net));
+}
+
+#[test]
+fn more_records_than_a_packet_can_count_go_in_two_packets() {
+    let options = ServerOptions { bytes_per_tick: 1 << 30, mtu_bytes: 1 << 30, ..options() };
+    let (mut world, mut server, moving) = moving_server(options);
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    for i in 0..66000 {
+        world.spawn(server.schema(), moving, i, i);
+    }
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.sent.len(), 2);
 }

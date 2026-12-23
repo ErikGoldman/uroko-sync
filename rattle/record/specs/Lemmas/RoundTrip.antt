@@ -1,0 +1,298 @@
+-- What `write_delta` writes is what `read_delta` can read, and what is read is the sender's state.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, length, ltb, not, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.component.specs use Laid, has_changed, words_at, words_of
+from Rattle.component.specs.Lemmas.Laid use laid_grows
+from Rattle.component.specs.Lemmas.Parts use in_back
+from Rattle.component.specs.Lemmas.Slots use length-between
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameView as FrameView
+from Rattle.component.specs.Lemmas.Stored use same_words as equal_words
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.record.specs use
+    AreChanges, AreThere, CanSendAll, CarriesAll, bits_for, component_bits, data_of, full_bits, low_bits,
+    no_components, part, part_before, slot_count, state_bits
+from native.Bits use test_bit, test_bit-bit_and
+from native.List use get_elem?, length-append, length-replicate, replicate, take, take_left
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ (words start : List ℕ) (sent : ℕ) where
+  abbrev pub one_part : (i : ℕ) → ArchetypeComponent → List ℕ
+  one_part i place = cond (test_bit sent i) (part words place) (part start place)
+
+  -- The components in `sent` from `words`, and the others from `start`.
+  pub merged : (i : ℕ) → List ArchetypeComponent → List ℕ
+  merged i [] = []
+  merged i (place ∷ rest) = one_part i place ++ merged (i + 1) rest
+
+  one_long : (i : ℕ) (place : ArchetypeComponent) → length words ≡ length start → place.offset + place.words ≤ length
+      words
+      → length (one_part i place) ≡ place.words
+  one_long i place same fits = go (test_bit sent i)
+    where
+      go : (it : Bool) → length (cond it (part words place) (part start place)) ≡ place.words
+      go true = length-between words place.offset place.words fits
+      go false = length-between start place.offset place.words (omega only (same, fits))
+
+  pub merged_long : (at error_at i : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+      → Laid at error_at components end error_end → length words ≡ length start → end ≤ length words
+      → at + length (merged i components) ≡ end
+  unfolding merged
+  merged_long at error_at i [] end error_end (is, _) _ _ = omega only is
+  merged_long at error_at i (place ∷ rest) end error_end (is, _, _, _, _, _, laid) same fits =
+      let after = laid_grows (at + place.words) (error_at + place.traits.error_words) rest end error_end laid in
+      omega only (length-append (one_part i place) (merged (i + 1) rest),
+        one_long i place same (omega only (is, after.0, fits)),
+        merged_long (at + place.words) (error_at + place.traits.error_words) (i + 1) rest end error_end laid same fits)
+
+  pub merged_part : (front : List ℕ) (error_at i : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+      → Laid (length front) error_at components end error_end → length words ≡ length start → end ≤ length words
+      → (k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place
+      → part (front ++ merged i components) place ≡ one_part (i + k) place
+  unfolding merged
+  merged_part front error_at i [] end error_end _ _ _ k place found = absurd (grind only found)
+  merged_part front error_at i (first ∷ rest) end error_end (is, _, _, _, _, _, laid) same fits zero place found =
+      let after = laid_grows (length front + first.words) (error_at + first.traits.error_words) rest end error_end laid in
+      let its = one_part i first in
+      let long : length its ≡ first.words = one_long i first same (omega only (is, after.0, fits)) in
+      subst (λ it. part (front ++ (its ++ merged (i + 1) rest)) it ≡ one_part (i + 0) it) {x = first} {y = place}
+          (grind only found)
+        (ap (λ at. between (front ++ (its ++ merged (i + 1) rest)) at (at + first.words)) is
+          ∙ in_back front (its ++ merged (i + 1) rest) (length front) (length front + first.words) omega
+          ∙ ap (λ n. between (its ++ merged (i + 1) rest) n (length front + first.words - length front)) {y = 0} omega
+          ∙ ap (λ n. take n (its ++ merged (i + 1) rest)) {y = length its} (omega only long)
+          ∙ take_left its (merged (i + 1) rest)
+          ∙ ap (λ n. one_part n first) {x = i} {y = i + 0} omega)
+  merged_part front error_at i (first ∷ rest) end error_end (is, _, _, _, _, _, laid) same fits (suc k) place found =
+      let after = laid_grows (length front + first.words) (error_at + first.traits.error_words) rest end error_end laid in
+      let its = one_part i first in
+      let long : length its ≡ first.words = one_long i first same (omega only (is, after.0, fits)) in
+      let longer : length front + first.words ≡ length (front ++ its) = omega only (length-append front its, long) in
+      ap (λ it. part it place) (sym (append_assoc front its (merged (i + 1) rest)))
+      ∙ merged_part (front ++ its) (error_at + first.traits.error_words) (i + 1) rest end error_end
+          (subst (λ at. Laid at (error_at + first.traits.error_words) rest end error_end) longer laid) same fits k
+              place found
+      ∙ ap (λ n. one_part n place) {x = i + 1 + k} {y = i + suc k} omega
+
+-- Components with the same words have the same bits.
+pub same_parts : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView) (number_bits : ℕ)
+    (one other : List ℕ) (sent i : ℕ) (components : List ArchetypeComponent)
+    → ((k : ℕ) (place : ArchetypeComponent) → get_elem? components k ≡ Some place → test_bit sent (i + k) ≡ true
+        → part one place ≡ part other place)
+    → component_bits encoded baseline number_bits one sent i components
+      ≡ component_bits encoded baseline number_bits other sent i components
+same_parts _ _ _ _ _ _ _ [] _ = refl
+same_parts encoded baseline number_bits one other sent i (place ∷ rest) alike =
+    ap (λ it. it ++ component_bits encoded baseline number_bits one sent (i + 1) rest) (first (test_bit sent i) refl)
+    ∙ ap (λ it. cond (test_bit sent i) (its other) [] ++ it)
+        (same_parts encoded baseline number_bits one other sent (i + 1) rest
+          (λ k there found is_sent. alike (suc k) there found
+              (ap (test_bit sent) {x = i + suc k} {y = i + 1 + k} omega ∙ is_sent)))
+  where
+    its : List ℕ → List Bool
+    its words = low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) (part words place)
+
+    first : (it : Bool) → test_bit sent i ≡ it → cond it (its one) [] ≡ cond it (its other) []
+    first false _ = refl
+    first true is = ap (λ it. low_bits number_bits (i + 1) ++ encoded place.index (part_before baseline i place) it)
+        (alike 0 place refl (ap (test_bit sent) {x = i + 0} {y = i} omega ∙ is))
+
+-- What the reader ends up with: the parts of `words` that are sent, and the others from its own `start`.
+mod _ (components : List ArchetypeComponent) (end error_end : ℕ) (laid : Laid 0 0 components end error_end)
+    (words start : List ℕ) (sent : ℕ) (words_fit : length words ≡ end) (start_fits : length start ≡ end) where
+  abbrev pub arrived : List ℕ
+  arrived = merged words start sent 0 components
+
+  same : length words ≡ length start
+  same = words_fit ∙ sym start_fits
+
+  pub arrived_long : length arrived ≡ length start
+  arrived_long =
+      omega only (start_fits, merged_long words start sent 0 0 0 components end error_end laid same
+          (omega only words_fit))
+
+  its_part : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → part arrived place ≡ one_part words start sent i place
+  its_part i place found =
+      merged_part words start sent [] 0 0 components end error_end laid same (omega only words_fit) i place found
+      ∙ ap (λ n. one_part words start sent n place) {x = 0 + i} {y = i} omega
+
+  pub sent_part : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit sent i ≡ true
+      → part arrived place ≡ part words place
+  sent_part i place found is = its_part i place found ∙ ap (λ it. cond it (part words place) (part start place)) is
+
+  pub kept_part : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit sent i ≡ false
+      → part arrived place ≡ part start place
+  kept_part i place found is = its_part i place found ∙ ap (λ it. cond it (part words place) (part start place)) is
+
+  pub same_bits_arrive : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView)
+      (number_bits : ℕ)
+      → component_bits encoded baseline number_bits words sent 0 components
+        ≡ component_bits encoded baseline number_bits arrived sent 0 components
+  same_bits_arrive encoded baseline number_bits =
+      same_parts encoded baseline number_bits words arrived sent 0 components
+        λ k place found is. sym (sent_part k place found (ap (test_bit sent) {x = k} {y = 0 + k} omega ∙ is))
+
+-- ---- A delta from `baseline`
+
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline current : FrameView)
+    (mask tag_count : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+        (laid : Laid 0 0 components end error_end)
+    (current_fits : length current.words.now ≡ end) (baseline_fits : length baseline.words.now ≡ end)
+    (tags_fit : current.tags < 2 ^ tag_count) (baseline_tags_fit : baseline.tags < 2 ^ tag_count)
+    (can : CanSendAll portable (Some baseline) current components)
+    (slots : ℕ) (changes : AreChanges components baseline current mask slots) where
+  abbrev considered : FrameView
+  considered = record current { present = bit_and current.present mask }
+
+  -- The words that the reader ends up with.
+  abbrev pub received : List ℕ
+  received = arrived components end error_end laid current.words.now baseline.words.now (slots / 2) current_fits
+      baseline_fits
+
+  comes : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit (slots / 2) i ≡ true
+      → part received place ≡ part current.words.now place
+  comes = sent_part components end error_end laid current.words.now baseline.words.now (slots / 2) current_fits
+      baseline_fits
+
+  keeps : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit (slots / 2) i ≡ false
+      → part received place ≡ part baseline.words.now place
+  keeps = kept_part components end error_end laid current.words.now baseline.words.now (slots / 2) current_fits
+      baseline_fits
+
+  bit_of : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → test_bit (slots / 2) i ≡ has_changed components baseline considered i
+  bit_of i place found = changes.2 i (at_bound components i found)
+
+  words_there : (frame : FrameView) (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → test_bit frame.present i ≡ true → words_at frame components i ≡ Some (part frame.words.now place)
+  words_there frame i place found there =
+      ap (λ it. cond it (words_of frame.words.now (get_elem? components i)) None) there ∙ ap
+          (words_of frame.words.now) found
+
+  pub unchanged : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → test_bit (bit_and current.present mask) i ≡ true → test_bit baseline.present i ≡ true → test_bit (slots / 2) i
+          ≡ false
+      → part baseline.words.now place ≡ part current.words.now place
+  unchanged i place found has had is =
+      let alike : list_eq eqb (part baseline.words.now place) (part current.words.now place) ≡ true =
+            grind only (is, bit_of i place found, has, words_there baseline i place found had, words_there considered
+                i place found has) in
+      equal_words _ _ alike
+
+  pub tags_there : test_bit slots 0 ≡ true → (0 < tag_count) × (current.tags < 2 ^ tag_count)
+  tags_there is = (some tag_count tags_fit baseline_tags_fit, tags_fit)
+    where
+      some : (count : ℕ) → current.tags < 2 ^ count → baseline.tags < 2 ^ count → 0 < count
+      some zero one other = absurd (grind only (is, changes.1, one, other))
+      some (suc _) _ _ = omega
+
+  pub tags_same : test_bit slots 0 ≡ false → current.tags ≡ baseline.tags
+  tags_same is = grind only (is, changes.1)
+
+  -- What is sent can be read.
+  pub can_be_read : CarriesAll portable (Some baseline) (data_of baseline) tag_count components slots current.tags
+      received
+  can_be_read =
+      (arrived_long components end error_end laid current.words.now baseline.words.now (slots / 2) current_fits
+          baseline_fits,
+        tags_there, tags_same, λ i place found.
+        (λ is.
+          let there : test_bit current.present i ≡ true =
+                grind only (is, bit_of i place found, test_bit-bit_and current.present mask i) in
+          let (its, serves) = can i place found there in
+          (ap (portable place.index) (comes i place found is) ∙ its, serves),
+          λ is. keeps i place found is))
+
+  pub same_state : state_bits encoded (Some baseline) 0 tag_count components slots current.tags current.words.now
+      ≡ state_bits encoded (Some baseline) 0 tag_count components slots current.tags received
+  same_state =
+      ap (λ it. cond (test_bit slots 0) (low_bits tag_count current.tags) [] ++ it)
+        (same_bits_arrive components end error_end laid current.words.now baseline.words.now (slots / 2) current_fits
+            baseline_fits
+          encoded (Some baseline) 0)
+
+  -- Each component that is in `mask`, and that both have, is now the sender's, whether it was sent or had not changed.
+  pub arrives : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → test_bit (bit_and current.present mask) i ≡ true → test_bit baseline.present i ≡ true
+      → part received place ≡ part current.words.now place
+  arrives i place found has had = go (test_bit (slots / 2) i) refl
+    where
+      go : (it : Bool) → test_bit (slots / 2) i ≡ it → part received place ≡ part current.words.now place
+      go true is = comes i place found is
+      go false is = keeps i place found is ∙ unchanged i place found has had is
+
+  -- The rest stays as it was in the baseline.
+  pub stays : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → test_bit (bit_and current.present mask) i ≡ false → part received place ≡ part baseline.words.now place
+  stays i place found hasnt = keeps i place found (grind only (hasnt, bit_of i place found))
+
+-- ---- A whole state
+
+mod _ (portable : ℕ → List ℕ → Bool) (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (current : FrameView)
+    (mask tag_count : ℕ) (components : List ArchetypeComponent) (end error_end : ℕ)
+        (laid : Laid 0 0 components end error_end)
+    (current_fits : length current.words.now ≡ end) (tags_fit : current.tags < 2 ^ tag_count)
+    (can : CanSendAll portable None current components) (slots : ℕ)
+        (there : AreThere components tag_count current mask slots) where
+  pub zeros_fit : length {A = ℕ} (replicate end 0) ≡ end
+  zeros_fit = length-replicate end 0
+
+  -- The words that the reader ends up with, which are 0 where a component wasn't sent.
+  abbrev pub received_whole : List ℕ
+  received_whole = arrived components end error_end laid current.words.now (replicate end 0) (slots / 2) current_fits
+      zeros_fit
+
+  comes_whole : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place → test_bit (slots / 2) i ≡ true
+      → part received_whole place ≡ part current.words.now place
+  comes_whole =
+      sent_part components end error_end laid current.words.now (replicate end 0) (slots / 2) current_fits zeros_fit
+
+  no_tags : (count : ℕ) → ltb 0 count ≡ false → current.tags < 2 ^ count → current.tags ≡ 0
+  no_tags zero _ small = omega only small
+  no_tags (suc _) some _ = absurd (grind only some)
+
+  -- What is sent can be read.
+  pub whole_can_be_read :
+      CarriesAll portable None (no_components 0 end) tag_count components slots current.tags received_whole
+  whole_can_be_read =
+      (arrived_long components end error_end laid current.words.now (replicate end 0) (slots / 2) current_fits zeros_fit,
+        λ is. (grind only (is, there.1), tags_fit),
+        λ is. no_tags tag_count (sym there.1 ∙ is) tags_fit,
+        λ i place found.
+          (λ is.
+            let present : test_bit current.present i ≡ true =
+                  grind only (is, there.2 i (at_bound components i found), test_bit-bit_and current.present mask i) in
+            let (its, serves) = can i place found present in
+            (ap (portable place.index) (comes_whole i place found is) ∙ its, serves),
+            kept_part components end error_end laid current.words.now (replicate end 0) (slots / 2) current_fits
+                zeros_fit i place found))
+
+  pub same_whole : (as_mask : Bool) → full_bits encoded tag_count components as_mask slots current.tags current.words.now
+      ≡ full_bits encoded tag_count components as_mask slots current.tags received_whole
+  same_whole as_mask = go as_mask
+    where
+      alike : (number_bits : ℕ) → component_bits encoded None number_bits current.words.now (slots / 2) 0 components
+          ≡ component_bits encoded None number_bits received_whole (slots / 2) 0 components
+      alike = same_bits_arrive components end error_end laid current.words.now (replicate end 0) (slots / 2)
+          current_fits zeros_fit
+          encoded None
+
+      go : (it : Bool) → full_bits encoded tag_count components it slots current.tags current.words.now
+          ≡ full_bits encoded tag_count components it slots current.tags received_whole
+      go true = ap (λ it. true ∷ (low_bits (length components + 1) slots
+          ++ (cond (test_bit slots 0) (low_bits 0 0 ++ low_bits tag_count current.tags) [] ++ it))) (alike 0)
+      go false = ap (λ it. false ∷ (low_bits 16 (slot_count slots components)
+          ++ (cond (test_bit slots 0) (low_bits (bits_for (length components)) 0 ++ low_bits tag_count current.tags)
+              [] ++ it)))
+        (alike (bits_for (length components)))
+
+  -- Each component that the entity has, and that is in `mask`, is the sender's.
+  pub arrives_whole : (i : ℕ) (place : ArchetypeComponent) → get_elem? components i ≡ Some place
+      → test_bit (bit_and current.present mask) i ≡ true → part received_whole place ≡ part current.words.now place
+  arrives_whole i place found has = comes_whole i place found (there.2 i (at_bound components i found) ∙ has)

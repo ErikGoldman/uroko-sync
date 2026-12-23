@@ -1,0 +1,19 @@
+-- What the server has of a client's inputs is what the player did.
+
+from RattleGenerated.Prelude use Bool, List, Some, cond, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.schema.specs use input_of
+from Rattle.server.types use inputs-Inputs as Inputs
+from native.List use length, replicate
+
+-- An input component's codec can carry whatever the player does, and frame 0 has nothing.
+abbrev pub CanSend : (portable : List ℕ → Bool) → (size : ℕ) → (made : ℕ → List ℕ) → Type 0
+CanSend portable size made = ((frame : ℕ) → portable (made frame) ≡ true) × (made 0 ≡ replicate size 0)
+
+abbrev pub HasWhatWasMade : {C : Type 0} → (made : ℕ → List ℕ) → Inputs C → Type 0
+HasWhatWasMade made inputs =
+    ((frame : ℕ) (input : List ℕ) → input_of inputs.kept frame ≡ Some input → input ≡ made frame)
+    × (inputs.has_latest ≡ true → inputs.latest ≡ made inputs.acknowledged)
+
+-- The input that is applied is what the player did in the frame that it was meant for.
+abbrev pub AppliesWhatWasMade : {C : Type 0} → (made : ℕ → List ℕ) → Inputs C → Type 0
+AppliesWhatWasMade made inputs = inputs.has_applied ≡ true → inputs.applied ≡ made inputs.applied_frame

@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, false, true, ℕ, ◌<◌, ◌≤◌, ◌≡◌
+from Rattle.component.specs use test_bit
+from Rattle.component.types use archetype-ReplicateTag as ReplicateTag
+from Rattle.registry.specs use UsersKept, alive, contains
+from Rattle.schema.crate.given use guarded-set_tags-given, guarded-tags_of-given
+from Rattle.storage.types use entity-Entity as Entity
+from native.List use get_elem?
+
+-- The tags before `i` are found, and no others are yet.
+abbrev pub guarded-tags_of {𝓁} : guarded-tags_of-given {𝓁, _}
+guarded-tags_of = record {
+  loop-i = λ now.
+    ((place : ℕ) (tag : ReplicateTag) → place < now.i → get_elem? now.archetype.now.tags place ≡ Some tag
+      → test_bit now.found place ≡ contains now.registry.now tag.tag now.entity)
+    × ((place : ℕ) → now.i ≤ place → test_bit now.found place ≡ false);
+}
+
+-- The tags before `i` are set as their bits say; nothing else that the archetype doesn't tag has changed.
+abbrev pub guarded-set_tags {𝓁} : guarded-set_tags-given {𝓁, _}
+guarded-set_tags = record {
+  loop-i = λ now.
+    ((place : ℕ) (tag : ReplicateTag) → place < now.i → get_elem? now.archetype.now.tags place ≡ Some tag
+      → alive now.args.registry.old now.entity ≡ true → contains now.registry.old tag.tag now.entity ≡ test_bit now.tags place)
+    × ((at : ℕ) → ((place : ℕ) (tag : ReplicateTag) → get_elem? now.archetype.now.tags place ≡ Some tag → at ≡ tag.tag.index → ⊥)
+      → now.registry.old.components at ≡ now.args.registry.old.components at)
+    × (now.registry.old.entities ≡ now.args.registry.old.entities)
+    × UsersKept now.args.registry.old now.registry.old
+    × ((other tag_id : Entity) → (other.index ≡ now.entity.index → ⊥)
+      → contains now.registry.old tag_id other ≡ contains now.args.registry.old tag_id other);
+}

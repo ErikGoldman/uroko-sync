@@ -1,19 +1,16 @@
-use component::FrameView;
+use component::{Capacity, FrameView, Rows};
 
-/// The most frames that a ring keeps. Options with larger capacities are refused.
-pub(crate) const MAX_CAPACITY: usize = 1 << 16;
+ghost { from native.List use replicate };
 
 /// The states of one entity in the last frames, each at its number modulo the capacity. `M` is what else is to be known
 /// of a frame. Frame 0 is before the first one, so it is never kept.
 #[derive(Drop)]
 pub(crate) struct Ring<M: Copy> {
     entries: Vec<Entry<M>>,
-    /// The words of all entries, `stride` for each.
-    words: Vec<u32>,
-    stride: usize,
-    ghost some: { 0 < length entries },
-    ghost few: { length entries ≤ 65536 },
-    ghost sized: { length words ≡ length entries * stride },
+    /// The words of each entry.
+    words: Rows,
+    capacity: Capacity,
+    ghost sized: { (length entries ≡ capacity.frames) × (words.count ≡ capacity.frames) },
 }
 
 #[derive(Clone, Copy)]
@@ -45,60 +42,43 @@ pub(crate) struct Written<'a, M> {
 }
 
 impl<M: Copy + Default> Ring<M> {
-    /// `capacity` is a power of two, and `stride` how many words a state has.
-    pub fn new(capacity: usize, stride: usize) -> Ring<M>
-        requires some { 0 < capacity }
-        requires few { capacity ≤ 65536 }
+    /// `stride` is how many words a state has.
+    pub fn new(capacity: Capacity, stride: usize) -> Ring<M>
         requires narrow { stride < 2 ^ 32 }
+        ensures { (result.capacity ≡ capacity) × (result.words.width ≡ stride) }
+        ensures empty { (frame : ℕ) → specs.kept_in result frame ≡ None }
     {
         let empty = Entry { frame: 0, exists: false, tags: 0, present: 0, extra: M::default() };
-        Ring { entries: vec![empty; capacity], words: vec![0; capacity * stride], stride }
-    }
-
-    fn place(&self, frame: u32) -> usize
-        ensures { result < length self.now.entries }
-    {
-        frame as usize & (self.entries.len() - 1)
-    }
-
-    /// Where the words of the state at a place start.
-    fn start(&self, place: usize) -> usize
-        requires { place < length self.now.entries }
-        ensures { result + self.now.stride ≤ length self.now.words }
-    {
-        place * self.stride
+        Ring { entries: vec![empty; capacity.frames()], words: Rows::new(capacity.frames(), stride), capacity }
     }
 
     pub fn capacity(&self) -> u32
-        ensures { 0 < result }
+        ensures { result ≡ self.now.capacity.frames }
+        ensures some { 0 < result }
     {
-        self.entries.len() as u32
+        self.capacity.frames() as u32
     }
 
-    pub fn get(&self, frame: u32) -> Option<Kept<'_, M>> {
-        let place = self.place(frame);
-        if frame == 0 || self.entries[place].frame != frame {
+    pub fn get(&self, frame: u32) -> Option<Kept<'_, M>>
+        ensures { specs.kept_of result ≡ specs.kept_in self.now frame }
+    {
+        let place = self.capacity.place_of(frame);
+        let entry = &self.entries[place];
+        if frame == 0 || entry.frame != frame {
             return None;
         }
-        Some(self.at(place))
-    }
-
-    fn at(&self, place: usize) -> Kept<'_, M>
-        requires { place < length self.now.entries }
-    {
-        let entry = &self.entries[place];
-        let start = self.start(place);
-        let words = &self.words[start..start + self.stride];
-        Kept {
+        Some(Kept {
             exists: entry.exists,
-            state: FrameView { tags: entry.tags, present: entry.present, words },
+            state: FrameView { tags: entry.tags, present: entry.present, words: self.words.row(place) },
             extra: entry.extra,
-        }
+        })
     }
 
     /// The frame that is where this one would go, or 0.
-    pub fn frame_in_place_of(&self, frame: u32) -> u32 {
-        self.entries[self.place(frame)].frame
+    pub fn frame_in_place_of(&self, frame: u32) -> u32
+        ensures { Some result ≡ specs.occupant self.now frame }
+    {
+        self.entries[self.capacity.place_of(frame)].frame
     }
 
     /// The last frame in which there is an entity.
@@ -112,38 +92,72 @@ impl<M: Copy + Default> Ring<M> {
         if latest == 0 { None } else { Some(latest) }
     }
 
-    /// Notes that there is no entity in this frame.
-    pub fn put_nothing(&mut self, frame: u32, extra: M) {
-        let place = self.place(frame);
-        self.entries[place] = Entry { frame, exists: false, tags: 0, present: 0, extra };
+    /// Notes that there is no entity in this frame. The states of all frames that are nearer to it than the capacity
+    /// stay, as they do when a state is put or written.
+    pub fn put_nothing(&mut self, frame: u32, extra: M)
+        ensures shape { specs.SameShape self.old self.new }
+        ensures kept { (frame ≡ 0 → ⊥) → specs.is_absent (specs.kept_in self.new frame) ≡ true }
+        ensures others { specs.KeepsNear self.old self.new frame }
+        ensures displaced { specs.DisplacesOne self.old self.new frame }
+    {
+        self.entries[self.capacity.place_of(frame)] = Entry { frame, exists: false, tags: 0, present: 0, extra };
     }
 
     /// Does nothing with a state of another size.
-    pub fn put(&mut self, frame: u32, state: FrameView<'_>, extra: M) {
-        if state.words.len() != self.stride {
+    pub fn put(&mut self, frame: u32, state: FrameView<'_>, extra: M)
+        ensures shape { specs.SameShape self.old self.new }
+        ensures kept { (frame ≡ 0 → ⊥) → length state.words.now ≡ self.old.words.width → specs.kept_in self.new frame ≡ Some (specs.present_as state extra) }
+        ensures others { specs.KeepsNear self.old self.new frame }
+        ensures displaced { specs.DisplacesOne self.old self.new frame }
+    {
+        if state.words.len() != self.words.width() {
             return;
         }
-        let place = self.place(frame);
-        let start = self.start(place);
+        let place = self.capacity.place_of(frame);
         self.entries[place] = Entry { frame, exists: true, tags: state.tags, present: state.present, extra };
-        self.words[start..start + self.stride].copy_from_slice(state.words);
+        self.words.row_mut(place).copy_from_slice(state.words);
     }
 
     /// Lends the place of a frame in which there is an entity, to write its state there.
-    pub fn write(&mut self, frame: u32) -> Written<'_, M> {
-        let place = self.place(frame);
-        let start = self.start(place);
+    pub fn write(&mut self, frame: u32) -> Written<'_, M>
+        ensures size { length result.words.old ≡ self.old.words.width }
+        ensures shape { specs.SameShape self.old self.new }
+        ensures blank {
+            (frame ≡ 0 → ⊥)
+            → (result.tags.old ≡ 0) × (result.present.old ≡ 0) × (result.words.old ≡ replicate self.old.words.width 0)
+        }
+        ensures kept { (frame ≡ 0 → ⊥) → specs.kept_in self.new frame ≡ Some (specs.written_as true result) }
+        ensures others { specs.KeepsNear self.old self.new frame }
+        ensures displaced { specs.DisplacesOne self.old self.new frame }
+    {
+        let place = self.capacity.place_of(frame);
         self.entries[place] = Entry { frame, exists: true, tags: 0, present: 0, extra: M::default() };
-        self.words[start..start + self.stride].fill(0);
+        self.words.row_mut(place).fill(0);
         self.rewrite(frame)
     }
 
     /// Lends a state that was just put, to change it.
-    pub fn rewrite(&mut self, frame: u32) -> Written<'_, M> {
-        let place = self.place(frame);
-        let start = self.start(place);
+    pub fn rewrite(&mut self, frame: u32) -> Written<'_, M>
+        ensures size { length result.words.old ≡ self.old.words.width }
+        ensures shape { specs.SameShape self.old self.new }
+        ensures lent {
+            (state : _) → specs.kept_in self.old frame ≡ Some state
+            → (result.tags.old ≡ state.tags) × (result.present.old ≡ state.present) × (result.words.old ≡ state.words)
+              × (result.extra.old ≡ state.extra)
+        }
+        ensures kept {
+            (state : _) → specs.kept_in self.old frame ≡ Some state
+            → specs.kept_in self.new frame ≡ Some (specs.written_as state.exists result)
+        }
+        ensures rest {
+            (other : _) → specs.occupant self.old frame ≡ Some frame → (other ≡ frame → ⊥)
+            → specs.kept_in self.new other ≡ specs.kept_in self.old other
+        }
+        ensures others { specs.KeepsNear self.old self.new frame }
+    {
+        let place = self.capacity.place_of(frame);
         let entry = &mut self.entries[place];
-        let words = &mut self.words[start..start + self.stride];
+        let words = self.words.row_mut(place);
         Written { tags: &mut entry.tags, present: &mut entry.present, words, extra: &mut entry.extra }
     }
 }

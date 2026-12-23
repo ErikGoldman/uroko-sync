@@ -85,6 +85,7 @@ fn without_a_state_for_the_moment_the_last_sample_or_else_the_latest_state_is_sh
     assert_eq!(shown(&mut game, first as f64 + 9.0), vec![latest]);
     let sampled = shown(&mut game, first as f64 + 0.5);
     assert_eq!(shown(&mut game, first as f64 + 9.0), vec![(SampleSource::Previous, sampled[0].1, 0.5, sampled[0].3)]);
+    assert!(game.player(1).client.display().samples()[0].has_next);
 }
 
 #[test]

@@ -1,17 +1,105 @@
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ◌++◌, ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.client.contracts use inputs-Inputs-invariant-as-written
 from Rattle.client.crate.given use
+    client-impl-Client-C-Q-T-record_inputs_through-given, update-impl-Client-C-Q-T-play_decoded_cues-given,
+    update-first_due-given, update-impl-Client-C-Q-T-play_cues_through-given,
+    update-impl-Client-C-Q-T-play_due_cues-given,
+    prediction-impl-Client-C-Q-T-show_past_surroundings-given, prediction-impl-Client-C-Q-T-keep_simulated-given,
+    prediction-impl-Client-C-Q-T-set_back-given, prediction-joined_by-given,
+    prediction-impl-Client-C-Q-T-pick_corrected-given,
+    prediction-impl-Client-C-Q-T-play_emitted_cues-given, prediction-impl-Client-C-Q-T-resimulate_frames-given,
+    predicted-impl-Predicted-lead_on-given, sampling-impl-Between-sample-given,
+    display-impl-Client-C-Q-T-sample_all-given, display-impl-Client-C-Q-T-shrink_errors-given,
+    sampling-sample_registry-given, apply-apply_components-given, apply-quantize_components-given,
     inputs-impl-Inputs-C-record_through-given, inputs-impl-Inputs-C-serialize_from-given,
-    inputs-impl-Inputs-C-serialize_newest-given, ring-Ring-is_parametric-goal
-from Rattle.registry.contracts use registry-Registry-read-Hidden
-from Rattle.std.contracts use string-String-read-Hidden
-from native.List use length-map
+    inputs-impl-Inputs-C-serialize_newest-given, inputs-impl-Inputs-C-unsent-given,
+    replica-impl-Replica-V-buffer_through-given, replica-impl-Replica-V-place_of_cue-given,
+    entities-impl-Entities-V-clear_rollbacks-given, entities-impl-Entities-V-first_misprediction-given,
+    ring-Ring-is_parametric-goal,
+    component-samples-Samples-is_parametric-goal, entities-Entities-is_parametric-goal
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.client.contracts use entities-Entities-invariant-as-written, entities-Entities-read, replica-Replica-read
+from Rattle.client.specs use CanSend, HasRun, KeepsWhatWasMade, inputs_bits, starts_full, AllKept, HasTaken,
+    IsEarliest, KeepsOthers, KeptOutside, KnowsChanges, RanFrames, IsNews, SameReceived, SameShape, is_buffered_at,
+    is_due, not_due, waiting_at, ShowsBetween, ShowsRegistry, applied_words, now_of, data_of, filled_at, kept_in,
+    AreAllOf, ShowsEntity, HandledUpTo, SameSubject, all_due, local_of, played_at, replica_at, SameStarts,
+    StartWhereWrong, joined_by, to_resimulate
+from Rattle.component.specs use is_some
+from Rattle.core.contracts use option-Option-read
+from RattleGenerated.Prelude use ◌++◌, ◌+◌, ◌-◌, ◌^◌, not
+from RattleGenerated.Logic.Types.Forms use read_code
+from RattleLanguage.Types use Declarations
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use Model
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.registry.specs use alive, value_at_index
+from native.Bool use ltb
+from native.List use drop, get_elem?, length, length-map
+from std.List use List, [], map, ◌∷◌
+from std.Bool use cond, false, true
+from std.Option use Option, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 pub ring-Ring-is_parametric {𝓁} : ring-Ring-is_parametric-goal {𝓁}
 ring-Ring-is_parametric = grind length-map
+
+pub component-samples-Samples-is_parametric {𝓁} :
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ → component-samples-Samples-is_parametric-goal {𝓁}
+component-samples-Samples-is_parametric = grind length-map
+
+-- Whether there is a replica at an index doesn't depend on how the values in it are read.
+filled_alike : {A B : Type 0} (one : Model → Option A) (other : Model → Option B)
+    → ((slot : Model) → is_some (one slot) ≡ is_some (other slot)) → (slots : List Model) (index : ℕ)
+    → is_some (filled_at (map one slots) index) ≡ is_some (filled_at (map other slots) index)
+filled_alike _ _ _ [] _ = refl
+filled_alike _ _ alike (slot ∷ _) zero = alike slot
+filled_alike one other alike (_ ∷ rest) (suc index) = filled_alike one other alike rest index
+
+option_alike {𝓁} : (declarations : Declarations) (ends : Ends) {A B : Type 0} (one : Model → A) (other : Model → B)
+    (slot : Model)
+    → is_some (option-Option-read {𝓁} declarations A ends one slot)
+      ≡ is_some (option-Option-read {𝓁} declarations B ends other slot)
+option_alike _ _ _ _ slot = grind
+
+pub entities-Entities-is_parametric {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ → entities-Entities-is_parametric-goal {𝓁}
+entities-Entities-is_parametric declarations V ends V-read model =
+    let long : length (entities-Entities-read {𝓁} declarations V ends V-read model).replicas
+            ≡ length (entities-Entities-read {𝓁} declarations Model ends (read_code {𝓁}) model).replicas = grind (length-map) in
+    let same : (index : ℕ) → is_some (filled_at (entities-Entities-read {𝓁} declarations V ends V-read model).replicas index)
+            ≡ is_some (filled_at (entities-Entities-read {𝓁} declarations Model ends (read_code {𝓁}) model).replicas index) =
+          filled_alike (option-Option-read {𝓁} declarations _ ends (replica-Replica-read {𝓁} declarations V ends V-read))
+            (option-Option-read {𝓁} declarations _ ends (replica-Replica-read {𝓁} declarations Model ends (read_code {𝓁})))
+            (option_alike {𝓁} declarations ends (replica-Replica-read {𝓁} declarations V ends V-read)
+              (replica-Replica-read {𝓁} declarations Model ends (read_code {𝓁}))) _ in
+    ((λ it. record {
+        lower = record {
+          paired = (long ∙ it.lower.paired.0, λ index. same index ∙ it.lower.paired.1 index);
+          all_there = λ index is. same index ∙ it.lower.all_there index is;
+          buffered_there = λ index is. same index ∙ it.lower.buffered_there index is;
+          predicted_there = λ index is. same index ∙ it.lower.predicted_there index is;
+          with_errors_there = λ index is. same index ∙ it.lower.with_errors_there index is;
+          to_correct_there = λ index is. same index ∙ it.lower.to_correct_there index is;
+        };
+      }),
+     (λ it. record {
+        lower = record {
+          paired = (sym long ∙ it.lower.paired.0, λ index. sym (same index) ∙ it.lower.paired.1 index);
+          all_there = λ index is. sym (same index) ∙ it.lower.all_there index is;
+          buffered_there = λ index is. sym (same index) ∙ it.lower.buffered_there index is;
+          predicted_there = λ index is. sym (same index) ∙ it.lower.predicted_there index is;
+          with_errors_there = λ index is. sym (same index) ∙ it.lower.with_errors_there index is;
+          to_correct_there = λ index is. sym (same index) ∙ it.lower.to_correct_there index is;
+        };
+      }))
 
 abbrev pub inputs-impl-Inputs-C-record_through {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
@@ -27,8 +115,17 @@ abbrev pub inputs-impl-Inputs-C-serialize_from {𝓁} :
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → (generics : _) → inputs-impl-Inputs-C-serialize_from-given {𝓁, _} generics
 inputs-impl-Inputs-C-serialize_from generics = record {
-  loop-i = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
-    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+  loop-i = λ now.
+    let old = now.args.self.old in
+    let codecs = now.components.now in
+    inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+      (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old
+    × (now.self.old ≡ record old { payload = now.self.old.payload })
+    × ((made : ℕ → List ℕ) → CanSend (generics.C-Components.portable codecs old.component) old.size made
+      → KeepsWhatWasMade made old → old.acknowledged < 2 ^ 32 - 1 → 0 < now.first → now.first + now.count ≤ 2 ^ 32
+      → HasRun old now.first now.count
+      → now.self.old.payload.bits
+        ≡ inputs_bits (generics.C-Components.encoded codecs old.component) made (not (starts_full old now.first)) now.first now.i);
 }
 
 abbrev pub inputs-impl-Inputs-C-serialize_newest {𝓁} :
@@ -36,6 +133,333 @@ abbrev pub inputs-impl-Inputs-C-serialize_newest {𝓁} :
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → (generics : _) → inputs-impl-Inputs-C-serialize_newest-given {𝓁, _} generics
 inputs-impl-Inputs-C-serialize_newest generics = record {
-  loop-first = λ now. inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
-    (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old;
+  loop-first = λ now.
+    let wanted = now.args.wanted in
+    inputs-Inputs-invariant-as-written {𝓁} generics.C.Value
+      (record { C-Drop = generics.C-Drop; C-Components = generics.C-Components }) now.self.old
+    × (now.self.old ≡ record now.args.self.old { payload = now.self.old.payload })
+    × (0 < wanted.first → wanted.first ≤ wanted.last → wanted.last < 2 ^ 32 - 1 → wanted.last - wanted.first < 31
+      → now.count ≤ wanted.last - wanted.first + 1 × 0 < now.first × now.first < 2 ^ 32);
+}
+
+abbrev pub replica-impl-Replica-V-buffer_through {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → replica-impl-Replica-V-buffer_through-given {𝓁, _} generics
+replica-impl-Replica-V-buffer_through generics = record {
+  loop-current = λ now.
+    SameShape now.buffered-initial.old.states now.buffered.old.states
+    × (length now.from.words.now ≡ now.buffered-initial.old.states.words.width
+      → AllKept now.buffered.old.states now.first now.current)
+    × (now.last < now.frame → now.current ≤ now.frame)
+    × (now.last < now.frame → length now.from.words.now ≡ now.buffered-initial.old.states.words.width
+      → KnowsChanges now.archetype.now now.buffered-initial.old.states (now.last + 1)
+      → KnowsChanges now.archetype.now now.buffered.old.states now.current)
+    × (now.buffered.old.cues ≡ now.buffered-initial.old.cues);
+}
+
+abbrev pub entities-impl-Entities-V-first_misprediction {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → entities-impl-Entities-V-first_misprediction-given {𝓁, _} generics
+entities-impl-Entities-V-first_misprediction generics = record {
+  loop-place = λ now. IsEarliest now.self.now now.place now.first;
+}
+
+abbrev pub entities-impl-Entities-V-clear_rollbacks {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → entities-impl-Entities-V-clear_rollbacks-given {𝓁, _} generics
+entities-impl-Entities-V-clear_rollbacks generics = record {
+  loop-self = λ now.
+    entities-Entities-invariant-as-written {𝓁} generics.V.Value now.self.old
+    × (length now.self.old.to_correct.members + now.for-counter ≡ now.for-end);
+}
+
+abbrev pub apply-apply_components {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → apply-apply_components-given {𝓁, _} generics
+apply-apply_components generics = record {
+  loop-i = λ now.
+    let words_in = generics.C-Components.words_in now.available.now now.this-call.ends in
+    ((k : ℕ) (place : ArchetypeComponent) → get_elem? now.archetype.now.components k ≡ some place
+      → alive now.args.registry.old now.entity ≡ true
+      → words_in now.registry.old place.index now.entity
+        ≡ cond (ltb k now.i)
+            (applied_words (generics.C-Components.requantized now.available.now) (data_of now.state) now.components
+              now.applied k place (words_in now.args.registry.old place.index now.entity))
+            (words_in now.args.registry.old place.index now.entity))
+    × KeptOutside now.archetype.now.components now.args.registry.old now.registry.old
+    × KeepsOthers now.archetype.now.components now.entity (words_in now.args.registry.old) (words_in now.registry.old);
+}
+
+abbrev pub apply-quantize_components {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → apply-quantize_components-given {𝓁, _} generics
+apply-quantize_components generics = record {
+  loop-i = λ now.
+    (length now.words.old ≡ now.archetype.now.words)
+    × HasTaken now.archetype.now.components now.i now.present now.words.old
+        (λ index. generics.C-Components.words_in now.available.now now.this-call.ends now.registry.now index now.entity);
+}
+
+abbrev pub prediction-impl-Client-C-Q-T-show_past_surroundings {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → prediction-impl-Client-C-Q-T-show_past_surroundings-given {𝓁, _} generics
+prediction-impl-Client-C-Q-T-show_past_surroundings generics = record {
+  loop-place = λ now. (now.self.old.schema ≡ now.args.self.old.schema) × (now.self.old.options ≡ now.args.self.old.options);
+}
+
+abbrev pub prediction-impl-Client-C-Q-T-keep_simulated {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → prediction-impl-Client-C-Q-T-keep_simulated-given {𝓁, _} generics
+prediction-impl-Client-C-Q-T-keep_simulated generics = record {
+  loop-i = λ now. (now.self.old.schema ≡ now.args.self.old.schema) × (now.self.old.options ≡ now.args.self.old.options);
+}
+
+abbrev pub prediction-impl-Client-C-Q-T-play_emitted_cues {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → prediction-impl-Client-C-Q-T-play_emitted_cues-given {𝓁, _} generics
+prediction-impl-Client-C-Q-T-play_emitted_cues generics = record {
+  loop-cue = λ now. (now.self.old.schema ≡ now.args.self.old.schema) × (now.self.old.options ≡ now.args.self.old.options);
+}
+
+abbrev pub prediction-impl-Client-C-Q-T-resimulate_frames {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → prediction-impl-Client-C-Q-T-resimulate_frames-given {𝓁, _} generics
+prediction-impl-Client-C-Q-T-resimulate_frames generics = record {
+  loop-i = λ now. (now.self.old.schema ≡ now.args.self.old.schema) × (now.self.old.options ≡ now.args.self.old.options)
+    × RanFrames
+        (λ before start frame after end. generics.H-Host.Resimulates before start frame
+          (to_resimulate now.args.self.old.options.rollback_scope now.corrected.now frame) after end)
+        (λ world frame. value_at_index now.args.self.old.schema.frame now.this-call.ends world world.holder.index
+          ≡ some (record { frame = frame; authoritative = false }))
+        now.first now.i now.args.host.old now.host.old;
+}
+
+abbrev pub prediction-impl-Client-C-Q-T-set_back {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → prediction-impl-Client-C-Q-T-set_back-given {𝓁, _} generics
+prediction-impl-Client-C-Q-T-set_back generics = record {
+  loop-i = λ now. (now.self.old.schema ≡ now.args.self.old.schema) × (now.self.old.options ≡ now.args.self.old.options)
+    × SameStarts now.args.corrected.old now.corrected.old;
+}
+
+abbrev pub prediction-joined_by {𝓁} : prediction-joined_by-given {𝓁, _}
+prediction-joined_by = record {
+  loop-i = λ now. now.out.old ++ joined_by (drop now.i now.corrected.now) now.frame ≡ joined_by now.corrected.now now.frame;
+}
+
+abbrev pub prediction-impl-Client-C-Q-T-pick_corrected {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → prediction-impl-Client-C-Q-T-pick_corrected-given {𝓁, _} generics
+prediction-impl-Client-C-Q-T-pick_corrected generics = record {
+  loop-place = λ now. StartWhereWrong now.self.now.options.rollback_scope now.self.now.entities now.begin now.out.old;
+}
+
+abbrev pub sampling-impl-Between-sample {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → sampling-impl-Between-sample-given {𝓁, _} generics
+sampling-impl-Between-sample generics = record {
+  loop-i = λ now.
+    (length now.words.old ≡ now.archetype.now.words)
+    × ShowsBetween (generics.C-Components.interpolates now.components.now) now.archetype.now.components now.self.now
+        (now_of now.errors) now.i now.present now.words.old;
+}
+
+abbrev pub sampling-sample_registry {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → sampling-sample_registry-given {𝓁, _} generics
+sampling-sample_registry generics = record {
+  loop-i = λ now.
+    (length now.words.old ≡ now.archetype.now.words)
+    × ShowsRegistry now.archetype.now
+        (λ index. generics.C-Components.words_in now.components.now now.this-call.ends now.registry.now index now.entity)
+        now.errors.now now.i now.present now.words.old;
+}
+
+abbrev pub predicted-impl-Predicted-lead_on {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → predicted-impl-Predicted-lead_on-given {𝓁, _} generics
+predicted-impl-Predicted-lead_on generics = record {
+  loop-i = λ now.
+    (now.self.old.states ≡ now.args.self.old.states) × (is_some (kept_in now.self.old.displayed now.frame) ≡ true);
+}
+
+abbrev pub display-impl-Client-C-Q-T-sample_all {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → display-impl-Client-C-Q-T-sample_all-given {𝓁, _} generics
+display-impl-Client-C-Q-T-sample_all generics = record {
+  loop-place = λ now.
+    let start = now.args.self.old in
+    let codecs = start.schema.components in
+    (now.self.old.schema ≡ start.schema) × (now.self.old.prediction ≡ start.prediction)
+    × (now.self.old.shown.current ≡ start.shown.current)
+    × AreAllOf
+        (ShowsEntity (generics.C-Components.interpolates codecs)
+          (λ entity index. generics.C-Components.words_in codecs now.this-call.ends now.registry.now index entity)
+          start.schema.archetypes now.self.old.entities now.registry.now start.shown.current now.moment start.prediction.last)
+        now.self.old.entities.all.members now.place now.out.old;
+}
+
+abbrev pub display-impl-Client-C-Q-T-shrink_errors {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → display-impl-Client-C-Q-T-shrink_errors-given {𝓁, _} generics
+display-impl-Client-C-Q-T-shrink_errors generics = record {
+  loop-self = λ now.
+    (now.self.old.schema ≡ now.args.self.old.schema) × (now.self.old.prediction ≡ now.args.self.old.prediction)
+    × (now.self.old.shown.current ≡ now.args.self.old.shown.current) × (now.self.old.clock ≡ now.args.self.old.clock);
+}
+
+abbrev pub client-impl-Client-C-Q-T-record_inputs_through {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → client-impl-Client-C-Q-T-record_inputs_through-given {𝓁, _} generics
+client-impl-Client-C-Q-T-record_inputs_through generics = record {
+  loop-i = λ now. SameReceived now.args.self.old.entities now.self.old.entities;
+}
+
+abbrev pub update-impl-Client-C-Q-T-play_decoded_cues {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → update-impl-Client-C-Q-T-play_decoded_cues-given {𝓁, _} generics
+update-impl-Client-C-Q-T-play_decoded_cues generics = record {
+  loop-cue = λ now. SameReceived now.args.self.old.entities now.self.old.entities
+    × (now.self.old.schema ≡ now.args.self.old.schema) × SameSubject now.index now.args.self.old.entities now.self.old.entities
+    × (is_some (replica_at now.args.self.old.entities now.index) ≡ true
+      → HandledUpTo (generics.Q-PlayCues.Plays now.args.self.old.schema.cues) (local_of now.args.self.old.entities.names now.index)
+          now.args.self.old.decoded_cues now.cue-iterator.left
+          (played_at now.args.self.old.entities now.index) now.args.registry.old
+          (played_at now.self.old.entities now.index) now.registry.old);
+}
+
+abbrev pub update-impl-Client-C-Q-T-play_cues_through {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → update-impl-Client-C-Q-T-play_cues_through-given {𝓁, _} generics
+update-impl-Client-C-Q-T-play_cues_through generics = record {
+  loop-self = λ now. SameReceived now.args.self.old.entities now.self.old.entities
+    × (length (waiting_at now.self.old.entities now.index) + now.for-counter ≤ now.for-end)
+    × (not_due (some now.frame) (waiting_at now.self.old.entities now.index)
+        ≡ not_due (some now.frame) (waiting_at now.args.self.old.entities now.index))
+    × (now.self.old.schema ≡ now.args.self.old.schema) × SameSubject now.index now.args.self.old.entities now.self.old.entities
+    × (is_some (replica_at now.args.self.old.entities now.index) ≡ true
+      → HandledUpTo (generics.Q-PlayCues.Plays now.args.self.old.schema.cues) (local_of now.args.self.old.entities.names now.index)
+          (all_due (some now.frame) (waiting_at now.args.self.old.entities now.index))
+          (all_due (some now.frame) (waiting_at now.self.old.entities now.index))
+          (played_at now.args.self.old.entities now.index) now.args.registry.old
+          (played_at now.self.old.entities now.index) now.registry.old);
+}
+
+abbrev pub update-impl-Client-C-Q-T-play_due_cues {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → (generics : _) → update-impl-Client-C-Q-T-play_due_cues-given {𝓁, _} generics
+update-impl-Client-C-Q-T-play_due_cues generics = record {
+  loop-cue = λ now. SameReceived now.args.self.old.entities now.self.old.entities
+    × (is_buffered_at now.self.old.entities now.index ≡ is_buffered_at now.args.self.old.entities now.index)
+    × (is_buffered_at now.args.self.old.entities now.index ≡ true
+      → waiting_at now.self.old.entities now.index ++ not_due now.applied now.cue-iterator.left
+        ≡ waiting_at now.args.self.old.entities now.index ++ not_due now.applied now.args.self.old.decoded_cues)
+    × (now.applied ≡ now.args.self.old.buffered_frame)
+    × (now.self.old.schema ≡ now.args.self.old.schema) × SameSubject now.index now.args.self.old.entities now.self.old.entities
+    × (is_some (replica_at now.args.self.old.entities now.index) ≡ true
+      → HandledUpTo (generics.Q-PlayCues.Plays now.args.self.old.schema.cues) (local_of now.args.self.old.entities.names now.index)
+          (all_due now.applied now.args.self.old.decoded_cues) (all_due now.applied now.cue-iterator.left)
+          (played_at now.args.self.old.entities now.index) now.args.registry.old
+          (played_at now.self.old.entities now.index) now.registry.old);
+}
+
+abbrev pub replica-impl-Replica-V-place_of_cue {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    → (generics : _) → replica-impl-Replica-V-place_of_cue-given {𝓁, _} generics
+replica-impl-Replica-V-place_of_cue generics = record {
+  loop-i = λ now. IsNews (generics.Q-Cues.differ now.cues.now) now.self.now.played now.frame now.value.now now.i;
+}
+
+abbrev pub update-first_due {𝓁} : (generics : _) → update-first_due-given {𝓁, _} generics
+update-first_due generics = record {
+  loop-i = λ now. (place : ℕ) (cue : _) → place < now.i → get_elem? now.waiting.now place ≡ some cue → now.frame < cue.frame;
+}
+
+abbrev pub inputs-impl-Inputs-C-unsent {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → inputs-impl-Inputs-C-unsent-given {𝓁, _} generics
+inputs-impl-Inputs-C-unsent generics = record {
+  loop-first = λ now.
+    0 < now.first × now.first ≤ now.last × now.last - now.first < now.for-counter × HasRun now.self.now now.first (now.last - now.first + 1);
 }

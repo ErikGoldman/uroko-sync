@@ -104,7 +104,9 @@ fn a_mangled_recording_is_an_error_or_another_game_but_never_a_panic() {
                 Ok(()) => shown_frames += 1,
                 Err(_) => errors += 1,
             }
-            server.publish_frame(&mut shown.registry, frame.frame.max(1), &mut host);
+            if frame.frame > server.frame() {
+                server.publish_frame(&mut shown.registry, frame.frame, &mut host);
+            }
         }
     }
     assert!(errors > 500);

@@ -1,105 +1,145 @@
 use std::num::MaybeNan;
 
-use bit_buffer::BitBuffer;
+use component::Capacity;
 
 use crate::frames::{FrameId, FramePool, PooledFrame};
-use crate::network_ids::WireId;
+use crate::keep::move_kept_to_front;
+use crate::pending_cues::PendingCues;
+
+ghost { from native.List use get_elem? };
 
 /// A frame that was sent and that the client hasn't acknowledged.
 #[derive(Clone, Copy)]
 pub(crate) struct SentFrame {
     pub data: FrameId,
     pub frame: u32,
-    /// The entity's `baseline_epoch` then.
-    pub epoch: u32,
+    /// Whether updates can be relative to it once the client has it. Not if baselines were given up since.
+    pub can_be_baseline: bool,
 }
 
-/// A cue that is sent with every update of its entity until the client acknowledges one, or it expires.
-#[derive(Drop)]
-pub(crate) struct PendingCue {
-    pub frame: u32,
-    pub expires: u32,
-    pub kind: u16,
-    pub value: BitBuffer,
-}
-
-/// What one client has of one entity.
+/// What one client has of one entity. Only this module changes the baseline and the sent frames, by the steps that
+/// `agreement` proves its theorem for.
 #[derive(Drop)]
 pub(crate) struct Tracked {
     /// What the client is known to have, which the next update is relative to.
-    pub baseline: Option<FrameId>,
-    /// Counts the baselines that were given up, so that a late acknowledgement can't bring one back.
-    pub baseline_epoch: u32,
-    pub wire_id: Option<WireId>,
+    baseline: Option<FrameId>,
     /// A change up to `dirty_frame` waits to be sent as long as that is after `clean_frame`.
     pub dirty_frame: u32,
     pub clean_frame: u32,
     pub queued: bool,
-    /// Whether the client's list of queued entities names it, which it may do for a while after it is sent.
-    pub listed: bool,
-    /// Another entity's update refers to this one, so the client should learn of it soon.
-    pub referred_to: bool,
     /// The last decision on how often to send it. None if there was none yet.
     pub priority: Option<f32>,
     /// The components that the last decision lets through.
     pub component_mask: u64,
     pub waited: MaybeNan<f32>,
-    pub sent: Vec<SentFrame>,
-    pub cues: Vec<PendingCue>,
+    sent: Vec<SentFrame>,
+    pub cues: PendingCues,
 }
 
 impl Tracked {
-    pub fn new() -> Tracked {
+    pub fn new() -> Tracked
+        ensures queued { result.queued ≡ false }
+    {
         Tracked {
             baseline: None,
-            baseline_epoch: 0,
-            wire_id: None,
             dirty_frame: 0,
             clean_frame: 0,
             queued: false,
-            listed: false,
-            referred_to: false,
             priority: None,
             component_mask: u64::MAX,
             waited: MaybeNan::<f32>::new(0.0),
             sent: Vec::new(),
-            cues: Vec::new(),
+            cues: PendingCues::new(),
         }
     }
 
-    /// Forgets all of it, except that it may still be listed.
-    pub fn clear(&mut self, frames: &mut FramePool) {
+    pub fn baseline(&self) -> Option<FrameId>
+        ensures { result ≡ self.now.baseline }
+    {
+        self.baseline
+    }
+
+    /// Forgets all of it.
+    pub fn clear(&mut self, frames: &mut FramePool)
+        ensures none { (id : _) → specs.IsUsable self.new id → ⊥ }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+        ensures queued { self.new.queued ≡ false }
+    {
         self.release_baseline(frames);
         for i in 0..self.sent.len() {
             frames.release(self.sent[i].data);
         }
         self.sent.clear();
         self.cues.clear();
-        self.baseline_epoch = 0;
-        self.wire_id = None;
         self.dirty_frame = 0;
         self.clean_frame = 0;
         self.queued = false;
-        self.referred_to = false;
         self.priority = None;
         self.component_mask = u64::MAX;
         self.waited = MaybeNan::<f32>::new(0.0);
     }
 
-    fn release_baseline(&mut self, frames: &mut FramePool) {
+    fn release_baseline(&mut self, frames: &mut FramePool)
+        ensures none { (self.new.baseline ≡ None) × (self.new.sent ≡ self.old.sent) × (self.new.component_mask ≡ self.old.component_mask) }
+        ensures dirty {
+            (self.new.queued ≡ self.old.queued) × (self.new.clean_frame ≡ self.old.clean_frame) × (self.new.dirty_frame ≡ self.old.dirty_frame)
+        }
+        ensures priority { self.new.priority ≡ self.old.priority }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+    {
         if let Some(baseline) = self.baseline {
             frames.release(baseline);
         }
         self.baseline = None;
     }
 
-    /// Makes the next update a whole one.
-    pub fn give_up_baseline(&mut self, frames: &mut FramePool) {
+    /// Makes the next update a whole one, and those after it relative to that or a later one: a late acknowledgement
+    /// can't bring a baseline back.
+    pub fn give_up_baseline(&mut self, frames: &mut FramePool)
+        ensures dirty {
+            (self.new.queued ≡ self.old.queued) × (self.new.clean_frame ≡ self.old.clean_frame) × (self.new.dirty_frame ≡ self.old.dirty_frame)
+        }
+        ensures priority { self.new.priority ≡ self.old.priority }
+        ensures none { (id : _) → specs.IsUsable self.new id → ⊥ }
+        ensures mask { self.new.component_mask ≡ self.old.component_mask }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+    {
         self.release_baseline(frames);
-        self.baseline_epoch = self.baseline_epoch.wrapping_add(1);
+        for i in 0..self.sent.len() {
+            self.sent[i].can_be_baseline = false;
+        }
     }
 
-    pub fn mark_dirty(&mut self, frame: u32, frames: &FramePool) {
+    /// Takes a decision on how often to send the entity, and which of its components. If the client may see more than
+    /// before, it doesn't have those yet, so no baseline is of use any more.
+    pub fn decide(&mut self, priority: f32, components: u64, frames: &mut FramePool)
+        ensures mask { self.new.component_mask ≡ components }
+        ensures priority { self.new.priority ≡ Some priority }
+        ensures unsent { specs.IsUnsent self.new → specs.IsUnsent self.old }
+        ensures dirty {
+            (self.new.queued ≡ self.old.queued) × (self.new.clean_frame ≡ self.old.clean_frame) × (self.new.dirty_frame ≡ self.old.dirty_frame)
+        }
+        ensures baseline { specs.WaitsForNoMore self.old self.new ⊎ ((id : _) → specs.IsUsable self.new id → ⊥) }
+        ensures usable {
+            (id : _) → specs.IsUsable self.new id
+            → specs.IsUsable self.old id
+              × ((i : ℕ) → specs.test_bit components i ≡ true → specs.test_bit self.old.component_mask i ≡ true)
+        }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+    {
+        let has_new_components = components & !self.component_mask != 0;
+        self.priority = Some(priority);
+        self.component_mask = components;
+        if has_new_components {
+            self.give_up_baseline(frames);
+        }
+    }
+
+    pub fn mark_dirty(&mut self, frame: u32, frames: &FramePool)
+        ensures unsent { self.new.clean_frame < 2 ^ 32 - 1 → specs.IsUnsent self.new }
+        ensures reaches { frame ≤ self.new.dirty_frame }
+        ensures stays { (self.new.baseline ≡ self.old.baseline) × (self.new.sent ≡ self.old.sent) }
+    {
         if !self.queued {
             self.queued = true;
             self.waited = MaybeNan::<f32>::new(0.0);
@@ -115,19 +155,46 @@ impl Tracked {
         }
     }
 
-    pub fn has_unsent_change(&self) -> bool {
+    pub fn has_unsent_change(&self) -> bool
+        ensures yes { result ≡ true → specs.IsUnsent self.now }
+        ensures no { result ≡ false → specs.IsUnsent self.now → ⊥ }
+    {
         self.queued && self.clean_frame < self.dirty_frame
     }
 
-    /// Remembers a frame that was sent, and takes over the caller's reference to its data.
-    pub fn record_sent(&mut self, data: FrameId, frame: u32, limit: usize, frames: &mut FramePool) {
+    /// Remembers an update that is sent, and takes over the caller's reference to its data. If it is whole, those before it
+    /// can't be a baseline any more.
+    pub fn record_update(&mut self, id: FrameId, is_whole: bool, frame: u32, frames: &mut FramePool)
+        ensures sends { specs.SendsFrom self.old self.new id frame }
+        ensures unheard { specs.IsUnsent self.old → self.old.dirty_frame ≤ frame → specs.IsUnsent self.new }
+        ensures usable { (other : _) → specs.IsUsable self.new other → specs.IsUsable self.old other ⊎ (other ≡ id) }
+        ensures mask { self.new.component_mask ≡ self.old.component_mask }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+        ensures queued { self.new.queued ≡ self.old.queued }
+    {
+        if is_whole && self.baseline.is_some() {
+            self.give_up_baseline(frames);
+        }
+        self.record_sent(id, frame, frames);
+    }
+
+    /// Remembers a frame that was sent, and takes over the caller's reference to its data. Once the client has it, it
+    /// no longer has the one that was in its place, so that one can't become a baseline any more.
+    fn record_sent(&mut self, id: FrameId, frame: u32, frames: &mut FramePool)
+        ensures displaced { specs.TakesPlace self.old self.new id frame }
+        ensures baseline { self.new.baseline ≡ self.old.baseline }
+        ensures awaits { specs.IsAwaited self.new frame × (self.new.dirty_frame ≡ frame) }
+        ensures unheard { specs.IsUnsent self.old → self.old.dirty_frame ≤ frame → specs.IsUnsent self.new × (self.new.dirty_frame ≡ frame) }
+        ensures usable { (other : _) → specs.IsUsable self.new other → specs.IsUsable self.old other ⊎ (other ≡ id) }
+        ensures mask { self.new.component_mask ≡ self.old.component_mask }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+        ensures queued { self.new.queued ≡ self.old.queued }
+    {
         self.dirty_frame = frame;
         self.waited = MaybeNan::<f32>::new(0.0);
-        self.referred_to = false;
-        self.sent.push(SentFrame { data, frame, epoch: self.baseline_epoch });
-        if self.sent.len() > limit {
-            frames.release(self.sent.remove(0).data);
-        }
+        let place = Capacity::BASELINES.place_of(frame);
+        self.retain_sent(|sent: &SentFrame| Capacity::BASELINES.place_of(sent.frame) != place, frames);
+        self.sent.push(SentFrame { data: id, frame, can_be_baseline: true });
     }
 
     pub fn awaits(&self, frame: u32) -> bool {
@@ -135,7 +202,11 @@ impl Tracked {
     }
 
     fn place_of(&self, frame: u32) -> Option<usize>
-        ensures { (place : ℕ) → result ≡ Some place → place < length self.now.sent }
+        ensures inside { (place : ℕ) → result ≡ Some place → place < length self.now.sent }
+        ensures there {
+            (place : ℕ) → result ≡ Some place → (sent : _) × (get_elem? self.now.sent place ≡ Some sent) × (sent.frame ≡ frame)
+        }
+        ensures none { result ≡ None → (sent : _) → specs.Holds self.now.sent sent → sent.frame ≡ frame → ⊥ }
     {
         for i in 0..self.sent.len() {
             if self.sent[i].frame == frame {
@@ -146,12 +217,20 @@ impl Tracked {
     }
 
     /// The client has this frame. False if it wasn't sent, or if a later one was acknowledged already.
-    pub fn acknowledge(&mut self, frame: u32, frames: &mut FramePool) -> bool {
+    pub fn acknowledge(&mut self, frame: u32, frames: &mut FramePool) -> bool
+        ensures baseline { specs.WaitsForNoMore self.old self.new ⊎ specs.BasedOnHeard self.old self.new frame }
+        ensures settles { specs.Settles self.old self.new frame }
+        ensures unheard { specs.IsUnsent self.old → frame < self.old.dirty_frame → specs.IsUnsent self.new }
+        ensures usable { (id : _) → specs.IsUsable self.new id → specs.IsUsable self.old id }
+        ensures mask { self.new.component_mask ≡ self.old.component_mask }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+        ensures queued { self.new.queued ≡ true → self.old.queued ≡ true }
+    {
         let Some(place) = self.place_of(frame) else {
             return false;
         };
         let acknowledged = self.sent[place];
-        if acknowledged.epoch == self.baseline_epoch {
+        if acknowledged.can_be_baseline {
             frames.retain(acknowledged.data);
             self.release_baseline(frames);
             self.baseline = Some(acknowledged.data);
@@ -161,14 +240,29 @@ impl Tracked {
                 self.waited = MaybeNan::<f32>::new(0.0);
             }
         }
-        for i in 0..self.sent.len() {
-            if self.sent[i].frame <= frame {
-                frames.release(self.sent[i].data);
-            }
-        }
-        self.sent.retain(|sent| sent.frame > frame);
-        self.cues.retain(|cue| cue.frame > frame);
+        self.retain_sent(|sent: &SentFrame| sent.frame > frame, frames);
+        self.cues.acknowledge(frame);
         true
+    }
+
+    /// Keeps the sent frames that pass, in order.
+    fn retain_sent<F: Fn(&SentFrame) -> bool + std::marker::Unconditional + Drop>(&mut self, keep: F, frames: &mut FramePool)
+        ensures kept {
+            (place : ℕ) (sent : _) → get_elem? self.new.sent place ≡ Some sent
+            → specs.Holds self.old.sent sent × F-Fn.post keep (record { now = sent }) true
+        }
+        ensures others {
+            (self.new.baseline ≡ self.old.baseline) × (self.new.component_mask ≡ self.old.component_mask)
+            × (self.new.queued ≡ self.old.queued) × (self.new.clean_frame ≡ self.old.clean_frame) × (self.new.dirty_frame ≡ self.old.dirty_frame)
+        }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+    {
+        let sent = self.sent.len();
+        let kept = move_kept_to_front(&mut self.sent, sent, keep);
+        for i in kept..self.sent.len() {
+            frames.release(self.sent[i].data);
+        }
+        self.sent.truncate(kept);
     }
 }
 

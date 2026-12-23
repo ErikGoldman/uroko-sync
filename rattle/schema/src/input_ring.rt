@@ -1,0 +1,74 @@
+use component::{Capacity, Rows};
+
+use crate::Input;
+
+ghost { from native.List use get_or };
+ghost { from Rattle.component.specs use IfSome, now_of, row };
+
+/// A client's inputs in the last frames, each at its number modulo the capacity. Frame 0 is before the first one, so it
+/// is never kept.
+#[derive(Drop)]
+pub struct InputRing {
+    /// The frame that is stored at each place, or 0.
+    frames: Vec<u32>,
+    inputs: Rows,
+    capacity: Capacity,
+    ghost sized: { (length frames ≡ capacity.frames) × (inputs.count ≡ capacity.frames) },
+}
+
+impl InputRing {
+    pub fn new(input: Input, capacity: Capacity) -> InputRing
+        requires narrow { input.words < 2 ^ 32 }
+        ensures { result.inputs.width ≡ input.words }
+    {
+        InputRing { frames: vec![0; capacity.frames()], inputs: Rows::new(capacity.frames(), input.words), capacity }
+    }
+
+    pub fn capacity(&self) -> Capacity
+        ensures { result ≡ self.now.capacity }
+    {
+        self.capacity
+    }
+
+    /// The input of this frame, if it is still there.
+    pub fn get(&self, frame: u32) -> Option<&[u32]>
+        ensures { now_of result ≡ specs.input_of self.now frame }
+        ensures size { IfSome (λ input. length input.now ≡ self.now.inputs.width) result }
+    {
+        if frame != 0 && self.frame_in_place_of(frame) == frame { Some(self.at(frame)) } else { None }
+    }
+
+    /// The frame that is where this one would go, or 0.
+    pub fn frame_in_place_of(&self, frame: u32) -> u32
+        ensures { result ≡ get_or self.now.frames (specs.place_in self.now frame) 0 }
+    {
+        self.frames[self.capacity.place_of(frame)]
+    }
+
+    /// The input where this frame's would go, whichever frame it is of.
+    pub fn at(&self, frame: u32) -> &[u32]
+        ensures { result.now ≡ row self.now.inputs (specs.place_in self.now frame) }
+        ensures size { length result.now ≡ self.now.inputs.width }
+    {
+        self.inputs.row(self.capacity.place_of(frame))
+    }
+
+    /// Keeps the input of a frame. Those of all frames that are nearer to it than the capacity stay.
+    pub fn put(&mut self, frame: u32, input: &[u32])
+        requires { length input.now ≡ self.old.inputs.width }
+        ensures shape { (self.new.inputs.width ≡ self.old.inputs.width) × (self.new.capacity ≡ self.old.capacity) }
+        ensures kept { (frame ≡ 0 → ⊥) → specs.input_of self.new frame ≡ Some input.now }
+        ensures others {
+            (other : ℕ) → (other ≡ frame → ⊥) → other < frame + self.old.capacity.frames → frame < other + self.old.capacity.frames
+            → specs.input_of self.new other ≡ specs.input_of self.old other
+        }
+        ensures none_new {
+            (other : ℕ) → (other ≡ frame → ⊥)
+            → (specs.input_of self.new other ≡ specs.input_of self.old other) ⊎ (specs.input_of self.new other ≡ None)
+        }
+    {
+        let place = self.capacity.place_of(frame);
+        self.frames[place] = frame;
+        self.inputs.row_mut(place).copy_from_slice(input);
+    }
+}

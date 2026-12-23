@@ -4,7 +4,7 @@
 use bit_buffer::BitBuffer;
 use fixture::{NetworkedPosition, Position, SECONDS_PER_FRAME, message_of};
 use server::ServerOptions;
-use wire::{Message, NetworkIdWidth, Protocol};
+use wire::{Message, Protocol};
 
 use crate::generate::Random;
 use crate::peers::{ClientSide, PEER, ServerSide};
@@ -29,8 +29,13 @@ impl Sequence {
     /// A server and client that will be sent forged packets, and forged updates, acknowledgements and connect responses
     /// only if `forges_state`.
     fn new(forges_state: bool) -> Sequence {
-        let protocol = Protocol::new(NetworkIdWidth::standard(), MAX_PENDING_ACKS).unwrap();
-        let options = ServerOptions { bytes_per_tick: BYTES, mtu_bytes: BYTES, ..ServerOptions::new(protocol) };
+        let protocol = Protocol::default();
+        let options = ServerOptions {
+            bytes_per_tick: BYTES,
+            mtu_bytes: BYTES,
+            max_pending_acks: MAX_PENDING_ACKS,
+            ..ServerOptions::new(protocol)
+        };
         let mut server = ServerSide::fresh(options);
         assert!(server.server.add_client(PEER, &mut server.host));
         server.spawn(Position { x: 0.0, y: 0.0 });
@@ -149,13 +154,12 @@ impl Sequence {
         check_server_totals(&self.server, case);
     }
 
-    /// The client shows what the server has once their packets have all arrived. It is found by its wire id, since the
-    /// client may rightly be a version behind; see `stress::lifecycle`'s ignored test of a destroy that overtakes.
+    /// The client shows what the server has once their packets have all arrived, and calls it what the server does.
     fn check_converged(&self, case: &str) {
         let server = &self.server.server;
         match self.server.entities.last() {
             Some(entity) => {
-                let id = self.client.client.network_id_of_wire(server.network_id_of(PEER, *entity).wire_id());
+                let id = server.network_id_of(PEER, *entity);
                 let Some(local) = self.client.client.local_entity(id) else {
                     panic!("{case}: the client lacks {id:?}");
                 };

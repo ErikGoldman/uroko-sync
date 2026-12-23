@@ -1,16 +1,17 @@
 use std::marker::PhantomData;
 
 use bit_buffer::BitBuffer;
-use component::{Components, Frames, NoReferences, SyncCodec, Words};
-use schema::Input;
+use component::{Capacity, Components, Frames, NoReferences, SyncCodec, Words};
+use schema::{Input, InputRing};
 use wire::{
-    ACK_COUNT_BITS, INPUT_COUNT_BITS, MAX_ACK_COUNT, MAX_INPUT_COUNT, Message, Protocol, write_flag, write_message,
-    write_number,
+    ACK_COUNT_BITS, INPUT_COUNT_BITS, MAX_ACK_COUNT, MAX_INPUT_COUNT, Message, Protocol, write_acks, write_flag,
+    write_message, write_number,
 };
 
 use crate::options::mtu_bits;
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, take };
+ghost { from Rattle.wire.types use Input };
 
 const MESSAGE_BITS: usize = 3;
 const FRAME_BITS: usize = 32;
@@ -22,9 +23,7 @@ pub(crate) struct Inputs<C: Components> {
     /// Which component the input is, and how many words it has.
     component: usize,
     size: usize,
-    /// The frame that is stored at each place, or 0. A frame's place is its number modulo the length.
-    frames: Vec<u32>,
-    words: Vec<u32>,
+    kept: InputRing,
     latest: Vec<u32>,
     has_latest: bool,
     last_recorded: u32,
@@ -40,7 +39,7 @@ pub(crate) struct Inputs<C: Components> {
     payload: BitBuffer,
     codecs: PhantomData<C>,
     ghost is_input: { get_elem? C-Components.sizes component ≡ Some size },
-    ghost ring: { 0 < length frames × length words ≡ length frames * size },
+    ghost width: { kept.inputs.width ≡ size },
     ghost sized: { (length latest ≡ size) × (length baseline ≡ size) },
 }
 
@@ -61,31 +60,29 @@ struct Span {
 }
 
 impl Span {
-    fn count(self) -> u32 {
+    fn count(self) -> u32
+        ensures { 0 < self.first → self.first ≤ self.last → result ≡ self.last - self.first + 1 }
+    {
         self.last.wrapping_sub(self.first).wrapping_add(1)
     }
 
     /// The first of the last `count` frames.
-    fn first_of_last(self, count: u32) -> u32 {
+    fn first_of_last(self, count: u32) -> u32
+        ensures { self.last < 2 ^ 32 - 1 → count ≤ self.last → result ≡ self.last + 1 - count }
+    {
         self.last.wrapping_sub(count).wrapping_add(1)
     }
 }
 
 impl<C: Components> Inputs<C> {
-    /// `capacity` is a power of two. None if it is 0, or if the inputs of so many frames don't fit in memory.
-    pub fn new(input: Input, capacity: usize) -> Option<Inputs<C>>
+    pub fn new(input: Input, capacity: Capacity) -> Inputs<C>
         requires { specs.IsInput C-Components.sizes input }
     {
-        if capacity == 0 {
-            return None;
-        }
         let Input { component, words: size } = input;
-        let words = capacity.checked_mul(size)?;
-        Some(Inputs {
+        Inputs {
             component,
             size,
-            frames: vec![0; capacity],
-            words: vec![0; words],
+            kept: InputRing::new(input, capacity),
             latest: vec![0; size],
             has_latest: false,
             last_recorded: 0,
@@ -96,7 +93,7 @@ impl<C: Components> Inputs<C> {
             has_gap: false,
             payload: BitBuffer::new(),
             codecs: PhantomData,
-        })
+        }
     }
 
     pub fn component(&self) -> usize
@@ -125,13 +122,6 @@ impl<C: Components> Inputs<C> {
         self.has_latest = true;
     }
 
-    fn place(&self, frame: u32) -> usize
-        ensures { result < length self.now.frames }
-        ensures small { result < 2 ^ 32 }
-    {
-        frame as usize & (self.frames.len() - 1)
-    }
-
     /// The input for a frame that has just come due. It isn't recorded if the server had inputs for that frame already.
     pub fn used_for(&self, frame: u32) -> Option<&[u32]>
         ensures { specs.IfSome (λ words. specs.IsSize C-Components.sizes self.now.component words.now) result }
@@ -143,28 +133,39 @@ impl<C: Components> Inputs<C> {
     }
 
     pub fn stored(&self, frame: u32) -> Option<&[u32]>
+        ensures there { specs.now_of result ≡ specs.input_of self.now.kept frame }
         ensures { specs.IfSome (λ words. specs.IsSize C-Components.sizes self.now.component words.now) result }
     {
-        let place = self.place(frame);
-        if frame != 0 && self.frames[place] == frame {
-            Some(input_at(&self.words, place, self.size))
-        } else {
-            None
-        }
+        self.kept.get(frame)
     }
 
-    /// Records the latest input as that of this frame, unless the server has one for it.
-    pub fn record(&mut self, frame: u32) {
-        if !self.has_latest || frame <= self.acknowledged {
+    /// Records the latest input as that of this frame, unless inputs were recorded that far already. Those may have been
+    /// sent, and later ones are written relative to what the server has of them, so they never change.
+    pub fn record(&mut self, frame: u32)
+        ensures unchanged {
+            frame ≤ self.old.last_recorded
+            → (self.new.kept ≡ self.old.kept) × (self.new.last_recorded ≡ self.old.last_recorded)
+        }
+        ensures recorded {
+            self.old.last_recorded < frame → self.old.acknowledged < frame → self.old.has_latest ≡ true
+            → (specs.input_of self.new.kept frame ≡ Some self.old.latest) × (self.new.last_recorded ≡ frame)
+        }
+        ensures keeps {
+            (made : _) → specs.KeepsWhatWasMade made self.old
+            → (self.old.last_recorded < frame → self.old.has_latest ≡ true → self.old.latest ≡ made frame)
+            → specs.KeepsWhatWasMade made self.new
+        }
+        ensures same { self.new.acknowledged ≡ self.old.acknowledged }
+    {
+        if !self.has_latest || frame <= self.acknowledged.max(self.last_recorded) {
             return;
         }
-        let place = self.place(frame);
-        if self.frames[place] != frame && self.frames[place] > self.acknowledged {
+        let overwritten = self.kept.frame_in_place_of(frame);
+        if overwritten != frame && overwritten > self.acknowledged {
             self.has_gap = true;
         }
-        self.frames[place] = frame;
-        input_at_mut(&mut self.words, place, self.size).copy_from_slice(&self.latest);
-        self.last_recorded = self.last_recorded.max(frame);
+        self.kept.put(frame, &self.latest);
+        self.last_recorded = frame;
     }
 
     /// Records the latest input as that of all frames up to this one that have none.
@@ -173,7 +174,7 @@ impl<C: Components> Inputs<C> {
         if !self.has_latest || frame < first {
             return;
         }
-        let capacity = self.frames.len().min(u32::MAX as usize) as u32;
+        let capacity = self.kept.capacity().frames() as u32;
         if frame - first >= capacity {
             first = frame - capacity + 1;
             self.has_gap = true;
@@ -184,14 +185,17 @@ impl<C: Components> Inputs<C> {
     }
 
     /// The server has the inputs up to and including this frame.
-    pub fn acknowledge(&mut self, frame: u32) {
+    pub fn acknowledge(&mut self, frame: u32)
+        ensures keeps { (made : _) → specs.KeepsWhatWasMade made self.old → specs.KeepsWhatWasMade made self.new }
+        ensures hears { (self.new.acknowledged ≡ self.old.acknowledged) ⊎ (self.new.acknowledged ≡ frame) }
+    {
         if frame <= self.acknowledged || frame > self.last_recorded {
             return;
         }
-        let place = self.place(frame);
-        self.has_baseline = self.frames[place] == frame;
-        if self.has_baseline {
-            self.baseline.copy_from_slice(input_at(&self.words, place, self.size));
+        let known = self.kept.get(frame);
+        self.has_baseline = known.is_some();
+        if let Some(known) = known {
+            self.baseline.copy_from_slice(known);
         }
         self.acknowledged = frame;
     }
@@ -212,7 +216,19 @@ impl<C: Components> Inputs<C> {
         mtu_bytes: usize,
         acks: &[u32],
     ) -> Option<WrittenInputs>
-        ensures { (written : _) → result ≡ Some written → written.acks ≤ length acks.now }
+        ensures few_acks { (written : _) → result ≡ Some written → written.acks ≤ length acks.now }
+        ensures same { self.new ≡ record self.old { payload = self.new.payload; has_gap = self.new.has_gap } }
+        ensures sends {
+            (made : _) (written : _) → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → specs.KeepsWhatWasMade made self.old → self.old.acknowledged < 2 ^ 32 - 1 → self.old.last_recorded < 2 ^ 32 - 1
+            → result ≡ Some written
+            → (first : ℕ) × (first_is_full : _)
+              × (out.new.bits
+                ≡ (specs.message Input ++ specs.acks protocol.packet_id_bits (take written.acks acks.now)) ++ specs.input_packet (C-Components.encoded components.now self.old.component) made self.old.acknowledged
+                    first_is_full first written.inputs)
+              × (first_is_full ≡ false → first ≡ self.old.acknowledged + 1) × first < 2 ^ 32 × written.inputs < 2 ^ 5
+              × first + written.inputs ≤ 2 ^ 32
+        }
     {
         let wanted = self.unsent()?;
         let mtu_bits = mtu_bits(mtu_bytes);
@@ -224,10 +240,7 @@ impl<C: Components> Inputs<C> {
         let (first, count) = self.serialize_newest(components, wanted, sent_acks * id_bits, mtu_bits);
         out.clear();
         write_message(out, Message::Input);
-        write_number(out, sent_acks as u32, ACK_COUNT_BITS);
-        for i in 0..sent_acks {
-            write_number(out, acks[i], id_bits);
-        }
+        write_acks(out, &acks[..sent_acks], id_bits);
         write_number(out, self.acknowledged, FRAME_BITS);
         let first_is_full = self.must_be_full(first);
         write_flag(out, first_is_full);
@@ -245,7 +258,13 @@ impl<C: Components> Inputs<C> {
 
     /// The newest frames without a gap between them that the server lacks. The last recorded one isn't there any more if
     /// the clock has gone back so far that earlier frames took its place.
-    fn unsent(&self) -> Option<Span> {
+    fn unsent(&self) -> Option<Span>
+        ensures {
+            (span : _) → self.now.last_recorded < 2 ^ 32 - 1 → result ≡ Some span
+            → 0 < span.first × span.first ≤ span.last × span.last ≡ self.now.last_recorded × span.last - span.first < 31
+              × specs.HasRun self.now span.first (span.last - span.first + 1)
+        }
+    {
         let floor = self.acknowledged.max(self.retired);
         let last = self.last_recorded;
         if last <= floor || self.stored(last).is_none() {
@@ -262,7 +281,9 @@ impl<C: Components> Inputs<C> {
     }
 
     /// Whether the server couldn't read this frame's input relative to the one before it.
-    fn must_be_full(&self, first: u32) -> bool {
+    fn must_be_full(&self, first: u32) -> bool
+        ensures { self.now.acknowledged < 2 ^ 32 - 1 → result ≡ specs.starts_full self.now first }
+    {
         self.has_gap || first != self.acknowledged.wrapping_add(1) || !self.has_baseline
     }
 
@@ -277,6 +298,7 @@ impl<C: Components> Inputs<C> {
     ) -> usize
         requires bits { 0 < id_bits }
         ensures few { (result ≤ available) × (result ≤ 31) }
+        ensures same { self.new ≡ record self.old { payload = self.new.payload } }
     {
         self.payload.clear();
         self.serialize(components, wanted.first, true);
@@ -297,6 +319,17 @@ impl<C: Components> Inputs<C> {
         mtu_bits: usize,
     ) -> (u32, u32)
         requires few_acks { ack_bits ≤ 31 * 32 }
+        ensures same { self.new ≡ record self.old { payload = self.new.payload } }
+        ensures writes {
+            (made : _) → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → specs.KeepsWhatWasMade made self.old → self.old.acknowledged < 2 ^ 32 - 1 → wanted.last < 2 ^ 32 - 1
+            → 0 < wanted.first → wanted.first ≤ wanted.last → wanted.last - wanted.first < 31
+            → specs.HasRun self.old wanted.first (wanted.last - wanted.first + 1)
+            → 0 < result.0 × result.0 + result.1 ≤ 2 ^ 32 × result.0 < 2 ^ 32 × result.1 < 2 ^ 5
+              × (self.new.payload.bits
+                ≡ specs.inputs_bits (C-Components.encoded components.now self.old.component) made
+                    (not (specs.starts_full self.old result.0)) result.0 result.1)
+        }
     {
         let mut count = wanted.count();
         let mut first = wanted.first_of_last(count);
@@ -320,6 +353,15 @@ impl<C: Components> Inputs<C> {
 
     /// Writes inputs to `payload` until there is no room for the next one, and returns how many fit.
     fn serialize_from(&mut self, components: &C, first: u32, count: u32, room: usize) -> u32
+        ensures same { self.new ≡ record self.old { payload = self.new.payload } }
+        ensures writes {
+            (made : _) → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → specs.KeepsWhatWasMade made self.old → self.old.acknowledged < 2 ^ 32 - 1 → 0 < first
+            → first + count ≤ 2 ^ 32 → specs.HasRun self.old first count → result ≡ count
+            → self.new.payload.bits
+              ≡ specs.inputs_bits (C-Components.encoded components.now self.old.component) made
+                  (not (specs.starts_full self.old first)) first count
+        }
         ensures fewer { result ≤ count }
     {
         self.payload.clear();
@@ -332,10 +374,22 @@ impl<C: Components> Inputs<C> {
         count
     }
 
-    fn serialize(&mut self, components: &C, frame: u32, is_first: bool) {
-        let current = input_at(&self.words, self.place(frame), self.size);
+    fn serialize(&mut self, components: &C, frame: u32, is_first: bool)
+        ensures same { self.new ≡ record self.old { payload = self.new.payload } }
+        ensures writes {
+            (made : _) → specs.CanSend (C-Components.portable components.now self.old.component) self.old.size made
+            → specs.KeepsWhatWasMade made self.old → self.old.acknowledged < 2 ^ 32 - 1 → 0 < frame
+            → specs.HasRun self.old frame 1 → (is_first ≡ false → specs.HasRun self.old (frame - 1) 1)
+            → self.new.payload
+              ≡ specs.append self.old.payload
+                  (C-Components.encoded components.now self.old.component
+                    (specs.frames_of (not (is_first && specs.starts_full self.old frame)) frame)
+                    (specs.previous made (not (is_first && specs.starts_full self.old frame)) frame) (made frame))
+        }
+    {
+        let current = self.kept.at(frame);
         let baseline = if !is_first {
-            Some(input_at(&self.words, self.place(frame.wrapping_sub(1)), self.size))
+            Some(self.kept.at(frame.wrapping_sub(1)))
         } else if self.must_be_full(frame) {
             None
         } else {
@@ -351,21 +405,4 @@ fn bits_before_inputs(ack_bits: usize, first_is_full: bool) -> usize
 {
     let first_bits = if first_is_full { 1 + FRAME_BITS } else { 1 };
     MESSAGE_BITS + ACK_COUNT_BITS + ack_bits + FRAME_BITS + first_bits + INPUT_COUNT_BITS
-}
-
-/// The input at a place of the ring.
-fn input_at(words: &[u32], place: usize, size: usize) -> &[u32]
-    requires { (place + 1) * size ≤ length words.now }
-    requires small { place < 2 ^ 32 }
-    ensures { length result.now ≡ size }
-{
-    &words[place * size..(place + 1) * size]
-}
-
-fn input_at_mut(words: &mut [u32], place: usize, size: usize) -> &mut [u32]
-    requires { (place + 1) * size ≤ length words.old }
-    requires small { place < 2 ^ 32 }
-    ensures { length result.old ≡ size }
-{
-    &mut words[place * size..(place + 1) * size]
 }

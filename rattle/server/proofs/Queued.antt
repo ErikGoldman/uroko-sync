@@ -1,0 +1,145 @@
+-- Every entity that has a change to be sent is in the queue.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Queued ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, false, inl, inr, length, true, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌,
+    []
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.core.specs.Sequences.Slice use GetsOr, IsKept, LendsAt
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
+from Rattle.server.specs use AllQueued, EachQueued
+from Rattle.storage.specs.Lists use is_some, place_of
+from Rattle.server.types use tracked-Tracked as Tracked
+from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from RattleOwnership.References use MutValue
+from native.List use get_elem?
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Only one record changed, and it isn't queued unless it was.
+pub one_queued : {old new : List Tracked} {listed : List ℕ} (slot : ℕ) (was now : Tracked)
+    → get_elem? old slot ≡ Some was → get_elem? new slot ≡ Some now
+    → ((other : ℕ) → (other ≡ slot → ⊥) → get_elem? new other ≡ get_elem? old other)
+    → (now.queued ≡ true → was.queued ≡ true) → EachQueued old listed → EachQueued new listed
+one_queued {old} {new} slot was now was_there now_there others no_more each other tracked there queued =
+    elim (same_or_not other slot) [
+      | inl here ↦
+          let same : tracked ≡ now = some_same (sym there ∙ ap (get_elem? new) here ∙ now_there) in
+          each other was (ap (get_elem? old) here ∙ was_there) (no_more (subst (λ it. it.queued ≡ true) same queued))
+      | inr apart ↦ each other tracked (sym (others other apart) ∙ there) queued
+      ]
+
+-- The same of a record that was lent, if there is one.
+pub lent_queued : {listed : List ℕ} (whole : MutValue (List Tracked)) (slot : ℕ) (gotten : Option (MutValue Tracked))
+    → GetsOr (slot < length whole.old) (LendsAt whole slot) (IsKept whole) gotten
+    → ((part : MutValue Tracked) → gotten ≡ Some part → part.new.queued ≡ true → part.old.queued ≡ true)
+    → EachQueued whole.old listed → EachQueued whole.new listed
+lent_queued whole slot None gets _ each = subst (λ it. EachQueued it _) (sym gets.1) each
+lent_queued whole slot (Some part) gets no_more each =
+    let (was, now) = lent_at whole slot (Some part) part gets refl in
+    one_queued slot part.old part.new was now (λ other apart. kept_elsewhere whole slot other (Some part) gets apart)
+      (no_more part refl) each
+
+pub lent_records : {old new : List Tracked} {listed : List ℕ} (whole : MutValue (List Tracked)) (slot : ℕ) (gotten : Option (MutValue Tracked))
+    → GetsOr (slot < length whole.old) (LendsAt whole slot) (IsKept whole) gotten → whole.old ≡ old → whole.new ≡ new
+    → ((part : MutValue Tracked) → gotten ≡ Some part → part.new.queued ≡ true → part.old.queued ≡ true)
+    → EachQueued old listed → EachQueued new listed
+lent_records {listed} whole slot gotten gets before after no_more each =
+    subst (λ it. EachQueued it listed) after
+      (lent_queued whole slot gotten gets no_more (subst (λ it. EachQueued it listed) (sym before) each))
+
+last_or_before : (records : List Tracked) (more : Tracked) (slot : ℕ) (tracked : Tracked)
+    → get_elem? (records ++ [ more ]) slot ≡ Some tracked → (get_elem? records slot ≡ Some tracked) ⊎ (tracked ≡ more)
+last_or_before [] more zero tracked there = inr (some_same (sym there))
+last_or_before [] _ (suc _) _ there = absurd (grind only there)
+last_or_before (_ ∷ _) _ zero _ there = inl there
+last_or_before (_ ∷ records) more (suc slot) tracked there = last_or_before records more slot tracked there
+
+-- One more record, which isn't queued.
+pub pushed_queued : (records : List Tracked) (more : Tracked) {listed : List ℕ} → more.queued ≡ false
+    → EachQueued records listed → EachQueued (records ++ [ more ]) listed
+pushed_queued records more idle each slot tracked there queued =
+    elim (last_or_before records more slot tracked there) [
+      | inl before ↦ each slot tracked before queued
+      | inr last ↦ absurd (grind (last, idle, queued))
+      ]
+
+mod _ {𝓁} where
+  pub replication-impl-Entities-acknowledge-returns-clause-queued : needs.replication-impl-Entities-acknowledge-returns-clause-queued-goal {𝓁}
+  replication-impl-Entities-acknowledge-returns-clause-queued known all =
+      subst AllQueued (sym known.end-self)
+        (lent_records known.deref_mut.result known.args.slot known.get_mut.result known.get_mut.ensures.value
+          known.deref_mut.ensures.before known.deref_mut.ensures.after
+          (λ part is queued. elim known.match-get_mut.branch [
+            | inl way ↦
+                let same = some_same (sym is ∙ way.in-Some.is) in
+                subst (λ it. it.old.queued ≡ true) (sym same)
+                  (way.acknowledge.ensures.queued (subst (λ it. it.new.queued ≡ true) same queued))
+            | inr way ↦ absurd (grind only (way.in-None.is, is))
+            ]) all)
+
+  pub replication-impl-Entities-mark_dirty-returns-clause-queued : needs.replication-impl-Entities-mark_dirty-returns-clause-queued-goal {𝓁}
+  replication-impl-Entities-mark_dirty-returns-clause-queued known all =
+      subst AllQueued (sym known.end-self) (λ other tracked there queued. elim (same_or_not other known.args.slot) [
+        | inl here ↦ subst (λ it. is_some (place_of known.borrow-add.new.listed it) ≡ true) (sym here) known.add.ensures.there
+        | inr apart ↦
+            known.add.ensures.stays other (all other tracked
+              (ap (λ it. get_elem? it other) (sym known.deref_mut.ensures.before)
+                ∙ sym (kept_elsewhere known.deref_mut.result known.args.slot other known.get_mut-tracked.result known.get_mut-tracked.ensures.value apart)
+                ∙ ap (λ it. get_elem? it other) known.deref_mut.ensures.after ∙ there) queued)
+        ])
+
+  pub replication-impl-Entities-unlist_sent-returns-clause-queued : needs.replication-impl-Entities-unlist_sent-returns-clause-queued-goal {𝓁}
+  replication-impl-Entities-unlist_sent-returns-clause-queued known all =
+      subst AllQueued (sym known.end-self) (λ slot tracked there queued.
+        elim (known.retain.ensures.value slot (all slot tracked there queued)) [
+          | inl stays ↦ stays
+          | inr refused ↦ absurd (grind (refused.lower.is_queued.ensures tracked there, queued))
+          ])
+
+  pub replication-impl-Entities-add_cue-returns-clause-queued : needs.replication-impl-Entities-add_cue-returns-clause-queued-goal {𝓁}
+  replication-impl-Entities-add_cue-returns-clause-queued known all =
+      subst AllQueued (sym known.end-self)
+        (lent_records known.deref_mut.result known.args.slot known.get_mut-tracked.result known.get_mut-tracked.ensures.value
+          known.deref_mut.ensures.before known.deref_mut.ensures.after
+          (λ part is queued. grind (known.end-tracked, some_same (sym is ∙ known.in-Some.is), queued)) all)
+
+  pub replication-impl-Entities-grow-loop-self-preserved : needs.replication-impl-Entities-grow-loop-self-preserved-goal {𝓁}
+  replication-impl-Entities-grow-loop-self-preserved known all =
+      subst (λ it. EachQueued it known.args.self.old.queue.listed) (sym known.push.ensures.value)
+        (pushed_queued known.loop-self.self-tracked known.new.result known.new.ensures.queued (known.loop-self.invariant all))
+
+  pub replication-impl-Replication-destroy-invariant_of-self-2 : needs.replication-impl-Replication-destroy-invariant_of-self-2-goal {𝓁}
+  replication-impl-Replication-destroy-invariant_of-self-2 known = record {
+    all_queued = lent_records known.deref_mut.result known.args.slot known.get_mut-tracked.result known.get_mut-tracked.ensures.value
+      known.deref_mut.ensures.before known.deref_mut.ensures.after
+      (λ part is queued. absurd (grind (known.clear.ensures.queued, some_same (sym is ∙ known.in-Some.is), queued)))
+      known.ranges.self-invariant.all_queued;
+  }
+
+  pub replication-impl-Replication-clear-loop-slot-preserved : needs.replication-impl-Replication-clear-loop-slot-preserved-goal {𝓁}
+  replication-impl-Replication-clear-loop-slot-preserved known =
+      lent_records known.deref_mut.result known.loop-slot.slot known.get_mut.result known.get_mut.ensures.value
+        known.deref_mut.ensures.before known.deref_mut.ensures.after
+        (λ part is queued. elim known.after-match-get_mut.branch [
+          | inl way ↦ absurd (grind (way.clear.ensures.queued, some_same (sym is ∙ way.in-Some.is), queued))
+          | inr way ↦ absurd (grind only (way.in-None.is, is))
+          ])
+        known.loop-slot.invariant
+
+  pub replication-is_queued-returns : needs.replication-is_queued-returns-goal {𝓁}
+  replication-is_queued-returns known entry there =
+      let listed : get_elem? known.deref.result.now known.args.slot ≡ Some entry =
+            ap (λ it. get_elem? it known.args.slot) known.deref.ensures.value ∙ there in
+      elim known.match-get.branch [
+        | inl way ↦
+            let got : get_elem? known.deref.result.now known.args.slot ≡ Some way.in-Some.field-0.now =
+                  grind (known.get.ensures.value, way.in-Some.is) in
+            way.value-is ∙ ap (λ it. it.queued) (some_same (sym got ∙ listed))
+        | inr way ↦ absurd (grind (known.get.ensures.value, way.in-None.is, at_bound known.deref.result.now known.args.slot listed))
+        ]

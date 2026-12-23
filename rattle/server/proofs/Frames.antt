@@ -1,0 +1,458 @@
+-- What an id of the pool named once, it names or has passed: a place that is used again gets other ids.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Frames ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.server.specs use AreUnused, Distinct, KeepsNamed, KeepsOrDrops, Pooled, UsedLive, content_of, frame_in,
+    has_passed
+from Rattle.server.types use frames-FrameId as FrameId, frames-FramePool as FramePool, frames-PooledFrame as PooledFrame
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_other, at_set_same, at_take,
+    is_nil, same_or_not
+from native.List use get_elem?, length-append, length-set, length-take, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub some_same : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+some_same same = grind only (same)
+
+-- ---- One entry of the pool is changed
+
+mod _ (frames : List PooledFrame) (place : ℕ) (was now : PooledFrame) (found : get_elem? frames place ≡ Some was) where
+  -- Any entry is either the one that was changed or as it was.
+  entry_after : (at : ℕ) (it : PooledFrame) → get_elem? (set frames place now) at ≡ Some it
+      → ((at ≡ place) × (it ≡ now)) ⊎ ((at ≡ place → ⊥) × (get_elem? frames at ≡ Some it))
+  entry_after at it there = elim (same_or_not at place) [
+    | inl same ↦ inl (same, some_same (sym there ∙ ap (get_elem? (set frames place now)) same
+        ∙ at_set_same frames place now (at_bound frames place found)))
+    | inr apart ↦ inr (apart, sym (at_set_other frames place at now apart) ∙ there)
+    ]
+
+  live_after : UsedLive frames → ((now.references ≡ 0 → ⊥) → now.life < 2 ^ 32 - 1) → UsedLive (set frames place now)
+  live_after live here at it there used = elim (entry_after at it there) [
+    | inl (_, is) ↦ subst (λ it. it.life < 2 ^ 32 - 1) (sym is) (here (λ none. used (ap (λ it. it.references) is ∙ none)))
+    | inr (_, before) ↦ live at it before used
+    ]
+
+  -- The entry is not free, before and after, or is free after and wasn't before.
+  unused_after : (free : List ℕ) → AreUnused frames free → ((at : ℕ) → get_elem? free at ≡ Some place → ⊥)
+      → AreUnused (set frames place now) free
+  unused_after free unused not_free at other it is_free there = elim (entry_after other it there) [
+    | inl (same, _) ↦ absurd (not_free at (is_free ∙ ap Some same))
+    | inr (_, before) ↦ unused at other it is_free before
+    ]
+
+  unused_more : (free : List ℕ) → AreUnused frames free → (now.references ≡ 0) × (now.life < 2 ^ 32 - 1)
+      → ((at : ℕ) → get_elem? free at ≡ Some place → ⊥) → AreUnused (set frames place now) (free ++ [ place ])
+  unused_more free unused here not_free at other it is_free there = elim (entry_after other it there) [
+    | inl (_, is) ↦ subst (λ it. (it.references ≡ 0) × (it.life < 2 ^ 32 - 1)) (sym is) here
+    | inr (apart, before) ↦ elim (same_or_not at (length free)) [
+        | inl last ↦ absurd (apart (sym (some_same (sym (at_end free place) ∙ ap (get_elem? (free ++ [ place ])) (sym last) ∙ is_free))))
+        | inr earlier ↦
+            let below : at < length free =
+                  omega only (at_bound (free ++ [ place ]) at is_free, length-append free [ place ], earlier) in
+            unused at other it (sym (at_front free [ place ] at below) ∙ is_free) before
+        ]
+    ]
+
+  keeps : (free after : List ℕ) → now.life ≡ was.life
+      → (eqb was.references 0 ≡ false → (eqb now.references 0 ≡ false) × (content_of now ≡ content_of was))
+      → KeepsNamed (record { frames = frames; free = free }) (record { frames = set frames place now; free = after })
+  keeps free after life same = (named, passed)
+    where
+      named : (id : FrameId) (it : Pooled) → frame_in (record { frames = frames; free = free }) id ≡ Some it
+          → frame_in (record { frames = set frames place now; free = after }) id ≡ Some it
+      named id it is = elim (same_or_not id.place place) [
+        | inl here ↦ grind (is, here, found, life, same, at_set_same frames place now (at_bound frames place found))
+        | inr apart ↦ grind (is, at_set_other frames place id.place now apart)
+        ]
+
+      passed : (id : FrameId) → has_passed (record { frames = frames; free = free }) id ≡ true
+          → has_passed (record { frames = set frames place now; free = after }) id ≡ true
+      passed id is = elim (same_or_not id.place place) [
+        | inl here ↦ grind (is, here, found, life, at_set_same frames place now (at_bound frames place found))
+        | inr apart ↦ grind (is, at_set_other frames place id.place now apart)
+        ]
+
+  drops : (free after : List ℕ) → now.life ≡ was.life + 1
+      → KeepsOrDrops (record { frames = frames; free = free }) (record { frames = set frames place now; free = after })
+  drops free after life = (named, passed)
+    where
+      named : (id : FrameId) (it : Pooled) → frame_in (record { frames = frames; free = free }) id ≡ Some it
+          → (frame_in (record { frames = set frames place now; free = after }) id ≡ Some it)
+            ⊎ (has_passed (record { frames = set frames place now; free = after }) id ≡ true)
+      named id it is = elim (same_or_not id.place place) [
+        | inl here ↦ inr (grind (is, here, found, life, at_set_same frames place now (at_bound frames place found)))
+        | inr apart ↦ inl (grind (is, at_set_other frames place id.place now apart))
+        ]
+
+      passed : (id : FrameId) → has_passed (record { frames = frames; free = free }) id ≡ true
+          → has_passed (record { frames = set frames place now; free = after }) id ≡ true
+      passed id is = elim (same_or_not id.place place) [
+        | inl here ↦ grind (is, here, found, life, at_set_same frames place now (at_bound frames place found))
+        | inr apart ↦ grind (is, at_set_other frames place id.place now apart)
+        ]
+
+-- ---- The pool's functions
+
+-- What the pool promises of its entries and of its free places.
+abbrev Sound : List PooledFrame → (free : List ℕ) → Type 0
+Sound frames free =
+    AreUnused frames free × ((at place : ℕ) → get_elem? free at ≡ Some place → place < length frames) × Distinct free
+    × UsedLive frames
+
+mod _ (frames : List PooledFrame) (free : List ℕ) (sound : Sound frames free) where
+  -- Taking the last of the free places leaves the others, none of which is that one.
+  last_taken : (last : ℕ) → get_elem? free (length free - 1) ≡ Some last
+      → Sound frames (take (length free - 1) free)
+        × ((at : ℕ) → get_elem? (take (length free - 1) free) at ≡ Some last → ⊥)
+  last_taken last found =
+      ((λ at place it is there. sound.0 at place it (before at is) there,
+        λ at place is. sound.1 at place (before at is),
+        λ one other item is_one is_other. sound.2 one other item (before one is_one) (before other is_other),
+        sound.3),
+       λ at is. absurd (omega only (inside at is, sound.2 at (length free - 1) last (before at is) found)))
+    where
+      inside : (at : ℕ) {item : ℕ} → get_elem? (take (length free - 1) free) at ≡ Some item → at < length free - 1
+      inside at is = omega only (at_bound (take (length free - 1) free) at is, length-take (length free - 1) free)
+
+      before : (at : ℕ) {item : ℕ} → get_elem? (take (length free - 1) free) at ≡ Some item → get_elem? free at ≡ Some item
+      before at is = sym (at_take free (length free - 1) at (inside at is)) ∙ is
+
+  mod _ (place : ℕ) (was now : PooledFrame) (found : get_elem? frames place ≡ Some was) where
+    there_after : (at other : ℕ) → get_elem? free at ≡ Some other → other < length (set frames place now)
+    there_after at other is = omega only (sound.1 at other is, length-set frames place now)
+
+    -- An entry that is in use, so that its place isn't free, may change while it stays alive.
+    sound_after : ((at : ℕ) → get_elem? free at ≡ Some place → ⊥) → ((now.references ≡ 0 → ⊥) → now.life < 2 ^ 32 - 1)
+        → Sound (set frames place now) free
+    sound_after not_free live =
+        (unused_after frames place was now found free sound.0 not_free, there_after, sound.2,
+          live_after frames place was now found sound.3 live)
+
+    used_not_free : (was.references ≡ 0 → ⊥) → (at : ℕ) → get_elem? free at ≡ Some place → ⊥
+    used_not_free used at is = used (sound.0 at place was is found).0
+
+    sound_freed : (was.references ≡ 0 → ⊥) → now.references ≡ 0 → now.life < 2 ^ 32 - 1
+        → Sound (set frames place now) (free ++ [ place ])
+    sound_freed used unused live =
+        let not_free = used_not_free used in
+        (unused_more frames place was now found free sound.0 (unused, live) not_free,
+          λ at other is. elim (pushed at other is) [
+            | inl (_, same) ↦ subst (λ it. it < length (set frames place now)) (sym same)
+                (omega only (at_bound frames place found, length-set frames place now))
+            | inr before ↦ there_after at other before
+            ],
+          λ one other item is_one is_other. elim (pushed one item is_one) [
+            | inl (one_last, one_is) ↦ elim (pushed other item is_other) [
+                | inl (other_last, _) ↦ one_last ∙ sym other_last
+                | inr before ↦ absurd (not_free other (before ∙ ap Some one_is))
+                ]
+            | inr before ↦ elim (pushed other item is_other) [
+                | inl (_, other_is) ↦ absurd (not_free one (before ∙ ap Some other_is))
+                | inr other_before ↦ sound.2 one other item before other_before
+                ]
+            ],
+          live_after frames place was now found sound.3 (λ used_now. absurd (used_now unused)))
+      where
+        pushed : (at item : ℕ) → get_elem? (free ++ [ place ]) at ≡ Some item
+            → ((at ≡ length free) × (item ≡ place)) ⊎ (get_elem? free at ≡ Some item)
+        pushed at item is = elim (same_or_not at (length free)) [
+          | inl last ↦ inl (last, some_same (sym is ∙ ap (get_elem? (free ++ [ place ])) last ∙ at_end free place))
+          | inr earlier ↦
+              let below : at < length free =
+                    omega only (at_bound (free ++ [ place ]) at is, length-append free [ place ], earlier) in
+              inr (sym (at_front free [ place ] at below) ∙ is)
+          ]
+
+  -- A new entry goes to the end, where no id names anything.
+  sound_longer : (now : PooledFrame) → now.life < 2 ^ 32 - 1 → Sound (frames ++ [ now ]) free
+  sound_longer now live =
+      (λ at place it is there. sound.0 at place it is (sym (at_front frames [ now ] place (sound.1 at place is)) ∙ there),
+        λ at place is. omega only (sound.1 at place is, length-append frames [ now ]),
+        sound.2,
+        λ place it there used. elim (same_or_not place (length frames)) [
+          | inl last ↦
+              subst (λ it. it.life < 2 ^ 32 - 1)
+                (some_same (sym (at_end frames now) ∙ ap (get_elem? (frames ++ [ now ])) (sym last) ∙ there)) live
+          | inr earlier ↦
+              let below : place < length frames =
+                    omega only (at_bound (frames ++ [ now ]) place there, length-append frames [ now ], earlier) in
+              sound.3 place it (sym (at_front frames [ now ] place below) ∙ there) used
+          ])
+
+keeps_longer : (frames : List PooledFrame) (now : PooledFrame) (free after : List ℕ)
+    → KeepsNamed (record { frames = frames; free = free }) (record { frames = frames ++ [ now ]; free = after })
+keeps_longer frames now free after = (named, passed)
+  where
+    named : (id : FrameId) (it : Pooled) → frame_in (record { frames = frames; free = free }) id ≡ Some it
+        → frame_in (record { frames = frames ++ [ now ]; free = after }) id ≡ Some it
+    named id it is = go (get_elem? frames id.place) refl
+      where
+        go : (at : Option PooledFrame) → get_elem? frames id.place ≡ at
+            → frame_in (record { frames = frames ++ [ now ]; free = after }) id ≡ Some it
+        go None there = absurd (grind (is, there))
+        go (Some one) there = grind (is, there, at_front frames [ now ] id.place (at_bound frames id.place there))
+
+    passed : (id : FrameId) → has_passed (record { frames = frames; free = free }) id ≡ true
+        → has_passed (record { frames = frames ++ [ now ]; free = after }) id ≡ true
+    passed id is = go (get_elem? frames id.place) refl
+      where
+        go : (at : Option PooledFrame) → get_elem? frames id.place ≡ at
+            → has_passed (record { frames = frames ++ [ now ]; free = after }) id ≡ true
+        go None there = absurd (grind (is, there))
+        go (Some one) there = grind (is, there, at_front frames [ now ] id.place (at_bound frames id.place there))
+
+past_end : (frames : List PooledFrame) (place : ℕ) → length frames ≤ place → get_elem? frames place ≡ None
+past_end [] _ _ = refl
+past_end (_ ∷ _) zero past = absurd (omega (past))
+past_end (_ ∷ rest) (suc place) past = past_end rest place (omega (past))
+
+pub frames-impl-FramePool-get-in_bounds-value {𝓁} : needs.frames-impl-FramePool-get-in_bounds-value-goal {𝓁}
+frames-impl-FramePool-get-in_bounds-value known =
+    let (_, (_, there, _, _)) = known.place_of.ensures.value known.in_ok-place_of.field-0 known.in_ok-place_of.is in
+    grind (at_bound known.args.self.now.frames known.in_ok-place_of.field-0 there, known.deref.ensures.value)
+
+pub frames-impl-FramePool-place_of-returns-clause-none {𝓁} : needs.frames-impl-FramePool-place_of-returns-clause-none-goal {𝓁}
+frames-impl-FramePool-place_of-returns-clause-none known none = elim known.after-if-place-len.branch [
+  | inl way ↦ absurd (grind (way.value-is, none))
+  | inr way ↦ elim way.not-then-place-len.branch [
+      | inl far ↦ grind (past_end known.args.self.now.frames known.place.result (omega (far.if-place-len.is, known.len.ensures.value)), known.place.is)
+      | inr (inl other) ↦ grind (other.element-value.is, other.deref.ensures.value, other.if-life-life.is, known.place.is)
+      | inr (inr other) ↦
+          grind (other.element-value-2.is, other.deref-then-life-life.ensures.value, other.if-references-ne0.is, known.place.is)
+      ]
+  ]
+
+-- ---- Adding a frame
+
+mod _ {𝓁} (known : needs.frames-impl-FramePool-add-known-4 {𝓁}) (now : PooledFrame) (is_now : known.borrow-pooled.new ≡ now)
+    (same_life : now.life ≡ known.element-value.value.life) where
+  abbrev old : FramePool
+  old = known.args.self.old
+
+  abbrev old_sound : Sound old.frames old.free
+  old_sound =
+      let is = known.ranges.self-invariant in
+      (is.free_are_unused, is.free_are_there, is.free_once, is.used_live)
+
+  reused_was : get_elem? old.frames known.in-Some.field-0 ≡ Some known.element-value.value
+  reused_was = ap (λ it. get_elem? it known.in-Some.field-0) (sym known.deref_mut-pooled.ensures.before) ∙ known.element-value.is
+
+  reused : known.borrow-deref_mut.new ≡ set old.frames known.in-Some.field-0 now
+  reused =
+      sym known.deref_mut-pooled.ensures.after ∙ known.end-value
+      ∙ ap (λ it. set it known.in-Some.field-0 known.borrow-pooled.new) known.deref_mut-pooled.ensures.before
+      ∙ ap (set old.frames known.in-Some.field-0) is_now
+
+  reused_last : get_elem? old.free (length old.free - 1) ≡ Some known.in-Some.field-0
+  reused_last = sym known.pop.ensures.last ∙ known.in-Some.is
+
+  reused_unused : (known.element-value.value.references ≡ 0) × (known.element-value.value.life < 2 ^ 32 - 1)
+  reused_unused = old_sound.0 (length old.free - 1) known.in-Some.field-0 known.element-value.value reused_last reused_was
+
+  reused_sound : Sound known.borrow-deref_mut.new known.borrow-pop.new
+  reused_sound =
+      let (fewer, not_it) = last_taken old.frames old.free old_sound known.in-Some.field-0 reused_last in
+      let free_is = known.pop.ensures.rest in
+      subst (Sound known.borrow-deref_mut.new) (sym free_is)
+        (subst (λ frames. Sound frames (take (length old.free - 1) old.free)) (sym reused)
+          (sound_after old.frames (take (length old.free - 1) old.free) fewer known.in-Some.field-0 known.element-value.value
+            now reused_was not_it
+            (λ _. omega (same_life, reused_unused.1))))
+
+pub frames-impl-FramePool-add-invariant_of-self {𝓁} : needs.frames-impl-FramePool-add-invariant_of-self-goal {𝓁}
+frames-impl-FramePool-add-invariant_of-self known =
+    let (unused, there, once, live) = reused_sound known.before known.borrow-refill-in-Some.new known.end-pooled known.refill.ensures.value.2 in
+    record { free_are_unused = unused; free_are_there = there; free_once = once; used_live = live }
+
+pub frames-impl-FramePool-add-returns-in-Some-clause-named {𝓁} : needs.frames-impl-FramePool-add-returns-in-Some-clause-named-goal {𝓁}
+frames-impl-FramePool-add-returns-in-Some-clause-named known =
+    grind (known.end-self, reused known.before known.borrow-refill-in-Some.new known.end-pooled known.refill.ensures.value.2, known.refill.ensures.value,
+      at_set_same known.args.self.old.frames known.in-Some.field-0 known.borrow-refill-in-Some.new
+        (at_bound known.args.self.old.frames known.in-Some.field-0 (reused_was known.before known.borrow-refill-in-Some.new known.end-pooled known.refill.ensures.value.2)))
+
+pub frames-impl-FramePool-add-returns-in-Some-clause-others {𝓁} : needs.frames-impl-FramePool-add-returns-in-Some-clause-others-goal {𝓁}
+frames-impl-FramePool-add-returns-in-Some-clause-others known =
+    let old = known.args.self.old in
+    subst (KeepsNamed old) (sym (known.end-self ∙ ap (λ it. record { frames = it; free = known.borrow-pop.new }) (reused known.before known.borrow-refill-in-Some.new known.end-pooled known.refill.ensures.value.2)))
+      (keeps old.frames known.in-Some.field-0 known.element-value.value known.borrow-refill-in-Some.new (reused_was known.before known.borrow-refill-in-Some.new known.end-pooled known.refill.ensures.value.2)
+        old.free known.borrow-pop.new known.refill.ensures.value.2
+        (λ used. absurd (grind (used, (reused_unused known.before known.borrow-refill-in-Some.new known.end-pooled known.refill.ensures.value.2).0))))
+
+mod _ {𝓁} (known : needs.frames-impl-FramePool-add-known-11 {𝓁}) where
+  none_free : known.borrow-pop.new ≡ known.args.self.old.free
+  none_free =
+      let empty : known.args.self.old.free ≡ [] = is_nil known.args.self.old.free (known.pop.ensures.some known.in-None.is) in
+      known.pop.ensures.rest ∙ ap (λ it. take (length it - 1) it) empty ∙ sym empty
+
+pub frames-impl-FramePool-add-invariant_of-self-2 {𝓁} : needs.frames-impl-FramePool-add-invariant_of-self-2-goal {𝓁}
+frames-impl-FramePool-add-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let is = known.ranges.self-invariant in
+    let (unused, there, once, live) =
+          subst {A = List PooledFrame × List ℕ} (λ it. Sound it.0 it.1) {x = (old.frames ++ [ known.borrow-refill-3.new ], old.free)}
+            {y = (known.borrow-push.new, known.borrow-pop.new)}
+            (λ i. (sym known.push.ensures.value i, sym (none_free known) i))
+            (sound_longer old.frames old.free (is.free_are_unused, is.free_are_there, is.free_once, is.used_live)
+              known.borrow-refill-3.new (omega (known.refill-2.ensures.value.2))) in
+    record { free_are_unused = unused; free_are_there = there; free_once = once; used_live = live }
+
+pub frames-impl-FramePool-add-returns-clause-named {𝓁} : needs.frames-impl-FramePool-add-returns-clause-named-goal {𝓁}
+frames-impl-FramePool-add-returns-clause-named known =
+    grind (known.end-self, known.push.ensures.value, known.len-place.ensures.value, known.refill-2.ensures.value,
+      at_end known.args.self.old.frames known.borrow-refill-3.new)
+
+pub frames-impl-FramePool-add-returns-clause-unborn {𝓁} : needs.frames-impl-FramePool-add-returns-clause-unborn-goal {𝓁}
+frames-impl-FramePool-add-returns-clause-unborn known =
+    let none = past_end known.args.self.old.frames known.len-place.result (omega (known.len-place.ensures.value)) in
+    (grind (none), grind (none))
+
+pub frames-impl-FramePool-add-returns-clause-others {𝓁} : needs.frames-impl-FramePool-add-returns-clause-others-goal {𝓁}
+frames-impl-FramePool-add-returns-clause-others known =
+    let old = known.args.self.old in
+    subst (KeepsNamed old)
+      (sym (known.end-self ∙ ap (λ it. record { frames = it; free = known.borrow-pop.new }) known.push.ensures.value))
+      (keeps_longer old.frames known.borrow-refill-3.new old.free known.borrow-pop.new)
+
+-- ---- Counting references
+
+mod _ {𝓁} (known : needs.frames-impl-FramePool-retain-known-8 {𝓁}) where
+  retained : Sound known.after-match-place_of.self-frames known.args.self.old.free
+      × KeepsNamed known.args.self.old (record { frames = known.after-match-place_of.self-frames; free = known.args.self.old.free })
+  retained =
+      let old = known.args.self.old in
+      let is = known.ranges.self-invariant in
+      let sound : Sound old.frames old.free = (is.free_are_unused, is.free_are_there, is.free_once, is.used_live) in
+      elim known.after-match-place_of.branch [
+      | inr way ↦
+          subst (λ it. Sound it old.free × KeepsNamed old (record { frames = it; free = old.free })) (sym way.self-frames-is)
+            (sound, (λ _ _ it. it, λ _ it. it))
+      | inl way ↦
+          let place = way.in-Some.field-0 in
+          let was = way.element-value-2.value in
+          let now : PooledFrame = record was { references = way.saturating_add-references.result } in
+          let found : get_elem? old.frames place ≡ Some was =
+                ap (λ it. get_elem? it place) (sym way.deref_mut.ensures.before) ∙ way.element-value-2.is in
+          let (_, (it, there, _, used)) = known.place_of.ensures.value place way.in-Some.is in
+          let was_used : was.references ≡ 0 → ⊥ = grind (some_same (sym found ∙ there), used) in
+          let still_used : now.references ≡ 0 → ⊥ = λ none. absurd (omega (none, way.saturating_add-references.ensures.bounds)) in
+          let written : way.borrow-deref_mut.new ≡ set old.frames place now =
+                sym way.deref_mut.ensures.after ∙ way.end-value ∙ ap (λ it. set it place now) way.deref_mut.ensures.before in
+          subst (λ it. Sound it old.free × KeepsNamed old (record { frames = it; free = old.free }))
+            (sym (way.self-frames-is ∙ written))
+            (sound_after old.frames old.free sound place was now found
+                (used_not_free old.frames old.free sound place was now found was_used) (λ _. is.used_live place was found was_used),
+              keeps old.frames place was now found old.free old.free refl (λ _. (grind (still_used), refl)))
+      ]
+
+pub frames-impl-FramePool-retain-invariant_of-self {𝓁} : needs.frames-impl-FramePool-retain-invariant_of-self-goal {𝓁}
+frames-impl-FramePool-retain-invariant_of-self known =
+    let (unused, there, once, live) = (retained known.before).0 in
+    record { free_are_unused = unused; free_are_there = there; free_once = once; used_live = live }
+
+pub frames-impl-FramePool-retain-returns {𝓁} : needs.frames-impl-FramePool-retain-returns-goal {𝓁}
+frames-impl-FramePool-retain-returns known = subst (KeepsNamed known.args.self.old) (sym known.end-self) (retained known.before).1
+
+mod _ {𝓁} (known : needs.frames-impl-FramePool-release-known-8 {𝓁})
+    (used_still : known.element-value.value.references - 1 ≡ 0 → ⊥)
+    (is_now : known.borrow-pooled.new ≡ record known.element-value.value { references = known.element-value.value.references - 1 }) where
+  still_held : PooledFrame
+  still_held = record known.element-value.value { references = known.element-value.value.references - 1 }
+
+  held : Sound known.borrow-deref_mut.new known.args.self.old.free
+      × KeepsOrDrops known.args.self.old (record { frames = known.borrow-deref_mut.new; free = known.args.self.old.free })
+  unfolding still_held
+  held =
+      let old = known.args.self.old in
+      let is = known.ranges.self-invariant in
+      let sound : Sound old.frames old.free = (is.free_are_unused, is.free_are_there, is.free_once, is.used_live) in
+      let place = known.in-Some.field-0 in
+      let was = known.element-value.value in
+      let found : get_elem? old.frames place ≡ Some was =
+            ap (λ it. get_elem? it place) (sym known.deref_mut-pooled.ensures.before) ∙ known.element-value.is in
+      let was_used : was.references ≡ 0 → ⊥ = λ none. used_still (omega (none)) in
+      let written : known.borrow-deref_mut.new ≡ set old.frames place still_held =
+            sym known.deref_mut-pooled.ensures.after ∙ known.end-value
+            ∙ ap (λ it. set it place known.borrow-pooled.new) known.deref_mut-pooled.ensures.before
+            ∙ ap (set old.frames place) is_now in
+      let (named, passed) = keeps old.frames place was still_held found old.free old.free refl
+            (λ _. (grind (used_still), refl)) in
+      subst (λ it. Sound it old.free × KeepsOrDrops old (record { frames = it; free = old.free })) (sym written)
+        (sound_after old.frames old.free sound place was still_held found
+            (used_not_free old.frames old.free sound place was still_held found was_used) (λ _. is.used_live place was found was_used),
+          ((λ id it is_named. inl (named id it is_named)), passed))
+
+pub frames-impl-FramePool-release-invariant_of-self {𝓁} : needs.frames-impl-FramePool-release-invariant_of-self-goal {𝓁}
+frames-impl-FramePool-release-invariant_of-self known =
+    let (unused, there, once, live) = (held known.before known.if-references-ne0.is known.end-pooled).0 in
+    record { free_are_unused = unused; free_are_there = there; free_once = once; used_live = live }
+
+pub frames-impl-FramePool-release-returns-then-references-ne0 {𝓁} : needs.frames-impl-FramePool-release-returns-then-references-ne0-goal {𝓁}
+frames-impl-FramePool-release-returns-then-references-ne0 known =
+    subst (KeepsOrDrops known.args.self.old) (sym known.end-self) (held known.before known.if-references-ne0.is known.end-pooled).1
+
+mod _ {𝓁} (known : needs.frames-impl-FramePool-release-known-13 {𝓁}) where
+  let_go : PooledFrame
+  let_go = record known.element-value.value {
+    life = known.element-value.value.life + 1; references = known.element-value.value.references - 1
+  }
+
+  gone : Sound known.borrow-deref_mut.new known.if-life-ne4294967295.self-free
+      × KeepsOrDrops known.args.self.old
+          (record { frames = known.borrow-deref_mut.new; free = known.if-life-ne4294967295.self-free })
+  unfolding let_go
+  gone =
+      let old = known.args.self.old in
+      let is = known.ranges.self-invariant in
+      let sound : Sound old.frames old.free = (is.free_are_unused, is.free_are_there, is.free_once, is.used_live) in
+      let place = known.in-Some.field-0 in
+      let was = known.element-value.value in
+      let found : get_elem? old.frames place ≡ Some was =
+            ap (λ it. get_elem? it place) (sym known.deref_mut-pooled.ensures.before) ∙ known.element-value.is in
+      let (at_id, (it, there, _, used)) = known.place_of-place.ensures.value place known.in-Some.is in
+      let was_used : was.references ≡ 0 → ⊥ = grind (some_same (sym found ∙ there), used) in
+      let none : let_go.references ≡ 0 = known.if-references-ne0.is in
+      let written : known.borrow-deref_mut.new ≡ set old.frames place let_go =
+            sym known.deref_mut-pooled.ensures.after ∙ known.end-value
+            ∙ ap (λ it. set it place known.borrow-pooled.new) known.deref_mut-pooled.ensures.before
+            ∙ ap (set old.frames place) known.end-pooled in
+      let free = known.if-life-ne4294967295.self-free in
+      let after : Sound (set old.frames place let_go) free = elim known.if-life-ne4294967295.branch [
+            | inl way ↦
+                subst (Sound (set old.frames place let_go))
+                  (sym (way.self-free-is ∙ way.push.ensures.value ∙ ap (λ it. old.free ++ [ it ]) (sym at_id)))
+                  (sound_freed old.frames old.free sound place was let_go found was_used none
+                    (omega (way.if-life-ne4294967295.is, is.used_live place was found was_used)))
+            | inr way ↦
+                subst (Sound (set old.frames place let_go)) (sym way.self-free-is)
+                  (sound_after old.frames old.free sound place was let_go found
+                    (used_not_free old.frames old.free sound place was let_go found was_used) (λ now_used. absurd (now_used none)))
+            ] in
+      subst (λ it. Sound it free × KeepsOrDrops old (record { frames = it; free = free })) (sym written)
+        (after, drops old.frames place was let_go found old.free free refl)
+
+pub frames-impl-FramePool-release-invariant_of-self-2 {𝓁} : needs.frames-impl-FramePool-release-invariant_of-self-2-goal {𝓁}
+frames-impl-FramePool-release-invariant_of-self-2 known =
+    let (unused, there, once, live) = (gone known.before).0 in
+    record { free_are_unused = unused; free_are_there = there; free_once = once; used_live = live }
+
+pub frames-impl-FramePool-release-returns {𝓁} : needs.frames-impl-FramePool-release-returns-goal {𝓁}
+frames-impl-FramePool-release-returns known = subst (KeepsOrDrops known.args.self.old) (sym known.end-self) (gone known.before).1
+
+pub frames-impl-FramePool-retain-in_bounds-value {𝓁} : needs.frames-impl-FramePool-retain-in_bounds-value-goal {𝓁}
+frames-impl-FramePool-retain-in_bounds-value known =
+    let (_, (_, there, _, _)) = known.place_of.ensures.value known.in-Some.field-0 known.in-Some.is in
+    grind (at_bound known.args.self.old.frames known.in-Some.field-0 there, known.deref-references.ensures.value)
+
+pub frames-impl-FramePool-retain-in_bounds-value-2 {𝓁} : needs.frames-impl-FramePool-retain-in_bounds-value-2-goal {𝓁}
+frames-impl-FramePool-retain-in_bounds-value-2 known =
+    let (_, (_, there, _, _)) = known.place_of.ensures.value known.in-Some.field-0 known.in-Some.is in
+    grind (at_bound known.args.self.old.frames known.in-Some.field-0 there, known.deref_mut.ensures.before)
+
+pub frames-impl-FramePool-release-in_bounds-value {𝓁} : needs.frames-impl-FramePool-release-in_bounds-value-goal {𝓁}
+frames-impl-FramePool-release-in_bounds-value known =
+    let (_, (_, there, _, _)) = known.place_of-place.ensures.value known.in-Some.field-0 known.in-Some.is in
+    grind (at_bound known.args.self.old.frames known.in-Some.field-0 there, known.deref_mut-pooled.ensures.before)

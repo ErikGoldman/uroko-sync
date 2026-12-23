@@ -408,3 +408,92 @@ Conclusion: accepted as the configurable default requested, with a workload
 note. It is much better than the 8-bit tier for this stress case, but slightly
 worse than the previous 15-bit tier in total downstream bytes because enough
 records still use ids above `2047` and pay the 25-bit middle tier.
+
+## Experiment 12: Archetype Ids as Wide as the Schema Needs, and a Destroy's Version Parity
+
+The first one on the Rattle crates.
+
+Rationale: every full upsert spent 32 bits on its archetype. Both sides have the same archetypes, so
+`Schema::archetype_bits` finds how many bits tell them apart: 1 for up to 2 archetypes, 4 for 10, 7 for 100. A destroy
+gets one more bit, the parity of its network id's version, which fixes a bug (see `rattle/README.md`).
+
+Commands, for the trees before and after, from `rattle/`, with `BIN` the binary that
+`$(bazel info execution_root)/$(bazel cquery --output=files //bench:ball_stress)` or `//bench:sync_benchmark` names:
+
+```sh
+BIN --duration-seconds 30 --clients 4 --max-balls 4096 --spawn-interval-ms 5 --latency-ms 50 --jitter-ms 25 --loss-percent 1 --client-mode buffered-interpolation --wire-diagnostics --report text
+BIN BM_ServerTickPackedFullBudget BM_ServerTickDestroyBurst BM_ServerTickSerializedFullBudget
+```
+
+Result of the stress, whose schema has one archetype:
+
+- `server_to_clients.bytes`: `210270010` -> `208014094`, 1.1% less
+- `server_to_clients.destroy_record_bits`: `4202838` -> `4676194`
+- A full upsert of one position and a small id: 114 -> 83 bits
+
+Result of the benchmark, best of 3 alternating runs:
+
+- `BM_ServerTickPackedFullBudget`, whose budget has room for every entity: 3-7% faster.
+- `BM_ServerTickDestroyBurst`: about 4 ns more for each destroy, between 4% faster and 15% slower.
+- `BM_ServerTickSerializedFullBudget` and `BM_ServerTickSerializedDelta` take 20-55% longer, and
+  `BM_ServerTickPendingDestroysBudgetLimited` 65%. That isn't comparable: their budget is 8 bytes for each entity, which
+  now has room for about 37% more full upserts in a tick (778 of 1024 and not 566), or for more to be destroyed later.
+  With the archetype written in 32 bits again, the same code is as fast as before.
+
+Conclusion: accepted.
+
+## Experiment 13: One Turn for Each Server That Shares a Budget
+
+Rationale: `Sharing::run` gave a server that wanted more a second turn in the same frame, with what the others left. So a
+client was flushed twice in a frame, and an acknowledgement of the first state of an entity counted for the second. Now
+each server has one turn. What it leaves stays in the budget for the next frame, up to `max_burst_bytes`.
+
+This measures what that costs when a replay goes quiet and the live server has to grow into what it leaves.
+
+Command, from `rattle/`, with `BIN` the binary that
+`$(bazel info execution_root)/$(bazel cquery --output=files //bench:sharing_stress)` names. It prints the same each time:
+
+```sh
+BIN
+```
+
+1024 live entities move in every frame, at 64 KiB/s and 60 frames a second. The ideal is a split that gives live all of
+it at once, as the second turn nearly did. The ages are the mean of what the player sees in the first 100 ms:
+
+| Live's share, and the most that the budget keeps | Grown to 95% after | Settles at | Mean age, ideal |
+|---|---|---|---|
+| 1/2, 6 frames' worth (the default) | 4 frames (67 ms) | 100% | 52 ms, 39 ms |
+| 1/4, 6 frames | 10 frames (167 ms) | 100% | 227 ms, 106 ms |
+| 1/10, 6 frames | never | 60% | 969 ms, 427 ms |
+| 1/10, 30 frames | 28 frames (467 ms) | 100% | 936 ms, 422 ms |
+| 1/2, 1 frame | never | 50% | 75 ms, 40 ms |
+| 1/2, fixed `bytes_per_tick` | never | 50% | 70 ms, 38 ms |
+
+A server settles at its share times the frames that the budget keeps, if that is less than 1. So it uses everything only
+if the budget keeps at least 1 / share frames' worth.
+
+Conclusion: accepted, as it makes one flush in a frame provable. Small shares, small caps and fixed budgets are still to
+be improved.
+
+## Experiment 14: What a Server Leaves Goes to Those after It
+
+Rationale: with one turn for each server (Experiment 13), a server with a small share, or a budget that keeps little,
+never got all that a quiet server left. Now a server is lent its part and what those before it in the same frame left of
+theirs. Those that needed more than their part in their last turn come last, the ones with a higher priority first.
+
+Same command and settings as Experiment 13. The ages are again the mean of what the player sees in the first 100 ms:
+
+| Live's share, and the most that the budget keeps | Grown after, before | Grown after, now | Mean age, before | Now | Ideal |
+|---|---|---|---|---|---|
+| 1/2, 6 frames' worth (the default) | 4 frames | 1 frame | 52 ms | 41 ms | 39 ms |
+| 1/4, 6 frames | 10 frames | 1 frame | 227 ms | 115 ms | 106 ms |
+| 1/10, 6 frames | never | 1 frame | 969 ms | 474 ms | 428 ms |
+| 1/10, 30 frames | 28 frames | 1 frame | 936 ms | 464 ms | 422 ms |
+| 1/2, 1 frame | never | 1 frame | 75 ms | 47 ms | 40 ms |
+| 1/2, fixed `bytes_per_tick` | never | 1 frame | 70 ms | 44 ms | 38 ms |
+
+Live then has all of the bandwidth in every case. The one frame is the one in which the replay goes quiet: live may have
+had its turn by then. If the budget keeps bytes, live also sends what was left of that frame in the next one, so it only
+loses them for good in the last two cases. While both servers are busy, each has its share as before.
+
+Conclusion: accepted.

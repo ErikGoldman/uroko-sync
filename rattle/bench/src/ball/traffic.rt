@@ -14,6 +14,9 @@ use crate::ball::config::Path;
 pub const SLOTS: usize = 5;
 const FRAME_BITS: usize = 32;
 const COUNT_BITS: usize = 16;
+/// The ball is the only archetype.
+const ARCHETYPE_BITS: usize = 1;
+const VERSION_PARITY_BITS: usize = 1;
 const CUE_EXPIRY_BITS: usize = 32;
 const CUE_KIND_BITS: usize = 16;
 const BASELINE_DELTA_BITS: usize = 5;
@@ -282,6 +285,7 @@ fn read_update(packet: &mut BitBuffer, parts: &mut WireStats) -> Result<Breakdow
         }
         let header = RecordHeader { start, id_bits: packet.read_offset_bits() as u64 - id_start, frame };
         if destroys {
+            skip(packet, VERSION_PARITY_BITS)?;
             result.destroys += 1;
             parts.destroy_record_bits += packet.read_offset_bits() as u64 - start;
         } else if flag(packet)? {
@@ -304,7 +308,7 @@ struct RecordHeader {
 }
 
 fn read_full(packet: &mut BitBuffer, header: &RecordHeader, parts: &mut WireStats) -> Result<(), Unreadable> {
-    skip(packet, FRAME_BITS)?;
+    skip(packet, ARCHETYPE_BITS)?;
     let index_bits = if flag(packet)? {
         let mask = number(packet, SLOTS)?;
         parts.full_upsert_presence_mask_records += 1;
@@ -329,7 +333,7 @@ fn read_full(packet: &mut BitBuffer, header: &RecordHeader, parts: &mut WireStat
     };
     let cue_bits = read_cues(packet, header.frame, parts)?;
     let record_bits = packet.read_offset_bits() as u64 - header.start;
-    let framing = 1 + header.id_bits + 1 + FRAME_BITS as u64 + 1 + index_bits;
+    let framing = 1 + header.id_bits + 1 + ARCHETYPE_BITS as u64 + 1 + index_bits;
     parts.full_upsert_bits += record_bits;
     parts.full_upsert_payload_bits += record_bits - framing - cue_bits;
     Ok(())

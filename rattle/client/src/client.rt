@@ -3,11 +3,11 @@ use std::num::casts::FloatCast;
 
 use clock::{ClientClock, ClockConfigError, ClockStats, PacketLoss, PacketLossStats};
 use component::{ArchetypeId, ClientId, Components, EntityReference, FrameData, NO_CLIENT, NetworkId, SyncCodec};
-use cue::Cues;
+use cue::{Cues, PlayCues};
 use record::ReceivedCue;
 use registry::Registry;
 use trace::{Event, EventKind, NoTrace, Role, Tracer};
-use schema::{FrameInfo, Schema};
+use schema::{FrameInfo, Schema, guarded};
 use storage::Entity;
 
 use crate::display::Shown;
@@ -16,13 +16,16 @@ use crate::float::{plain, plain_single};
 use crate::host::{Connection, Host};
 use crate::inputs::Inputs;
 use crate::layout::sized_archetype;
+use crate::link::Link;
 use crate::options::{ClientOptions, Limits, Mode};
 use crate::prediction::Prediction;
-use crate::replica::{Buffered, CueOutcome, Following, Predicted, StateOf};
+use crate::predicted::Predicted;
+use crate::replica::{Buffered, CueOutcome, Following, StateOf};
 use crate::session::Session;
 use crate::stats::ClientStats;
-use crate::tracing::{Traced, report_cue, subject_of};
-use crate::world;
+use crate::tracing::{Traced, report_cue};
+
+ghost { from native.List use get_elem? };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModeError {
@@ -41,11 +44,10 @@ pub enum ClientError {
 /// always be the one that the schema was made with.
 #[derive(Drop)]
 #[keyed_by(Components, Cues)]
-pub struct Client<C: Components, Q: Cues, T: Tracer = NoTrace> {
+pub struct Client<C: Components, Q: PlayCues, T: Tracer = NoTrace> {
     pub(crate) schema: Schema<C, Q>,
     pub(crate) options: ClientOptions,
     pub(crate) limits: Limits,
-    pub(crate) id: ClientId,
     pub(crate) clock: ClientClock,
     pub(crate) packet_loss: PacketLoss,
     pub(crate) session: Session,
@@ -65,7 +67,7 @@ pub struct Client<C: Components, Q: Cues, T: Tracer = NoTrace> {
     pub(crate) noted_cues: String,
 }
 
-impl<C: Components, Q: Cues> Client<C, Q> {
+impl<C: Components, Q: PlayCues> Client<C, Q> {
     #[partial]
     pub fn new(
         registry: &mut Registry,
@@ -76,7 +78,7 @@ impl<C: Components, Q: Cues> Client<C, Q> {
     }
 }
 
-impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     /// Like `new`, for a client that reports what it does.
     #[partial]
     pub fn with_tracer(
@@ -97,13 +99,12 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         }
         schema.set_frame(registry, FrameInfo { frame: 0, authoritative: false });
         let inputs = match schema.input() {
-            Some(input) => Some(Inputs::new(input, limits.input_capacity).ok_or(ClientError::BadOptions)?),
+            Some(input) => Some(Inputs::new(input, limits.input_capacity)),
             None => None,
         };
         Ok(Client {
-            id: if is_connected { options.client } else { NO_CLIENT },
             packet_loss: PacketLoss::new(options.protocol.max_packet_id()),
-            session: Session::new(if is_connected { Connection::Ready } else { Connection::Connecting }),
+            session: Session::new(if is_connected { Link::ready(options.client) } else { Link::connecting() }),
             schema,
             options,
             limits,
@@ -177,14 +178,14 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             panic!("the schema has no input component");
         };
         inputs.set_latest(codec, input);
-        apply_input(registry, &self.schema, self.id, inputs.component(), inputs.latest());
+        apply_input(registry, &self.schema, self.session.link.client(), inputs.component(), inputs.latest());
     }
 
     #[partial]
     pub(crate) fn apply_input_of(&self, registry: &mut Registry, frame: u32) {
         if let Some(inputs) = &self.inputs {
             if let Some(input) = inputs.stored(frame) {
-                apply_input(registry, &self.schema, self.id, inputs.component(), input);
+                apply_input(registry, &self.schema, self.id(), inputs.component(), input);
             }
         }
     }
@@ -195,7 +196,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     #[partial]
-    pub(crate) fn record_input(&mut self, registry: &Registry, frame: u32) {
+    pub(crate) fn record_input(&mut self, registry: &Registry, frame: u32)
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+    {
         if let Some(inputs) = &mut self.inputs {
             inputs.record(frame);
         }
@@ -203,7 +206,9 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     }
 
     #[partial]
-    pub(crate) fn record_inputs_through(&mut self, registry: &Registry, frame: u32) {
+    pub(crate) fn record_inputs_through(&mut self, registry: &Registry, frame: u32)
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+    {
         let before = self.last_recorded_input();
         if let Some(inputs) = &mut self.inputs {
             inputs.record_through(frame);
@@ -235,11 +240,11 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// `NO_CLIENT` until the server has given it one.
     pub fn id(&self) -> ClientId {
-        self.id
+        self.session.link.client()
     }
 
     pub fn connection(&self) -> Connection {
-        self.session.connection
+        self.session.link.connection()
     }
 
     pub fn tracer(&mut self) -> &mut T {
@@ -298,40 +303,40 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
 
     /// How many entities the client knows of, including those that aren't shown yet, or that are only still shown.
     pub fn entity_count(&self) -> usize {
-        self.entities.all.len()
+        self.entities.all().len()
     }
 
     /// What the client calls the entity that this one stands for. `NONE` if it stands for none.
     pub fn network_id_of(&self, entity: Entity) -> NetworkId {
-        self.entities.id_of_local(entity).unwrap_or(NetworkId::NONE)
+        self.entities.names().id_of_local(entity).unwrap_or(NetworkId::NONE)
     }
 
     /// What the wire id stands for at the moment.
     pub fn network_id_of_wire(&self, wire_id: u32) -> NetworkId {
-        self.entities.id_of_wire(self.id, wire_id)
+        self.entities.names().id_of_wire(self.id(), wire_id)
     }
 
     pub fn has_entity(&self, id: NetworkId) -> bool {
-        self.entities.find(id).is_some()
+        self.entities.names().find(id).is_some()
     }
 
     /// The entity that stands for the server's, unless it isn't shown.
     pub fn local_entity(&self, id: NetworkId) -> Option<Entity> {
-        self.entities.local_of(self.entities.find(id)?)
+        self.entities.names().local_of(self.entities.names().find(id)?)
     }
 
     pub fn archetype_of(&self, id: NetworkId) -> Option<ArchetypeId> {
-        Some(self.entities.get(self.entities.find(id)?)?.archetype)
+        Some(self.entities.get(self.entities.names().find(id)?)?.archetype)
     }
 
     pub fn mode_of(&self, id: NetworkId) -> Option<Mode> {
-        Some(self.entities.get(self.entities.find(id)?)?.mode())
+        Some(self.entities.get(self.entities.names().find(id)?)?.mode())
     }
 
     /// What a reference stands for by now. The reference's entity is `Entity::default()` as long as the entity isn't
     /// shown. None if it was destroyed.
     pub fn refresh(&self, reference: EntityReference) -> Option<EntityReference> {
-        self.entities.refresh(reference.network_id)
+        self.entities.names().refresh(reference.network_id)
     }
 
     /// Sets the mode of the entities that are yet to come, unless the host chooses one.
@@ -343,7 +348,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     /// buffered, it is destroyed here too in any other mode.
     #[partial]
     pub fn set_mode(&mut self, registry: &mut Registry, id: NetworkId, mode: Mode) -> Result<(), ModeError> {
-        let index = self.entities.find(id).ok_or(ModeError::NoEntity)?;
+        let index = self.entities.names().find(id).ok_or(ModeError::NoEntity)?;
         let replica = self.entities.get_mut(index).ok_or(ModeError::NoEntity)?;
         if replica.mode() == mode {
             return Ok(());
@@ -352,7 +357,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         if mode == Mode::Predicted && !archetype.is_predictable() {
             return Err(ModeError::CannotPredict);
         }
-        if !replica.received.exists {
+        if !replica.received.exists() {
             self.entities.remove(registry, index);
             return Ok(());
         }
@@ -365,7 +370,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         let previous_mode = replica.mode();
         let previous = std::mem::replace(&mut replica.following, following);
         replica.errors.clear();
-        let frame = replica.received.frame;
+        let frame = replica.received.frame();
         if mode == Mode::Buffered {
             replica.buffer_latest();
         } else {
@@ -379,7 +384,7 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
             self.play_waiting_cues(registry, index, buffered.cues);
         }
         self.entities.list(index);
-        if self.entities.predicted.is_empty() {
+        if self.entities.predicted().is_empty() {
             self.prediction.last = None;
         }
         Ok(())
@@ -388,7 +393,48 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
     /// Gives the local entity a state, but of the components only those in `components`, unless the entity has to be
     /// made first. False if the replica has no such state.
     #[partial]
-    pub(crate) fn show(&mut self, registry: &mut Registry, index: u32, state: StateOf, components: u64) -> bool {
+    pub(crate) fn show(&mut self, registry: &mut Registry, index: u32, state: StateOf, components: u64) -> bool
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+        ensures waiting {
+            specs.SameWaiting index self.old.entities self.new.entities × (self.new.decoded_cues ≡ self.old.decoded_cues)
+            × (self.new.buffered_frame ≡ self.old.buffered_frame)
+        }
+        ensures shows {
+            (replica : _) (archetype : _) (given : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.state_in replica.received replica.following state ≡ Some given → length given.words ≡ archetype.words
+            → specs.NeedsOnly (C-Components.requantized self.old.schema.components)
+                (λ entity at. C-Components.words_in self.old.schema.components this-call.ends registry.old at entity)
+                archetype given components self.old.entities registry.old index
+            → specs.IsShownAs (C-Components.requantized self.old.schema.components)
+                (λ entity at. C-Components.words_in self.old.schema.components this-call.ends registry.new at entity)
+                archetype given self.new.entities registry.new index
+        }
+        ensures others {
+            (replica : _) (archetype : _) (entity : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.shown_in self.new.entities registry.new index ≡ Some entity
+            → specs.KeepsOthers archetype.components entity
+                (C-Components.words_in self.old.schema.components this-call.ends registry.old)
+                (C-Components.words_in self.old.schema.components this-call.ends registry.new)
+        }
+        ensures there {
+            (replica : _) (archetype : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → result ≡ specs.is_some (specs.state_in replica.received replica.following state)
+        }
+        ensures nothing {
+            result ≡ false → (self.new.entities ≡ self.old.entities) × (registry.new ≡ registry.old)
+        }
+        ensures applied {
+            (replica : _) (archetype : _) (given : _) → specs.replica_at self.old.entities index ≡ Some replica
+            → get_elem? self.old.schema.archetypes replica.archetype.field-0 ≡ Some archetype
+            → specs.state_in replica.received replica.following state ≡ Some given → length given.words ≡ archetype.words
+            → (now : _) × (specs.replica_at self.new.entities index ≡ Some now) × (now.applied ≡ given.present)
+              × (now.received ≡ replica.received) × (now.following ≡ replica.following)
+        }
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+    {
         let before = self.traced_presence(registry, index);
         let Some(replica) = self.entities.get(index) else {
             return false;
@@ -411,16 +457,33 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         cue: ReceivedCue<Q::Value>,
         late_seconds: f32,
         is_confirmed: bool,
-    ) {
+    )
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+        ensures waiting { (other : ℕ) → specs.waiting_at self.new.entities other ≡ specs.waiting_at self.old.entities other }
+        ensures buffered {
+            (other : ℕ) → specs.is_buffered_at self.new.entities other ≡ specs.is_buffered_at self.old.entities other
+        }
+        ensures same { (self.new.schema ≡ self.old.schema) × (self.new.options ≡ self.old.options) }
+        ensures there {
+            (specs.is_some (specs.replica_at self.new.entities index) ≡ specs.is_some (specs.replica_at self.old.entities index))
+            × (specs.local_of self.new.entities.names index ≡ specs.local_of self.old.entities.names index)
+        }
+        ensures handles {
+            specs.is_some (specs.replica_at self.old.entities index) ≡ true
+            → specs.IsHandled (Q-PlayCues.Plays self.old.schema.cues) (specs.local_of self.old.entities.names index) cue.frame cue.value
+                (specs.played_at self.old.entities index) registry.old (specs.played_at self.new.entities index) registry.new
+        }
+    {
         let resimulation = self.prediction.resimulation;
+        let entity = self.entities.names().local_of(index);
         let Some(replica) = self.entities.get_mut(index) else {
             return;
         };
-        let outcome = replica.play_cue(registry, &self.schema.cues, cue, late_seconds, is_confirmed, resimulation);
+        let outcome = replica.play_cue(registry, &self.schema.cues, entity, cue, late_seconds, is_confirmed, resimulation);
         let (kind, place) = match outcome {
             CueOutcome::Played(place) => (EventKind::CuePlayed, place),
             CueOutcome::Confirmed(place) => (EventKind::CueConfirmed, place),
-            CueOutcome::Nothing => return,
+            CueOutcome::Known | CueOutcome::Refused => return,
         };
         self.trace_played_cue(kind, index, place, is_confirmed);
     }
@@ -434,15 +497,18 @@ impl<C: Components, Q: Cues, T: Tracer> Client<C, Q, T> {
         first: u32,
         last: u32,
         resimulation: Option<u64>,
-    ) {
-        let wants = T::ENABLED && self.tracer.wants(EventKind::CueRolledBack, self.id);
+    )
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+    {
+        let wants = T::ENABLED && self.tracer.wants(EventKind::CueRolledBack, self.id());
+        let subject = self.subject(index);
+        let entity = self.entities.names().local_of(index);
         let Some(replica) = self.entities.get_mut(index) else {
             return;
         };
-        let subject = subject_of(replica);
         let reason = if resimulation.is_some() { "resim_not_replayed" } else { "server_mismatch" };
-        let (tracer, schema, client) = (&mut self.tracer, &self.schema, self.id);
-        replica.roll_back_cues(registry, &schema.cues, first, last, resimulation, |cue| {
+        let (tracer, schema, client) = (&mut self.tracer, &self.schema, self.session.link.client());
+        replica.roll_back_cues(registry, &schema.cues, entity, first, last, resimulation, |cue| {
             if wants {
                 let event = Event { subject, ..Event::new(EventKind::CueRolledBack, Role::Client, client, cue.frame) };
                 report_cue(tracer, schema, event, &cue.value, "local_prediction", reason);
@@ -477,8 +543,8 @@ fn apply_input<C: Components, Q: Cues>(
         return;
     }
     let owner = schema.owner.id();
-    for position in 0..world::count_with(registry, owner) {
-        let Some(entity) = world::member_at(registry, owner, position) else {
+    for position in 0..guarded::entities_with(registry, owner).len() {
+        let Some(entity) = guarded::member_at(registry, owner, position) else {
             break;
         };
         if schema.owner_of(registry, entity) == client {

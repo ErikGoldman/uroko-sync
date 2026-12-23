@@ -51,6 +51,12 @@ impl<T: Tracer> Fixture<T> {
     /// Moves every entity, and sends that to a client that acknowledges it at once. Returns the packets.
     #[unconfined]
     pub fn send_step(&mut self, step: i32) -> Vec<BitBuffer> {
+        self.move_all(step);
+        self.send()
+    }
+
+    #[unconfined]
+    pub fn move_all(&mut self, step: i32) {
         for i in 0..self.entities.len() {
             let number = i as i32 + step;
             if let Some(position) = self.registry.write(&self.keys.delta, self.entities[i]) {
@@ -60,7 +66,6 @@ impl<T: Tracer> Fixture<T> {
                 *large = payload(number);
             }
         }
-        self.send()
     }
 
     #[unconfined]

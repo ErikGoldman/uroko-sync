@@ -1,0 +1,110 @@
+-- Which states of an entity can be baselines, over a link that loses, repeats, delays and reorders in both directions.
+-- States are named by their frames. `Exchange` says what they hold.
+
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ◌%◌, ◌<◌, ◌≡◌, ◌⊎◌
+
+-- What a server and one client know of an entity, and what is on the link between them.
+pub record Link : Type 1 where
+  -- What the server's next update is relative to.
+  pub baseline : Option ℕ
+  -- The frames that become the baseline once they are acknowledged.
+  pub awaited : ℕ → Type 0
+  -- The last frame that was sent.
+  pub newest : ℕ
+  -- The updates that were ever sent: their frames, and what they are relative to.
+  pub sent : ℕ → Option ℕ → Type 0
+  -- The frames that the client may ever acknowledge.
+  pub got : ℕ → Type 0
+  -- The last frame that the client took in.
+  pub last : ℕ
+  -- The frames whose states are in the client's history, and those that it has there or saved.
+  pub in_history : ℕ → Type 0
+  pub has : ℕ → Type 0
+
+-- What one side knows, so that each side's own contracts can say how it goes on, whatever the other does.
+pub record ServerSide : Type 1 where
+  pub baseline : Option ℕ
+  pub awaited : ℕ → Type 0
+  pub newest : ℕ
+  pub sent : ℕ → Option ℕ → Type 0
+
+pub record ClientSide : Type 1 where
+  pub got : ℕ → Type 0
+  pub last : ℕ
+  pub in_history : ℕ → Type 0
+  pub has : ℕ → Type 0
+
+abbrev pub between : ServerSide → ClientSide → Link
+between server client = record {
+  baseline = server.baseline;
+  awaited = server.awaited;
+  newest = server.newest;
+  sent = server.sent;
+  got = client.got;
+  last = client.last;
+  in_history = client.in_history;
+  has = client.has;
+}
+
+-- Frames that have the same place in the client's history.
+abbrev pub SharePlace : (one other : ℕ) → Type 0
+SharePlace one other = one % 64 ≡ other % 64
+
+abbrev pub SameClient : (old new : Link) → Type 1
+SameClient old new =
+    (new.got ≡ old.got) × (new.last ≡ old.last) × (new.in_history ≡ old.in_history) × (new.has ≡ old.has)
+
+abbrev pub SameServer : (old new : Link) → Type 1
+SameServer old new =
+    (new.baseline ≡ old.baseline) × (new.awaited ≡ old.awaited) × (new.newest ≡ old.newest) × (new.sent ≡ old.sent)
+
+abbrev pub Sends : (old new : Link) → (frame : ℕ) → Type 1
+Sends old new frame =
+    (old.newest < frame) × (new.newest ≡ frame) × (new.baseline ≡ old.baseline)
+    × ((it : ℕ) → new.awaited it → (it ≡ frame) ⊎ (old.awaited it × (SharePlace it frame → ⊥)))
+    × ((it : ℕ) (base : Option ℕ) → new.sent it base → old.sent it base ⊎ ((it ≡ frame) × (base ≡ old.baseline)))
+    × SameClient old new
+
+-- The next update will be whole, and no state that was sent before can be a baseline.
+abbrev pub GivesUp : (old new : Link) → Type 1
+GivesUp old new =
+    (new.baseline ≡ None) × ((it : ℕ) → new.awaited it → ⊥) × (new.newest ≡ old.newest) × (new.sent ≡ old.sent)
+    × SameClient old new
+
+-- An acknowledgement comes, however late, that is still waited for.
+abbrev pub Hears : (old new : Link) → (frame : ℕ) → Type 1
+Hears old new frame =
+    old.got frame × old.awaited frame × (new.baseline ≡ Some frame)
+    × ((it : ℕ) → new.awaited it → old.awaited it × frame < it) × (new.newest ≡ old.newest) × (new.sent ≡ old.sent)
+    × SameClient old new
+
+-- The server stops to wait for some states.
+abbrev pub StopsToAwait : (old new : Link) → Type 1
+StopsToAwait old new =
+    (new.baseline ≡ old.baseline) × ((it : ℕ) → new.awaited it → old.awaited it) × (new.newest ≡ old.newest)
+    × (new.sent ≡ old.sent) × SameClient old new
+
+-- The client takes in an update that is newer than any before, and that it has the baseline of. Its state goes into the
+-- history, where it takes the place of another one. The baseline stays, wherever it was.
+abbrev pub TakesIn : (old new : Link) → (frame : ℕ) → (base : Option ℕ) → Type 1
+TakesIn old new frame base =
+    old.sent frame base × old.last < frame × ((it : ℕ) → base ≡ Some it → old.has it × new.has it)
+    × new.in_history frame × ((it : ℕ) → old.in_history it → (SharePlace it frame → ⊥) → new.in_history it)
+    × ((it : ℕ) → new.in_history it → new.has it) × (new.last ≡ frame)
+    × ((it : ℕ) → new.got it → old.got it ⊎ (it ≡ frame)) × SameServer old new
+
+pub data LinkStep (old new : Link) : Type 1 where
+  sends : (frame : ℕ) → Sends old new frame → LinkStep old new
+  gives_up : GivesUp old new → LinkStep old new
+  hears : (frame : ℕ) → Hears old new frame → LinkStep old new
+  stops_to_await : StopsToAwait old new → LinkStep old new
+  takes_in : (frame : ℕ) (base : Option ℕ) → TakesIn old new frame base → LinkStep old new
+
+abbrev pub IsUnused : Link → Type 0
+IsUnused link =
+    (link.baseline ≡ None) × ((it : ℕ) → link.awaited it → ⊥) × ((it : ℕ) (base : Option ℕ) → link.sent it base → ⊥)
+    × ((it : ℕ) → link.got it → ⊥) × ((it : ℕ) → link.in_history it → ⊥) × (link.last ≡ link.newest)
+
+pub data Runs : Link → Type 1 where
+  starts : (link : Link) → IsUnused link → Runs link
+  goes_on : (old new : Link) → Runs old → LinkStep old new → Runs new

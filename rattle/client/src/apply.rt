@@ -1,0 +1,83 @@
+//! Giving a local entity the components that a state has, and making a state of those that it has.
+
+use component::{Archetype, Components, FrameView};
+use registry::Registry;
+use storage::Entity;
+
+use crate::layout::place_of;
+
+ghost { from Rattle.registry.specs use alive };
+ghost { from native.List use get_elem?, length };
+
+/// Gives the entity the state's components, as far as they are among those in `components`. Takes away those in
+/// `applied` that the state doesn't have.
+#[partial]
+pub(crate) fn apply_components<C: Components>(
+    registry: &mut Registry,
+    available: &C,
+    archetype: &Archetype,
+    entity: Entity,
+    state: FrameView<'_>,
+    components: u64,
+    applied: u64,
+)
+    requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires are_of {
+        specs.AreOf (C-Components.ids available.now) C-Components.sizes C-Components.error_sizes archetype.now.components
+    }
+    requires fits { length state.words.now ≡ archetype.now.words }
+    ensures each {
+        (i : ℕ) (place : _) → get_elem? archetype.now.components i ≡ Some place → alive registry.old entity ≡ true
+        → C-Components.words_in available.now this-call.ends registry.new place.index entity
+          ≡ specs.applied_words (C-Components.requantized available.now) (specs.data_of state) components applied i place
+              (C-Components.words_in available.now this-call.ends registry.old place.index entity)
+    }
+    ensures others {
+        specs.KeepsOthers archetype.now.components entity
+          (C-Components.words_in available.now this-call.ends registry.old)
+          (C-Components.words_in available.now this-call.ends registry.new)
+    }
+    ensures outside { specs.KeptOutside archetype.now.components registry.old registry.new }
+{
+    for i in 0..archetype.components().len() {
+        let Some(place) = place_of::<C>(archetype, i) else {
+            continue;
+        };
+        if state.present >> i & 1 != 0 {
+            if components >> i & 1 != 0 {
+                available.apply(place.index, registry, entity, &state.words[place.offset..place.offset + place.words]);
+            }
+        } else if applied >> i & 1 != 0 {
+            available.remove(place.index, registry, entity);
+        }
+    }
+}
+
+/// Writes the words of the components that the entity has, and returns which those are. The words of the others stay.
+#[partial]
+pub(crate) fn quantize_components<C: Components>(
+    registry: &Registry,
+    available: &C,
+    archetype: &Archetype,
+    entity: Entity,
+    words: &mut [u32],
+) -> u64
+    requires { specs.AreSized C-Components.sizes C-Components.error_sizes archetype.now.components }
+    requires fits { length words.old ≡ archetype.now.words }
+    ensures fits { length words.new ≡ archetype.now.words }
+    ensures takes {
+        specs.HasTaken archetype.now.components (length archetype.now.components) result words.new
+          (λ index. C-Components.words_in available.now this-call.ends registry.now index entity)
+    }
+{
+    let mut present = 0;
+    for i in 0..archetype.components().len() {
+        let Some(place) = place_of::<C>(archetype, i) else {
+            continue;
+        };
+        if available.quantize(place.index, registry, entity, &mut words[place.offset..place.offset + place.words]) {
+            present |= 1 << i;
+        }
+    }
+    present
+}

@@ -82,7 +82,9 @@ impl<'a, C: Components, Q: Cues> SimulatedFrame<'a, C, Q> {
     /// Swaps what changed since the subscriber last took its changes, this frame too, into `out`. Panics if there is no
     /// such subscriber.
     #[partial]
-    pub fn take_changes(&mut self, subscriber: SubscriberId, out: &mut Changes) {
+    pub fn take_changes(&mut self, subscriber: SubscriberId, out: &mut Changes)
+        ensures others { self.new ≡ record self.old { subscribers = self.new.subscribers } }
+    {
         self.subscribers.take(subscriber, out);
     }
 }

@@ -10,8 +10,9 @@ use cue::MAX_CUE_BITS;
 use wire::{read_cue_frame, read_flag, read_number, write_cue_frame, write_flag, write_number};
 
 ghost { from Rattle.wire.specs use ReadsBack, append, low_bits, unread };
+ghost { from Rattle.replay.types use format-CueHead as CueHeadModel };
 
-const COUNT_BITS: usize = 16;
+pub(crate) const COUNT_BITS: usize = 16;
 const ID_BITS: usize = 32;
 const ARCHETYPE_BITS: usize = 32;
 const MASK_BITS: usize = 64;
@@ -74,6 +75,7 @@ pub(crate) fn write_count(out: &mut BitBuffer, count: u32)
 pub(crate) fn read_count(input: &mut BitBuffer) -> Result<u32, DecodeError>
     ensures within { (count : ℕ) → result ≡ Ok count → input.new.cursor ≤ length input.new.bits }
     ensures reads_back { ReadsBack (low_bits 16) (λ count. count < 2 ^ 16) input.old input.new result }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
 {
     read_number(input, COUNT_BITS)
 }
@@ -98,6 +100,7 @@ pub(crate) fn write_state(out: &mut BitBuffer, state: StateHead)
 
 pub(crate) fn read_record(input: &mut BitBuffer) -> Result<Record, DecodeError>
     ensures reads_back { ReadsBack specs.record_bits specs.RecordFits input.old input.new result }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
 {
     if read_flag(input)? {
         Ok(Record::Destroyed { id: read_id(input)? })
@@ -108,6 +111,7 @@ pub(crate) fn read_record(input: &mut BitBuffer) -> Result<Record, DecodeError>
 
 fn read_state(input: &mut BitBuffer) -> Result<StateHead, DecodeError>
     ensures reads_back { ReadsBack specs.state_bits specs.StateFits input.old input.new result }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
 {
     let id = read_id(input)?;
     let archetype = read_number(input, ARCHETYPE_BITS)?;
@@ -119,6 +123,7 @@ fn read_state(input: &mut BitBuffer) -> Result<StateHead, DecodeError>
 
 fn read_id(input: &mut BitBuffer) -> Result<u32, DecodeError>
     ensures reads_back { ReadsBack (low_bits 32) specs.IsId input.old input.new result }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
 {
     let id = read_number(input, ID_BITS)?;
     if id == 0 || id > NetworkId::MAX_WIRE_ID {
@@ -135,6 +140,7 @@ fn write_mask(out: &mut BitBuffer, mask: u64)
 
 fn read_mask(input: &mut BitBuffer) -> Result<u64, DecodeError>
     ensures reads_back { ReadsBack (low_bits 64) (λ mask. mask < 2 ^ 64) input.old input.new result }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
 {
     Ok(input.read_unsigned_bits(MASK_BITS)?)
 }
@@ -167,6 +173,7 @@ pub(crate) fn read_component(input: &mut BitBuffer, value: &mut BitBuffer) -> Re
 pub(crate) fn read_component_head(input: &mut BitBuffer) -> Result<ComponentHead, DecodeError>
     ensures within { (head : _) → result ≡ Ok head → input.new.cursor ≤ length input.new.bits }
     ensures reads_back { ReadsBack specs.component_head_bits specs.ComponentHeadFits input.old input.new result }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
 {
     let index = read_count(input)?;
     let bits = read_count(input)?;
@@ -174,7 +181,9 @@ pub(crate) fn read_component_head(input: &mut BitBuffer) -> Result<ComponentHead
 }
 
 /// Writes a cue. `cue.value_bits` is how many bits `value` has.
-pub(crate) fn write_cue(out: &mut BitBuffer, recorded_frame: u32, cue: CueHead, value: &BitBuffer) {
+pub(crate) fn write_cue(out: &mut BitBuffer, recorded_frame: u32, cue: CueHead, value: &BitBuffer)
+    ensures { out.new ≡ append out.old (true ∷ specs.cue_bits recorded_frame cue ++ value.now.bits) }
+{
     write_flag(out, true);
     write_number(out, cue.owner, ID_BITS);
     write_cue_frame(out, recorded_frame, cue.frame);
@@ -185,25 +194,39 @@ pub(crate) fn write_cue(out: &mut BitBuffer, recorded_frame: u32, cue: CueHead, 
     out.write_buffer_bits(value);
 }
 
-pub(crate) fn write_no_more_cues(out: &mut BitBuffer) {
+pub(crate) fn write_no_more_cues(out: &mut BitBuffer)
+    ensures { out.new ≡ append out.old [ false ] }
+{
     write_flag(out, false);
 }
 
 /// Reads the next cue up to its value. None if there are no more.
-pub(crate) fn read_cue_head(input: &mut BitBuffer, recorded_frame: u32) -> Result<Option<CueHead>, DecodeError> {
-    if !read_flag(input)? {
-        return Ok(None);
+pub(crate) fn read_cue_head(input: &mut BitBuffer, recorded_frame: u32) -> Result<Option<CueHead>, DecodeError>
+    ensures reads_none {
+        (rest : List Bool) → unread input.old ≡ false ∷ rest → (result ≡ Ok None) × (unread input.new ≡ rest)
     }
-    let cue = CueHead {
-        owner: read_number(input, ID_BITS)?,
-        frame: read_cue_frame(input, recorded_frame)?,
-        kind: read_count(input)?,
-        relevance_seconds: f32::from_bits(read_number(input, SECONDS_BITS)?),
-        only_to_owner: read_flag(input)?,
-        value_bits: read_count(input)?,
-    };
-    if cue.value_bits as usize > MAX_CUE_BITS {
+    ensures reads_back {
+        (cue : CueHeadModel) (rest : List Bool) → specs.CueFits cue
+        → unread input.old ≡ true ∷ specs.cue_bits recorded_frame cue ++ rest
+        → (result ≡ Ok (Some cue)) × (unread input.new ≡ rest)
+    }
+    ensures within { (cue : _) → result ≡ Ok (Some cue) → input.new.cursor ≤ length input.new.bits }
+{
+    if read_flag(input)? { Ok(Some(read_cue(input, recorded_frame)?)) } else { Ok(None) }
+}
+
+fn read_cue(input: &mut BitBuffer, recorded_frame: u32) -> Result<CueHead, DecodeError>
+    ensures reads_back { ReadsBack (specs.cue_bits recorded_frame) specs.CueFits input.old input.new result }
+    ensures within { (cue : _) → result ≡ Ok cue → input.new.cursor ≤ length input.new.bits }
+{
+    let owner = read_number(input, ID_BITS)?;
+    let frame = read_cue_frame(input, recorded_frame)?;
+    let kind = read_count(input)?;
+    let seconds = read_number(input, SECONDS_BITS)?;
+    let only_to_owner = read_flag(input)?;
+    let value_bits = read_count(input)?;
+    if value_bits as usize > MAX_CUE_BITS {
         return Err(DecodeError::Invalid);
     }
-    Ok(Some(cue))
+    Ok(CueHead { owner, frame, kind, relevance_seconds: f32::from_bits(seconds), only_to_owner, value_bits })
 }

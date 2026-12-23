@@ -16,6 +16,9 @@ from std.Path use ◌≡◌
 abbrev pub one : Float
 one = fin false 1 (pos 0)
 
+abbrev pub zero : Float
+zero = fin false 0 (pos 0)
+
 -- This also says that neither is a NaN.
 abbrev pub IsAtMost : Float → Float → Type 0
 IsAtMost x y = le x y ≡ true

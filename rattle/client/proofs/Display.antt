@@ -1,0 +1,319 @@
+-- Every sample of the display is of an entity that the client knows, and shows it in one of the ways that there are.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Display ⦃this_target : ThisTarget⦄ where
+
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌%◌,
+    ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.client.crate.proofs.Buffered use some_same
+from Rattle.client.specs use
+    AddsMostly, AreAllOf, ChangesOnly, IsSampled, Replica, ShowsBuffered, ShowsEntity, ShowsLive, ShowsPredicted,
+    identity_at, local_of, replica_at, shown_in
+from Rattle.client.types use
+    display-Moment as Moment, display-Sample as Sample, entities-Entities as Entities, members-Members as Members,
+    errors-Errors as Errors,
+    sampling-Between as Between
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.component.specs use AreInverse, Entity, IndexMap
+from Rattle.component.types use archetype-Archetype as Archetype, samples-Samples as Samples
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, same_or_not
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.registry.specs use World, alive
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden, string-String-read-Hidden
+from RattleIeee.Float use Float, canonicalize
+from RattleLanguage.Target use address_space
+from Rattle.component.specs.Lemmas.Slots use shifted_down
+from Rattle.core.specs.Sequences.Slice use between
+from native.Bits use test_bit
+from native.List use get_elem?, length-append
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One more entity is sampled
+
+mod _ (members : List ℕ) (i index : ℕ) (at_i : get_elem? members i ≡ Some index)
+    (Before After : (index : ℕ) → Sample → (words : List ℕ) → Type 0)
+    (stays : (place other : ℕ) (sample : Sample) (words : List ℕ) → place < i → get_elem? members place ≡ Some other
+      → Before other sample words → After other sample words) where
+  -- Whatever was sampled is still where it was, with more words after it.
+  carried : (old new : Samples Sample IndexMap) (added : List ℕ) → new.words ≡ old.words ++ added
+      → AreAllOf Before members i old → (k : ℕ) (sample : Sample) → get_elem? old.all k ≡ Some sample
+      → (place : ℕ) × (other : ℕ) × (before : List ℕ) × (words : List ℕ) × (after : List ℕ)
+        × place < i + 1 × (get_elem? members place ≡ Some other) × (new.words ≡ (before ++ words) ++ after)
+        × (length before ≡ sample.offset) × After other sample words
+  carried old new added longer all k sample found =
+      let (place, other, before, words, after, below, is_member, split, offset, holds) = all k sample found in
+      (place, other, before, words, after ++ added, omega only below, is_member,
+        longer ∙ ap (λ it. it ++ added) split ∙ append_assoc (before ++ words) after added, offset,
+        stays place other sample words below is_member holds)
+
+  sampled_next : (old new : Samples Sample IndexMap) → AreAllOf Before members i old → AddsMostly (After index) old new
+      → AreAllOf After members (i + 1) new
+  sampled_next old new all (inl (same_all, same_words)) k sample found =
+      carried old new [] (same_words ∙ sym (append-nil old.words)) all k sample (ap (λ it. get_elem? it k) (sym same_all) ∙ found)
+  sampled_next old new all (inr (one, added, more, longer, offset, holds)) k sample found =
+      let there : get_elem? (old.all ++ [ one ]) k ≡ Some sample = ap (λ it. get_elem? it k) (sym more) ∙ found in
+      elim (same_or_not k (length old.all)) [
+        | inl last ↦
+            let is : one ≡ sample = some_same (sym (at_end old.all one) ∙ ap (get_elem? (old.all ++ [ one ])) (sym last) ∙ there) in
+            subst (λ it. (place : ℕ) × (other : ℕ) × (before : List ℕ) × (words : List ℕ) × (after : List ℕ)
+                × place < i + 1 × (get_elem? members place ≡ Some other) × (new.words ≡ (before ++ words) ++ after)
+                × (length before ≡ it.offset) × After other it words) is
+              (i, index, old.words, added, [], omega, at_i, longer ∙ sym (append-nil (old.words ++ added)), sym offset, holds)
+        | inr apart ↦
+            let below : k < length old.all =
+                  omega only (at_bound (old.all ++ [ one ]) k there, length-append old.all [ one ], apart) in
+            carried old new added longer all k sample (sym (at_front old.all [ one ] k below) ∙ there)
+        ]
+
+adds_map : (One Other : Sample → (words : List ℕ) → Type 0) → ((sample : Sample) (words : List ℕ) → One sample words → Other sample words)
+    → (old new : Samples Sample IndexMap) → AddsMostly One old new → AddsMostly Other old new
+adds_map _ _ _ _ _ (inl same) = inl same
+adds_map _ _ f _ _ (inr (sample, added, more, longer, offset, holds)) =
+    inr (sample, added, more, longer, offset, f sample added holds)
+
+adds_after : (Holds : Sample → (words : List ℕ) → Type 0) (old mid new : Samples Sample IndexMap) → mid.all ≡ old.all
+    → mid.words ≡ old.words → AddsMostly Holds mid new → AddsMostly Holds old new
+adds_after _ _ _ _ same_all same_words (inl (all, words)) = inl (all ∙ same_all, words ∙ same_words)
+adds_after _ _ _ _ same_all same_words (inr (sample, added, more, longer, offset, holds)) =
+    inr (sample, added, more ∙ ap (λ it. it ++ [ sample ]) same_all, longer ∙ ap (λ it. it ++ added) same_words,
+      offset ∙ ap length same_words, holds)
+
+-- A member is in one place only.
+one_place : (list : Members) (one other member : ℕ) → AreInverse list.members list.places
+    → get_elem? list.members one ≡ Some member → get_elem? list.members other ≡ Some member → one ≡ other
+one_place list one other member inverse at_one at_other =
+    some_same (sym ((inverse member one).1 at_one) ∙ (inverse member other).1 at_other)
+
+-- ---- What is shown of one entity doesn't depend on what the client keeps of another
+
+mod _ {V : Type 0} (old new : Entities V) (changed : ℕ) (changes : ChangesOnly changed old new) (index : ℕ)
+    (apart : index ≡ changed → ⊥) where
+  same_replica : replica_at new index ≡ replica_at old index
+  same_replica = changes.2 index apart
+
+  sampled_still : (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool) (archetypes : List Archetype)
+      (it : Between) (errors : Option Errors) (sample : Sample) (words : List ℕ)
+      → IsSampled interpolates archetypes old index it errors sample words
+      → IsSampled interpolates archetypes new index it errors sample words
+  sampled_still interpolates archetypes it errors sample words is = record {
+    who = is.who; named = ap (λ names. identity_at names index) changes.0 ∙ is.named; id = is.id; entity = is.entity;
+    replica = is.replica; kept = same_replica ∙ is.kept; same_archetype = is.same_archetype; archetype = is.archetype;
+    at = is.at; size = is.size; present = is.present; has_next = is.has_next; alpha = is.alpha; shows = is.shows;
+  }
+
+  shown_still : (interpolates : ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool)
+      (words_in : Entity → ℕ → Option (List ℕ)) (archetypes : List Archetype) (world : World)
+      (shown : Samples Sample IndexMap) (moment : Option Moment) (last : Option ℕ) (sample : Sample) (words : List ℕ)
+      → ShowsEntity interpolates words_in archetypes old world shown moment last index sample words
+      → ShowsEntity interpolates words_in archetypes new world shown moment last index sample words
+  shown_still interpolates words_in archetypes world shown moment last sample words = elim [
+    | inl (replica, ring, found, follows, way) ↦
+        inl (replica, ring, same_replica ∙ found, follows, elim way [
+          | inl (it, is, (source, frame, two, from, to, alpha, sampled)) ↦
+              inl (it, is, (source, frame, two, from, to, alpha,
+                sampled_still interpolates archetypes two None sample words sampled))
+          | inr (unknown, inl (previous, there, (who, named, same_id), is, same_words)) ↦
+              inr (unknown, inl (previous, there,
+                (who, ap (λ names. identity_at names index) changes.0 ∙ named, same_id), is, same_words))
+          | inr (unknown, inr (source, state, latest, sampled)) ↦
+              inr (unknown, inr (source, state, latest,
+                sampled_still interpolates archetypes _ None sample words sampled))
+          ])
+    | inr (inl (source, replica, predicted, end, it, errors, found, follows, is_last, two, agree, own, sampled)) ↦
+        inr (inl (source, replica, predicted, end, it, errors, same_replica ∙ found, follows, is_last, two, agree, own,
+          sampled_still interpolates archetypes it errors sample words sampled))
+    | inr (inr (entity, is_alive, is)) ↦
+        inr (inr (entity,
+          ap (λ names. elim (local_of names index) [ | Some it ↦ cond (alive world it) (Some it) None | None ↦ None ]) changes.0
+            ∙ is_alive,
+          record {
+            source = is.source; who = is.who; named = ap (λ names. identity_at names index) changes.0 ∙ is.named; id = is.id;
+            is_entity = is.is_entity; replica = is.replica; kept = same_replica ∙ is.kept; same_archetype = is.same_archetype;
+            archetype = is.archetype; at = is.at; size = is.size; no_next = is.no_next; alpha = is.alpha; shows = is.shows;
+          }))
+    ]
+
+pub display-impl-Client-C-Q-T-sample_all-loop-place-preserved-2 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.display-impl-Client-C-Q-T-sample_all-loop-place-preserved-2-goal {𝓁}
+display-impl-Client-C-Q-T-sample_all-loop-place-preserved-2 generics known =
+    let place = known.loop-place.place in
+    let next : (place + 1) % address_space known.target ≡ place + 1 =
+          mod-eq_of_lt (omega (known.loop-place-test.is, known.len.range)) in
+    let index = known.in-Some.field-0 in
+    let start = known.args.self.old in
+    let mid = known.loop-place.self in
+    let world = known.args.registry.now in
+    let codecs = start.schema.components in
+    let (same_schema, same_prediction, same_shown, so_far) = known.loop-place.invariant in
+    let interpolates = generics.C-Components.interpolates codecs in
+    let words_in : Entity → ℕ → Option (List ℕ) =
+          λ entity at. generics.C-Components.words_in codecs known.this-call.ends world at entity in
+    let Holds : Entities generics.Q-Value.Value → (index : ℕ) → Sample → (words : List ℕ) → Type 0 =
+          λ entities. ShowsEntity interpolates words_in start.schema.archetypes entities world start.shown.current known.args.moment start.prediction.last in
+    let at_place : get_elem? mid.entities.all.members place ≡ Some index =
+          ap (λ it. get_elem? it.members place) (sym known.all-2.ensures.value) ∙ sym known.get-index.ensures.value ∙ known.in-Some.is in
+    let inverse = subst (λ (it : Members). AreInverse it.members it.places) known.all-2.ensures.value known.all-2.range-invariant.inverse in
+    let finish : (after : Entities generics.Q-Value.Value) (out : Samples Sample IndexMap)
+            → known.if-eq.self.entities ≡ after → known.if-eq.out ≡ out → known.if-eq.self.schema ≡ mid.schema
+            → known.if-eq.self.prediction ≡ mid.prediction → known.if-eq.self.shown.current ≡ mid.shown.current
+            → ChangesOnly index mid.entities after → AddsMostly (Holds after index) known.loop-place.out out
+            → (known.if-eq.self.schema ≡ start.schema) × (known.if-eq.self.prediction ≡ start.prediction)
+              × (known.if-eq.self.shown.current ≡ start.shown.current)
+              × AreAllOf (Holds known.if-eq.self.entities) known.if-eq.self.entities.all.members ((place + 1) % address_space known.target)
+                  known.if-eq.out =
+          λ after out entities_are out_is schema_is prediction_is shown_is changes adds.
+            let all = sampled_next mid.entities.all.members place index at_place (Holds mid.entities) (Holds after)
+                  (λ other_place other sample words below is_member.
+                    shown_still mid.entities after index changes other
+                      (λ same. absurd (omega only (below,
+                        one_place mid.entities.all other_place place index inverse (is_member ∙ ap Some same) at_place)))
+                      interpolates words_in start.schema.archetypes world start.shown.current known.args.moment
+                      start.prediction.last sample words)
+                  known.loop-place.out out so_far adds in
+            (schema_is ∙ same_schema, prediction_is ∙ same_prediction, shown_is ∙ same_shown,
+              subst (λ count. AreAllOf (Holds known.if-eq.self.entities) known.if-eq.self.entities.all.members count known.if-eq.out) (sym next)
+                (subst (λ it. AreAllOf (Holds it) it.all.members (place + 1) known.if-eq.out) (sym entities_are)
+                  (subst (λ it. AreAllOf (Holds after) it.members (place + 1) known.if-eq.out) (sym changes.1)
+                    (subst (AreAllOf (Holds after) mid.entities.all.members (place + 1)) (sym out_is) all)))) in
+    elim known.if-eq.branch [
+    | inl way ↦
+        finish mid.entities way.borrow-sample_buffered.new (ap (λ it. it.entities) way.self-is) way.out-is
+          (ap (λ it. it.schema) way.self-is) (ap (λ it. it.prediction) way.self-is) (ap (λ it. it.shown.current) way.self-is)
+          (refl, refl, λ _ _. refl)
+          (adds_map _ (Holds mid.entities index) (λ sample words is. inl is) known.loop-place.out way.borrow-sample_buffered.new
+            (subst (λ shown. AddsMostly (ShowsBuffered interpolates start.schema.archetypes mid.entities shown known.args.moment index)
+                known.loop-place.out way.borrow-sample_buffered.new) same_shown
+              (subst (λ schema. AddsMostly
+                  (ShowsBuffered (generics.C-Components.interpolates schema.components) schema.archetypes mid.entities mid.shown.current
+                    known.args.moment index) known.loop-place.out way.borrow-sample_buffered.new) same_schema
+                way.sample_buffered.ensures.adds)))
+    | inr way ↦ elim way.after-match-local_alive.branch [
+        | inl one ↦
+            let after = one.borrow-sample_predicted-in-Some.new in
+            let is = way.self-is ∙ one.self-is in
+            let entity = one.in-Some-local_alive.field-0 in
+            let predicted = one.sample_predicted.ensures in
+            let with_out = λ (out : Samples Sample IndexMap) (out_is : known.if-eq.out ≡ out).
+                  finish after.entities out (ap (λ it. it.entities) is) out_is
+                    (ap (λ it. it.schema) is ∙ predicted.keeps.0) (ap (λ it. it.prediction) is ∙ predicted.keeps.1)
+                    (ap (λ it. it.shown.current) is ∙ predicted.keeps.2) predicted.entities in
+            elim one.if-not-sample_predicted.branch [
+            | inl live ↦
+                let new = live.borrow-sample_live.new in
+                let (all_kept, words_kept) = predicted.nothing live.if-not-sample_predicted.is in
+                let is_shown : shown_in after.entities world index ≡ Some entity =
+                      ap (λ names. elim (local_of names index) [ | Some it ↦ cond (alive world it) (Some it) None | None ↦ None ])
+                        predicted.entities.0
+                      ∙ sym way.local_alive.ensures.value ∙ one.in-Some-local_alive.is in
+                let added = subst (λ schema. AddsMostly
+                      (ShowsLive (λ at. generics.C-Components.words_in schema.components known.this-call.ends world at entity)
+                        schema.archetypes after.entities index entity) one.borrow-sample_predicted.new new)
+                      (predicted.keeps.0 ∙ same_schema) live.sample_live.ensures.adds in
+                with_out new (way.out-is ∙ one.out-is ∙ live.out-is)
+                  (adds_map _ (Holds after.entities index) (λ sample words shows. inr (inr (entity, is_shown, shows)))
+                    known.loop-place.out new
+                    (adds_after _ known.loop-place.out one.borrow-sample_predicted.new new all_kept words_kept added))
+            | inr done ↦
+                let new = one.borrow-sample_predicted.new in
+                with_out new (way.out-is ∙ one.out-is ∙ done.out-is)
+                  (adds_map _ (Holds after.entities index) (λ sample words shows. inr (inl shows)) known.loop-place.out new
+                    (subst (λ last. AddsMostly (ShowsPredicted interpolates start.schema.archetypes after.entities last index)
+                        known.loop-place.out new) (ap (λ it. it.last) same_prediction)
+                      (subst (λ schema. AddsMostly
+                          (ShowsPredicted (generics.C-Components.interpolates schema.components) schema.archetypes after.entities
+                            mid.prediction.last index) known.loop-place.out new) same_schema predicted.adds)))
+            ]
+        | inr one ↦
+            finish mid.entities known.loop-place.out (ap (λ it. it.entities) (way.self-is ∙ one.self-is)) (way.out-is ∙ one.out-is)
+              (ap (λ it. it.schema) (way.self-is ∙ one.self-is)) (ap (λ it. it.prediction) (way.self-is ∙ one.self-is))
+              (ap (λ it. it.shown.current) (way.self-is ∙ one.self-is))
+              (refl, refl, λ _ _. refl) (inl (refl, refl))
+        ]
+    ]
+
+pub display-impl-Client-C-Q-T-sample_all-returns-clause-shows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.display-impl-Client-C-Q-T-sample_all-returns-clause-shows-goal {𝓁}
+display-impl-Client-C-Q-T-sample_all-returns-clause-shows generics known k sample found =
+    let (_, _, _, all) = known.loop-place.invariant in
+    let (place, index, before, words, after, _, is_member, split, offset, holds) =
+          all k sample (ap (λ it. get_elem? it.all k) (sym known.end-out) ∙ found) in
+    let is_member_now = ap (λ it. get_elem? it.entities.all.members place) known.end-self ∙ is_member in
+    (place, index, before, words, after, at_bound known.args.self.new.entities.all.members place is_member_now, is_member_now,
+      ap (λ it. it.words) known.end-out ∙ split, offset,
+      subst (λ entities. ShowsEntity (generics.C-Components.interpolates known.args.self.old.schema.components)
+          (λ entity at. generics.C-Components.words_in known.args.self.old.schema.components known.this-call.ends
+            known.args.registry.now at entity)
+          known.args.self.old.schema.archetypes entities known.args.registry.now known.args.self.old.shown.current known.args.moment
+          known.args.self.old.prediction.last index sample words) (sym (ap (λ it. it.entities) known.end-self)) holds)
+
+pub display-impl-Client-C-Q-T-update_display-returns-clause-shows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.display-impl-Client-C-Q-T-update_display-returns-clause-shows-goal {𝓁}
+display-impl-Client-C-Q-T-update_display-returns-clause-shows generics known =
+    let old = known.args.self.old in
+    let mid = known.after-if-plain-gt0.self in
+    let new = known.args.self.new in
+    let world = known.args.registry.now in
+    let kept : (mid.schema ≡ old.schema) × (mid.prediction ≡ old.prediction) × (mid.shown.current ≡ old.shown.current)
+            × (mid.clock.display_target_frame ≡ old.clock.display_target_frame) =
+          elim known.after-if-plain-gt0.branch [
+            | inl way ↦ grind (way.self-is, way.shrink_errors.ensures.keeps, known.take_undisplayed_seconds-elapsed.ensures.target)
+            | inr way ↦ grind (way, known.take_undisplayed_seconds-elapsed.ensures.target)
+            ] in
+    let Shown : generics.C.Value → List Archetype → Option ℕ → Samples Sample IndexMap → Option Moment → Type 0 =
+          λ codecs archetypes last shown moment. AreAllOf
+            (ShowsEntity (generics.C-Components.interpolates codecs)
+              (λ entity at. generics.C-Components.words_in codecs known.this-call.ends world at entity) archetypes new.entities world shown
+              moment last)
+            new.entities.all.members (length new.entities.all.members) new.shown.current in
+    elim known.update_display_at.ensures.shows [
+      | inl same ↦ inl (same ∙ kept.2)
+      | inr (moment, at, all) ↦
+          inr (known.plain-2.result, moment,
+            known.plain-2.ensures.value ∙ ap canonicalize (known.display_target_frame.ensures.value ∙ kept.3), at,
+            subst (λ schema. Shown schema.components schema.archetypes old.prediction.last old.shown.current moment) kept.0
+              (subst (λ last. Shown mid.schema.components mid.schema.archetypes last old.shown.current moment)
+                (ap (λ it. it.last) kept.1)
+                (subst (λ shown. Shown mid.schema.components mid.schema.archetypes mid.prediction.last shown moment) kept.2 all)))
+      ]
+
+pub display-impl-Display-a-value-returns-then-present-ne0 {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ → needs.display-impl-Display-a-value-returns-then-present-ne0-goal {𝓁}
+display-impl-Display-a-value-returns-then-present-ne0 generics known value is =
+    let i = known.loop-i.i in
+    let sample = known.args.sample.now in
+    let place = known.element-components.value in
+    let start : known.in_ok-start.field-0 ≡ sample.offset + place.offset = grind (known.checked_add-start, known.in_ok-start.is) in
+    let words_are = known.words.ensures.at known.in_ok-words.field-0 known.in_ok-words.is in
+    (known.in_ok-get.field-0.now, i, place, grind (known.get.ensures.value, known.in_ok-get.is),
+      ap (λ it. get_elem? it i) (sym known.components-components.ensures.value) ∙ known.element-components.is,
+      known.if-index-component.is, grind (shifted_down sample.present i, known.if-present-ne0.is),
+      sym (some_same is) ∙ known.load_value.ensures.value
+        ∙ ap (λ it. generics.S-SyncCodec.restored known.args.codec.now (generics.S-Quantized-Words.loaded it))
+            (words_are ∙ ap (λ it. between known.args.self.samples.now.words it (it + place.words)) start))

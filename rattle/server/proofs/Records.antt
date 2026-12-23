@@ -1,0 +1,84 @@
+-- The record of a slot is lent, and what becomes of it is in its place.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Records ⦃this_target : ThisTarget⦄ where
+
+use Rattle.server.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, length, ℕ, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from Rattle.core.specs.Sequences.Slice use GetsOr, IsKept, LendsAt
+from RattleOwnership.References use MutValue
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.specs use BasedOnHeard, IsUsable, Settles, WaitsForNoMore
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub lent_at : {A : Type 0} (whole : MutValue (List A)) (index : ℕ) (gotten : Option (MutValue A)) (part : MutValue A)
+    → GetsOr (index < length whole.old) (LendsAt whole index) (IsKept whole) gotten → gotten ≡ Some part
+    → (get_elem? whole.old index ≡ Some part.old) × (get_elem? whole.new index ≡ Some part.new)
+lent_at {A} whole index gotten part gets is =
+    let (_, (there, written)) = subst (GetsOr (index < length whole.old) (LendsAt whole index) (IsKept whole)) is gets in
+    (there, ap (λ it. get_elem? it index) written ∙ at_set_same whole.old index part.new (at_bound whole.old index there))
+
+pub kept_elsewhere : {A : Type 0} (whole : MutValue (List A)) (index other : ℕ) (gotten : Option (MutValue A))
+    → GetsOr (index < length whole.old) (LendsAt whole index) (IsKept whole) gotten → (other ≡ index → ⊥)
+    → get_elem? whole.new other ≡ get_elem? whole.old other
+kept_elsewhere whole index other (Some part) (_, (_, written)) apart =
+    ap (λ it. get_elem? it other) written ∙ at_set_other whole.old index other part.new apart
+kept_elsewhere whole index other None (_, same) _ = ap (λ it. get_elem? it other) same
+
+pub replication-impl-Entities-tracked_mut-returns-clause-others {𝓁} :
+    needs.replication-impl-Entities-tracked_mut-returns-clause-others-goal {𝓁}
+replication-impl-Entities-tracked_mut-returns-clause-others known other apart =
+    ap (λ it. get_elem? it.tracked other) known.end-self ∙ ap (λ it. get_elem? it other) (sym known.deref_mut.ensures.after)
+    ∙ kept_elsewhere known.deref_mut.result known.args.slot other known.get_mut.result known.get_mut.ensures.value apart
+    ∙ ap (λ it. get_elem? it other) known.deref_mut.ensures.before
+
+pub replication-impl-Entities-tracked_mut-returns-clause-lends {𝓁} :
+    needs.replication-impl-Entities-tracked_mut-returns-clause-lends-goal {𝓁}
+replication-impl-Entities-tracked_mut-returns-clause-lends known =
+    let (was, now) = lent_at known.deref_mut.result known.args.slot known.get_mut.result known.expect.result
+          known.get_mut.ensures.value known.expect.ensures.value in
+    (ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.before) ∙ was,
+      ap (λ it. get_elem? it.tracked known.args.slot) known.end-self
+        ∙ ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.after) ∙ now)
+
+pub replication-impl-Entities-acknowledge-returns-clause-fewer {𝓁} :
+    needs.replication-impl-Entities-acknowledge-returns-clause-fewer-goal {𝓁}
+replication-impl-Entities-acknowledge-returns-clause-fewer known tracked found = elim known.match-get_mut.branch [
+  | inl way ↦
+      let part = way.in-Some.field-0 in
+      let (was, now) = lent_at known.deref_mut.result known.args.slot known.get_mut.result part known.get_mut.ensures.value way.in-Some.is in
+      let is : part.old ≡ tracked =
+            some_same (sym was ∙ ap (λ it. get_elem? it known.args.slot) known.deref_mut.ensures.before ∙ found) in
+      (part.new,
+        ap (λ it. get_elem? it.tracked known.args.slot) known.end-self
+          ∙ ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.after) ∙ now,
+        way.acknowledge.ensures.mask ∙ ap (λ it. it.component_mask) is,
+        λ id usable. subst (λ it. IsUsable it id) is (way.acknowledge.ensures.usable id usable))
+  | inr way ↦ absurd (grind (known.get_mut.ensures.value, way.in-None.is, found, known.deref_mut.ensures.before, at_bound known.args.self.old.tracked known.args.slot found))
+  ]
+
+pub replication-impl-Entities-acknowledge-returns-clause-hears {𝓁} :
+    needs.replication-impl-Entities-acknowledge-returns-clause-hears-goal {𝓁}
+replication-impl-Entities-acknowledge-returns-clause-hears known tracked found = elim known.match-get_mut.branch [
+  | inl way ↦
+      let part = way.in-Some.field-0 in
+      let (was, now) = lent_at known.deref_mut.result known.args.slot known.get_mut.result part known.get_mut.ensures.value way.in-Some.is in
+      let is : part.old ≡ tracked =
+            some_same (sym was ∙ ap (λ it. get_elem? it known.args.slot) known.deref_mut.ensures.before ∙ found) in
+      (part.new,
+        ap (λ it. get_elem? it.tracked known.args.slot) known.end-self
+          ∙ ap (λ it. get_elem? it known.args.slot) (sym known.deref_mut.ensures.after) ∙ now,
+        subst (λ it. WaitsForNoMore it part.new ⊎ BasedOnHeard it part.new known.args.frame) is way.acknowledge.ensures.baseline,
+        subst (λ it. Settles it part.new known.args.frame) is way.acknowledge.ensures.settles)
+  | inr way ↦ absurd (grind (known.get_mut.ensures.value, way.in-None.is, found, known.deref_mut.ensures.before, at_bound known.args.self.old.tracked known.args.slot found))
+  ]
+
+pub replication-impl-Entities-acknowledge-returns-clause-others {𝓁} :
+    needs.replication-impl-Entities-acknowledge-returns-clause-others-goal {𝓁}
+replication-impl-Entities-acknowledge-returns-clause-others known other apart =
+    ap (λ it. get_elem? it.tracked other) known.end-self ∙ ap (λ it. get_elem? it other) (sym known.deref_mut.ensures.after)
+    ∙ kept_elsewhere known.deref_mut.result known.args.slot other known.get_mut.result known.get_mut.ensures.value apart ∙ ap (λ it. get_elem? it other) known.deref_mut.ensures.before

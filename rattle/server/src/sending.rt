@@ -1,0 +1,151 @@
+//! When a server sends to its clients, and how much.
+
+use bandwidth::{Budget, Flushed, SharedBudget};
+use component::{ClientId, Components};
+use cue::PlayCues;
+use registry::Registry;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use trace::Tracer;
+
+use crate::clients::Client;
+use crate::flush::Flush;
+use crate::host::Host;
+use crate::server::Server;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct BandwidthStats {
+    /// Whether the server finds out what the connection can take, rather than to send a fixed amount.
+    pub adapts: bool,
+    pub target_bytes_per_second: f64,
+    pub available_bytes: f64,
+    pub in_flight_bytes: usize,
+    pub delivered_bytes: u64,
+    pub loss_rate: f32,
+}
+
+fn stats_of(budget: &mut Budget) -> BandwidthStats {
+    BandwidthStats {
+        adapts: true,
+        target_bytes_per_second: f64::from_bits(budget.target_bytes_per_second().to_bits()),
+        available_bytes: f64::from_bits(budget.available_bytes().to_bits()),
+        in_flight_bytes: budget.in_flight_bytes(),
+        delivered_bytes: budget.delivered_bytes(),
+        loss_rate: f32::from_bits(budget.loss_rate().to_bits()),
+    }
+}
+
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
+    #[partial]
+    pub(crate) fn flush_all<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+        for i in 0..self.clients.len() {
+            if self.clients.flushes_itself(i) {
+                self.begin_budget(i);
+                self.flush_at(registry, i, usize::MAX, host);
+            }
+        }
+    }
+
+    /// Adds a tick's worth to the client's budget, and returns what there is then. For a client that shares its budget
+    /// with another server's, the caller does this once for both, and then flushes each. 0 if there is no such client.
+    pub fn begin_bandwidth_tick(&mut self, client: ClientId) -> usize {
+        match self.clients.place_of(client) {
+            Some(place) => self.begin_budget(place),
+            None => 0,
+        }
+    }
+
+    fn begin_budget(&mut self, place: usize) -> usize {
+        let Some(Client { replication: Some(replication), .. }) = self.clients.get(place) else {
+            return 0;
+        };
+        let begun = replication.budget.with(|budget| match &self.options.bandwidth {
+            Some(bandwidth) => budget.begin_tick(bandwidth, self.schema.seconds_per_frame()),
+            None => budget.begin_fixed_tick(self.options.bytes_per_tick),
+        });
+        begun.unwrap_or(0)
+    }
+
+    /// Sends one client what it may have of what it lacks, up to `allowance` bytes. Does nothing if there is no such
+    /// client, if it isn't ready, or if it was flushed since the last frame was published.
+    #[partial]
+    pub fn flush<H: Host>(
+        &mut self,
+        registry: &Registry,
+        client: ClientId,
+        allowance: usize,
+        host: &mut H,
+    ) -> Flushed {
+        match self.clients.place_of(client) {
+            Some(place) => self.flush_at(registry, place, allowance, host),
+            None => Flushed::default(),
+        }
+    }
+
+    #[partial]
+    fn flush_at<H: Host>(&mut self, registry: &Registry, place: usize, allowance: usize, host: &mut H) -> Flushed {
+        let client_count = self.clients.len();
+        let Some(client) = self.clients.get_mut(place) else {
+            return Flushed::default();
+        };
+        let input_ack = client.acknowledged_input();
+        let Some(replication) = &mut client.replication else {
+            return Flushed::default();
+        };
+        let frame = self.timeline.published();
+        if !replication.is_due(frame) {
+            return Flushed::default();
+        }
+        let remaining = replication.budget.with(|budget| budget.sendable_bytes()).unwrap_or(0).min(allowance);
+        let flush = Flush {
+            registry,
+            schema: &self.schema,
+            options: &self.options,
+            world: &mut self.world,
+            host,
+            tracer: &mut self.tracer,
+            buffers: &mut self.buffers,
+            frame,
+            input_ack,
+            client_count,
+            remaining,
+        };
+        flush.run(replication)
+    }
+
+    pub fn bandwidth_stats(&self, client: ClientId) -> BandwidthStats {
+        if !self.has_client(client) {
+            return BandwidthStats::default();
+        }
+        if self.options.bandwidth.is_none() {
+            let bytes: MaybeNan<f64> = self.options.bytes_per_tick.cast();
+            let per_second = bytes / MaybeNan::new(self.schema.seconds_per_frame());
+            return BandwidthStats {
+                target_bytes_per_second: f64::from_bits(per_second.to_bits()),
+                available_bytes: f64::from_bits(bytes.to_bits()),
+                ..BandwidthStats::default()
+            };
+        }
+        match self.replication_of(client) {
+            Some(replication) => replication.budget.with(stats_of).unwrap_or(BandwidthStats::default()),
+            None => BandwidthStats::default(),
+        }
+    }
+
+    pub fn budget(&self, client: ClientId) -> Option<SharedBudget> {
+        Some(self.replication_of(client)?.budget.clone())
+    }
+
+    /// Lets the client share a budget with others, such as its replay from another server. `tick` doesn't send to it
+    /// from then on: call `begin_bandwidth_tick` for one of them, and then `flush` once for each, with what
+    /// `bandwidth::Sharing::run` allots to each. Give each of them the same budget. False if there is no such client, or
+    /// if it isn't ready.
+    pub fn share_budget(&mut self, client: ClientId, budget: SharedBudget) -> bool {
+        let Some(Client { replication: Some(replication), .. }) = self.client_mut(client) else {
+            return false;
+        };
+        replication.budget = budget;
+        replication.shares_budget = true;
+        true
+    }
+}

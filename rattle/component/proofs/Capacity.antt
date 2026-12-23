@@ -1,0 +1,15 @@
+-- Masking a frame's number gives its place.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Capacity ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use bit_and, ◌%◌, ◌-◌, ◌≡◌
+from Rattle.component.crate.needs use capacity-impl-Capacity-place_of-returns-goal
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use subst, sym
+
+pub capacity-impl-Capacity-place_of-returns {𝓁} : capacity-impl-Capacity-place_of-returns-goal {𝓁}
+capacity-impl-Capacity-place_of-returns known =
+    let (exponent, is) = known.ranges.self-invariant.power in
+    subst (λ frames. bit_and known.args.frame (frames - 1) ≡ known.args.frame % frames) (sym is)
+      (bit_and-two-pow-sub-one exponent known.args.frame)

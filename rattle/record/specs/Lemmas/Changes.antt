@@ -1,0 +1,134 @@
+-- The mask of slots that a delta starts with: the tags' bit, and then those of the components.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, [], bit_and, bit_or, cond, eqb, false, length, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent, frame-FrameView as FrameView
+from Rattle.record.specs use CanSend, CanSendAll, component_bits, has_changed, low_bits, part, part_before, sent_count
+from Rattle.core.specs.Numbers.Bits use count_ones
+from native.Bits use
+    eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-div-two, test_bit-div-two-pow,
+    test_bit-mod-two-pow, test_bit-mul-two, test_bit-zero, one-test_bit, two-pow-le-two-pow, two-pow-pos,
+    zero-test_bit
+from native.Nat use div-eq_of_lt, mod-lt
+from std.Path use ap, ◌∙◌
+
+-- `changed << 1 | tags_changed`, as a word.
+abbrev pub mask_of : (changed : ℕ) (tags_changed : Bool) → ℕ
+mask_of changed tags_changed = bit_or (changed * 2 ^ 1 % 2 ^ 64) (cond tags_changed 1 0)
+
+flag_bit : (flag : Bool) (i : ℕ) → test_bit (cond flag 1 0) i ≡ (flag && eqb i 0)
+flag_bit true i = one-test_bit i
+flag_bit false i = zero-test_bit i
+
+pub first_of : (changed : ℕ) (flag : Bool) → test_bit (mask_of changed flag) 0 ≡ flag
+first_of changed flag =
+    test_bit-bit_or (changed * 2 ^ 1 % 2 ^ 64) (cond flag 1 0) 0
+    ∙ grind only (test_bit-mod-two-pow 64 (changed * 2 ^ 1) 0, test_bit-mul-two changed 0, flag_bit flag 0)
+
+pub other_of : (changed : ℕ) (flag : Bool) (i : ℕ) → i < 63 → test_bit (mask_of changed flag) (1 + i) ≡ test_bit changed i
+other_of changed flag i small =
+    test_bit-bit_or (changed * 2 ^ 1 % 2 ^ 64) (cond flag 1 0) (1 + i)
+    ∙ grind only (small, test_bit-mod-two-pow 64 (changed * 2 ^ 1) (1 + i), test_bit-mul-two changed (1 + i), flag_bit
+        flag (1 + i))
+
+-- Only the bits of components that there are count.
+pub same_bits : (encoded : ℕ → Option (List ℕ) → List ℕ → List Bool) (baseline : Option FrameView) (number_bits : ℕ)
+    (words : List ℕ) (one other at : ℕ) (components : List ArchetypeComponent)
+    → ((i : ℕ) → i < at + length components → test_bit one i ≡ test_bit other i)
+    → component_bits encoded baseline number_bits words one at components
+      ≡ component_bits encoded baseline number_bits words other at components
+same_bits _ _ _ _ _ _ _ [] _ = refl
+same_bits encoded baseline number_bits words one other at (place ∷ rest) alike =
+    ap (λ it. cond it (low_bits number_bits (at + 1) ++ encoded place.index (part_before baseline at place)
+        (part words place)) []
+        ++ component_bits encoded baseline number_bits words one (at + 1) rest) (alike at omega)
+    ∙ ap (λ it. cond (test_bit other at) (low_bits number_bits (at + 1) ++ encoded place.index
+        (part_before baseline at place) (part words place)) [] ++ it)
+        (same_bits encoded baseline number_bits words one other (at + 1) rest (λ i below. alike i (omega only below)))
+
+-- The low bits of a number are those of its remainder.
+pub same_low_bits : (count n : ℕ) → low_bits count n ≡ low_bits count (n % 2 ^ count)
+same_low_bits zero _ = refl
+same_low_bits (suc count) n =
+    let first : eqb (n % 2) 1 ≡ eqb (n % 2 ^ suc count % 2) 1 =
+          grind only (test_bit-zero n, test_bit-mod-two-pow (suc count) n 0, test_bit-zero (n % 2 ^ suc count)) in
+    let others : n / 2 % 2 ^ count ≡ n % 2 ^ suc count / 2 = eq_of_test_bit-eq _ _ λ i.
+          grind only (test_bit-mod-two-pow count (n / 2) i, test_bit-div-two n i, test_bit-div-two (n % 2 ^ suc count) i,
+            test_bit-mod-two-pow (suc count) n (1 + i)) in
+    ap (λ it. it ∷ low_bits count (n / 2)) first
+    ∙ ap (λ it. eqb (n % 2 ^ suc count % 2) 1 ∷ it) (same_low_bits count (n / 2) ∙ ap (low_bits count) others)
+
+-- The mask that is sent: one bit for the tags, and one for each component.
+mod _ (count : ℕ) (few : count ≤ 63) (changed : ℕ) (flag : Bool) where
+  abbrev pub marked : ℕ
+  marked = mask_of changed flag % 2 ^ (count + 1)
+
+  pub marked_small : marked < 2 ^ (count + 1)
+  marked_small = mod-lt _ (two-pow-pos (count + 1))
+
+  mark : (i : ℕ) → i < count + 1 → test_bit marked i ≡ test_bit (mask_of changed flag) i
+  mark i below = grind only (below, test_bit-mod-two-pow (count + 1) (mask_of changed flag) i)
+
+  pub marked_first : test_bit marked 0 ≡ flag
+  marked_first = mark 0 omega ∙ first_of changed flag
+
+  pub marked_after : (i : ℕ) → i < count → test_bit (marked / 2) i ≡ test_bit changed i
+  marked_after i below =
+      test_bit-div-two marked i ∙ mark (1 + i) (omega only below) ∙ other_of changed flag i (omega only (below, few))
+
+pub changes_can_be_sent : (portable : ℕ → List ℕ → Bool) (components : List ArchetypeComponent)
+    (baseline current : FrameView)
+    (mask changed : ℕ)
+    → ((i : ℕ) → test_bit changed i
+      ≡ has_changed components baseline (record current { present = bit_and current.present mask }) i)
+    → CanSendAll portable (Some baseline) current components
+    → CanSend portable (Some baseline) current.words.now changed components
+changes_can_be_sent portable components baseline current mask changed changes can i place found there =
+    can i place found (grind only (there, changes i, test_bit-bit_and current.present mask i))
+
+-- ---- The slots of a whole state
+
+pub same_count : (one other at : ℕ) (components : List ArchetypeComponent)
+    → ((i : ℕ) → i < at + length components → test_bit one i ≡ test_bit other i)
+    → sent_count one at components ≡ sent_count other at components
+same_count _ _ _ [] _ = refl
+same_count one other at (_ ∷ rest) alike =
+    ap (λ it. cond it 1 0 + sent_count one (at + 1) rest) (alike at omega)
+    ∙ ap (λ n. cond (test_bit other at) 1 0 + n) (same_count one other (at + 1) rest
+        (λ i below. alike i (omega only below)))
+
+one_bit : (n : ℕ) → n % 2 ≡ cond (test_bit n 0) 1 0
+one_bit n = grind only (test_bit-zero n, mod-lt n {m = 2} omega)
+
+pub counted_from : (sent i : ℕ) (components : List ArchetypeComponent)
+    → count_ones (i + length components) sent ≡ count_ones i sent + sent_count sent i components
+counted_from sent i [] = ap (λ n. count_ones n sent) {x = i + 0} {y = i} omega ∙ omega
+counted_from sent i (first ∷ rest) =
+    let split : sent_count sent i (first ∷ rest) ≡ cond (test_bit sent i) 1 0 + sent_count sent (i + 1) rest = refl in
+    let one : count_ones (suc i) sent ≡ sent / 2 ^ i % 2 + count_ones i sent = refl in
+    let bit : sent / 2 ^ i % 2 ≡ cond (test_bit sent i) 1 0 =
+          one_bit (sent / 2 ^ i)
+          ∙ ap (λ it. cond it 1 0) (test_bit-div-two-pow i sent 0 ∙ ap (test_bit sent) {x = i + 0} {y = i} omega) in
+    ap (λ n. count_ones n sent) {x = i + suc (length rest)} {y = i + 1 + length rest} omega
+    ∙ counted_from sent (i + 1) rest
+    ∙ omega (ap (λ n. count_ones n sent) {x = i + 1} {y = suc i} omega, one, bit)
+
+none_beyond : (sent few more : ℕ) → sent < 2 ^ few → count_ones (more + few) sent ≡ count_ones few sent
+none_beyond sent few zero _ = ap (λ n. count_ones n sent) {x = 0 + few} {y = few} omega
+none_beyond sent few (suc more) small =
+    let high : sent / 2 ^ (more + few) ≡ 0 =
+          div-eq_of_lt (omega only (small, two-pow-le-two-pow few (more + few) omega)) in
+    let one : count_ones (suc (more + few)) sent ≡ sent / 2 ^ (more + few) % 2 + count_ones (more + few) sent = refl in
+    ap (λ n. count_ones n sent) {x = suc more + few} {y = suc (more + few)} omega
+    ∙ omega only (one, high)
+    ∙ none_beyond sent few more small
+
+pub counted : (sent : ℕ) (components : List ArchetypeComponent) → length components ≤ 64 → sent < 2 ^ length components
+    → count_ones 64 sent ≡ sent_count sent 0 components
+counted sent components few small =
+    ap (λ n. count_ones n sent) {x = 64} {y = 64 - length components + length components} (omega only few)
+    ∙ none_beyond sent (length components) (64 - length components) small
+    ∙ ap (λ n. count_ones n sent) {x = length components} {y = 0 + length components} omega
+    ∙ (let none : count_ones 0 sent ≡ 0 = refl in omega only (none, counted_from sent 0 components))

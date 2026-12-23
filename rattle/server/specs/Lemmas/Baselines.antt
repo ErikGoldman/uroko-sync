@@ -1,0 +1,96 @@
+-- What the contracts of `Tracked` say are steps of the server's side of `Rattle.record.specs.Baselines`, whatever the client
+-- does.
+
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, refl, true, ℕ, ◌%◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.record.specs.Baselines use ClientSide, Link, LinkStep, ServerSide, between, gives_up, hears, sends,
+    stops_to_await
+from Rattle.server.specs.Frames use BasedOnHeard, Holds, IsUsable, TakesPlace, WaitsForNoMore
+from Rattle.server.types use frames-FrameId as FrameId, tracked-SentFrame as SentFrame, tracked-Tracked as Tracked
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `frame_of` is the frame that each id was made for. An id is never used for another.
+mod _ (frame_of : FrameId → ℕ) where
+  -- The frame that updates are relative to.
+  abbrev pub baseline_of : Option FrameId → Option ℕ
+  baseline_of None = None
+  baseline_of (Some id) = Some (frame_of id)
+
+  -- Whatever was sent in a frame was made for it, as far as it can still be a baseline.
+  abbrev pub WellNamed : Tracked → Type 0
+  WellNamed tracked =
+      (place : ℕ) (sent : SentFrame) → get_elem? tracked.sent place ≡ Some sent → sent.can_be_baseline ≡ true
+      → sent.frame ≡ frame_of sent.«data»
+
+  abbrev pub Awaits : Tracked → ℕ → Type 0
+  Awaits tracked frame =
+      (place : ℕ) × (sent : SentFrame) × (get_elem? tracked.sent place ≡ Some sent) × (sent.can_be_baseline ≡ true)
+      × (sent.frame ≡ frame)
+
+  abbrev pub server_side : Tracked → (newest : ℕ) → (log : ℕ → Option ℕ → Type 0) → ServerSide
+  server_side tracked newest log =
+      record { baseline = baseline_of tracked.baseline; awaited = Awaits tracked; newest = newest; sent = log }
+
+  -- The log with an update that is relative to the baseline.
+  abbrev pub with_update : (log : ℕ → Option ℕ → Type 0) → Tracked → (frame : ℕ) → ℕ → Option ℕ → Type 0
+  with_update log tracked frame it base = log it base ⊎ ((it ≡ frame) × (base ≡ baseline_of tracked.baseline))
+
+  same_client : (client : ClientSide)
+      → (client.got ≡ client.got) × (client.last ≡ client.last) × (client.in_history ≡ client.in_history) × (client.has ≡ client.has)
+  same_client _ = (refl, refl, refl, refl)
+
+  -- From `record_sent`.
+  pub record_sent_sends : (old new : Tracked) (id : FrameId) (frame newest : ℕ) (log : ℕ → Option ℕ → Type 0) (client : ClientSide)
+      → newest < frame → frame_of id ≡ frame → new.baseline ≡ old.baseline
+      → TakesPlace old new id frame
+      → WellNamed old
+      → WellNamed new × LinkStep (between (server_side old newest log) client)
+          (between (server_side new frame (with_update log old frame)) client)
+  record_sent_sends old new id frame newest log client later made same kept named =
+      (λ place sent found can. elim (kept place sent found) [
+          | inl is ↦ ap (λ it. it.frame) is ∙ sym made ∙ ap frame_of (sym (ap (λ it. it.«data») is))
+          | inr ((before, was), _) ↦ named before sent was can
+          ],
+        sends frame (later, refl, ap baseline_of same,
+          λ it (place, sent, found, can, at). elim (kept place sent found) [
+            | inl is ↦ inl (sym at ∙ ap (λ it. it.frame) is)
+            | inr ((before, was), apart) ↦ inr ((before, sent, was, can, at), λ shared. apart (ap (λ n. n % 64) at ∙ shared))
+            ],
+          λ _ _ was. was,
+          same_client client))
+
+  pub waits_for_no_more : (old new : Tracked) (newest : ℕ) (log : ℕ → Option ℕ → Type 0) (client : ClientSide)
+      → WaitsForNoMore old new → WellNamed old
+      → WellNamed new × LinkStep (between (server_side old newest log) client) (between (server_side new newest log) client)
+  waits_for_no_more old new newest log client (same, kept) named =
+      (λ place sent found can. let (before, was) = kept place sent found in named before sent was can,
+        stops_to_await (ap baseline_of same,
+          λ it (place, sent, found, can, at). let (before, was) = kept place sent found in (before, sent, was, can, at),
+          refl, refl, same_client client))
+
+  -- From `acknowledge`, whatever packet says that the client got the frame, as long as it did.
+  pub acknowledge_hears : (old new : Tracked) (frame newest : ℕ) (log : ℕ → Option ℕ → Type 0) (client : ClientSide)
+      → client.got frame → WaitsForNoMore old new ⊎ BasedOnHeard old new frame → WellNamed old
+      → WellNamed new × LinkStep (between (server_side old newest log) client) (between (server_side new newest log) client)
+  acknowledge_hears old new frame newest log client got (inl fewer) named =
+      waits_for_no_more old new newest log client fewer named
+  acknowledge_hears old new frame newest log client got (inr (heard, (at, was), is, can, based, kept)) named =
+      (λ place sent found can. let ((before, was_there), _) = kept place sent found in named before sent was_there can,
+        hears frame (got, (at, heard, was, can, is), ap baseline_of based ∙ ap Some (sym (named at heard was can) ∙ is),
+          λ it (place, sent, found, still, there).
+            let ((before, was_there), after) = kept place sent found in
+            ((before, sent, was_there, still, there), subst (λ n. frame < n) there after),
+          refl, refl, same_client client))
+
+  -- From `give_up_baseline` and `clear`. What is still in the list is waited for no more.
+  pub none_is_usable : (old new : Tracked) (newest : ℕ) (log : ℕ → Option ℕ → Type 0) (client : ClientSide)
+      → ((id : FrameId) → IsUsable new id → ⊥)
+      → WellNamed new × LinkStep (between (server_side old newest log) client) (between (server_side new newest log) client)
+  none_is_usable old new newest log client none =
+      (λ place sent found can. absurd (none sent.«data» (inr (place, sent, found, can, refl))),
+      gives_up (no_baseline new.baseline refl, λ _ (place, sent, found, can, _). none sent.«data» (inr (place, sent, found, can, refl)),
+        refl, refl, same_client client))
+    where
+      no_baseline : (it : Option FrameId) → new.baseline ≡ it → baseline_of new.baseline ≡ None
+      no_baseline None is = ap baseline_of is
+      no_baseline (Some id) is = absurd (none id (inl is))

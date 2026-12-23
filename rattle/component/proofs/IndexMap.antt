@@ -1,0 +1,100 @@
+-- A list of positions is a map from indices to them.
+from RattleGenerated.Prelude use ThisTarget
+mod IndexMap ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Some, [], cond, inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌∷◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from Rattle.storage.specs.Lemmas.Lists use eqb_apart, is_updated, past_the_end
+use Rattle.component.crate.needs as needs
+from Rattle.storage.specs.Lists use updated
+from Rattle.storage.specs.Sets use position_in, positions_in
+from Rattle.storage.types use NO_INDEX
+from native.List use get_elem?, replicate, set, take_of_length-le
+from std.Path use ap, fun_ext, sym, ◌∙◌
+
+padding_is_empty : (count index : ℕ) → position_in (get_elem? (replicate count NO_INDEX) index) ≡ None
+unfolding replicate
+padding_is_empty zero _ = refl
+padding_is_empty (suc _) zero = refl
+padding_is_empty (suc count) (suc index) = padding_is_empty count index
+
+positions_after_padding : (list : List ℕ) (count index : ℕ)
+    → positions_in (list ++ replicate count NO_INDEX) index ≡ positions_in list index
+positions_after_padding [] count index = padding_is_empty count index
+positions_after_padding (_ ∷ _) _ zero = refl
+positions_after_padding (_ ∷ rest) count (suc index) = positions_after_padding rest count index
+
+positions_after_set : (list : List ℕ) (index value : ℕ) → index < length list
+    → positions_in (set list index value) ≡ updated (positions_in list) index (position_in (Some value))
+positions_after_set list index value inside =
+    is_updated (positions_in list) (positions_in (set list index value)) index (position_in (Some value))
+      (ap position_in (at_set_same list index value inside))
+      (λ other apart. ap position_in (at_set_other list index other value apart))
+
+pub index_map-impl-IndexMap-get-returns {𝓁} : needs.index_map-impl-IndexMap-get-returns-goal {𝓁}
+index_map-impl-IndexMap-get-returns known =
+    let list = known.fields_of-self.positions in
+    sym (ap (λ it. it known.args.index) known.fields_of-self.is ∙ elim known.not-then-slot-len.branch [
+        | inl way ↦
+            ap position_in (past_the_end list known.args.index
+                (omega only (way.if-slot-len.is, known.slot.is, known.len.ensures.value)))
+        | inr way ↦
+            let found : get_elem? way.deref.result.now known.slot.result ≡ get_elem? list known.args.index =
+              λ i. get_elem? (way.deref.ensures.value i) (known.slot.is i) in
+            ap position_in (sym found ∙ way.element-value.is ∙ ap Some way.if-deref-ne4294967295.is)
+      ])
+
+pub index_map-impl-IndexMap-set-returns {𝓁} : needs.index_map-impl-IndexMap-set-returns-goal {𝓁}
+index_map-impl-IndexMap-set-returns known =
+    let list = known.fields_of-self.positions in
+    let grown = known.if-slot-len.self-positions in
+    let slot : known.slot.result ≡ known.args.index = known.slot.is in
+    let same : positions_in grown ≡ known.args.self.old = elim known.if-slot-len.branch [
+        | inl way ↦
+            ap positions_in (way.self-positions-is ∙ way.resize_with_copies.ensures.value)
+            ∙ ap (λ front. positions_in (front ++ replicate (known.slot.result + 1 - length list) NO_INDEX))
+                (take_of_length-le list (omega only (way.if-slot-len.is, known.len.ensures.value)))
+            ∙ fun_ext (positions_after_padding list (known.slot.result + 1 - length list))
+            ∙ sym known.fields_of-self.is
+        | inr way ↦ ap positions_in way.self-positions-is ∙ sym known.fields_of-self.is
+      ] in
+    let written : known.borrow-deref_mut.new ≡ set grown known.args.index known.args.position =
+      sym known.deref_mut.ensures.after ∙ known.end-value
+      ∙ λ i. set (known.deref_mut.ensures.before i) (slot i) known.args.position in
+    let inside : known.args.index < length grown =
+      omega only (at_bound known.deref_mut.result.old known.slot.result known.element-value.is, slot,
+        ap length known.deref_mut.ensures.before) in
+    known.end-self
+    ∙ ap positions_in written
+    ∙ positions_after_set grown known.args.index known.args.position inside
+    ∙ ap (λ is. updated (positions_in grown) known.args.index (cond is None (Some known.args.position)))
+        (eqb_apart known.args.position NO_INDEX (omega only known.requires))
+    ∙ ap (λ map. updated map known.args.index (Some known.args.position)) same
+
+pub index_map-impl-IndexMap-clear-returns {𝓁} : needs.index_map-impl-IndexMap-clear-returns-goal {𝓁}
+index_map-impl-IndexMap-clear-returns known =
+    let list = known.fields_of-self.positions in
+    known.end-self
+    ∙ elim known.if-slot-len.branch [
+        | inl way ↦
+            let written : way.borrow-deref_mut.new ≡ set list known.args.index NO_INDEX =
+              sym way.deref_mut.ensures.after ∙ way.end-value
+              ∙ λ i. set (way.deref_mut.ensures.before i) (known.slot.is i) NO_INDEX in
+            ap positions_in (way.self-positions-is ∙ written)
+            ∙ positions_after_set list known.args.index NO_INDEX
+                (omega only (way.if-slot-len.is, known.slot.is, known.len.ensures.value))
+        | inr way ↦
+            let nothing = past_the_end list known.args.index
+                  (omega only (way.if-slot-len.is, known.slot.is, known.len.ensures.value)) in
+            ap positions_in way.self-positions-is
+            ∙ is_updated (positions_in list) (positions_in list) known.args.index None (ap position_in nothing) (λ _ _. refl)
+      ]
+    ∙ ap (λ map. updated map known.args.index None) (sym known.fields_of-self.is)
+
+pub index_map-impl-IndexMap-clear_all-returns {𝓁} : needs.index_map-impl-IndexMap-clear_all-returns-goal {𝓁}
+index_map-impl-IndexMap-clear_all-returns known =
+    let filled : known.borrow-deref_mut.new ≡ replicate (length known.deref_mut.result.old) NO_INDEX =
+      sym known.deref_mut.ensures.after ∙ equal_copies _ known.deref_mut.result.new known.fill.ensures.value in
+    known.end-self ∙ ap positions_in filled ∙ fun_ext (padding_is_empty (length known.deref_mut.result.old))

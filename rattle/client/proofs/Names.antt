@@ -1,0 +1,953 @@
+-- Every name leads to an entity that has it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Names ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+use Rattle.client.crate.needs as needs
+from Rattle.client.specs use
+    Adds, AreVacant, Forgets, IsLeadTo, IsNamed, IsUnnamed, LocalsLead, OutlivedLead, WiresLead, filled_at, no_index,
+    unused_wire,
+    wire_at, wire_in
+from Rattle.client.types use names-Identity as Identity, names-LocalSlot as LocalSlot, names-Wire as Wire
+from Rattle.component.specs use Entity, is_some, wire_id_of
+from Rattle.component.specs.Lemmas.Padded use before_padding
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_bound, at_end, at_front, at_set, at_set_other, at_set_same, at_take, same_or_not
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
+from Rattle.std.specs.Collections.Hashed use Map, entries, lookup
+from native.List use get_elem?, get_elem?-eq-none, length-append, length-set, replicate, set, take, take_of_length-le
+from native.Bool use eqb
+from std.Bool use Bool
+from std.Path use Path, ap, subst, sym, ◌∙◌
+
+abbrev Identities : Type 0
+Identities = List (Option Identity)
+
+-- ---- Growing a list
+
+wire_in_padding : (count wire_id : ℕ) → wire_in (replicate count unused_wire) wire_id ≡ unused_wire
+unfolding replicate
+wire_in_padding zero _ = refl
+wire_in_padding (suc _) zero = refl
+wire_in_padding (suc count) (suc wire_id) = wire_in_padding count wire_id
+
+pub wire_after_padding : (wires : List Wire) (count wire_id : ℕ)
+    → wire_in (wires ++ replicate count unused_wire) wire_id ≡ wire_in wires wire_id
+wire_after_padding [] count wire_id = wire_in_padding count wire_id
+wire_after_padding (_ ∷ _) _ zero = refl
+wire_after_padding (_ ∷ rest) count (suc wire_id) = wire_after_padding rest count wire_id
+
+-- ---- What stays true when the identity at one index changes
+
+abbrev pub Absent : Identities → ℕ → Type 0
+Absent identities index = (who : Identity) → IsNamed identities index who → ⊥
+
+mod _ (old new : Identities) (changed : ℕ)
+    (keeps : (index : ℕ) (slot : Option Identity) → (index ≡ changed → ⊥) → get_elem? old index ≡ Some slot
+      → get_elem? new index ≡ Some slot) where
+  pub wires_lead : (wires : List Wire) → ((wire_id : ℕ) → (wire_in wires wire_id).index ≡ changed → ⊥)
+      → WiresLead old wires → WiresLead new wires
+  wires_lead wires none lead wire_id used =
+      let (who, named, has) = lead wire_id used in
+      (who, keeps (wire_in wires wire_id).index (Some who) (none wire_id) named, has)
+
+  pub outlived_lead : (outlived : Map ℕ ℕ) → ((id : ℕ) → lookup outlived (eqb id) ≡ Some changed → ⊥)
+      → OutlivedLead old outlived → OutlivedLead new outlived
+  outlived_lead outlived none lead id index found =
+      let (who, named, has) = lead id index found in
+      (who, keeps index (Some who) (λ same. none id (grind (found, same))) named, has)
+
+  pub locals_lead : (by_local : List LocalSlot)
+      → ((place : ℕ) (slot : LocalSlot) → get_elem? by_local place ≡ Some slot → slot.index ≡ changed → ⊥)
+      → LocalsLead old by_local → LocalsLead new by_local
+  locals_lead by_local none lead place slot found used =
+      let (named, has) = lead place slot found used in
+      (keeps slot.index _ (none place slot found) named, has)
+
+  pub still_vacant : (free : List ℕ) → ((place : ℕ) → get_elem? free place ≡ Some changed → ⊥)
+      → AreVacant old free → AreVacant new free
+  still_vacant free none vacant =
+      ((λ place index found.
+          keeps index None (λ same. none place (grind (found, same))) (vacant.0 place index found)),
+       vacant.1)
+
+-- ---- No name leads to an index that no entity has
+
+mod _ (identities : Identities) (index : ℕ) (absent : Absent identities index) where
+  pub no_wire : (wires : List Wire) → (index ≡ no_index → ⊥) → WiresLead identities wires
+      → (wire_id : ℕ) → (wire_in wires wire_id).index ≡ index → ⊥
+  no_wire wires few lead wire_id same =
+      let (who, named, _) = lead wire_id (λ none. few (sym same ∙ none)) in
+      absent who (subst (λ at. IsNamed identities at who) same named)
+
+  pub no_outlived : (outlived : Map ℕ ℕ) → OutlivedLead identities outlived
+      → (id : ℕ) → lookup outlived (eqb id) ≡ Some index → ⊥
+  no_outlived outlived lead id found = let (who, named, _) = lead id index found in absent who named
+
+  pub no_local_slot : (by_local : List LocalSlot) → (index ≡ no_index → ⊥) → LocalsLead identities by_local
+      → (place : ℕ) (slot : LocalSlot) → get_elem? by_local place ≡ Some slot → slot.index ≡ index → ⊥
+  no_local_slot by_local few lead place slot found same =
+      let (named, _) = lead place slot found (λ none. few (sym same ∙ none)) in
+      absent _ (subst (λ at. IsNamed identities at (record { id = slot.id; local = Some slot.entity })) same named)
+
+pub vacant_is_absent : (identities : Identities) (index : ℕ) → get_elem? identities index ≡ Some None
+    → Absent identities index
+vacant_is_absent identities index empty who named = absurd (grind (empty, named))
+
+pub end_is_absent : (identities : Identities) → Absent identities (length identities)
+end_is_absent identities who named = absurd (omega only (at_bound identities (length identities) named))
+
+pub set_keeps : (identities : Identities) (changed : ℕ) (value : Option Identity) (index : ℕ) (slot : Option Identity)
+    → (index ≡ changed → ⊥) → get_elem? identities index ≡ Some slot
+    → get_elem? (set identities changed value) index ≡ Some slot
+set_keeps identities changed value index slot apart found = at_set_other identities changed index value apart ∙ found
+
+pub push_keeps : (identities : Identities) (value : Option Identity) (index : ℕ) (slot : Option Identity)
+    → (index ≡ length identities → ⊥) → get_elem? identities index ≡ Some slot
+    → get_elem? (identities ++ [ value ]) index ≡ Some slot
+push_keeps identities value index slot _ found = at_front identities [ value ] index (at_bound identities index found) ∙ found
+
+-- ---- What `filled_at` finds
+
+pub is_named : (identities : Identities) (index : ℕ) (who : Identity) → filled_at identities index ≡ Some who
+    → IsNamed identities index who
+is_named identities index who found = go (get_elem? identities index) refl
+  where
+    go : (at : Option (Option Identity)) → get_elem? identities index ≡ at → get_elem? identities index ≡ Some (Some who)
+    go (Some slot) is = grind (found, is)
+    go None is = absurd (grind (found, is))
+
+pub filled_past : {A : Type 0} (places : List (Option A)) (index : ℕ) → length places ≤ index
+    → filled_at places index ≡ None
+filled_past places index past = let nothing = get_elem?-eq-none places past in grind (nothing)
+
+pub filled_set_other : {A : Type 0} (places : List (Option A)) (changed other : ℕ) (value : Option A)
+    → (other ≡ changed → ⊥) → filled_at (set places changed value) other ≡ filled_at places other
+filled_set_other places changed other value apart =
+    ap (λ at. elim at [ | Some place ↦ place | None ↦ None ]) (at_set_other places changed other value apart)
+
+pub filled_set_same : {A : Type 0} (places : List (Option A)) (changed : ℕ) (value : Option A)
+    → changed < length places → filled_at (set places changed value) changed ≡ value
+filled_set_same places changed value inside =
+    ap (λ at. elim at [ | Some place ↦ place | None ↦ None ]) (at_set_same places changed value inside)
+
+pub filled_push_other : {A : Type 0} (places : List (Option A)) (value : Option A) (other : ℕ)
+    → (other ≡ length places → ⊥) → filled_at (places ++ [ value ]) other ≡ filled_at places other
+filled_push_other places value other apart = elim cases [
+      | inl inside ↦
+          ap (λ at. elim at [ | Some place ↦ place | None ↦ None ]) (at_front places [ value ] other inside)
+      | inr past ↦
+          filled_past (places ++ [ value ]) other (omega only (past, length-append places [ value ]))
+          ∙ sym (filled_past places other (omega only (past)))
+      ]
+  where
+    cases : (other < length places) ⊎ (length places + 1 ≤ other)
+    cases = omega only (apart)
+
+pub filled_push_same : {A : Type 0} (places : List (Option A)) (value : Option A)
+    → filled_at (places ++ [ value ]) (length places) ≡ value
+filled_push_same places value =
+    ap (λ at. elim at [ | Some place ↦ place | None ↦ None ]) (at_end places value)
+
+-- ---- When an entity gets another local entity, or none
+
+pub same_who : (identities : Identities) (index : ℕ) (one other : Identity) → IsNamed identities index one
+    → IsNamed identities index other → one ≡ other
+same_who identities index one other is is' = grind (is, is')
+
+mod _ (identities : Identities) (index : ℕ) (who : Identity) (local : Option Entity)
+    (named : IsNamed identities index who) where
+  abbrev pub relocated : Identities
+  relocated = set identities index (Some (record { id = who.id; local = local }))
+
+  pub now_named : IsNamed relocated index (record { id = who.id; local = local })
+  now_named = at_set_same identities index _ (at_bound identities index named)
+
+  pub wires_still_lead : (wires : List Wire) → WiresLead identities wires → WiresLead relocated wires
+  wires_still_lead wires lead wire_id used =
+      let (it, is, has) = lead wire_id used in
+      elim (same_or_not (wire_in wires wire_id).index index) [
+        | inl same ↦
+            let here = subst (λ at. IsNamed identities at it) same is in
+            (record { id = who.id; local = local }, subst (λ at. IsNamed relocated at _) (sym same) now_named,
+              ap (λ x. wire_id_of x.id) (same_who identities index who it named here) ∙ has)
+        | inr apart ↦ (it, set_keeps identities index _ _ (Some it) apart is, has)
+        ]
+
+  pub outlived_still_lead : (outlived : Map ℕ ℕ) → OutlivedLead identities outlived → OutlivedLead relocated outlived
+  outlived_still_lead outlived lead id at found =
+      let (it, is, has) = lead id at found in
+      elim (same_or_not at index) [
+        | inl same ↦
+            let here = subst (λ at. IsNamed identities at it) same is in
+            (record { id = who.id; local = local }, subst (λ at. IsNamed relocated at _) (sym same) now_named,
+              ap (λ x. x.id) (same_who identities index who it named here) ∙ has)
+        | inr apart ↦ (it, set_keeps identities index _ at (Some it) apart is, has)
+        ]
+
+  pub vacant_as_before : (free : List ℕ) → AreVacant identities free → AreVacant relocated free
+  vacant_as_before free vacant =
+      still_vacant identities relocated index (set_keeps identities index _) free
+        (λ place found. absurd (grind (vacant.0 place index found, named))) vacant
+
+-- ---- The free indices
+
+pub from_take : {A : Type 0} (list : List A) (count place : ℕ) {x : A} → get_elem? (take count list) place ≡ Some x
+    → (place < count) × (get_elem? list place ≡ Some x)
+from_take _ zero _ found = absurd (grind (found))
+from_take [] (suc _) _ found = absurd (grind (found))
+from_take (_ ∷ _) (suc _) zero found = (omega, found)
+from_take (_ ∷ rest) (suc count) (suc place) found =
+    let (below, there) = from_take rest count place found in (omega only (below), there)
+
+pub fewer_vacant : (identities : Identities) (free : List ℕ) (count : ℕ) → AreVacant identities free
+    → AreVacant identities (take count free)
+fewer_vacant identities free count vacant =
+    ((λ place index found. vacant.0 place index (from_take free count place found).1),
+     λ one other index at_one at_other.
+       vacant.1 one other index (from_take free count one at_one).1 (from_take free count other at_other).1)
+
+pub not_free_twice : (identities : Identities) (free : List ℕ) (last index : ℕ) → AreVacant identities free
+    → get_elem? free last ≡ Some index → (place : ℕ) → get_elem? (take last free) place ≡ Some index → ⊥
+not_free_twice identities free last index vacant is place found =
+    let (below, there) = from_take free last place found in
+    absurd (omega only (below, vacant.1 place last index there is))
+
+pub one_more_vacant : (identities : Identities) (free : List ℕ) (index : ℕ) → AreVacant identities free
+    → get_elem? identities index ≡ Some None → ((place : ℕ) → get_elem? free place ≡ Some index → ⊥)
+    → AreVacant identities (free ++ [ index ])
+one_more_vacant identities free index vacant empty fresh = (each, apart)
+  where
+    split : (place it : ℕ) → get_elem? (free ++ [ index ]) place ≡ Some it
+        → (get_elem? free place ≡ Some it) ⊎ ((place ≡ length free) × (it ≡ index))
+    split place it found =
+        let below = at_bound (free ++ [ index ]) place found in
+        let cases : (place < length free) ⊎ (place ≡ length free) =
+              omega only (below, length-append free [ index ]) in
+        elim cases [
+          | inl front ↦ inl (sym (at_front free [ index ] place front) ∙ found)
+          | inr last ↦ inr (last, grind (found, last, at_end free index))
+          ]
+
+    each : (place it : ℕ) → get_elem? (free ++ [ index ]) place ≡ Some it → get_elem? identities it ≡ Some None
+    each place it found = elim (split place it found) [
+      | inl old ↦ vacant.0 place it old
+      | inr (_, is) ↦ ap (get_elem? identities) is ∙ empty
+      ]
+
+    apart : (one other it : ℕ) → get_elem? (free ++ [ index ]) one ≡ Some it
+        → get_elem? (free ++ [ index ]) other ≡ Some it → one ≡ other
+    apart one other it at_one at_other = elim (split one it at_one) [
+      | inl old ↦ elim (split other it at_other) [
+          | inl old' ↦ vacant.1 one other it old old'
+          | inr (_, is) ↦ absurd (fresh one (old ∙ ap Some is))
+          ]
+      | inr (last, is) ↦ elim (split other it at_other) [
+          | inl old' ↦ absurd (fresh other (old' ∙ ap Some is))
+          | inr (last', _) ↦ last ∙ sym last'
+          ]
+      ]
+
+-- ---- Setting a wire's entry
+
+mod _ (old grown new : List Wire) (wire_id : ℕ) (wire : Wire)
+    (same : (other : ℕ) → wire_in grown other ≡ wire_in old other) (inside : wire_id < length grown)
+    (is : new ≡ set grown wire_id wire) where
+  pub wire_set : wire_in new wire_id ≡ wire
+  wire_set =
+      let at = ap (λ it. get_elem? it wire_id) is ∙ at_set_same grown wire_id wire inside in
+      ap (λ found. elim found [ | Some it ↦ it | None ↦ unused_wire ]) at
+
+  pub other_wire : (other : ℕ) → (other ≡ wire_id → ⊥) → wire_in new other ≡ wire_in old other
+  other_wire other apart =
+      let at = ap (λ it. get_elem? it other) is ∙ at_set_other grown wire_id other wire apart in
+      ap (λ found. elim found [ | Some it ↦ it | None ↦ unused_wire ]) at ∙ same other
+
+  pub set_wires_lead : (identities : Identities) → WiresLead identities old → IsLeadTo identities wire_id wire
+      → WiresLead identities new
+  set_wires_lead identities lead leads other = elim (same_or_not other wire_id) [
+      | inl here ↦
+          subst (λ at. IsLeadTo identities at (wire_in new at)) (sym here)
+            (subst (IsLeadTo identities wire_id) (sym wire_set) leads)
+      | inr apart ↦ subst (IsLeadTo identities other) (sym (other_wire other apart)) (lead other)
+      ]
+
+pub grown_wires : (wires grown : List Wire) (count more : ℕ) (value : Wire) → value ≡ unused_wire → length wires ≤ count
+    → grown ≡ take count wires ++ replicate more value → (other : ℕ) → wire_in grown other ≡ wire_in wires other
+grown_wires wires grown count more value unused past is other =
+    ap (λ it. wire_in it other) is
+    ∙ ap (λ front. wire_in (front ++ replicate more value) other) (take_of_length-le wires past)
+    ∙ ap (λ it. wire_in (wires ++ replicate more it) other) unused
+    ∙ wire_after_padding wires more other
+
+-- ---- Entries that are assigned in the map
+
+pub lookup_alike : (map : Map ℕ ℕ) (one other : ℕ → Bool) → ((id : ℕ) → one id ≡ other id)
+    → lookup map one ≡ lookup map other
+lookup_alike [] _ _ _ = refl
+lookup_alike (entry ∷ rest) one other alike =
+    ap (λ it. cond it (Some entry.1) (lookup rest one)) (alike entry.0)
+    ∙ ap (cond (other entry.0) (Some entry.1)) (lookup_alike rest one other alike)
+
+-- What the map's contract says, with the equality that the key's type derives.
+pub assigns_plainly : (eq : ℕ → ℕ → Bool) → ((one other : ℕ) → eq one other ≡ eqb one other)
+    → (old new : Map ℕ ℕ) (key : ℕ) (value : Option ℕ)
+    → ((id : ℕ) → lookup new (eq id) ≡ cond (eq key id) value (lookup old (eq id)))
+    → (id : ℕ) → lookup new (eqb id) ≡ cond (eqb key id) value (lookup old (eqb id))
+assigns_plainly eq is_eqb old new key value assigns id =
+    sym (lookup_alike new (eq id) (eqb id) (is_eqb id)) ∙ assigns id
+    ∙ ap (λ it. cond it value (lookup old (eq id))) (is_eqb key id)
+    ∙ ap (cond (eqb key id) value) (lookup_alike old (eq id) (eqb id) (is_eqb id))
+
+mod _ (identities : Identities) (old new : Map ℕ ℕ) (key : ℕ) (value : Option ℕ) (test : ℕ → Bool)
+    (only_key : (id : ℕ) → test id ≡ true → id ≡ key)
+    (assigns : (id : ℕ) → lookup new (eqb id) ≡ cond (test id) value (lookup old (eqb id))) where
+  pub was_there : (id index : ℕ) → lookup new (eqb id) ≡ Some index
+      → ((id ≡ key) × (value ≡ Some index)) ⊎ ((test id ≡ false) × (lookup old (eqb id) ≡ Some index))
+  was_there id index found = go (test id) refl
+    where
+      go : (it : Bool) → test id ≡ it
+          → ((id ≡ key) × (value ≡ Some index)) ⊎ ((test id ≡ false) × (lookup old (eqb id) ≡ Some index))
+      go true is = inl (only_key id is, grind (assigns id, is, found))
+      go false is = inr (is, grind (assigns id, is, found))
+
+  pub assigned_lead : OutlivedLead identities old
+      → ((index : ℕ) → value ≡ Some index → (who : Identity) × IsNamed identities index who × (who.id ≡ key))
+      → OutlivedLead identities new
+  assigned_lead lead given id index found = elim (was_there id index found) [
+      | inl (same, is) ↦ let (who, named, has) = given index is in (who, named, has ∙ sym same)
+      | inr (_, before) ↦ lead id index before
+      ]
+
+-- An index with an identity isn't the one that stands for none.
+pub is_an_index : (identities : Identities) (index : ℕ) (slot : Option Identity) → length identities ≤ no_index
+    → get_elem? identities index ≡ Some slot → index ≡ no_index → ⊥
+is_an_index identities index slot few found same = absurd (omega only (at_bound identities index found, few, same))
+
+pub same_there : (old new : Identities) (index : ℕ) (one other : Identity) (value : Option Identity)
+    → get_elem? old index ≡ Some (Some one) → value ≡ Some other → new ≡ set old index value
+    → (at : ℕ) → is_some (filled_at new at) ≡ is_some (filled_at old at)
+same_there old new index one other value named is written at = elim (same_or_not at index) [
+      | inl here ↦
+          let after : filled_at new at ≡ Some other =
+                ap (filled_at new) here ∙ ap (λ it. filled_at it index) written
+                ∙ filled_set_same old index value (at_bound old index named) ∙ is in
+          let before : filled_at old at ≡ Some one = ap (filled_at old) here ∙ grind (named) in
+          ap is_some after ∙ sym (ap is_some before)
+      | inr apart ↦ ap is_some (ap (λ it. filled_at it at) written ∙ filled_set_other old index at value apart)
+      ]
+
+-- ---- The functions of `Names`
+
+pub names-impl-Names-identity-returns {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-identity-returns-goal {𝓁}
+names-impl-Names-identity-returns known =
+    let ids = known.args.self.now.identities in
+    elim known.if-index-len.branch [
+      | inl way ↦ grind (with_elements, way.value-is, way.element-value.is, way.deref.ensures.value, known.index.is)
+      | inr way ↦
+          way.value-is
+          ∙ sym (filled_past ids known.args.index (omega only (way.if-index-len.is, known.index.is, known.len.ensures.value)))
+      ]
+
+pub names-impl-Names-wire-returns {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-wire-returns-goal {𝓁}
+names-impl-Names-wire-returns known =
+    let wires = known.args.self.now.wires in
+    elim known.if-wire_id-len.branch [
+      | inl way ↦ grind (with_elements, way.value-is, way.element-value.is, way.deref.ensures.value)
+      | inr way ↦
+          let nothing : get_elem? wires known.args.wire_id ≡ None =
+                get_elem?-eq-none wires (omega only (way.if-wire_id-len.is, known.len.ensures.value)) in
+          grind (nothing, way.value-is, way.unused.ensures.value)
+      ]
+
+
+pub names-impl-Names-local_slot-returns-then-place-len-clause-none {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-local_slot-returns-then-place-len-clause-none-goal {𝓁}
+names-impl-Names-local_slot-returns-then-place-len-clause-none known _ slot found _ _ =
+    let by_local = known.args.self.now.by_local in
+    let nothing : get_elem? by_local known.args.entity.index ≡ None =
+          get_elem?-eq-none by_local
+            (omega only (known.if-place-len.is, known.place.is, known.index.ensures.value, known.len.ensures.value)) in
+    absurd (grind (nothing, found))
+
+pub names-impl-Names-take_vacant-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-take_vacant-invariant_of-self-goal {𝓁}
+names-impl-Names-take_vacant-invariant_of-self known =
+    let before = known.ranges.self-invariant in
+    record {
+      few = before.few;
+      vacant = subst (AreVacant known.args.self.old.identities) (sym known.pop.ensures.rest)
+        (fewer_vacant known.args.self.old.identities known.args.self.old.free _ before.vacant);
+      wired = before.wired;
+      outliving = before.outliving;
+      shown = before.shown;
+    }
+
+pub names-impl-Names-take_vacant-returns-in-Some-clause-taken {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-take_vacant-returns-in-Some-clause-taken-goal {𝓁}
+names-impl-Names-take_vacant-returns-in-Some-clause-taken known index is =
+    let old = known.args.self.old in
+    let same : known.in-Some.field-0 ≡ index = grind (is) in
+    let last : get_elem? old.free (length old.free - 1) ≡ Some index =
+          sym known.pop.ensures.last ∙ known.in-Some.is ∙ is in
+    let vacant = known.ranges.self-invariant.vacant in
+    let empty = vacant.0 _ index last in
+    let kept : known.args.self.new.identities ≡ old.identities = ap (λ it. it.identities) known.end-self in
+    (ap (λ ids. get_elem? ids index) kept ∙ empty,
+     (λ place found. not_free_twice old.identities old.free _ index vacant last place
+       (sym (ap (λ it. get_elem? it.free place) known.end-self ∙ ap (λ it. get_elem? it place) known.pop.ensures.rest)
+         ∙ found)),
+     grind (empty),
+     (λ other _. ap (λ ids. filled_at ids other) kept),
+     inl (at_bound old.identities index empty, ap length kept))
+
+pub names-impl-Names-take_vacant-invariant_of-self-2 {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-take_vacant-invariant_of-self-2-goal {𝓁}
+names-impl-Names-take_vacant-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let before = known.ranges.self-invariant in
+    let pushed = known.push.ensures.value in
+    let few : length old.identities ≡ no_index → ⊥ =
+          λ full. absurd (omega only (full, known.if-index.is, known.len-index.ensures.value)) in
+    let gone = length old.identities in
+    let keeps = push_keeps old.identities None in
+    let absent = end_is_absent old.identities in
+    let vacant = fewer_vacant old.identities old.free (length old.free - 1) before.vacant in
+    let not_free = λ (place : ℕ) (found : get_elem? (take (length old.free - 1) old.free) place ≡ Some gone).
+          absurd (omega only (at_bound old.identities gone (vacant.0 place gone found))) in
+    record {
+      few = grind (pushed, length-append old.identities [ None ], known.if-index.is, known.len-index.ensures.value);
+      vacant = subst (λ ids. AreVacant ids known.borrow-pop.new) (sym pushed)
+        (subst (AreVacant (old.identities ++ [ None ])) (sym known.pop.ensures.rest)
+          (still_vacant old.identities _ gone keeps _ not_free vacant));
+      wired = subst (λ ids. WiresLead ids old.wires) (sym pushed)
+        (wires_lead old.identities _ gone keeps old.wires (no_wire old.identities gone absent old.wires few before.wired)
+          before.wired);
+      outliving = subst (λ ids. OutlivedLead ids old.outlived) (sym pushed)
+        (outlived_lead old.identities _ gone keeps old.outlived
+          (no_outlived old.identities gone absent old.outlived before.outliving) before.outliving);
+      shown = subst (λ ids. LocalsLead ids old.by_local) (sym pushed)
+        (locals_lead old.identities _ gone keeps old.by_local
+          (no_local_slot old.identities gone absent old.by_local few before.shown) before.shown);
+    }
+
+pub names-impl-Names-take_vacant-returns-clause-taken {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-take_vacant-returns-clause-taken-goal {𝓁}
+names-impl-Names-take_vacant-returns-clause-taken known index is =
+    let old = known.args.self.old in
+    let at : index ≡ length old.identities = grind (is, known.len-index.ensures.value) in
+    let pushed : known.args.self.new.identities ≡ old.identities ++ [ None ] =
+          ap (λ it. it.identities) known.end-self ∙ known.push.ensures.value in
+    let none_free : length old.free ≡ 0 = known.pop.ensures.some known.in-None.is in
+    (ap (get_elem? known.args.self.new.identities) at ∙ ap (λ ids. get_elem? ids (length old.identities)) pushed
+       ∙ at_end old.identities None,
+     (λ place found.
+       let there = sym (ap (λ it. get_elem? it.free place) known.end-self
+             ∙ ap (λ it. get_elem? it place) known.pop.ensures.rest) ∙ found in
+       absurd (omega only (at_bound old.free place (from_take old.free _ place there).1, none_free))),
+     filled_past old.identities index (omega only (at)),
+     (λ other apart. ap (λ ids. filled_at ids other) pushed
+       ∙ filled_push_other old.identities None other (λ last. apart (last ∙ sym at))),
+     inr (at, ap length pushed ∙ length-append old.identities [ None ]))
+
+pub names-make_room_for_wire-returns-clause-same {𝓁} : needs.names-make_room_for_wire-returns-clause-same-goal {𝓁}
+names-make_room_for_wire-returns-clause-same known other =
+    elim known.if-wire_id-len.branch [
+      | inl way ↦
+          grown_wires known.args.wires.old known.args.wires.new (known.args.wire_id + 1)
+            (known.args.wire_id + 1 - length known.args.wires.old) way.unused.result way.unused.ensures.value
+            (omega only (way.if-wire_id-len.is, known.len.ensures.value)) way.resize_with_copies.ensures.value other
+      | inr way ↦ ap (λ it. wire_in it other) way.end-wires
+      ]
+
+pub names-make_room_for_local-returns-clause-same {𝓁} : needs.names-make_room_for_local-returns-clause-same-goal {𝓁}
+names-make_room_for_local-returns-clause-same known place slot found used =
+    elim known.if-place-len.branch [
+      | inl way ↦
+          let old = known.args.by_local.old in
+          let front : take (known.args.place + 1) old ≡ old =
+                take_of_length-le old (omega only (way.if-place-len.is, known.len.ensures.value)) in
+          let there = ap (λ it. get_elem? it place)
+                (sym (ap (λ it. it ++ replicate (known.args.place + 1 - length old) way.no_local.result) front)
+                 ∙ sym way.resize_with_copies.ensures.value) ∙ found in
+          elim (before_padding old (known.args.place + 1 - length old) place way.no_local.result there) [
+            | inl before ↦ before
+            | inr is ↦ absurd (used (ap (λ it. it.index) is ∙ way.no_local.ensures.value))
+            ]
+      | inr way ↦ sym (ap (λ it. get_elem? it place) way.end-by_local) ∙ found
+      ]
+
+pub names-impl-Names-find-returns-clause-leads {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-find-returns-clause-leads-goal {𝓁}
+names-impl-Names-find-returns-clause-leads known index is =
+    let names = known.args.self.now in
+    let looked_up : lookup names.outlived (eqb known.args.id) ≡ Some index =
+          grind (is, known.copied.ensures.value, known.get.ensures.value) in
+    let (who, named, has) = known.ranges.self-invariant.outliving known.args.id index looked_up in
+    (who, grind (named), has)
+
+pub names-impl-Names-set_wire-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-set_wire-invariant_of-self-goal {𝓁}
+names-impl-Names-set_wire-invariant_of-self known =
+    let written : known.borrow-deref_mut.new ≡ set known.borrow-make_room_for_wire.new known.args.wire_id known.args.wire =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it known.args.wire_id known.args.wire) known.deref_mut.ensures.before in
+    let same = known.make_room_for_wire.ensures.same in
+    let room = known.make_room_for_wire.ensures.room in
+    let before = known.ranges.self-invariant in
+    record {
+      few = before.few;
+      vacant = before.vacant;
+      wired = set_wires_lead _ _ _ known.args.wire_id known.args.wire same room written known.args.self.old.identities
+        before.wired known.requires;
+      outliving = before.outliving;
+      shown = before.shown;
+    }
+
+pub names-impl-Names-set_wire-returns-clause-wires {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-set_wire-returns-clause-wires-goal {𝓁}
+names-impl-Names-set_wire-returns-clause-wires known =
+    let written : known.borrow-deref_mut.new ≡ set known.borrow-make_room_for_wire.new known.args.wire_id known.args.wire =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it known.args.wire_id known.args.wire) known.deref_mut.ensures.before in
+    let same = known.make_room_for_wire.ensures.same in
+    let room = known.make_room_for_wire.ensures.room in
+    ap (λ it. wire_in it.wires known.args.wire_id) known.end-self
+    ∙ wire_set known.args.self.old.wires _ _ known.args.wire_id known.args.wire same room written
+
+pub names-impl-Names-set_wire-returns-clause-others {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-set_wire-returns-clause-others-goal {𝓁}
+names-impl-Names-set_wire-returns-clause-others known other apart =
+    let written : known.borrow-deref_mut.new ≡ set known.borrow-make_room_for_wire.new known.args.wire_id known.args.wire =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it known.args.wire_id known.args.wire) known.deref_mut.ensures.before in
+    let same = known.make_room_for_wire.ensures.same in
+    let room = known.make_room_for_wire.ensures.room in
+    ap (λ it. wire_in it.wires other) known.end-self
+    ∙ other_wire _ _ _ known.args.wire_id known.args.wire same room written other apart
+
+pub names-impl-Names-add-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-add-invariant_of-self-goal {𝓁}
+names-impl-Names-add-invariant_of-self known =
+    let mid = known.borrow-take_vacant.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take_vacant-index.ensures.taken index known.in_ok-index.is in
+    let value : Option Identity = Some (record { id = known.args.id; local = None }) in
+    let written : known.borrow-deref_mut.new ≡ set mid.identities index value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index value) known.deref_mut.ensures.before in
+    let before = known.ranges-returned-self.self-invariant in
+    let absent = vacant_is_absent mid.identities index taken.0 in
+    let few = is_an_index mid.identities index None before.few taken.0 in
+    let keeps = set_keeps mid.identities index value in
+    record {
+      few = grind (written, length-set mid.identities index value, before.few);
+      vacant = subst (λ ids. AreVacant ids mid.free) (sym written)
+        (still_vacant mid.identities _ index keeps mid.free taken.1 before.vacant);
+      wired = subst (λ ids. WiresLead ids mid.wires) (sym written)
+        (wires_lead mid.identities _ index keeps mid.wires (no_wire mid.identities index absent mid.wires few before.wired)
+          before.wired);
+      outliving = subst (λ ids. OutlivedLead ids mid.outlived) (sym written)
+        (outlived_lead mid.identities _ index keeps mid.outlived
+          (no_outlived mid.identities index absent mid.outlived before.outliving) before.outliving);
+      shown = subst (λ ids. LocalsLead ids mid.by_local) (sym written)
+        (locals_lead mid.identities _ index keeps mid.by_local
+          (no_local_slot mid.identities index absent mid.by_local few before.shown) before.shown);
+    }
+
+pub names-impl-Names-add-set_wire-requires {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-add-set_wire-requires-goal {𝓁}
+names-impl-Names-add-set_wire-requires known _ =
+    let mid = known.borrow-take_vacant.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take_vacant-index.ensures.taken index known.in_ok-index.is in
+    let value : Option Identity = Some (record { id = known.args.id; local = None }) in
+    let written : known.borrow-deref_mut.new ≡ set mid.identities index value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index value) known.deref_mut.ensures.before in
+    (record { id = known.args.id; local = None },
+     ap (λ it. get_elem? it index) written
+       ∙ at_set_same mid.identities index value (at_bound mid.identities index taken.0),
+     sym known.wire_id-2.ensures.value)
+
+pub names-impl-Names-add-returns-clause-added {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-add-returns-clause-added-goal {𝓁}
+names-impl-Names-add-returns-clause-added known given is =
+    let mid = known.borrow-take_vacant.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take_vacant-index.ensures.taken index known.in_ok-index.is in
+    let value : Option Identity = Some (record { id = known.args.id; local = None }) in
+    let written : known.borrow-deref_mut.new ≡ set mid.identities index value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index value) known.deref_mut.ensures.before in
+    let same : index ≡ given = grind (is) in
+    let ids : known.args.self.new.identities ≡ set mid.identities index value =
+          ap (λ it. it.identities) known.end-self ∙ known.set_wire.ensures.rest.0 ∙ written in
+    let inside = at_bound mid.identities index taken.0 in
+    let (_, _, none, others, new_index) = taken in
+    let longer = ap length ids ∙ length-set mid.identities index value in
+    subst (λ at. Adds known.args.self.old known.args.self.new at known.args.id) same
+      (none,
+       ap (λ it. filled_at it index) ids ∙ filled_set_same mid.identities index value inside,
+       (λ other apart. ap (λ it. filled_at it other) ids ∙ filled_set_other mid.identities index other value apart
+         ∙ others other apart),
+       elim new_index [ | inl (below, len) ↦ inl (below, longer ∙ len) | inr (last, len) ↦ inr (last, longer ∙ len) ])
+
+nothing_in : (outlived : Map ℕ ℕ) (key : ℕ) → length (entries outlived) ≡ 0 → Forgets key outlived outlived
+nothing_in [] key _ id = elim (eqb key id) as (λ it. Path (Option ℕ) None (cond it None None)) [ true ↦ refl | false ↦ refl ]
+nothing_in (_ ∷ _) _ none _ = absurd (omega only none)
+
+pub names-forget_outlived-returns {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-forget_outlived-returns-goal {𝓁}
+names-forget_outlived-returns known = elim known.if-not-is_empty.branch [
+    | inl way ↦ assigns_plainly _ (λ one other. grind) known.args.outlived.old known.args.outlived.new known.args.id None
+        (way.remove.ensures.value default_hasher).1.lookups
+    | inr way ↦
+        subst (Forgets known.args.id known.args.outlived.old) (sym way.end-outlived)
+          (nothing_in known.args.outlived.old known.args.id
+            (sym (known.is_empty.ensures.entries default_hasher)
+              ∙ grind only (known.is_empty.ensures.size, way.if-not-is_empty.is)))
+    ]
+
+pub names-impl-Names-remove-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-remove-invariant_of-self-goal {𝓁}
+names-impl-Names-remove-invariant_of-self known =
+    let before = known.args.self.old in
+    let cleared = known.borrow-clear_local.new in
+    let index = known.args.index in
+    let (no_local, _, others, _, _, _, _, now) = known.clear_local.ensures.value in
+    let found = now known.in-Some.field-0 (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let mid = known.if-index-index.self in
+    let ids : mid.identities ≡ cleared.identities = elim known.if-index-index.branch [
+          | inl way ↦ ap (λ it. it.identities) way.self-is ∙ way.set_wire.ensures.rest.0
+          | inr way ↦ ap (λ it. it.identities) way.self-is
+          ] in
+    let written : known.borrow-deref_mut.new ≡ set mid.identities index None =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index None) known.deref_mut.ensures.before in
+    let bare : Identity = record { id = known.in-Some.field-0.id; local = None } in
+    let named : IsNamed mid.identities index bare =
+          is_named mid.identities index bare (ap (λ it. filled_at it index) ids ∙ found) in
+    let inv = known.ranges-if-index-index.self-invariant in
+    let few = is_an_index mid.identities index (Some bare) inv.few named in
+    let keeps = set_keeps mid.identities index None in
+    let key = known.in-Some.field-0.id in
+    let lookups = known.forget_outlived.ensures.value in
+    let test : ℕ → Bool = λ id. eqb key id in
+    let only_key : (id : ℕ) → test id ≡ true → id ≡ key = λ id is. grind (is) in
+    let here : (index ≡ no_index → ⊥) × ((who : Identity) → IsNamed mid.identities index who → who ≡ bare) =
+          (few, λ who is. same_who mid.identities index who bare is named) in
+    let no_wire_leads : (wire_id : ℕ) → (wire_in mid.wires wire_id).index ≡ index → ⊥ = λ wire_id same.
+          let (who, is, has) = inv.wired wire_id (λ none. few (sym same ∙ none)) in
+          let its : wire_id ≡ known.wire_id.result =
+                sym has ∙ ap (λ it. wire_id_of it.id) (here.1 who (subst (λ at. IsNamed mid.identities at who) same is))
+                ∙ sym known.wire_id.ensures.value in
+          elim known.if-index-index.branch [
+            | inl way ↦
+                let at = ap (λ it. (wire_at it wire_id).index) way.self-is
+                      ∙ ap (λ it. (wire_at way.borrow-set_wire.new it).index)
+                          (its ∙ known.wire_id.ensures.value ∙ sym way.wire_id-then-index-index.ensures.value)
+                      ∙ ap (λ it. it.index) way.set_wire.ensures.wires in
+                few (sym same ∙ at)
+            | inr way ↦
+                way.if-index-index.is
+                  (ap (λ it. it.index) known.wire-wire.ensures.value ∙ ap (λ it. (wire_at cleared it).index) (sym its)
+                    ∙ ap (λ it. (wire_at it wire_id).index) (sym way.self-is) ∙ same)
+            ] in
+    let not_free : (place : ℕ) → get_elem? mid.free place ≡ Some index → ⊥ = λ place found.
+          absurd (grind (inv.vacant.0 place index found, named)) in
+    let no_local_leads : (place : ℕ) (slot : LocalSlot) → get_elem? mid.by_local place ≡ Some slot → slot.index ≡ index → ⊥ =
+          λ place slot found same.
+            let (is, _) = inv.shown place slot found (λ none. few (sym same ∙ none)) in
+            let who = here.1 _ (subst (λ at. IsNamed mid.identities at (record { id = slot.id; local = Some slot.entity })) same is) in
+            absurd (grind (ap (λ it. it.local) who)) in
+    let none_outlived : (id : ℕ) → lookup known.borrow-forget_outlived.new (eqb id) ≡ Some index → ⊥ = λ id found.
+          elim (was_there mid.identities mid.outlived known.borrow-forget_outlived.new key None test only_key lookups id index
+              found) [
+            | inl (_, never) ↦ absurd (grind (never))
+            | inr (other, before) ↦
+                let (who, is, has) = inv.outliving id index before in
+                absurd (grind (other, sym has ∙ ap (λ it. it.id) (here.1 who is)))
+            ] in
+    record {
+      few = grind (written, length-set mid.identities index None, inv.few);
+      vacant = subst (λ ids. AreVacant ids known.borrow-push.new) (sym written)
+        (subst (AreVacant (set mid.identities index None)) (sym known.push.ensures.value)
+          (one_more_vacant (set mid.identities index None) mid.free index
+            (still_vacant mid.identities _ index keeps mid.free not_free inv.vacant)
+            (at_set_same mid.identities index None (at_bound mid.identities index named)) not_free));
+      wired = subst (λ ids. WiresLead ids mid.wires) (sym written)
+        (wires_lead mid.identities _ index keeps mid.wires no_wire_leads inv.wired);
+      outliving = subst (λ ids. OutlivedLead ids known.borrow-forget_outlived.new) (sym written)
+        (outlived_lead mid.identities _ index keeps known.borrow-forget_outlived.new none_outlived
+          (assigned_lead mid.identities mid.outlived known.borrow-forget_outlived.new key None test only_key lookups
+            inv.outliving (λ _ never. absurd (grind (never)))));
+      shown = subst (λ ids. LocalsLead ids mid.by_local) (sym written)
+        (locals_lead mid.identities _ index keeps mid.by_local no_local_leads inv.shown);
+    }
+
+pub names-impl-Names-remove-returns-clause-gone {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-remove-returns-clause-gone-goal {𝓁}
+names-impl-Names-remove-returns-clause-gone known =
+    let before = known.args.self.old in
+    let cleared = known.borrow-clear_local.new in
+    let index = known.args.index in
+    let (no_local, _, others, _, _, _, _, now) = known.clear_local.ensures.value in
+    let found = now known.in-Some.field-0 (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let mid = known.if-index-index.self in
+    let ids : mid.identities ≡ cleared.identities = elim known.if-index-index.branch [
+          | inl way ↦ ap (λ it. it.identities) way.self-is ∙ way.set_wire.ensures.rest.0
+          | inr way ↦ ap (λ it. it.identities) way.self-is
+          ] in
+    let written : known.borrow-deref_mut.new ≡ set mid.identities index None =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index None) known.deref_mut.ensures.before in
+    let bare : Identity = record { id = known.in-Some.field-0.id; local = None } in
+    let named : IsNamed mid.identities index bare =
+          is_named mid.identities index bare (ap (λ it. filled_at it index) ids ∙ found) in
+    ap (λ it. filled_at it.identities index) known.end-self ∙ ap (λ it. filled_at it index) written
+    ∙ filled_set_same mid.identities index None (at_bound mid.identities index named)
+
+pub names-impl-Names-remove-returns-clause-others {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-remove-returns-clause-others-goal {𝓁}
+names-impl-Names-remove-returns-clause-others known other apart =
+    let before = known.args.self.old in
+    let cleared = known.borrow-clear_local.new in
+    let index = known.args.index in
+    let (no_local, _, others, _, _, _, _, now) = known.clear_local.ensures.value in
+    let found = now known.in-Some.field-0 (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let mid = known.if-index-index.self in
+    let ids : mid.identities ≡ cleared.identities = elim known.if-index-index.branch [
+          | inl way ↦ ap (λ it. it.identities) way.self-is ∙ way.set_wire.ensures.rest.0
+          | inr way ↦ ap (λ it. it.identities) way.self-is
+          ] in
+    let written : known.borrow-deref_mut.new ≡ set mid.identities index None =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index None) known.deref_mut.ensures.before in
+    let bare : Identity = record { id = known.in-Some.field-0.id; local = None } in
+    let named : IsNamed mid.identities index bare =
+          is_named mid.identities index bare (ap (λ it. filled_at it index) ids ∙ found) in
+    ap (λ it. filled_at it.identities other) known.end-self ∙ ap (λ it. filled_at it other) written
+    ∙ filled_set_other mid.identities index other None apart ∙ ap (λ it. filled_at it other) ids ∙ others other apart
+
+pub names-impl-Names-clear_local-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-clear_local-invariant_of-self-goal {𝓁}
+names-impl-Names-clear_local-invariant_of-self known =
+    let old = known.args.self.old in
+    let index = known.args.index in
+    let who = known.in-Some.field-0 in
+    let entity = known.in-Some-local.field-0 in
+    let named : IsNamed old.identities index who =
+          is_named old.identities index who (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let bare : Option Identity = Some (record { id = who.id; local = None }) in
+    let written : known.borrow-deref_mut-2.new ≡ set old.identities index bare =
+          sym known.deref_mut-2.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index bare) known.deref_mut-2.ensures.before in
+    let inv = known.ranges.self-invariant in
+    let few = is_an_index old.identities index (Some who) inv.few named in
+    let slots = known.if-is_some.self-by_local in
+    let was_here : (place : ℕ) (slot : LocalSlot) → get_elem? slots place ≡ Some slot → (slot.index ≡ no_index → ⊥)
+            → (get_elem? old.by_local place ≡ Some slot) × (slot.index ≡ index → ⊥) =
+          λ place slot found used.
+            let leads_here : get_elem? old.by_local place ≡ Some slot → slot.index ≡ index
+                    → (place ≡ entity.index) × (slot.entity ≡ entity) =
+                  λ before same.
+                    let (is, at) = inv.shown place slot before used in
+                    let it = same_who old.identities index who _ named
+                          (subst (λ at. IsNamed old.identities at (record { id = slot.id; local = Some slot.entity })) same is) in
+                    let its : slot.entity ≡ entity = grind (ap (λ it. it.local) it, known.in-Some-local.is) in
+                    (sym at ∙ ap (λ it. it.index) its, its) in
+            elim known.if-is_some.branch [
+              | inl way ↦
+                  let there = sym (ap (λ it. get_elem? it place)
+                        (way.self-by_local-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+                         ∙ λ i. set (way.deref_mut.ensures.before i) (way.index.ensures.value i) way.no_local-deref_mut.result))
+                        ∙ found in
+                  elim (at_set old.by_local entity.index place way.no_local-deref_mut.result there) [
+                    | inl (_, is) ↦ absurd (used (ap (λ it. it.index) is ∙ way.no_local-deref_mut.ensures.value))
+                    | inr (apart, before) ↦ (before, λ same. apart (leads_here before same).0)
+                    ]
+              | inr way ↦
+                  let before = sym (ap (λ it. get_elem? it place) way.self-by_local-is) ∙ found in
+                  (before, λ same.
+                    let (at, its) = leads_here before same in
+                    let none : known.local_slot.result ≡ None = grind (way.if-is_some.is, known.is_some.ensures.value) in
+                    known.local_slot.ensures.none none slot (ap (get_elem? old.by_local) (sym at) ∙ before) used its)
+              ] in
+    record {
+      few = grind (written, length-set old.identities index bare, inv.few);
+      vacant = subst (λ ids. AreVacant ids old.free) (sym written)
+        (vacant_as_before old.identities index who None named old.free inv.vacant);
+      wired = subst (λ ids. WiresLead ids old.wires) (sym written)
+        (wires_still_lead old.identities index who None named old.wires inv.wired);
+      outliving = subst (λ ids. OutlivedLead ids old.outlived) (sym written)
+        (outlived_still_lead old.identities index who None named old.outlived inv.outliving);
+      shown = subst (λ ids. LocalsLead ids slots) (sym written) (λ place slot found used.
+        let (before, apart) = was_here place slot found used in
+        let (is, at) = inv.shown place slot before used in
+        (set_keeps old.identities index bare slot.index _ apart is, at));
+    }
+
+pub names-impl-Names-clear_local-returns {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-clear_local-returns-goal {𝓁}
+names-impl-Names-clear_local-returns known =
+    let old = known.args.self.old in
+    let index = known.args.index in
+    let who = known.in-Some.field-0 in
+    let entity = known.in-Some-local.field-0 in
+    let named : IsNamed old.identities index who =
+          is_named old.identities index who (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let bare : Option Identity = Some (record { id = who.id; local = None }) in
+    let written : known.borrow-deref_mut-2.new ≡ set old.identities index bare =
+          sym known.deref_mut-2.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it index bare) known.deref_mut-2.ensures.before in
+    let ids = ap (λ it. it.identities) known.end-self ∙ written in
+    let inside = at_bound old.identities index named in
+    let now = ap (λ it. filled_at it index) ids ∙ filled_set_same old.identities index bare inside in
+    (ap (λ found. elim found [ | Some it ↦ it.local | None ↦ None ]) now,
+     same_there old.identities known.args.self.new.identities index who _ bare named refl ids,
+     (λ other apart. ap (λ it. filled_at it other) ids ∙ filled_set_other old.identities index other bare apart),
+     ap length ids ∙ length-set old.identities index bare,
+     ap (λ it. it.wires) known.end-self, ap (λ it. it.outlived) known.end-self, ap (λ it. it.free) known.end-self,
+     (λ it is.
+       let same : it ≡ who = grind (is, named) in
+       now ∙ ap (λ x. Some (record { id = x.id; local = None })) (sym same)))
+
+pub names-impl-Names-set_local-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-set_local-invariant_of-self-goal {𝓁}
+names-impl-Names-set_local-invariant_of-self known =
+    let mid = known.borrow-clear_local.new in
+    let index = known.args.index in
+    let entity = known.args.entity in
+    let who = known.in-Some.field-0 in
+    let cleared = known.clear_local.ensures.value in
+    let named : IsNamed mid.identities index who =
+          is_named mid.identities index who (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let value : Option Identity = Some (record { id = who.id; local = Some entity }) in
+    let written : known.borrow-deref_mut-2.new ≡ set mid.identities index value =
+          sym known.deref_mut-2.ensures.after ∙ known.end-value-2
+          ∙ ap (λ it. set it index value) known.deref_mut-2.ensures.before in
+    let inv = known.ranges-returned-self.self-invariant in
+    let slots = known.borrow-make_room_for_local.new in
+    let slot : LocalSlot = record { entity = entity; index = index; id = who.id } in
+    let slots_written : known.borrow-deref_mut.new ≡ set slots entity.index slot =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ λ i. set (known.deref_mut.ensures.before i) (known.index-2.ensures.value i) slot in
+    let hidden : who.local ≡ None = grind (cleared.0, named) in
+    record {
+      few = grind (written, length-set mid.identities index value, inv.few);
+      vacant = subst (λ ids. AreVacant ids mid.free) (sym written)
+        (vacant_as_before mid.identities index who (Some entity) named mid.free inv.vacant);
+      wired = subst (λ ids. WiresLead ids mid.wires) (sym written)
+        (wires_still_lead mid.identities index who (Some entity) named mid.wires inv.wired);
+      outliving = subst (λ ids. OutlivedLead ids mid.outlived) (sym written)
+        (outlived_still_lead mid.identities index who (Some entity) named mid.outlived inv.outliving);
+      shown = subst (λ ids. LocalsLead ids known.borrow-deref_mut.new) (sym written) (λ place it found used.
+        elim (at_set slots entity.index place slot (sym (ap (λ it. get_elem? it place) slots_written) ∙ found)) [
+          | inl (at, is) ↦
+              subst (λ it. IsNamed (relocated mid.identities index who (Some entity) named) it.index
+                      (record { id = it.id; local = Some it.entity }) × (it.entity.index ≡ place)) (sym is)
+                (now_named mid.identities index who (Some entity) named, sym at)
+          | inr (_, grown) ↦
+              let before = known.make_room_for_local.ensures.same place it grown used in
+              let (is, at) = inv.shown place it before used in
+              let apart : it.index ≡ index → ⊥ = λ same.
+                    let its = same_who mid.identities index who _ named
+                          (subst (λ at. IsNamed mid.identities at (record { id = it.id; local = Some it.entity })) same is) in
+                    absurd (grind (ap (λ x. x.local) its, hidden)) in
+              (set_keeps mid.identities index value it.index _ apart is, at)
+          ]);
+    }
+
+pub names-impl-Names-set_local-returns-clause-there {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-set_local-returns-clause-there-goal {𝓁}
+names-impl-Names-set_local-returns-clause-there known at =
+    let mid = known.borrow-clear_local.new in
+    let index = known.args.index in
+    let entity = known.args.entity in
+    let who = known.in-Some.field-0 in
+    let cleared = known.clear_local.ensures.value in
+    let named : IsNamed mid.identities index who =
+          is_named mid.identities index who (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let value : Option Identity = Some (record { id = who.id; local = Some entity }) in
+    let written : known.borrow-deref_mut-2.new ≡ set mid.identities index value =
+          sym known.deref_mut-2.ensures.after ∙ known.end-value-2
+          ∙ ap (λ it. set it index value) known.deref_mut-2.ensures.before in
+    let ids = ap (λ it. it.identities) known.end-self ∙ written in
+    same_there mid.identities known.args.self.new.identities index who _ value named refl ids at ∙ cleared.1 at
+
+pub names-impl-Names-set_local-returns-clause-local {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-set_local-returns-clause-local-goal {𝓁}
+names-impl-Names-set_local-returns-clause-local known _ =
+    let mid = known.borrow-clear_local.new in
+    let index = known.args.index in
+    let who = known.in-Some.field-0 in
+    let named : IsNamed mid.identities index who =
+          is_named mid.identities index who (sym known.identity-who.ensures.value ∙ known.in-Some.is) in
+    let value : Option Identity = Some (record { id = who.id; local = Some known.args.entity }) in
+    let written : known.borrow-deref_mut-2.new ≡ set mid.identities index value =
+          sym known.deref_mut-2.ensures.after ∙ known.end-value-2
+          ∙ ap (λ it. set it index value) known.deref_mut-2.ensures.before in
+    let ids = ap (λ it. it.identities) known.end-self ∙ written in
+    let here = filled_set_same mid.identities index value (at_bound mid.identities index named) in
+    grind (ids, here)
+
+pub names-impl-Names-retire_wire-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    → needs.names-impl-Names-retire_wire-invariant_of-self-goal {𝓁}
+names-impl-Names-retire_wire-invariant_of-self known =
+    let mid = known.borrow-set_wire.new in
+    let inv = known.ranges-returned-self.self-invariant in
+    let index = known.wire-wire.result.index in
+    record {
+      few = inv.few;
+      vacant = inv.vacant;
+      wired = inv.wired;
+      outliving = elim known.after-match-identity.branch [
+        | inl way ↦
+            let who = way.in-Some.field-0 in
+            let named : IsNamed mid.identities index who =
+                  is_named mid.identities index who (sym known.identity.ensures.value ∙ way.in-Some.is) in
+            subst (OutlivedLead mid.identities) (sym way.self-outlived-is)
+              (assigned_lead mid.identities mid.outlived way.borrow-insert.new who.id (Some index) (eqb who.id)
+                (λ id is. grind (is))
+                (assigns_plainly _ (λ one other. grind) mid.outlived way.borrow-insert.new who.id (Some index)
+                  (way.insert.ensures.value default_hasher).1.lookups)
+                inv.outliving
+                (λ at is.
+                  let same : index ≡ at = grind (is) in
+                  (who, subst (λ it. IsNamed mid.identities it who) same named, refl)))
+        | inr way ↦ subst (OutlivedLead mid.identities) (sym way.self-outlived-is) inv.outliving
+        ];
+      shown = inv.shown;
+    }

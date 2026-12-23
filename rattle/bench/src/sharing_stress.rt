@@ -1,0 +1,293 @@
+//! Two servers send to one client and share its bandwidth, as a game and its kill cam do, and both have more to send than
+//! fits. Then the replay goes quiet. Reports how fast the live server grows into what the replay leaves, and how old what
+//! the player sees of the live game is, beside a split that knows at once that the replay is quiet.
+//!
+//! It has no chance and no clock in it, so it always prints the same.
+
+#![targets("x86_64-linux")]
+
+mod client_cases;
+mod fixtures;
+mod timer;
+
+use bandwidth::{BandwidthOptions, Flushed, Share, Sharing};
+use client::Mode;
+use sample::SECONDS_PER_FRAME;
+use server::ServerOptions;
+
+use crate::client_cases::{Follower, MTU, PLAIN, options as client_options};
+use crate::fixtures::{Fixture, Kind, fixture, options as server_options};
+
+const CLIENT: u8 = 1;
+const ENTITIES: usize = 1024;
+const LIVE: usize = 0;
+const BYTES_PER_SECOND: usize = 64 * 1024;
+const FRAMES_PER_SECOND: usize = 60;
+const BYTES_PER_FRAME: usize = BYTES_PER_SECOND / FRAMES_PER_SECOND;
+/// How long both send, until the budget and the ages have settled.
+const BUSY_FRAMES: usize = 240;
+const QUIET_FRAMES: usize = 240;
+/// The last frames of each part, whose mean says where it has settled.
+const SETTLED_FRAMES: usize = 60;
+/// Live has grown into the spare bandwidth once it sends this part of what the ideal split settles at.
+const GROWN: f64 = 0.95;
+const SHOWN_FRAMES: usize = 12;
+
+#[derive(Clone, Copy)]
+struct Case {
+    name: &'static str,
+    live_weight: usize,
+    replay_weight: usize,
+    pacing: Pacing,
+}
+
+#[derive(Clone, Copy)]
+enum Pacing {
+    /// What isn't spent is kept, up to what the connection earns in so many frames.
+    KeepsFrames(usize),
+    /// Each frame has the same bytes, whatever the last one left.
+    Fixed,
+}
+
+const CASES: [Case; 6] = [
+    Case { name: "even split, default cap (6 frames)", live_weight: 1, replay_weight: 1, pacing: Pacing::KeepsFrames(6) },
+    Case { name: "live has 1/4, default cap", live_weight: 1, replay_weight: 3, pacing: Pacing::KeepsFrames(6) },
+    Case { name: "live has 1/10, default cap", live_weight: 1, replay_weight: 9, pacing: Pacing::KeepsFrames(6) },
+    Case { name: "live has 1/10, cap of 30 frames", live_weight: 1, replay_weight: 9, pacing: Pacing::KeepsFrames(30) },
+    Case { name: "even split, cap of 1 frame", live_weight: 1, replay_weight: 1, pacing: Pacing::KeepsFrames(1) },
+    Case { name: "even split, fixed bytes per tick", live_weight: 1, replay_weight: 1, pacing: Pacing::Fixed },
+];
+
+/// How a quiet replay's part of the bandwidth is split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    /// It still has its share, and live gets what it leaves as `Sharing` lends it.
+    OneTurn,
+    /// It has none, as if the split knew that it has nothing to send.
+    Ideal,
+}
+
+/// What the live server sent in one frame, and how old what the player then sees of its entities is, in frames.
+#[derive(Clone, Copy)]
+struct Sample {
+    bytes: usize,
+    mean_age: f64,
+    oldest_age: usize,
+}
+
+#[derive(Drop)]
+struct Session {
+    live: Fixture,
+    replay: Fixture,
+    viewer: Follower,
+    sharing: Sharing,
+    shares: [Share; 2],
+    frame: usize,
+}
+
+impl Session {
+    #[unconfined]
+    fn new(case: Case) -> Session {
+        let options = options_of(case.pacing);
+        let mut live = fixture(Kind::Delta, ENTITIES, 1, options.clone(), true);
+        let mut replay = fixture(Kind::Delta, ENTITIES, 1, options, true);
+        let budget = live.server.budget(CLIENT).unwrap();
+        assert!(live.server.share_budget(CLIENT, budget.clone()));
+        assert!(replay.server.share_budget(CLIENT, budget));
+        let shares = [case.live_weight, case.replay_weight].map(|weight| Share { weight, priority: 0 });
+        Session {
+            live,
+            replay,
+            viewer: Follower::new(PLAIN, client_options(Mode::Snap)),
+            sharing: Sharing::new(),
+            shares,
+            frame: 0,
+        }
+    }
+
+    #[unconfined]
+    fn step(&mut self, replay_is_quiet: bool) -> Sample {
+        self.frame += 1;
+        self.live.move_all(self.frame as i32);
+        self.live.tick();
+        self.replay.move_all(self.frame as i32);
+        self.replay.tick();
+
+        let total = self.live.server.begin_bandwidth_tick(CLIENT);
+        let mut bytes = 0;
+        let (live, replay) = (&mut self.live, &mut self.replay);
+        self.sharing.run(total, &self.shares, |sender, allowance| {
+            if sender == LIVE {
+                let flushed = flush(live, allowance);
+                bytes = flushed.charged_bytes;
+                flushed
+            } else if replay_is_quiet {
+                Flushed::default()
+            } else {
+                flush(replay, allowance)
+            }
+        });
+        self.replay.acknowledge_all();
+        self.show_live();
+        let (mean_age, oldest_age) = self.ages();
+        Sample { bytes, mean_age, oldest_age }
+    }
+
+    /// The player gets what the live server sent, and acknowledges it at once.
+    #[unconfined]
+    fn show_live(&mut self) {
+        for (_, packet) in std::mem::take(&mut self.live.host.packets) {
+            self.viewer.receive(&packet);
+        }
+        self.viewer.tick(0.0);
+        for mut packet in std::mem::take(&mut self.viewer.host.sent) {
+            self.live.server.process(CLIENT as u64, &mut packet, &mut self.live.host);
+        }
+    }
+
+    /// The mean and the greatest age. An entity that the player hasn't seen is as old as the session.
+    #[unconfined]
+    fn ages(&self) -> (f64, usize) {
+        let mut sum = 0;
+        let mut oldest = 0;
+        for i in 0..ENTITIES {
+            let age = self.frame - self.frame_seen(i);
+            sum += age;
+            oldest = oldest.max(age);
+        }
+        (sum as f64 / ENTITIES as f64, oldest)
+    }
+
+    /// The frame that the shown state of an entity is of. `Fixture::move_all` puts entity i at i + frame.
+    #[unconfined]
+    fn frame_seen(&self, i: usize) -> usize {
+        let id = self.live.server.network_id_of(CLIENT, self.live.entities[i]);
+        let Some(local) = self.viewer.client.local_entity(id) else {
+            return 0;
+        };
+        match self.viewer.registry.get(&self.viewer.keys.delta, local) {
+            Some(position) => position.x as usize - i,
+            None => 0,
+        }
+    }
+}
+
+#[unconfined]
+fn flush(fixture: &mut Fixture, allowance: usize) -> Flushed {
+    fixture.server.flush(&fixture.registry, CLIENT, allowance, &mut fixture.host)
+}
+
+/// The rate stays as it is, so that only the split changes what live gets.
+fn options_of(pacing: Pacing) -> ServerOptions {
+    let mut options = server_options(BYTES_PER_FRAME);
+    options.mtu_bytes = MTU;
+    if let Pacing::KeepsFrames(frames) = pacing {
+        options.bandwidth = Some(BandwidthOptions {
+            min_bytes_per_second: BYTES_PER_SECOND,
+            initial_bytes_per_second: BYTES_PER_SECOND,
+            max_bytes_per_second: BYTES_PER_SECOND,
+            max_burst_bytes: frames * BYTES_PER_SECOND / FRAMES_PER_SECOND,
+            ..BandwidthOptions::default()
+        });
+    }
+    options
+}
+
+/// The frames in which both send, and those in which only live does.
+#[derive(Drop)]
+struct Run {
+    busy: Vec<Sample>,
+    quiet: Vec<Sample>,
+}
+
+#[unconfined]
+fn run(case: Case, split: Split) -> Run {
+    let mut session = Session::new(case);
+    let busy = (0..BUSY_FRAMES).map(|_| session.step(false)).collect();
+    if split == Split::Ideal {
+        session.shares[1 - LIVE].weight = 0;
+    }
+    let quiet = (0..QUIET_FRAMES).map(|_| session.step(true)).collect();
+    Run { busy, quiet }
+}
+
+/// The last frames, after everything has settled.
+fn settled(samples: &[Sample]) -> &[Sample] {
+    &samples[samples.len() - SETTLED_FRAMES..]
+}
+
+fn bytes_in(samples: &[Sample]) -> usize {
+    samples.iter().map(|sample| sample.bytes).sum()
+}
+
+fn mean_bytes(samples: &[Sample]) -> f64 {
+    bytes_in(samples) as f64 / samples.len() as f64
+}
+
+fn mean_age_ms(samples: &[Sample]) -> f64 {
+    let frames: f64 = samples.iter().map(|sample| sample.mean_age).sum();
+    frames / samples.len() as f64 * SECONDS_PER_FRAME * 1000.0
+}
+
+fn oldest_age_ms(samples: &[Sample]) -> f64 {
+    samples.iter().map(|sample| sample.oldest_age).max().unwrap() as f64 * SECONDS_PER_FRAME * 1000.0
+}
+
+/// After how many frames live first sends about as much as it settles at with the ideal split.
+fn frames_to_grow(quiet: &[Sample], ideal: f64) -> Option<usize> {
+    quiet.iter().position(|sample| sample.bytes as f64 >= GROWN * ideal)
+}
+
+fn percent_of_frame(bytes: f64) -> f64 {
+    bytes * 100.0 / BYTES_PER_FRAME as f64
+}
+
+#[unconfined]
+fn report_part(name: &str, samples: &[Sample]) {
+    println!(
+        "  {name:<22}{:>8.0}%{:>11.1} ms{:>11.1} ms",
+        percent_of_frame(mean_bytes(samples)),
+        mean_age_ms(samples),
+        oldest_age_ms(samples),
+    );
+}
+
+#[unconfined]
+fn report_growth(name: &str, quiet: &[Sample]) {
+    print!("  {name:<10}");
+    for sample in &quiet[..SHOWN_FRAMES] {
+        print!("{:>5.0}", percent_of_frame(sample.bytes as f64));
+    }
+    println!();
+}
+
+#[unconfined]
+fn report(case: Case) {
+    let one_turn = run(case, Split::OneTurn);
+    let ideal = run(case, Split::Ideal);
+    println!("{}", case.name);
+    println!("  {:<22}{:>9}{:>14}{:>14}", "live server", "bandwidth", "mean age", "oldest");
+    report_part("replay busy", settled(&one_turn.busy));
+    report_part("quiet, first 100 ms", &one_turn.quiet[..FRAMES_PER_SECOND / 10]);
+    report_part("quiet, settled", settled(&one_turn.quiet));
+    report_part("ideal, first 100 ms", &ideal.quiet[..FRAMES_PER_SECOND / 10]);
+    report_part("ideal, settled", settled(&ideal.quiet));
+    println!("  % of the bandwidth in each frame after the replay goes quiet:");
+    report_growth("one turn", &one_turn.quiet);
+    report_growth("ideal", &ideal.quiet);
+    match frames_to_grow(&one_turn.quiet, mean_bytes(settled(&ideal.quiet))) {
+        Some(frames) => println!("  frames until grown: {frames} ({:.0} ms)", frames as f64 * SECONDS_PER_FRAME * 1000.0),
+        None => println!("  never grown"),
+    }
+    let behind = bytes_in(&ideal.quiet) as i64 - bytes_in(&one_turn.quiet) as i64;
+    println!("  bytes behind the ideal after {QUIET_FRAMES} frames: {behind}");
+    println!();
+}
+
+#[unconfined]
+fn main() {
+    println!("{ENTITIES} live entities that move in every frame, {BYTES_PER_FRAME} bytes per frame, replay as busy\n");
+    for case in CASES {
+        report(case);
+    }
+}

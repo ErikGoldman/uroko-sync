@@ -1,14 +1,28 @@
 -- What a schema says of its archetypes, its input and its cues.
 
-from RattleGenerated.Prelude use List, Some, ℕ, ◌≡◌
+pub mod Inputs
+pub from Inputs use *
+
+from RattleGenerated.Prelude use List, None, Option, Some, cond, eqb, not, ℕ, ◌%◌, ◌&&◌, ◌<◌, ◌^◌, ◌≡◌
 from Rattle.component.types use archetype-Archetype as Archetype
-from Rattle.schema.types use Input
-from native.List use get_elem?
-pub from Rattle.component.specs use AreOf, AreSized, AreTags, Each, IfSome, now_of
+from Rattle.schema.types use Input, input_ring-InputRing as InputRing
+from native.List use get_elem?, get_or
+pub from Rattle.wire.specs use bits_for
+pub from Rattle.component.specs use AreOf, AreSized, AreTags, Each, IfSome, now_of, row
 
 -- Every archetype has as many words for each component as the component's codec.
 abbrev pub AllSized : (sizes error_sizes : List ℕ) → List Archetype → Type 0
 AllSized sizes error_sizes = Each λ (archetype : Archetype). AreSized sizes error_sizes archetype.components
 
 abbrev pub IsInput : List ℕ → Input → Type 0
-IsInput sizes input = get_elem? sizes input.component ≡ Some input.words
+IsInput sizes input = (get_elem? sizes input.component ≡ Some input.words) × (input.words < 2 ^ 32)
+
+-- Where a frame's input goes.
+abbrev pub place_in : InputRing → (frame : ℕ) → ℕ
+place_in ring frame = frame % ring.capacity.frames
+
+-- The input that the ring has for a frame.
+abbrev pub input_of : InputRing → (frame : ℕ) → Option (List ℕ)
+input_of ring frame =
+    cond (not (eqb frame 0) && eqb (get_or ring.frames (place_in ring frame) 0) frame)
+      (Some (row ring.inputs (place_in ring frame))) None

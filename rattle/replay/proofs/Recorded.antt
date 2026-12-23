@@ -1,0 +1,250 @@
+-- The recorder writes an entity's state as playback reads it: its tags, and an entry for each component that it has.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Recorded ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.specs use test_bit
+from Rattle.component.specs.Lemmas.Slots use no_bits, set_next, shifted_down
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.proofs.Entries use at_some, drop_at, inside
+from Rattle.replay.specs use Entry, HasEntity, entries_bits, entries_from, entry_bits, state_bits, words_or_none
+from Rattle.replay.specs.Lemmas.Recorded use HasPlace, Words, as_many_as_bits, no_more_entries, each_is_of,
+    each_is_there, listed, places_apart, unlisted
+from Rattle.replay.types use format-StateHead as StateHead
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.storage.specs.Lists use is_some
+from Rattle.record.specs.Lemmas.Changes use counted
+from Rattle.wire.specs use Buffer, append
+from Rattle.wire.specs.Lemmas.Stream use append_twice
+from native.Bits use bit_or-lt-two-pow, two-pow-le-two-pow, two-pow-lt-two-pow
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub recorder-present_components-loop-i-init {𝓁} : needs.recorder-present_components-loop-i-init-goal {𝓁}
+recorder-present_components-loop-i-init known = (λ _ _ below. absurd (omega only below), λ place _. no_bits place, omega)
+
+pub recorder-present_components-loop-i-preserved {𝓁} : needs.recorder-present_components-loop-i-preserved-goal {𝓁}
+recorder-present_components-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let (so_far, none_yet, small) = known.loop-i.invariant in
+    let components = known.args.archetype.now.components in
+    let at_i : get_elem? components i ≡ Some known.element-components.value =
+          grind (known.element-components.is, known.components-components.ensures.value) in
+    let few : i < 64 = omega (known.loop-i-test.is, known.len.ensures.value, known.components-components.ensures.few) in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (few, known.wide_words.address_space)) in
+    let present_is : known.if-has.present ≡ cond known.has.result (bit_or known.loop-i.present (2 ^ i)) known.loop-i.present =
+          elim known.if-has.branch [
+            | inl way ↦ grind (way, one_shifted i 64 few)
+            | inr way ↦ grind (way)
+            ] in
+    let (here, beside) = set_next known.loop-i.present i known.has.result none_yet in
+    let wider : 2 ^ i ≤ 2 ^ (i + 1) = two-pow-le-two-pow i (i + 1) omega in
+    let within : (is_on : Bool) → cond is_on (bit_or known.loop-i.present (2 ^ i)) known.loop-i.present < 2 ^ (i + 1) = elim [
+          | true ↦ bit_or-lt-two-pow (i + 1) known.loop-i.present (2 ^ i) (omega only (small, wider)) (two-pow-lt-two-pow i (i + 1) omega)
+          | false ↦ omega only (small, wider)
+          ] in
+    (λ place component below found.
+       let cases : (place < i) ⊎ (place ≡ i) = omega only (below, next) in
+       elim cases [
+         | inl before ↦
+             ap (λ it. test_bit it place) present_is ∙ beside place (λ same. absurd (omega only (same, before)))
+             ∙ so_far place component before found
+         | inr same ↦ grind (present_is, here, same, at_i, found, known.has.ensures.value)
+         ],
+     λ place above.
+       ap (λ it. test_bit it place) present_is ∙ beside place (λ same. absurd (omega only (same, above, next)))
+       ∙ none_yet place (omega only (above, next)),
+     subst (λ n. known.if-has.present < 2 ^ n) (sym next) (subst (λ it. it < 2 ^ (i + 1)) (sym present_is) (within known.has.result)))
+
+some_of : {A : Type 0} (it : Option A) → is_some it ≡ true → (value : A) × (it ≡ Some value)
+some_of None none = absurd (grind only none)
+some_of (Some value) _ = (value, refl)
+
+-- One component further: what is still to be written is the same if this one isn't, and has its entry first if it is.
+rest_skipped : (words_in : Words) (present i : ℕ) (components : List ArchetypeComponent) (component : ArchetypeComponent)
+    → get_elem? components i ≡ Some component → test_bit present i ≡ false
+    → entries_from words_in present i (drop i components) ≡ entries_from words_in present (i + 1) (drop (i + 1) components)
+rest_skipped words_in present i components component found clear =
+    ap (entries_from words_in present i) (drop_at components i component found)
+    ∙ unlisted words_in present i component (drop (suc i) components) clear
+    ∙ ap (λ n. entries_from words_in present (i + 1) (drop n components)) {x = suc i} {y = i + 1} omega
+
+rest_written : (words_in : Words) (present i : ℕ) (components : List ArchetypeComponent) (component : ArchetypeComponent)
+    (words : List ℕ) → get_elem? components i ≡ Some component → test_bit present i ≡ true
+    → words_in component.index ≡ Some words
+    → entries_from words_in present i (drop i components)
+      ≡ (i, component, words) ∷ entries_from words_in present (i + 1) (drop (i + 1) components)
+rest_written words_in present i components component words found set are =
+    ap (entries_from words_in present i) (drop_at components i component found)
+    ∙ listed words_in present i component (drop (suc i) components) set
+    ∙ ap (λ it. (i, component, words_or_none it) ∷ entries_from words_in present (i + 1) (drop (suc i) components)) are
+    ∙ ap (λ n. (i, component, words) ∷ entries_from words_in present (i + 1) (drop n components)) {x = suc i} {y = i + 1} omega
+
+pub none_left : {A : Type 0} (list : List A) (i : ℕ) → length list ≤ i → drop i list ≡ []
+none_left [] zero _ = refl
+none_left [] (suc _) _ = refl
+none_left (_ ∷ _) zero short = absurd (omega only short)
+none_left (_ ∷ rest) (suc i) short = none_left rest i (omega only short)
+
+pub append_none : (it : Buffer) → append it [] ≡ it
+append_none it = grind (append-nil it.bits)
+
+pub recorder-present_components-returns-clause-says {𝓁} : needs.recorder-present_components-returns-clause-says-goal {𝓁}
+recorder-present_components-returns-clause-says known = λ place component found.
+    known.loop-i.invariant.0 place component
+      (omega (inside known.args.archetype.now.components place component found, known.loop-i-test.is, known.len.ensures.value,
+        ap length known.components-components.ensures.value)) found
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub recorder-impl-Recorder-T-write_entity-loop-i-preserved : needs.recorder-impl-Recorder-T-write_entity-loop-i-preserved-goal {𝓁}
+  recorder-impl-Recorder-T-write_entity-loop-i-preserved generics known =
+      let i = known.loop-i.i in
+      let codecs = known.args.simulated.now.schema.now.components in
+      let components = known.in-Some-archetype.field-0.now.components in
+      let present = known.present_components-present.result in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = known.args.simulated.now.frame; baseline = 0 }) None in
+      let words_in : Words = λ index. generics.C-Components.words_in codecs known.this-call.ends
+            known.args.simulated.now.registry.now index known.in-Some.field-0.0 in
+      let listing = known.components-components.ensures.value in
+      let inside_list : i < length components = omega (known.loop-i-test.is, known.len.ensures.value, ap length listing) in
+      let next : (i + 1) % address_space known.target ≡ i + 1 =
+            mod-eq_of_lt (omega (known.loop-i-test.is, known.len.ensures.value, known.components-components.ensures.few, known.wide_words.address_space)) in
+      let clear : test_bit present i ≡ false = grind (shifted_down present i, known.if-present-eq0.is) in
+      let (component, found) = at_some components i inside_list in
+      let (changes, so_far) = known.loop-i.invariant in
+      (changes, λ portable.
+        let (written, each) = so_far portable in
+        (ap (λ n. append known.loop-i.out (entries_bits encoded (entries_from words_in present n (drop n components)))) next
+          ∙ ap (λ it. append known.loop-i.out (entries_bits encoded it))
+              (sym (rest_skipped words_in present i components component found clear))
+          ∙ written,
+          λ place other below at set.
+            let cases : (place < i) ⊎ (place ≡ i) = omega only (below, next) in
+            elim cases [
+              | inl before ↦ each place other before at set
+              | inr same ↦ absurd (grind only (ap (test_bit present) same, clear, set))
+              ]))
+
+  pub recorder-impl-Recorder-T-write_entity-loop-i-preserved-2 : needs.recorder-impl-Recorder-T-write_entity-loop-i-preserved-2-goal {𝓁}
+  recorder-impl-Recorder-T-write_entity-loop-i-preserved-2 generics known =
+      let i = known.loop-i.i in
+      let codecs = known.args.simulated.now.schema.now.components in
+      let components = known.in-Some-archetype.field-0.now.components in
+      let present = known.present_components-present.result in
+      let component = known.element-components.value in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = known.args.simulated.now.frame; baseline = 0 }) None in
+      let words_in : Words = λ index. generics.C-Components.words_in codecs known.this-call.ends
+            known.args.simulated.now.registry.now index known.in-Some.field-0.0 in
+      let found : get_elem? components i ≡ Some component =
+            ap (λ it. get_elem? it i) (sym known.components-components.ensures.value) ∙ known.element-components.is in
+      let next : (i + 1) % address_space known.target ≡ i + 1 =
+            mod-eq_of_lt (omega (known.loop-i-test.is, known.len.ensures.value, known.components-components.ensures.few, known.wide_words.address_space)) in
+      let set : test_bit present i ≡ true = grind (shifted_down present i, known.if-present-eq0.is) in
+      let (changes, so_far) = known.loop-i.invariant in
+      let (words, are) = some_of (words_in component.index) known.write_component_of.ensures.has_value in
+      ((known.write_component_of.ensures.keeps_changes.0 ∙ changes.0,
+          known.write_component_of.ensures.keeps_changes.1 ∙ changes.1), λ portable.
+        let (written, each) = so_far portable in
+        let holds = portable i component words found are in
+        let later = entries_from words_in present (i + 1) (drop (i + 1) components) in
+        (ap (λ n. append known.borrow-write_component_of-2.new (entries_bits encoded (entries_from words_in present n (drop n components)))) next
+          ∙ ap (λ it. append it (entries_bits encoded later)) (known.write_component_of.ensures.writes words are holds)
+          ∙ append_twice known.loop-i.out (entry_bits encoded (i, component, words)) (entries_bits encoded later)
+          ∙ ap (λ it. append known.loop-i.out (entries_bits encoded it))
+              (sym (rest_written words_in present i components component words found set are))
+          ∙ written,
+          λ place other below at there.
+            let cases : (place < i) ⊎ (place ≡ i) = omega only (below, next) in
+            elim cases [
+              | inl before ↦ each place other before at there
+              | inr same ↦
+                  let is : component ≡ other = grind only (found, at, same) in
+                  subst (λ (it : ArchetypeComponent). (words : List ℕ) × (words_in it.index ≡ Some words)
+                      × (length (encoded it.index words) < 2 ^ 16)) is
+                    (words, are, known.write_component_of.ensures.short words are holds)
+              ]))
+
+  pub recorder-impl-Recorder-T-write_entity-returns-clause-writes : needs.recorder-impl-Recorder-T-write_entity-returns-clause-writes-goal {𝓁}
+  recorder-impl-Recorder-T-write_entity-returns-clause-writes generics known = λ _ all_portable.
+      let simulated = known.args.simulated.now in
+      let codecs = simulated.schema.now.components in
+      let entity = known.in-Some.field-0.0 in
+      let id = known.in-Some.field-0.1 in
+      let chosen = known.in-Some-archetype.field-0.now in
+      let components = chosen.components in
+      let present = known.present_components-present.result in
+      let encoded : ℕ → List ℕ → List Bool = λ index. generics.C-Components.encoded codecs index
+            (record { current = simulated.frame; baseline = 0 }) None in
+      let words_in = generics.C-Components.words_in codecs known.this-call.ends simulated.registry.now in
+      let words_here : Words = λ index. words_in index entity in
+      let there : HasEntity simulated.slots.now.slots simulated.schema.now.archetypes known.args.slot entity id chosen =
+            (sym known.entity_in-entity.ensures.value ∙ known.in-Some.is,
+              grind (known.archetype-archetype.ensures.value, known.in-Some-archetype.is)) in
+      let are_portable = all_portable known.args.slot entity id chosen there in
+      let head : StateHead = record {
+            id = known.id_of_slot.result;
+            archetype = id.field-0;
+            tags = known.tags_of.result;
+            present = present;
+            components = known.count_ones.result;
+          } in
+      let entries = entries_from words_here present 0 components in
+      let listing = known.components-components.ensures.value in
+      let few : length components ≤ 63 = omega (known.components-components.ensures.few, ap length listing) in
+      let (written, each) = known.loop-i.invariant.1 are_portable in
+      let ends : drop known.loop-i.i components ≡ [] = none_left components known.loop-i.i
+            (omega (known.loop-i-test.is, known.len.ensures.value, ap length listing)) in
+      let all : known.args.out.new ≡ append known.borrow-write_state.new (entries_bits encoded entries) =
+            known.end-out ∙ sym (append_none known.loop-i.out)
+            ∙ ap (λ it. append known.loop-i.out (entries_bits encoded (entries_from words_here present known.loop-i.i it))) (sym ends)
+            ∙ written in
+      let is_read : (k : ℕ) (entry : Entry) → get_elem? entries k ≡ Some entry
+            → (get_elem? components entry.0 ≡ Some entry.1) × (words_here entry.1.index ≡ Some entry.2)
+              × (test_bit present entry.0 ≡ true) × (entry.0 < 2 ^ 16)
+              × (length (encoded entry.1.index entry.2) < 2 ^ 16) = λ k entry found.
+            let (at, is_place, at_place, set, words_are) = each_is_of words_here present 0 components k entry found in
+            let same : at ≡ entry.0 = omega only is_place in
+            let at_entry = ap (get_elem? components) (sym same) ∙ at_place in
+            let below = inside components entry.0 entry.1 at_entry in
+            let (words, are, short) = each entry.0 entry.1
+                  (omega (below, known.loop-i-test.is, known.len.ensures.value, ap length listing)) at_entry set in
+            let same_words : words ≡ entry.2 = sym (words_are ∙ ap words_or_none are) in
+            (at_entry, are ∙ ap Some same_words, set, omega only (below, few),
+              subst (λ it. length (encoded entry.1.index it) < 2 ^ 16) same_words short) in
+      let as_many : length entries ≡ known.count_ones.result = as_many_as_bits words_here present 0 components
+            ∙ sym (counted present components (omega only few) known.present_components-present.ensures.no_more)
+            ∙ sym known.count_ones.ensures.value.0 in
+      ((false ∷ state_bits head) ++ entries_bits encoded entries,
+        all ∙ ap (λ it. append it (entries_bits encoded entries)) known.write_state.ensures.value
+          ∙ append_twice known.args.out.old (false ∷ state_bits head) (entries_bits encoded entries),
+        (entity, id, chosen, there,
+          (head, entries, known.id_of_slot.ensures.value, refl, (known.ranges-id.id-field-0, known.tags_of.range, known.present_components-present.range,
+              omega (as_many, no_more_entries words_here present 0 components, few)), refl,
+            (as_many,
+            λ k entry found.
+              let (at_entry, are, _, narrow, short) = is_read k entry found in
+              (at_entry, are_portable entry.0 entry.1 entry.2 at_entry are, narrow, short),
+            places_apart words_here present 0 components,
+            (λ k entry found. (is_read k entry found).2,
+              λ place component found set.
+                let start : 0 + place ≡ place = omega in
+                subst (HasPlace entries) start
+                  (each_is_there words_here present 0 components place component found (ap (test_bit present) start ∙ set))),
+            λ k entry found. (is_read k entry found).1,
+            known.tags_of.ensures.value,
+            known.present_components-present.ensures.says))))

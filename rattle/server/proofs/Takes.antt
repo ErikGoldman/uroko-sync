@@ -9,22 +9,27 @@ from std.Path use ap, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Auto use with_elements
 from Rattle.server.crate.needs use server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced-goal,
     server-impl-Server-C-Q-T-stop_replicating-returns-clause-grows-goal,
-    server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-goal, server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2-goal,
+    server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-goal,
+    server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2-goal,
     server-impl-Server-C-Q-T-note_changes-returns-clause-departures-goal,
     server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals-goal,
     server-impl-Server-C-Q-T-note_changes-returns-clause-dirty-goal, server-impl-Server-C-Q-T-note_changes-known-6
 from Rattle.server.crate.proofs.Counting use found_at_place, some_of
-from Rattle.server.crate.proofs.Lists use found_inside, below_or_at, eqb_same, kept_by_append, pushed_at_end, same_or_not
-from Rattle.server.specs use Announced, ArrivedUpTo, Heard, Holds, Notes, Distinct, Entity, IsListed, entities_of, marked_indices, replica, slot_of_index
+from Rattle.server.crate.proofs.Lists use found_inside, below_or_at, eqb_same, kept_by_append, pushed_at_end,
+    same_or_not
+from Rattle.server.specs use Announced, ArrivedUpTo, Heard, Holds, Notes, Distinct, Entity, IsListed, entities_of,
+    marked_indices, replica, slot_of_index
 from Rattle.server.types use slots-Slots as Slots, host-Destroyed as Destroyed, subscribers-Subscribers as Subscribers,
     subscribers-Changes as Changes
 from Rattle.component.types use builtin-Replicated as Replicated, archetype-Archetype as Archetype
-from Rattle.server.crate.proofs.Changes use get_elem?_map, listed_after_add
+from Rattle.server.crate.proofs.Changes use get_elem?_map
+from Rattle.server.crate.proofs.SlotSet use listed_after_add
 from Rattle.storage.specs.Lists use is_some
 from native.List use get_elem?
 from Prim.Native.Nat use suc
 from Rattle.server.types use slots-Slot as Slot
-from Rattle.std.contracts use string-String-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+from Rattle.std.contracts use string-String-read-Hidden, collections-binary_heap-BinaryHeap-read-Hidden,
+    collections-vec_deque-VecDeque-read-Hidden,
     collections-hash_map-map-HashMap-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
@@ -36,7 +41,7 @@ replica_same old new old_by new_by index entities same = grind (entities, same)
 
 pub server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -59,7 +64,7 @@ server-impl-Server-C-Q-T-stop_replicating-returns-clause-announced generics know
 
 pub server-impl-Server-C-Q-T-stop_replicating-returns-clause-grows {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -124,7 +129,7 @@ arrived_step marked archetypes before after listed listed_after i it apart at ar
 
 pub server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -163,7 +168,7 @@ server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved generics known =
 
 pub server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -245,7 +250,7 @@ heard_if_listed old new destroyed changed slot noted listed id before at =
 -- In `note_changes`: a slot in the counted changes is heard of by every subscriber that there was.
 heard_noted {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -262,7 +267,7 @@ heard_noted known slot listed =
 
 pub server-impl-Server-C-Q-T-note_changes-returns-clause-departures {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -284,7 +289,7 @@ server-impl-Server-C-Q-T-note_changes-returns-clause-departures generics known =
 
 pub server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
@@ -306,7 +311,7 @@ server-impl-Server-C-Q-T-note_changes-returns-clause-arrivals generics known = �
 
 pub server-impl-Server-C-Q-T-note_changes-returns-clause-dirty {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
-    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
     ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
     ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄

@@ -44,7 +44,7 @@ for any significant change. Keep the hot paths (tick, flush, process, receive, p
 allocation churn and extra passes.
 
 - Build benchmarks with `cd rattle && bazel build //bench:sync_benchmark` (and `memory_benchmark`,
-  `prediction_stress`, `ball_stress`), which are optimized whole programs.
+  `prediction_stress`, `ball_stress`, `sharing_stress`), which are optimized whole programs.
 - Run cases serially, on an idle machine, never overlapping long jobs. Prefer focused cases (the benchmark takes parts
   of names) for confirmation runs. Record the command and binary path in any summary.
 - Compare with C++ through `rattle/bench/compare.py`, `compare_memory.py` and `compare_stress.py`.

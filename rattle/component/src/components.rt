@@ -7,7 +7,8 @@ use crate::{Frames, References, SyncCodec, Words};
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.storage.specs.Lists use is_some };
-ghost { from Rattle.registry.specs use Kept, World, value_of };
+ghost { from Rattle.registry.specs use Kept, World, alive, value_of };
+ghost { from RattleIeee.Float use Float };
 ghost { from RattleOwnership.Ends use Ends };
 
 /// What a component's codec can do.
@@ -44,10 +45,14 @@ pub trait Components: Drop {
     ghost portable: { Self → ℕ → List ℕ → Bool };
     /// The words of the component at an index that the entity has in a registry, if it has it.
     ghost words_in: { Self → Ends → World → ℕ → specs.Entity → Option (List ℕ) };
+    /// The same as of a `SyncCodec`, for the words of the component at an index.
+    ghost interpolates: { Self → ℕ → (from to : List ℕ) → (alpha : Float) → List ℕ → Bool };
     /// The words of what `apply` makes of these words, once it is quantized again.
     ghost requantized: { Self → ℕ → List ℕ → List ℕ };
     /// What an entity has of the component at an index reads only that component's storage and which entities are alive.
     ghost words_in_local: { (components : Self) → specs.ReadsOwn (ids components) (words_in components) };
+    /// The registry has nothing left of an entity that was destroyed, so one that is created doesn't get it.
+    ghost words_in_new: { (components : Self) → specs.NewHasNone (words_in components) };
 
     fn count() -> usize
         ensures { result ≡ specs.counted (length sizes) };
@@ -82,6 +87,7 @@ pub trait Components: Drop {
             (other : specs.Entity) → (other.index ≡ entity.index → ⊥)
             → words_in self.now this-call.ends registry.new index other ≡ words_in self.now this-call.ends registry.old index other
         }
+        ensures when_alive { result ≡ alive registry.old entity }
         ensures applies {
             result ≡ true → words_in self.now this-call.ends registry.new index entity ≡ Some (requantized self.now index words.now)
         };
@@ -140,7 +146,8 @@ pub trait Components: Drop {
 
     fn interpolate(&self, index: usize, from: &[u32], to: &[u32], alpha: f32, out: &mut [u32])
         requires { specs.IsSize sizes index from.now × specs.IsSize sizes index to.now × specs.IsSize sizes index out.old }
-        ensures { is_value index out.new ≡ true };
+        ensures { is_value index out.new ≡ true }
+        ensures interpolates { interpolates self.now index from.now to.now alpha out.new ≡ true };
 
     fn should_roll_back(&self, index: usize, predicted: &[u32], authoritative: &[u32]) -> bool
         requires { specs.IsSize sizes index predicted.now × specs.IsSize sizes index authoritative.now };
@@ -175,8 +182,10 @@ impl Components for () {
     ghost encoded = { λ _ _ _ _ _. [] };
     ghost portable = { λ _ _ _. false };
     ghost words_in = { λ _ _ _ _ _. None };
+    ghost interpolates = { λ _ _ _ _ _ _. false };
     ghost requantized = { λ _ _ words. words };
     ghost words_in_local = { λ _ _ _ _ _ _ _ _ _ _. refl };
+    ghost words_in_new = { λ _ _ _ _ _ _ _ _ _. refl };
 
     fn count() -> usize {
         0
@@ -281,9 +290,19 @@ impl<C: SyncCodec, Rest: Components> Components for (Entry<C>, Rest) {
             (value_of entries.0.key ends world entity))
           (Rest-Components.words_in entries.1 ends world)
     };
+    ghost interpolates = {
+        λ entries. specs.first_or
+          (λ from to alpha out. C-SyncCodec.interpolates entries.0.codec (C-Quantized-Words.loaded from)
+            (C-Quantized-Words.loaded to) alpha (C-Quantized-Words.loaded out))
+          (Rest-Components.interpolates entries.1)
+    };
     ghost words_in_local = {
         λ entries. specs.pair_local entries.0.key (λ value. C-Quantized-Words.stored (C-SyncCodec.quantized entries.0.codec value))
           (Rest-Components.ids entries.1) (Rest-Components.words_in entries.1) (Rest-Components.words_in_local entries.1)
+    };
+    ghost words_in_new = {
+        λ entries. specs.pair_new entries.0.key (λ value. C-Quantized-Words.stored (C-SyncCodec.quantized entries.0.codec value))
+          (Rest-Components.words_in entries.1) (Rest-Components.words_in_new entries.1)
     };
     ghost requantized = {
         λ entries. specs.first_or

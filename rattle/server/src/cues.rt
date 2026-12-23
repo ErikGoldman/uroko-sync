@@ -1,0 +1,54 @@
+use component::Components;
+use cue::{MAX_CUE_BITS, PlayCues, Played};
+use registry::Registry;
+use trace::Tracer;
+
+use crate::replication::ClientReferences;
+use crate::server::Server;
+
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
+    /// Plays the cue for the local client, and keeps it for the others until they have it.
+    #[partial]
+    pub(crate) fn publish_cue(&mut self, registry: &mut Registry, index: usize) {
+        let Some(cue) = self.cues.get(index) else {
+            return;
+        };
+        let entity = cue.entity;
+        let kind = self.schema.cue_kind(&cue.value);
+        let Some(slot) = self.world.slots.of_entity(entity) else {
+            return;
+        };
+        self.trace_cue_emitted(slot, index);
+        let owner = self.schema.owner_of(registry, entity);
+        for i in 0..self.clients.len() {
+            let (Some(cue), Some(who), Some(client)) =
+                (self.cues.get(index), self.clients.identity(i), self.clients.get_mut(i))
+            else {
+                continue;
+            };
+            if cue.only_to_owner && owner != who.id {
+                continue;
+            }
+            if who.peer.is_none() {
+                let played = Played { frame: cue.frame, late_seconds: 0.0 };
+                self.schema.cues.play(registry, cue.entity, &cue.value, played);
+                continue;
+            }
+            let Some(replication) = &mut client.replication else {
+                continue;
+            };
+            let mut references = ClientReferences {
+                slots: &self.world.slots,
+                names: &mut replication.entities.names,
+                width: self.options.protocol.network_ids(),
+                source: slot,
+            };
+            self.cue_value.clear();
+            self.schema.cues.serialize(&cue.value, &mut references, &mut self.cue_value);
+            assert!(self.cue_value.bit_size() <= MAX_CUE_BITS);
+            replication.entities.add_cue(slot, cue.frame, cue.expires, kind, &self.cue_value);
+            replication.entities.mark_dirty(slot, self.timeline.frame(), &self.world.frames);
+            self.trace_cue_payload(who.id, slot, index);
+        }
+    }
+}

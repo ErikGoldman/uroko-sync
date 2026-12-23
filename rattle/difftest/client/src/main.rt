@@ -24,7 +24,7 @@ use registry::{Registry, SingletonKey};
 use server::{PeerId, Server, ServerOptions};
 use storage::Entity;
 use trace::{DirectoryWriter, Event as TraceEvent, EventKind, MemoryTrace, Selection, Tracer, WriterOptions};
-use wire::Protocol;
+use wire::{NetworkIdWidth, Protocol};
 
 use game::{
     All, AllCues, CueLog, Keys, Label, Link, MOTION, Motion, MotionCodec, Push, PushCodec,
@@ -437,15 +437,18 @@ fn main() {
     let files = std::env::args().nth(4);
     let mut steps = Steps { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 };
 
-    let mut options = ServerOptions::new(Protocol::default());
+    let packet_id_bits = [8, 12][steps.below(2) as usize];
+    let protocol = Protocol::new(NetworkIdWidth::standard(), packet_id_bits).unwrap();
+    let mut options = ServerOptions::new(protocol);
+    options.max_pending_acks = protocol.max_packet_id();
     options.bytes_per_tick = [300, 2000, 100_000][steps.below(3) as usize];
     options.mtu_bytes = [150, 1200][steps.below(2) as usize];
     let server_mtu = options.mtu_bytes;
     let connects = steps.below(2) == 0;
     let mut client_options = if connects {
-        ClientOptions::connecting(Protocol::default(), b"hello")
+        ClientOptions::connecting(protocol, b"hello")
     } else {
-        ClientOptions::connected(Protocol::default(), 1)
+        ClientOptions::connected(protocol, 1)
     };
     client_options.mtu_bytes = [20, 60, 1200][steps.below(3) as usize];
     client_options.rollback_scope = if steps.below(2) == 0 { RollbackScope::All } else { RollbackScope::Affected };

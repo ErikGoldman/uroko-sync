@@ -4,6 +4,8 @@
 #![targets("x86_64-linux")]
 #![total]
 
+mod acks;
+mod apply;
 mod client;
 mod display;
 mod entities;
@@ -12,18 +14,21 @@ mod float;
 mod host;
 mod inputs;
 mod layout;
+mod link;
 mod members;
+mod names;
 mod options;
+mod predicted;
 mod prediction;
 mod replica;
 mod ring;
+mod sampling;
 mod session;
 mod stats;
 #[cfg(test)]
 mod tests;
 mod tracing;
 mod update;
-mod world;
 
 pub use client::{Client, ClientError, ModeError};
 pub use display::{Display, Sample, SampleSource};

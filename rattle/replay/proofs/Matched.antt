@@ -1,0 +1,191 @@
+-- Going through a frame's records before they are applied: something stands for each entity that it has the state of.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Matched ⦃this_target : ThisTarget⦄ where
+
+use Rattle.replay.crate.needs as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], drop, inl, inr, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.component.specs use Each
+from Rattle.component.types use archetype-Archetype as Archetype
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, same_or_not
+from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
+from Rattle.replay.crate.proofs.Told use read_next
+from Rattle.replay.specs use CanBeTold, Entry, HasStandIn, IsNone, Stand, Told, entries_bits, told_bits
+from Rattle.replay.types use
+    Destroyed, State, format-Record as Record, format-StateHead as StateHead, replayed-Replayed as Replayed
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.wire.specs use unread
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What matching asks for, of a record that is a state: an archetype, and as many entries as it says that can be skipped.
+abbrev CanBeSkipped : (encoded : ℕ → List ℕ → List Bool) → List Archetype → StateHead → List Entry → Type 0
+CanBeSkipped encoded archetypes head entries =
+    ((archetype : Archetype) × (get_elem? archetypes head.archetype ≡ Some archetype)) × (length entries ≡ head.components)
+    × Each (λ (it : Entry). (it.0 < 2 ^ 16) × (length (encoded it.1.index it.2) < 2 ^ 16)) entries
+
+of_state : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (archetypes : List Archetype) (what : Record)
+    (entries : List Entry) (head : StateHead) → what ≡ State head → CanBeTold encoded portable archetypes (what, entries)
+    → CanBeSkipped encoded archetypes head entries
+of_state encoded portable archetypes (Destroyed _) entries head is can = absurd (cc is)
+of_state encoded portable archetypes (State it) entries head is (_, (archetype, at_archetype, count, readable, _, _)) =
+    let same : it ≡ head = cc is in
+    subst (λ (it : StateHead). CanBeSkipped encoded archetypes it entries) same
+      ((archetype, at_archetype), count, λ k entry found. let (_, _, small, short) = readable k entry found in (small, short))
+
+nothing_after_gone : (encoded : ℕ → List ℕ → List Bool) (portable : ℕ → List ℕ → Bool) (archetypes : List Archetype)
+    (what : Record) (entries : List Entry) (id : ℕ) → what ≡ Destroyed id → CanBeTold encoded portable archetypes (what, entries)
+    → entries ≡ []
+nothing_after_gone encoded portable archetypes (Destroyed _) entries id is (_, alone) = alone
+nothing_after_gone encoded portable archetypes (State _) entries id is can = absurd (cc is)
+
+stand_in_if : (entities : List Replayed) (what : Record) (entries : List Entry)
+    → ((head : StateHead) → what ≡ State head
+        → (one : Replayed) × (get_elem? entities head.id ≡ Some one) × (IsNone one.entity → ⊥))
+    → HasStandIn entities (what, entries)
+stand_in_if entities (Destroyed _) entries stands = tt
+stand_in_if entities (State head) entries stands = stands head refl
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄ where
+  pub replayed-impl-ReplayedEntities-match_entities-loop-_done-preserved :
+      needs.replayed-impl-ReplayedEntities-match_entities-loop-_done-preserved-goal {𝓁}
+  replayed-impl-ReplayedEntities-match_entities-loop-_done-preserved generics known =
+      let k = known.loop-_done._done in
+      let (so_far, same_bits, _) = known.loop-_done.invariant in
+      let next : (k + 1) % 2 ^ 32 ≡ suc k = omega (known.loop-_done-test.is, known.ranges-value-field-0) in
+      elim known.match-read_record.branch [
+        | inl way ↦
+            let gone = way.in-Destroyed.id in
+            (λ before. subst (λ it. Stand it known.match-read_record.self.entities) (sym way.registry-is)
+                (subst (λ it. Stand way.borrow-destroy.new it.entities) (sym way.self-is) (way.destroy.ensures.stands (so_far before))),
+              ap (λ it. it.bits) way.input-is ∙ known.read_record.ensures.keeps_bits ∙ same_bits,
+              λ encoded portable tolds rest can gone_first few stands initial.
+                let archetypes = known.args.schema.now.archetypes in
+                let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+                let (left, all) = known.loop-_done.invariant.2 encoded portable tolds rest can gone_first few stands initial in
+                let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+                let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input
+                      known.borrow-read_record.new known.read_record.result can below left known.read_record.ensures.reads_back in
+                let is : told.0 ≡ Destroyed gone = cc (sym ok ∙ known.in_ok-read_record.is, way.in-Destroyed.is) in
+                let alone = nothing_after_gone encoded portable archetypes told.0 told.1 gone is (can k told found) in
+                (ap unread way.input-is ∙ unread_now
+                    ∙ ap (λ it. entries_bits encoded it ++ (told_bits encoded (drop (suc k) tolds) ++ rest)) alone
+                    ∙ ap (λ n. told_bits encoded (drop n tolds) ++ rest) (sym next),
+                  λ at it head below_next at_it it_is.
+                    let cases : (at < k) ⊎ (at ≡ k) = omega only (below_next, next) in
+                    elim cases [
+                      | inl sooner ↦
+                          let (one, at_one, has_state, some) = all at it head sooner at_it it_is in
+                          let (_, changed, _) = way.destroy.ensures.only_it in
+                          let other = gone_first at k it told head gone sooner at_it found it_is is in
+                          (one, ap (λ it. get_elem? it.entities head.id) way.self-is ∙ ap (λ it. get_elem? it head.id) changed
+                              ∙ at_set_other known.loop-_done.self.entities gone head.id _ other ∙ at_one, has_state, some)
+                      | inr here ↦
+                          let same : told ≡ it = grind only (found, at_it, here) in
+                          absurd (cc (sym is ∙ ap (λ (it : Told). it.0) same ∙ it_is))
+                      ]))
+        | inr way ↦
+            let after = way.borrow-ensure_entity.new in
+            let ensures_entity = way.ensure_entity.ensures in
+            (λ before. subst (λ it. Stand it known.match-read_record.self.entities) (sym way.registry-is)
+                (subst (λ it. Stand way.borrow-ensure_entity-in-State.new it.entities) (sym way.self-is)
+                  (ensures_entity.stands (so_far before)).0),
+              ap (λ it. it.bits) way.input-is ∙ way.skip_components.ensures.keeps_bits ∙ known.read_record.ensures.keeps_bits ∙ same_bits,
+              λ encoded portable tolds rest can gone_first few stands initial.
+                let archetypes = known.args.schema.now.archetypes in
+                let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+                let (left, all) = known.loop-_done.invariant.2 encoded portable tolds rest can gone_first few stands initial in
+                let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+                let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input
+                      known.borrow-read_record.new known.read_record.result can below left known.read_record.ensures.reads_back in
+                let is : told.0 ≡ State way.in-State.field-0 = cc (sym ok ∙ known.in_ok-read_record.is, way.in-State.is) in
+                let (_, count, small) = of_state encoded portable archetypes told.0 told.1 way.in-State.field-0 is (can k told found) in
+                let (_, skipped) = way.skip_components.ensures.reads_back encoded told.1 _ count small unread_now in
+                let (_, now_there) = ensures_entity.stands (so_far stands) in
+                (ap unread way.input-is ∙ skipped ∙ ap (λ n. told_bits encoded (drop n tolds) ++ rest) (sym next),
+                  λ at it head below_next at_it it_is.
+                    subst (λ (it : List Replayed). (one : Replayed) × (get_elem? it head.id ≡ Some one) × (one.has_state ≡ true)
+                        × (IsNone one.entity → ⊥)) (sym (ap (λ it. it.entities) way.self-is))
+                      (elim (same_or_not head.id way.in-State.field-0.id) [
+                        | inl same_id ↦
+                            subst (λ id. (one : Replayed) × (get_elem? after.entities id ≡ Some one) × (one.has_state ≡ true)
+                                × (IsNone one.entity → ⊥)) (sym same_id) now_there
+                        | inr other ↦
+                            let cases : (at < k) ⊎ (at ≡ k) = omega only (below_next, next) in
+                            elim cases [
+                              | inl sooner ↦
+                                  let (one, at_one, has_state, some) = all at it head sooner at_it it_is in
+                                  (one, ensures_entity.others head.id one other at_one, has_state, some)
+                              | inr here ↦
+                                  let same : told ≡ it = grind only (found, at_it, here) in
+                                  let same_head : way.in-State.field-0 ≡ head = cc (sym is ∙ ap (λ (it : Told). it.0) same ∙ it_is) in
+                                  absurd (other (ap (λ (it : StateHead). it.id) (sym same_head)))
+                              ]
+                        ])))
+        ]
+
+  pub replayed-impl-ReplayedEntities-match_entities-returns-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-match_entities-returns-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-match_entities-returns-clause-reads_back generics known
+      encoded portable tolds rest can gone_first few stands initial =
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (_, all) = known.loop-_done.invariant.2 encoded portable tolds rest can gone_first few stands initial in
+      let done : length tolds ≤ known.loop-_done._done = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      (refl,
+        λ at told found.
+          stand_in_if known.args.self.new.entities told.0 told.1 λ head is.
+            let (one, at_one, has_state, some) = all at told head (omega only (at_bound tolds at found, done)) found is in
+            elim known.if-eq.branch [
+              | inl way ↦ (one, way.destroy_those_without_state.ensures.keeps head.id one at_one has_state, some)
+              | inr way ↦ (one, ap (λ it. get_elem? it.entities head.id) way.end-self ∙ at_one, some)
+              ])
+
+  pub replayed-impl-ReplayedEntities-match_entities-returns-in_err-read_record-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-match_entities-returns-in_err-read_record-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-match_entities-returns-in_err-read_record-clause-reads_back generics known
+      encoded portable tolds rest can gone_first few stands initial =
+      let k = known.loop-_done._done in
+      let archetypes = known.args.schema.now.archetypes in
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (left, _) = known.loop-_done.invariant.2 encoded portable tolds rest can gone_first few stands initial in
+      let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input
+            known.borrow-read_record.new known.read_record.result can below left known.read_record.ensures.reads_back in
+      absurd (cc (sym known.in_err-read_record.is ∙ ok))
+
+  pub replayed-impl-ReplayedEntities-match_entities-returns-in_err-skip_components-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-match_entities-returns-in_err-skip_components-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-match_entities-returns-in_err-skip_components-clause-reads_back generics known
+      encoded portable tolds rest can gone_first few stands initial =
+      let k = known.loop-_done._done in
+      let archetypes = known.args.schema.now.archetypes in
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (left, _) = known.loop-_done.invariant.2 encoded portable tolds rest can gone_first few stands initial in
+      let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input
+            known.borrow-read_record.new known.read_record.result can below left known.read_record.ensures.reads_back in
+      let is : told.0 ≡ State known.in-State.field-0 = cc (sym ok ∙ known.in_ok-read_record.is, known.in-State.is) in
+      let (_, count, small) = of_state encoded portable archetypes told.0 told.1 known.in-State.field-0 is (can k told found) in
+      let (skipped, _) = known.skip_components.ensures.reads_back encoded told.1 _ count small unread_now in
+      absurd (cc (sym known.in_err-skip_components.is ∙ skipped))
+
+  pub replayed-impl-ReplayedEntities-match_entities-returns-then-is_none-clause-reads_back :
+      needs.replayed-impl-ReplayedEntities-match_entities-returns-then-is_none-clause-reads_back-goal {𝓁}
+  replayed-impl-ReplayedEntities-match_entities-returns-then-is_none-clause-reads_back generics known
+      encoded portable tolds rest can gone_first few stands initial =
+      let k = known.loop-_done._done in
+      let archetypes = known.args.schema.now.archetypes in
+      let (counted, _) = known.read_count.ensures.reads_back (length tolds) _ few initial in
+      let (left, _) = known.loop-_done.invariant.2 encoded portable tolds rest can gone_first few stands initial in
+      let below : k < length tolds = grind (counted, known.in_ok-read_count.is, known.loop-_done-test.is) in
+      let (told, found, ok, unread_now) = read_next encoded portable archetypes tolds rest k known.loop-_done.input
+            known.borrow-read_record.new known.read_record.result can below left known.read_record.ensures.reads_back in
+      let is : told.0 ≡ State known.in-State.field-0 = cc (sym ok ∙ known.in_ok-read_record.is, known.in-State.is) in
+      let ((archetype, at_archetype), _, _) =
+            of_state encoded portable archetypes told.0 told.1 known.in-State.field-0 is (can k told found) in
+      absurd (grind (known.archetype.ensures.value, at_archetype, known.is_none.ensures.value, known.if-is_none.is))

@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# No code: a theorem about the server and the client together, which neither crate can state by itself.
+rattle_library(
+    name = "agreement",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//client",
+        "//component",
+        "//record",
+        "//schema",
+        "//server",
+        "@rattle//library/std",
+    ],
+)

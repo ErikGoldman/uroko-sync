@@ -1,23 +1,431 @@
--- The client's names for entities.
+-- There is a replica for every name, and those in the lists are there.
 
 from RattleGenerated.Prelude use ThisTarget
 mod Entities ⦃this_target : ThisTarget⦄ where
 
-from Rattle.client.crate.needs use
-    entities-impl-Entities-V-get-returns-then-index-len-goal, entities-impl-Entities-V-wire-returns-goal
-from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
-from native.List use get_elem?-eq-none
+use Rattle.client.crate.needs as needs
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.client.crate.proofs.Names use filled_past, filled_push_other, filled_push_same, filled_set_other,
+    filled_set_same
+from Rattle.client.specs use
+    AreThere, IsRightElsewhere, Replica, SameMembersBut, filled_at, is_member, local_of, replica_at, shown_in, state_in
+from Rattle.client.types use members-Members as Members
+from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
+from Rattle.registry.contracts use registry-Registry-read-Hidden
+from Rattle.component.contracts use index_map-IndexMap-read-Hidden
+from Rattle.component.specs use Entity, is_some
+from Rattle.component.specs.Lemmas.Slots use every_bit
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.registry.specs use World, alive
+from Rattle.storage.specs.Lemmas.Places use eqb_itself
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden, string-String-read-Hidden
+from native.List use get_elem?, length-append, length-set, set
+from std.Path use Path, ap, sym, ◌∙◌
 
--- Past the end of a list, there is nothing.
-ruleset beyond = (auto, get_elem?-eq-none)
+mod _ {A : Type 0} (old new : List (Option A)) (index : ℕ)
+    (others : (other : ℕ) → (other ≡ index → ⊥) → filled_at new other ≡ filled_at old other) where
+  -- A list of members is right if it takes in only an index that is filled, and lets go of one that isn't any more.
+  abbrev pub Holds : List (Option A) → Members → Type 0
+  Holds replicas list = (at : ℕ) → is_member list at ≡ true → is_some (filled_at replicas at) ≡ true
+
+  pub filled_holds : (list : Members) → is_some (filled_at new index) ≡ true → Holds old list → Holds new list
+  filled_holds list filled holds at member = elim (same_or_not at index) [
+      | inl same ↦ ap (λ it. is_some (filled_at new it)) same ∙ filled
+      | inr apart ↦ ap is_some (others at apart) ∙ holds at member
+      ]
+
+  pub changed_holds : (before after : Members) → SameMembersBut index before after
+      → (is_member after index ≡ true → is_some (filled_at new index) ≡ true) → Holds old before → Holds new after
+  changed_holds before after same here holds at member = elim (same_or_not at index) [
+      | inl is ↦
+          ap (λ it. is_some (filled_at new it)) is ∙ here (ap (is_member after) (sym is) ∙ member)
+      | inr apart ↦ ap is_some (others at apart) ∙ holds at (sym (same at apart) ∙ member)
+      ]
+
+-- An entry is replaced by one that is as filled as it.
+pub still_filled : {A : Type 0} (old : List (Option A)) (index : ℕ) (slot value : Option A) → get_elem? old index ≡ Some slot
+    → is_some value ≡ is_some slot → (at : ℕ) → is_some (filled_at (set old index value) at) ≡ is_some (filled_at old at)
+still_filled old index slot value found same at = elim (same_or_not at index) [
+      | inl is ↦
+          ap (λ it. is_some (filled_at (set old index value) it)) is
+          ∙ ap is_some (filled_set_same old index value (at_bound old index found)) ∙ same
+          ∙ sym (ap (λ it. is_some (filled_at old it)) is ∙ grind (found))
+      | inr apart ↦ ap is_some (filled_set_other old index at value apart)
+      ]
 
 pub entities-impl-Entities-V-get-returns-then-index-len {𝓁} :
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
-    → entities-impl-Entities-V-get-returns-then-index-len-goal {𝓁}
-entities-impl-Entities-V-get-returns-then-index-len generics known = grind beyond
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-get-returns-then-index-len-goal {𝓁}
+entities-impl-Entities-V-get-returns-then-index-len generics known =
+    let nothing = filled_past known.args.self.now.replicas known.args.index
+          (omega only (known.if-index-len.is, known.index.is, known.len.ensures.value)) in
+    grind (nothing)
 
-pub entities-impl-Entities-V-wire-returns {𝓁} :
+pub entities-impl-Entities-V-get_mut-invariant_of-self {𝓁} :
     ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
-    → entities-impl-Entities-V-wire-returns-goal {𝓁}
-entities-impl-Entities-V-wire-returns generics known = grind beyond
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-get_mut-invariant_of-self-goal {𝓁}
+entities-impl-Entities-V-get_mut-invariant_of-self generics known =
+    let old = known.args.self.old in
+    let index = known.index.result in
+    let value = known.match-deref_mut.value in
+    let found : get_elem? old.replicas index ≡ Some known.element-value.value =
+          ap (λ it. get_elem? it index) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+    let written : known.borrow-deref_mut.new ≡ set old.replicas index value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ (λ i. set (known.deref_mut.ensures.before i) index (known.end-value-2 i)) in
+    let as_filled : is_some value ≡ is_some known.element-value.value = elim known.match-deref_mut.branch [
+          | inl way ↦ ap is_some way.value-is ∙ sym (ap is_some way.in-Some.is)
+          | inr way ↦ ap is_some way.value-is
+          ] in
+    let same : (at : ℕ) → is_some (filled_at known.borrow-deref_mut.new at) ≡ is_some (filled_at old.replicas at) =
+          λ at. ap (λ it. is_some (filled_at it at)) written
+            ∙ still_filled old.replicas index known.element-value.value value found as_filled at in
+    let inv = known.ranges.self-invariant in
+    record {
+      paired = (ap length written ∙ length-set old.replicas index value ∙ inv.paired.0, λ at. same at ∙ inv.paired.1 at);
+      all_there = λ at is. same at ∙ inv.all_there at is;
+      buffered_there = λ at is. same at ∙ inv.buffered_there at is;
+      predicted_there = λ at is. same at ∙ inv.predicted_there at is;
+      with_errors_there = λ at is. same at ∙ inv.with_errors_there at is;
+      to_correct_there = λ at is. same at ∙ inv.to_correct_there at is;
+    }
+
+pub entities-impl-Entities-V-add-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-add-invariant_of-self-goal {𝓁}
+entities-impl-Entities-V-add-invariant_of-self generics known =
+    let same = known.add-index.ensures.full known.in_err-index.is in
+    let inv = known.ranges.self-invariant in
+    record {
+      paired = (inv.paired.0 ∙ sym (ap (λ it. length it.identities) same),
+        λ at. inv.paired.1 at ∙ sym (ap (λ it. is_some (filled_at it.identities at)) same));
+      all_there = inv.all_there;
+      buffered_there = inv.buffered_there;
+      predicted_there = inv.predicted_there;
+      with_errors_there = inv.with_errors_there;
+      to_correct_there = inv.to_correct_there;
+    }
+
+mod _ {𝓁} ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄ (generics : _)
+    (known : needs.entities-impl-Entities-V-add-known-7 {𝓁} generics) where
+  -- The replica is where its index is, and the others stay.
+  written_at_index : (length known.if-index-len.self-replicas ≡ length known.borrow-add.new.identities)
+      × (filled_at known.if-index-len.self-replicas known.in_ok-index.field-0 ≡ Some known.args.replica)
+      × ((other : ℕ) → (other ≡ known.in_ok-index.field-0 → ⊥)
+        → filled_at known.if-index-len.self-replicas other ≡ filled_at known.args.self.old.replicas other)
+  written_at_index =
+      let old = known.args.self.old in
+      let index = known.in_ok-index.field-0 in
+      let replica = Some known.args.replica in
+      let inv = known.ranges.self-invariant in
+      let (_, there, others, new_index) = known.add-index.ensures.added index known.in_ok-index.is in
+      elim known.if-index-len.branch [
+        | inl way ↦
+            let last : index ≡ length old.replicas = way.if-index-len.is ∙ known.len.ensures.value in
+            let is = way.self-replicas-is ∙ way.push.ensures.value in
+            let longer : length known.borrow-add.new.identities ≡ length old.names.identities + 1 =
+                  elim new_index [ | inl (below, _) ↦ absurd (omega only (below, last, inv.paired.0)) | inr (_, len) ↦ len ] in
+            (ap length is ∙ length-append old.replicas [ replica ] ∙ omega only (longer, inv.paired.0),
+             ap (λ it. filled_at it index) is ∙ ap (filled_at (old.replicas ++ [ replica ])) last
+               ∙ filled_push_same old.replicas replica,
+             λ other apart. ap (λ it. filled_at it other) is
+               ∙ filled_push_other old.replicas replica other (λ at. apart (at ∙ sym last)))
+        | inr way ↦
+            let is = way.self-replicas-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+                  ∙ ap (λ it. set it index replica) way.deref_mut.ensures.before in
+            let inside : index < length old.replicas =
+                  at_bound old.replicas index
+                    (ap (λ it. get_elem? it index) (sym way.deref_mut.ensures.before) ∙ way.element-value.is) in
+            let as_long : length known.borrow-add.new.identities ≡ length old.names.identities =
+                  elim new_index [ | inl (_, len) ↦ len | inr (last, _) ↦ absurd (omega only (inside, last, inv.paired.0)) ] in
+            (ap length is ∙ length-set old.replicas index replica ∙ omega only (as_long, inv.paired.0),
+             ap (λ it. filled_at it index) is ∙ filled_set_same old.replicas index replica inside,
+             λ other apart. ap (λ it. filled_at it other) is ∙ filled_set_other old.replicas index other replica apart)
+        ]
+
+pub entities-impl-Entities-V-add-invariant_of-self-2 {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-add-invariant_of-self-2-goal {𝓁}
+entities-impl-Entities-V-add-invariant_of-self-2 generics known =
+    let old = known.args.self.old in
+    let index = known.in_ok-index.field-0 in
+    let new = known.if-index-len.self-replicas in
+    let replica = Some known.args.replica in
+    let inv = known.ranges.self-invariant in
+    let (_, there, others, new_index) = known.add-index.ensures.added index known.in_ok-index.is in
+    let (len, here, elsewhere) = written_at_index generics known.before in
+    let filled = ap is_some here in
+    record {
+      paired = (len, λ at. elim (same_or_not at index) [
+        | inl is ↦
+            ap (λ it. is_some (filled_at new it)) is ∙ filled ∙ sym (ap is_some there)
+            ∙ sym (ap (λ it. is_some (filled_at known.borrow-add.new.identities it)) is)
+        | inr apart ↦ ap is_some (elsewhere at apart) ∙ inv.paired.1 at ∙ sym (ap is_some (others at apart))
+        ]);
+      all_there = changed_holds old.replicas new index elsewhere old.all known.borrow-insert.new known.insert.ensures.others
+        (λ _. filled) inv.all_there;
+      buffered_there = filled_holds old.replicas new index elsewhere old.buffered filled inv.buffered_there;
+      predicted_there = filled_holds old.replicas new index elsewhere old.predicted filled inv.predicted_there;
+      with_errors_there = filled_holds old.replicas new index elsewhere old.with_errors filled inv.with_errors_there;
+      to_correct_there = filled_holds old.replicas new index elsewhere old.to_correct filled inv.to_correct_there;
+    }
+
+pub entities-impl-Entities-V-forget-invariant_of-self {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-forget-invariant_of-self-goal {𝓁}
+entities-impl-Entities-V-forget-invariant_of-self generics known =
+    let old = known.args.self.old in
+    let index = known.args.index in
+    let new = known.if-index-len.self-replicas in
+    let inv = known.ranges.self-invariant in
+    let removed = known.remove.ensures in
+    let changes : (length new ≡ length old.replicas) × (filled_at new index ≡ None)
+            × ((other : ℕ) → (other ≡ index → ⊥) → filled_at new other ≡ filled_at old.replicas other) =
+          elim known.if-index-len.branch [
+            | inl way ↦
+                let is = way.self-replicas-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+                      ∙ ap (λ it. set it index None) way.deref_mut.ensures.before in
+                (ap length is ∙ length-set old.replicas index None,
+                 ap (λ it. filled_at it index) is
+                   ∙ filled_set_same old.replicas index None (omega only (way.if-index-len.is, known.len.ensures.value)),
+                 λ other apart. ap (λ it. filled_at it other) is ∙ filled_set_other old.replicas index other None apart)
+            | inr way ↦
+                (ap length way.self-replicas-is,
+                 ap (λ it. filled_at it index) way.self-replicas-is
+                   ∙ filled_past old.replicas index (omega only (way.if-index-len.is, known.len.ensures.value)),
+                 λ other _. ap (λ it. filled_at it other) way.self-replicas-is)
+            ] in
+    let (len, here, elsewhere) = changes in
+    record {
+      paired = (len ∙ inv.paired.0 ∙ sym removed.length, λ at. elim (same_or_not at index) [
+        | inl is ↦
+            ap (λ it. is_some (filled_at new it)) is ∙ ap is_some here ∙ sym (ap is_some removed.gone)
+            ∙ sym (ap (λ it. is_some (filled_at known.borrow-remove.new.identities it)) is)
+        | inr apart ↦ ap is_some (elsewhere at apart) ∙ inv.paired.1 at ∙ sym (ap is_some (removed.others at apart))
+        ]);
+      all_there = changed_holds old.replicas new index elsewhere old.all known.borrow-remove-2.new
+        known.remove-2.ensures.others (λ member. absurd (grind (member, known.remove-2.ensures.gone))) inv.all_there;
+      buffered_there = changed_holds old.replicas new index elsewhere old.buffered known.borrow-remove-3.new
+        known.remove-3.ensures.others (λ member. absurd (grind (member, known.remove-3.ensures.gone))) inv.buffered_there;
+      predicted_there = changed_holds old.replicas new index elsewhere old.predicted known.borrow-remove-4.new
+        known.remove-4.ensures.others (λ member. absurd (grind (member, known.remove-4.ensures.gone))) inv.predicted_there;
+      with_errors_there = changed_holds old.replicas new index elsewhere old.with_errors known.borrow-remove-5.new
+        known.remove-5.ensures.others (λ member. absurd (grind (member, known.remove-5.ensures.gone))) inv.with_errors_there;
+      to_correct_there = changed_holds old.replicas new index elsewhere old.to_correct known.borrow-remove-6.new
+        known.remove-6.ensures.others (λ member. absurd (grind (member, known.remove-6.ensures.gone))) inv.to_correct_there;
+    }
+
+pub entities-impl-Entities-V-get_mut-returns-then-index-len-clause-there {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-get_mut-returns-then-index-len-clause-there-goal {𝓁}
+entities-impl-Entities-V-get_mut-returns-then-index-len-clause-there generics known =
+    let nothing = filled_past known.args.self.old.replicas known.args.index
+          (omega only (known.if-index-len.is, known.index.is, known.len.ensures.value)) in
+    grind (nothing)
+
+is_same_some : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+is_same_some same = grind only (same)
+
+pub entities-impl-Entities-V-get_mut-returns-clause-borrows {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-get_mut-returns-clause-borrows-goal {𝓁}
+entities-impl-Entities-V-get_mut-returns-clause-borrows generics known replica is =
+    let old = known.args.self.old in
+    let index = known.index.result in
+    let value = known.match-deref_mut.value in
+    let found : get_elem? old.replicas index ≡ Some known.element-value.value =
+          ap (λ it. get_elem? it index) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+    let written : known.borrow-deref_mut.new ≡ set old.replicas index value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ (λ i. set (known.deref_mut.ensures.before i) index (known.end-value-2 i)) in
+    let here = filled_set_same old.replicas index value (at_bound old.replicas index found) in
+    elim known.match-deref_mut.branch [
+      | inl way ↦
+          let same = is_same_some (sym way.value-2-is ∙ is) in
+          (grind (found, way.in-Some.is, same), grind (known.end-self, written, here, way.value-is, same))
+      | inr way ↦ absurd (grind only (is, way.value-2-is))
+      ]
+
+pub entities-impl-Entities-V-get_mut-returns-clause-others {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-get_mut-returns-clause-others-goal {𝓁}
+entities-impl-Entities-V-get_mut-returns-clause-others generics known =
+    let old = known.args.self.old in
+    let index = known.index.result in
+    let written : known.borrow-deref_mut.new ≡ set old.replicas index known.match-deref_mut.value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ (λ i. set (known.deref_mut.ensures.before i) index (known.end-value-2 i)) in
+    (ap (λ it. it.names) known.end-self, ap (λ it. it.all) known.end-self,
+      λ other apart.
+        ap (λ it. filled_at it.replicas other) known.end-self ∙ ap (λ it. filled_at it other) written
+        ∙ filled_set_other old.replicas index other known.match-deref_mut.value (grind (apart, known.index)))
+
+is_nothing : {A : Type 0} (it : Option A) → is_some it ≡ false → it ≡ None
+is_nothing None _ = refl
+is_nothing (Some _) is = absurd (grind only (is))
+
+pub entities-impl-Entities-V-add-returns-clause-added {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-add-returns-clause-added-goal {𝓁}
+entities-impl-Entities-V-add-returns-clause-added generics known index is =
+    let at = known.in_ok-index.field-0 in
+    let old = known.args.self.old in
+    let at_is : at ≡ index = is_same_some is in
+    let (none, _, _, _) = known.add-index.ensures.added at known.in_ok-index.is in
+    let (_, here, _) = written_at_index generics known.before.before in
+    (ap (filled_at old.replicas) (sym at_is)
+        ∙ is_nothing (filled_at old.replicas at) (known.ranges.self-invariant.paired.1 at ∙ ap is_some none),
+      ap (filled_at known.args.self.new.replicas) (sym at_is)
+        ∙ ap (λ it. filled_at it.replicas at) known.end-self ∙ ap (λ it. filled_at it at) known.list.ensures.value.1 ∙ here)
+
+pub entities-impl-Entities-V-get_mut-returns-clause-nothing {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-get_mut-returns-clause-nothing-goal {𝓁}
+entities-impl-Entities-V-get_mut-returns-clause-nothing generics known is other =
+    let old = known.args.self.old in
+    let index = known.index.result in
+    let value = known.match-deref_mut.value in
+    let found : get_elem? old.replicas index ≡ Some known.element-value.value =
+          ap (λ it. get_elem? it index) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+    let written : known.borrow-deref_mut.new ≡ set old.replicas index value =
+          sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ (λ i. set (known.deref_mut.ensures.before i) index (known.end-value-2 i)) in
+    ap (λ it. filled_at it.replicas other) known.end-self ∙ ap (λ it. filled_at it other) written
+    ∙ elim (same_or_not other index) [
+      | inr apart ↦ filled_set_other old.replicas index other value apart
+      | inl same ↦
+          ap (filled_at (set old.replicas index value)) same ∙ filled_set_same old.replicas index value (at_bound old.replicas index found)
+          ∙ elim known.match-deref_mut.branch [
+            | inl way ↦ absurd (grind (way.value-2-is, is))
+            | inr way ↦ way.value-is ∙ sym (grind (found))
+            ]
+      ]
+
+pub entities-impl-Entities-V-show-returns-clause-shows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-show-returns-clause-shows-goal {𝓁}
+entities-impl-Entities-V-show-returns-clause-shows generics known replica given found has_state fits right =
+    let index = known.args.index in
+    let archetype = known.args.archetype.now in
+    let codecs = known.args.available.now in
+    let requantized = generics.C-Components.requantized codecs in
+    let words : World → Entity → ℕ → Option (List ℕ) =
+          λ world entity at. generics.C-Components.words_in codecs known.this-call.ends world at entity in
+    let entity = known.match-local_alive.value-field-0 in
+    let chosen = known.match-local_alive.value-field-1 in
+    let mid = known.match-local_alive.self in
+    let world = known.match-local_alive.registry in
+    let ready : (now : Replica generics.V.Value) × (replica_at mid index ≡ Some now) × (now.received ≡ replica.received)
+            × (now.following ≡ replica.following) × (alive world entity ≡ true) × (local_of mid.names index ≡ Some entity)
+            × IsRightElsewhere requantized archetype given chosen now.applied (words world entity) =
+          elim known.match-local_alive.branch [
+            | inl way ↦
+                let is_shown : shown_in known.args.self.old known.args.registry.old index ≡ Some entity =
+                      sym known.local_alive.ensures.value ∙ way.in-Some-local_alive.is ∙ sym (ap Some way.value-field-0-is) in
+                (replica, grind (found, way.self-is), refl, refl, grind (is_shown, way.registry-is), grind (is_shown, way.self-is),
+                 grind (right replica entity found is_shown, way.registry-is, way.value-field-1-is))
+            | inr way ↦
+                let made = way.create_local.ensures in
+                let (is_named, there) = made.replica replica found in
+                let live : alive way.borrow-create_local.new way.create_local.result ≡ true =
+                      grind (made.creates.is_live, eqb_itself way.create_local.result.index) in
+                (record replica { applied = 0 }, grind (there, way.self-is), refl, refl,
+                 grind (live, way.registry-is, way.value-field-0-is), grind (is_named, way.self-is, way.value-field-0-is),
+                 λ i place at.
+                   ((λ _ left_out. absurd (grind (left_out, way.value-field-1-is,
+                       every_bit i (omega only (at_bound archetype.components i at, known.ranges.archetype-invariant.few_components))))),
+                    λ _ _. grind (way.registry-is, way.value-field-0-is,
+                      generics.C-Components.words_in_new codecs known.this-call.ends known.args.registry.old
+                        way.borrow-create_local.new place.index way.create_local.result made.valid made.creates made.components)))
+            ] in
+    let (now, there, same_received, same_following, live, named, right_elsewhere) = ready in
+    elim known.after-match-get_mut.branch [
+      | inl way ↦
+          let borrowed = way.in-Some-get_mut.field-0 in
+          let (was, is) = known.get_mut.ensures.borrows borrowed way.in-Some-get_mut.is in
+          let same : borrowed.old ≡ now = is_same_some (sym was ∙ there) in
+          let given_now : state_in borrowed.old.received borrowed.old.following known.args.state ≡ Some given =
+                ap (λ it. state_in it.received it.following known.args.state) same
+                ∙ ap (λ it. state_in it now.following known.args.state) same_received
+                ∙ ap (λ it. state_in replica.received it known.args.state) same_following ∙ has_state in
+          (entity, grind (named, live, known.get_mut.ensures.names, way.apply.ensures.entities),
+           way.apply.ensures.gives given given_now fits live (grind (right_elsewhere, same)))
+      | inr way ↦ absurd (grind (way, known.get_mut.ensures.there, there))
+      ]
+
+pub entities-impl-Entities-V-forget-returns-clause-nameless {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-forget-returns-clause-nameless-goal {𝓁}
+entities-impl-Entities-V-forget-returns-clause-nameless generics known =
+    let old = known.args.self.old in
+    let index = known.args.index in
+    let gone : filled_at known.if-index-len.self-replicas index ≡ None = elim known.if-index-len.branch [
+          | inl way ↦
+              ap (λ it. filled_at it index) (way.self-replicas-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+                ∙ ap (λ it. set it index None) way.deref_mut.ensures.before)
+              ∙ filled_set_same old.replicas index None (omega only (way.if-index-len.is, known.len.ensures.value))
+          | inr way ↦
+              ap (λ it. filled_at it index) way.self-replicas-is
+              ∙ filled_past old.replicas index (omega only (way.if-index-len.is, known.len.ensures.value))
+          ] in
+    grind (gone, known.end-self)
+
+pub entities-impl-Entities-V-forget-returns-clause-received {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-forget-returns-clause-received-goal {𝓁}
+entities-impl-Entities-V-forget-returns-clause-received generics known other apart =
+    let old = known.args.self.old.replicas in
+    let same : filled_at known.args.self.new.replicas other ≡ filled_at old other =
+          ap (λ it. filled_at it.replicas other) known.end-self ∙ elim known.if-index-len.branch [
+            | inl way ↦
+                ap (λ it. filled_at it other)
+                  (way.self-replicas-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+                    ∙ ap (λ it. set it known.args.index None) way.deref_mut.ensures.before)
+                ∙ filled_set_other old known.args.index other None apart
+            | inr way ↦ ap (λ it. filled_at it other) way.self-replicas-is
+            ] in
+    ap (λ it. elim it [ | Some replica ↦ Some (replica.archetype, replica.received) | None ↦ None ]) same
+
+nothing_received : {A : Type 0} {x : A} → Path (Option A) None (Some x) → ⊥
+nothing_received same = absurd (grind only (same))
+
+pub entities-impl-Entities-V-add-returns-clause-keeps {𝓁} :
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
+    → needs.entities-impl-Entities-V-add-returns-clause-keeps-goal {𝓁}
+entities-impl-Entities-V-add-returns-clause-keeps generics known other before was =
+    let old = known.args.self.old.replicas in
+    let at = known.in_ok-index.field-0 in
+    let (none, _, _, _) = known.add-index.ensures.added at known.in_ok-index.is in
+    let nothing : filled_at old at ≡ None =
+          is_nothing (filled_at old at) (known.ranges.self-invariant.paired.1 at ∙ ap is_some none) in
+    let (_, _, others) = written_at_index generics known.before.before in
+    elim (same_or_not other at) [
+      | inl same ↦ absurd (nothing_received (sym (ap (λ it. elim (filled_at old it) [
+            | Some replica ↦ Some (replica.archetype, replica.received)
+            | None ↦ None
+            ]) same ∙ ap (λ it. elim it [ | Some replica ↦ Some (replica.archetype, replica.received) | None ↦ None ]) nothing)
+          ∙ was))
+      | inr apart ↦
+          ap (λ it. elim it [ | Some replica ↦ Some (replica.archetype, replica.received) | None ↦ None ])
+            (ap (λ it. filled_at it.replicas other) known.end-self ∙ ap (λ it. filled_at it other) known.list.ensures.value.1
+              ∙ others other apart) ∙ was
+      ]

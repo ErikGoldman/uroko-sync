@@ -13,7 +13,6 @@ from Rattle.wire.specs use unread
 from Rattle.wire.specs.Lemmas.Stream use append_then, read_field, read_number_field
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.registry.contracts use registry-Registry-read-Hidden
 from Rattle.codec.specs.Lemmas.Reading use never_both, same_ok
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -57,7 +56,6 @@ flag_and_frame sent kind_of encoded b0 b1 b2 flag frame received rest reads_flag
 
 pub cues-read_cue-returns-in_err-frame-clause-reads_back {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → cues-read_cue-returns-in_err-frame-clause-reads_back-goal {𝓁}
 cues-read_cue-returns-in_err-frame-clause-reads_back g known =
     let kind_of = g.Q-Cues.kind_of in
@@ -75,7 +73,6 @@ cues-read_cue-returns-in_err-frame-clause-reads_back g known =
 
 pub cues-read_cue-returns-in_err-read_number-clause-reads_back {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → cues-read_cue-returns-in_err-read_number-clause-reads_back-goal {𝓁}
 cues-read_cue-returns-in_err-read_number-clause-reads_back g known =
     let kind_of = g.Q-Cues.kind_of in
@@ -96,7 +93,6 @@ cues-read_cue-returns-in_err-read_number-clause-reads_back g known =
 
 pub cues-read_cue-returns-in_err-value-clause-reads_back {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → cues-read_cue-returns-in_err-value-clause-reads_back-goal {𝓁}
 cues-read_cue-returns-in_err-value-clause-reads_back g known =
     let kind_of = g.Q-Cues.kind_of in
@@ -120,7 +116,6 @@ cues-read_cue-returns-in_err-value-clause-reads_back g known =
 
 pub cues-read_cue-returns-clause-reads_back {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
-    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
     → cues-read_cue-returns-clause-reads_back-goal {𝓁}
 cues-read_cue-returns-clause-reads_back g known =
     let kind_of = g.Q-Cues.kind_of in

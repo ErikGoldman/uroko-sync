@@ -7,15 +7,22 @@ use crate::host::PeerId;
 use crate::inputs::{InputStats, Inputs};
 use crate::replication::Replication;
 
+ghost { from native.List use get_elem?, length };
+
 /// More than there are ids.
 const IDS: usize = 256;
+
+/// Who a client is, which never changes.
+#[derive(Clone, Copy)]
+pub(crate) struct Identity {
+    pub id: ClientId,
+    /// None if the client plays on the server itself.
+    pub peer: Option<PeerId>,
+}
 
 #[derive(Drop)]
 #[keyed_by(Components)]
 pub(crate) struct Client<C: Components> {
-    pub id: ClientId,
-    pub peer: PeerId,
-    pub is_local: bool,
     /// There once the client is ready, unless it is local.
     pub replication: Option<Replication>,
     pub inputs: Option<Inputs<C>>,
@@ -27,25 +34,8 @@ pub(crate) struct Client<C: Components> {
 }
 
 impl<C: Components> Client<C> {
-    pub fn local(id: ClientId, inputs: Option<Inputs<C>>) -> Client<C> {
+    pub fn new(inputs: Option<Inputs<C>>, since_response: MaybeNan<f64>) -> Client<C> {
         Client {
-            id,
-            peer: PeerId::MAX,
-            is_local: true,
-            replication: None,
-            inputs,
-            silent_seconds: MaybeNan::new(0.0),
-            since_response: MaybeNan::new(0.0),
-            input_frame: 0,
-            has_input: false,
-        }
-    }
-
-    pub fn remote(id: ClientId, peer: PeerId, inputs: Option<Inputs<C>>, since_response: MaybeNan<f64>) -> Client<C> {
-        Client {
-            id,
-            peer,
-            is_local: false,
             replication: None,
             inputs,
             silent_seconds: MaybeNan::new(0.0),
@@ -81,73 +71,119 @@ impl<C: Components> Client<C> {
 #[derive(Drop)]
 #[keyed_by(Components)]
 pub(crate) struct Clients<C: Components> {
-    pub all: Vec<Client<C>>,
-    /// Each id's place in `all`, if there is such a client.
+    all: Vec<Client<C>>,
+    /// Who the client at each place is.
+    identities: Vec<Identity>,
+    /// Each id's place, if there is such a client.
     places: [Option<u8>; IDS],
-    /// Each client's peer, by its place.
-    peers: Vec<PeerId>,
     next_id: ClientId,
+    ghost paired: { length identities ≡ length all },
+    ghost few: { length all ≤ 2 ^ 8 },
+    ghost placed: { specs.ArePlaced identities places },
+    ghost one_each: { specs.HaveOwnPeers identities },
 }
 
 impl<C: Components> Clients<C> {
     pub fn new() -> Clients<C> {
-        Clients { all: Vec::new(), places: [None; IDS], peers: Vec::new(), next_id: 1 }
+        Clients { all: Vec::new(), identities: Vec::new(), places: [None; IDS], next_id: 1 }
     }
 
-    pub fn place_of(&self, id: ClientId) -> Option<usize> {
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.all }
+    {
+        self.all.len()
+    }
+
+    pub fn get(&self, place: usize) -> Option<&Client<C>> {
+        self.all.get(place)
+    }
+
+    pub fn get_mut(&mut self, place: usize) -> Option<&mut Client<C>> {
+        self.all.get_mut(place)
+    }
+
+    pub fn identity(&self, place: usize) -> Option<Identity>
+        ensures { result ≡ get_elem? self.now.identities place }
+        ensures few { (who : _) → result ≡ Some who → place < 2 ^ 8 }
+    {
+        self.identities.get(place).copied()
+    }
+
+    pub fn ids(&self) -> Vec<ClientId> {
+        let mut ids = Vec::new();
+        for i in 0..self.identities.len() {
+            ids.push(self.identities[i].id);
+        }
+        ids
+    }
+
+    pub fn place_of(&self, id: ClientId) -> Option<usize>
+        ensures none { result ≡ None → specs.IsFree self.now.places id }
+        ensures some { (place : _) → result ≡ Some place → specs.IsAt self.now.identities place id }
+    {
         match self.places[id as usize] {
             Some(place) => Some(place as usize),
             None => None,
         }
     }
 
-    pub fn place_of_peer(&self, peer: PeerId) -> Option<usize> {
-        for i in 0..self.peers.len() {
-            if self.peers[i] == peer && self.is_remote(i) {
+    pub fn place_of_peer(&self, peer: PeerId) -> Option<usize>
+        ensures none { result ≡ None → specs.IsNobody self.now.identities (Some peer) }
+        ensures some { (place : _) → result ≡ Some place → specs.IsPeerAt self.now.identities place (Some peer) }
+    {
+        self.place_with(Some(peer))
+    }
+
+    /// The client that has this peer, or the one that plays on the server itself for none.
+    fn place_with(&self, peer: Option<PeerId>) -> Option<usize>
+        ensures none { result ≡ None → specs.IsNobody self.now.identities peer }
+        ensures some { (place : _) → result ≡ Some place → specs.IsPeerAt self.now.identities place peer }
+        ensures within { (place : _) → result ≡ Some place → place < length self.now.identities }
+    {
+        for i in 0..self.identities.len() {
+            if self.identities[i].peer == peer {
                 return Some(i);
             }
         }
         None
     }
 
-    fn is_remote(&self, place: usize) -> bool {
-        match self.all.get(place) {
-            Some(client) => !client.is_local,
-            None => false,
-        }
-    }
-
     /// False if there are as many clients as places can tell apart, which there never are, since ids are fewer.
-    pub fn add(&mut self, client: Client<C>) -> bool {
+    pub fn add(&mut self, who: Identity, client: Client<C>) -> bool
+        requires free { specs.IsFree self.old.places who.id }
+        requires new { specs.IsNobody self.old.identities who.peer }
+    {
         let count = self.all.len();
         if count > u8::MAX as usize {
             return false;
         }
-        self.places[client.id as usize] = Some(count as u8);
-        self.peers.push(client.peer);
-        if client.id >= self.next_id {
-            self.next_id = id_after(client.id);
-        }
+        self.places[who.id as usize] = Some(count as u8);
+        self.identities.push(who);
         self.all.push(client);
+        if who.id >= self.next_id {
+            self.next_id = id_after(who.id);
+        }
         true
     }
 
-    /// None if there is no such place. `add` gives no place that doesn't fit in a `u8`.
-    pub fn remove(&mut self, place: usize) -> Option<Client<C>> {
-        if place >= self.all.len() || place >= self.peers.len() || place > u8::MAX as usize {
+    /// None if there is no such place.
+    pub fn remove(&mut self, place: usize) -> Option<(Identity, Client<C>)> {
+        if place >= self.all.len() {
             return None;
         }
-        let removed = self.all.swap_remove(place);
-        self.peers.swap_remove(place);
-        self.places[removed.id as usize] = None;
-        if let Some(moved) = self.all.get(place) {
-            self.places[moved.id as usize] = Some(place as u8);
+        let client = self.all.swap_remove(place);
+        let who = self.identities.swap_remove(place);
+        self.places[who.id as usize] = None;
+        if place < self.identities.len() {
+            self.places[self.identities[place].id as usize] = Some(place as u8);
         }
-        Some(removed)
+        Some((who, client))
     }
 
     /// The first id that no client has, starting with those that were never used.
-    pub fn free_id(&self) -> Option<ClientId> {
+    pub fn free_id(&self) -> Option<ClientId>
+        ensures { (id : _) → result ≡ Some id → specs.IsFree self.now.places id }
+    {
         let mut candidate = self.next_id;
         for _ in 0..IDS {
             if self.places[candidate as usize].is_none() {
@@ -166,13 +202,11 @@ impl<C: Components> Clients<C> {
         }
     }
 
-    pub fn local(&self) -> Option<ClientId> {
-        for i in 0..self.all.len() {
-            if self.all[i].is_local {
-                return Some(self.all[i].id);
-            }
-        }
-        None
+    pub fn local(&self) -> Option<ClientId>
+        ensures { result ≡ None → specs.IsNobody self.now.identities None }
+    {
+        let place = self.place_with(None)?;
+        Some(self.identities[place].id)
     }
 
     pub fn local_inputs(&mut self) -> Option<&mut Inputs<C>> {

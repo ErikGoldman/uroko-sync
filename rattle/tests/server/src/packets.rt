@@ -5,7 +5,7 @@
 use bit_buffer::BitBuffer;
 use cue::CueValue;
 use component::{ArchetypeId, EntityReference, FrameData, Frames, NetworkId, References, Words};
-use record::{ReceivedCue, StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind};
+use record::{ReceivedCue, StateKind, read_cue, read_delta, read_full, read_record_kind, read_state_kind, read_version_parity};
 use server::PeerId;
 use storage::Entity;
 use wire::{
@@ -259,9 +259,10 @@ impl Decoder {
             cues: Vec::new(),
         };
         if start.destroys {
+            read_version_parity(packet).unwrap();
             return record;
         }
-        let kind = read_state_kind(packet, frame).unwrap();
+        let kind = read_state_kind(packet, schema.archetype_bits(), frame).unwrap();
         record.kind = Some(kind);
         match kind {
             StateKind::Full(archetype) => {
@@ -306,9 +307,12 @@ pub fn update_bytes(protocol: Protocol, record_bits: usize) -> usize {
     (protocol.update_header_bits() + record_bits).div_ceil(8)
 }
 
+/// For the schemas that these sizes are of, which have one archetype or two.
+const ARCHETYPE_BITS: usize = 1;
+
 /// The bits of a record that first tells of an entity, by a mask of its slots, without cues.
 pub fn full_record_bits(network_id: u32, slots: usize, value_bits: usize) -> usize {
-    let start = 1 + NetworkIdWidth::standard().encoded_bits(network_id) + 1 + 32;
+    let start = 1 + NetworkIdWidth::standard().encoded_bits(network_id) + 1 + ARCHETYPE_BITS;
     let no_more_cues = 1;
     start + 1 + slots + value_bits + no_more_cues
 }

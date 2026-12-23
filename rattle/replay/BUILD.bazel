@@ -6,6 +6,7 @@ rattle_library(
     deps = [
         "//component",
         "//cue",
+        "//record",
         "//schema",
         "//server",
         "//trace",

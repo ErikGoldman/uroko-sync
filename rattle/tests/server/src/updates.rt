@@ -226,8 +226,8 @@ fn a_value_is_quantized_once_for_clients_that_see_it_alike() {
 
 #[test]
 fn a_server_and_client_with_a_narrow_network_id_width_understand_each_other() {
-    let protocol = Protocol::new(wire::NetworkIdWidth::new(4).unwrap(), 15).unwrap();
-    let (mut world, mut server, moving) = moving_server(ServerOptions::new(protocol));
+    let protocol = Protocol::new(wire::NetworkIdWidth::new(4).unwrap(), 4).unwrap();
+    let (mut world, mut server, moving) = moving_server(ServerOptions { max_pending_acks: 15, ..ServerOptions::new(protocol) });
     let (mut client_world, mut client_schema) = World::new(SECONDS_PER_FRAME);
     define_moving(&client_world, &mut client_schema);
     let mut client =

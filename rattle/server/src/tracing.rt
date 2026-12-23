@@ -4,8 +4,9 @@
 use bit_buffer::BitBuffer;
 use codec::DecodeError;
 use component::{ArchetypeId, ClientId, Components, NO_CLIENT, NetworkId};
-use cue::Cues;
+use cue::{Cues, PlayCues};
 use registry::Registry;
+use schema::guarded;
 use storage::Entity;
 use trace::{Capture, Event, EventKind, OUTGOING, PayloadSource, Role, Subject, Tracer};
 use wire::{ACK_COUNT_BITS, INPUT_COUNT_BITS, Message, Pong, Protocol, read_flag, read_number};
@@ -14,16 +15,16 @@ use crate::destroys::Destroy;
 use crate::dissect::{Dissection, Dissector};
 use crate::flush::Flush;
 use crate::frames::FrameId;
-use crate::host::Host;
+use crate::host::{Host, PeerId};
 use crate::clients::Client;
 use crate::packets::SentRecord;
 use crate::replication::Replication;
 use crate::server::Server;
 
-impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
+impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     pub(crate) fn trace_connection(&mut self, kind: EventKind, client: ClientId) {
         if T::ENABLED && self.tracer.wants(kind, client) {
-            self.tracer.trace(&Event::new(kind, Role::Server, client, self.frame));
+            self.tracer.trace(&Event::new(kind, Role::Server, client, self.frame()));
         }
     }
 
@@ -57,9 +58,9 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
                 self.tracer.trace(&Event {
                     subject: subject(entry.entity, entry.archetype, NetworkId::NONE),
                     component: component.id,
-                    name: name_of(registry, component.id),
+                    name: guarded::name_of(registry, component.id),
                     text: text.as_bytes(),
-                    ..Event::new(EventKind::FrameComponent, Role::Server, NO_CLIENT, self.frame)
+                    ..Event::new(EventKind::FrameComponent, Role::Server, NO_CLIENT, self.frame())
                 });
             }
         }
@@ -125,7 +126,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         let Some(place) = self.clients.place_of(owner) else {
             return;
         };
-        let Some(Client { inputs: Some(inputs), .. }) = self.clients.all.get(place) else {
+        let Some(Client { inputs: Some(inputs), .. }) = self.clients.get(place) else {
             return;
         };
         let component = inputs.component();
@@ -142,8 +143,8 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         let of_input = Event {
             subject,
             component: id,
-            name: name_of(registry, id),
-            ..Event::new(EventKind::FrameComponent, Role::Server, owner, self.frame)
+            name: guarded::name_of(registry, id),
+            ..Event::new(EventKind::FrameComponent, Role::Server, owner, self.frame())
         };
         let used = inputs.selected_frame();
         if used != 0 && self.tracer.wants(EventKind::FrameComponent, owner) {
@@ -153,7 +154,7 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
             }
             self.tracer.trace(&Event { text: text.as_bytes(), ..of_input });
         }
-        if used != self.frame && self.tracer.wants(EventKind::InputStarved, owner) {
+        if used != self.frame() && self.tracer.wants(EventKind::InputStarved, owner) {
             let text = format!("input_frame={used}");
             self.tracer.trace(&Event { kind: EventKind::InputStarved, text: text.as_bytes(), ..of_input });
         }
@@ -169,22 +170,18 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    pub(crate) fn log_pong(&mut self, place: usize, pong: Pong) {
-        let Some(client) = self.clients.all.get(place) else {
-            return;
-        };
-        let id = client.id;
+    pub(crate) fn log_pong(&mut self, peer: PeerId, id: ClientId, pong: Pong) {
         if T::ENABLED && self.tracer.wants(EventKind::PacketLog, id) {
             let text = format!(
                 "direction=out,message=server_pong,client={id},peer={},sequence={},server_receive_frame={},server_frame={}",
-                client.peer, pong.sequence, pong.received.frame, pong.sent.frame,
+                peer, pong.sequence, pong.received.frame, pong.sent.frame,
             );
             self.log_packet(id, &text);
         }
     }
 
     fn log_packet(&mut self, client: ClientId, text: &str) {
-        let event = Event::new(EventKind::PacketLog, Role::Server, client, self.frame);
+        let event = Event::new(EventKind::PacketLog, Role::Server, client, self.frame());
         self.tracer.trace(&Event { text: text.as_bytes(), ..event });
     }
 }
@@ -192,21 +189,37 @@ impl<C: Components, Q: Cues, T: Tracer> Server<C, Q, T> {
 impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// Reports the entities that were given a network id since the last call.
     #[partial]
-    pub(crate) fn trace_newly_named(&mut self, client: &mut Replication) {
+    pub(crate) fn trace_newly_named(&mut self, client: &mut Replication)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+        ensures queue { client.new.entities.queue ≡ client.old.entities.queue }
+        ensures tracked { client.new.entities.tracked ≡ client.old.entities.tracked }
+    {
         if T::ENABLED && self.tracer.wants(EventKind::EntityStartedSyncing, client.client) {
-            for i in 0..client.entities.newly_named.len() {
-                let slot = client.entities.newly_named[i];
+            for i in 0..client.entities.names.newly_named.len() {
+                let slot = client.entities.names.newly_named[i];
                 let subject = self.subject_of(client, slot);
                 let event = Event::new(EventKind::EntityStartedSyncing, Role::Server, client.client, self.frame);
                 self.tracer.trace(&Event { subject, ..event });
             }
         }
-        client.entities.newly_named.clear();
+        client.entities.names.newly_named.clear();
     }
 
-    pub(crate) fn trace_destroy(&mut self, client: ClientId, destroy: Destroy) {
+    pub(crate) fn trace_destroy(&mut self, client: ClientId, destroy: Destroy)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         if T::ENABLED && self.tracer.wants(EventKind::EntityDestroyed, client) {
-            let id = NetworkId::new(client, destroy.network_id, destroy.version);
+            let id = NetworkId::new(client, destroy.id.number, destroy.id.version);
             self.tracer.trace(&Event {
                 subject: Subject { archetype: trace::NO_ARCHETYPE, ..subject(destroy.entity, ArchetypeId(0), id) },
                 remove: true,
@@ -218,7 +231,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     /// Reports what the update in `buffers.update` has. The client's baseline must still be the one that it was made
     /// for.
     #[partial]
-    pub(crate) fn trace_update(&mut self, client: &Replication, slot: u32, data: FrameId) {
+    pub(crate) fn trace_update(&mut self, client: &Replication, slot: u32, data: FrameId)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         if !T::ENABLED {
             return;
         }
@@ -229,7 +249,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             archetype: self.schema.archetype(id).expect("a slot's archetype is the schema's"),
             width: self.options.protocol.network_ids(),
             frame: self.frame,
-            baseline: match client.entities.tracked(slot).baseline {
+            baseline: match client.entities.tracked(slot).baseline() {
                 Some(baseline) => self.world.frames.view(baseline),
                 None => None,
             },
@@ -264,7 +284,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         data: FrameId,
         id: ArchetypeId,
         dissection: &Dissection<'_, Q::Value>,
-    ) {
+    )
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         let sent = self.world.frames.view(data).expect("the frame was just sent");
         let archetype = self.schema.archetype(id).expect("a slot's archetype is the schema's");
         if dissection.has_tags && self.tracer.wants(EventKind::TagSent, event.client) {
@@ -294,7 +321,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             push_field(&mut text, &format!("payload_kind=component,wire_bits={bits},wire_bytes={}", bits.div_ceil(8)));
             let mut sent = Event {
                 component: component.id,
-                name: name_of(self.registry, component.id),
+                name: guarded::name_of(self.registry, component.id),
                 text: text.as_bytes(),
                 ..event
             };
@@ -305,7 +332,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     }
 
     #[partial]
-    fn trace_cues(&mut self, event: Event<'_>, dissection: &Dissection<'_, Q::Value>) {
+    fn trace_cues(&mut self, event: Event<'_>, dissection: &Dissection<'_, Q::Value>)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         if !self.tracer.wants(EventKind::CueSent, event.client) {
             return;
         }
@@ -341,7 +375,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
 
     /// Keeps the cues for the log of the packet that they will be in.
     #[partial]
-    fn note_cues(&mut self, entity: Entity, dissection: &Dissection<'_, Q::Value>) {
+    fn note_cues(&mut self, entity: Entity, dissection: &Dissection<'_, Q::Value>)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         for cue in dissection.cues.iter() {
             let mut data = String::new();
             if self.tracer.wants_frame_data() {
@@ -361,7 +402,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     }
 
     #[partial]
-    pub(crate) fn log_sent(&mut self, client: ClientId, packet_id: u32) {
+    pub(crate) fn log_sent(&mut self, client: ClientId, packet_id: u32)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         if !T::ENABLED || !self.tracer.wants(EventKind::PacketLog, client) {
             return;
         }
@@ -385,7 +433,14 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     }
 
     #[partial]
-    pub(crate) fn log_too_big(&mut self, client: ClientId, slot: u32, packet_bytes: usize) {
+    pub(crate) fn log_too_big(&mut self, client: ClientId, slot: u32, packet_bytes: usize)
+        ensures room {
+            (self.new.options ≡ self.old.options) × (self.new.remaining ≡ self.old.remaining)
+            × (self.new.buffers.old.records ≡ self.old.buffers.old.records)
+            × (self.new.buffers.old.update ≡ self.old.buffers.old.update)
+            × (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
+        }
+    {
         if !T::ENABLED || !self.tracer.wants(EventKind::PacketLog, client) {
             return;
         }
@@ -408,7 +463,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
     #[partial]
     fn subject_of(&self, client: &Replication, slot: u32) -> Subject {
         let entry = self.world.slots.get(slot);
-        subject(entry.entity, entry.archetype, client.entities.network_id_of(slot, client.client))
+        subject(entry.entity, entry.archetype, client.entities.names.network_id_of(slot, client.client))
     }
 }
 
@@ -487,7 +542,7 @@ fn list(numbers: &[u64]) -> String {
 fn list_entities(records: &[SentRecord], destroys: bool) -> String {
     let mut text = String::from("[");
     for record in records {
-        if record.destroys == destroys {
+        if record.destroys.is_some() == destroys {
             push_listed(&mut text, record.entity.to_bits());
         }
     }
@@ -500,11 +555,4 @@ fn push_listed(text: &mut String, number: u64) {
         text.push(',');
     }
     text.push_str(&number.to_string());
-}
-
-/// Panics if the registry hasn't the component, as it has if the schema was made for it.
-#[partial]
-fn name_of(registry: &Registry, id: Entity) -> &[u8] {
-    assert!(registry.is_component(id), "the registry isn't the one that the schema was made for");
-    registry.name_of(id).as_bytes()
 }

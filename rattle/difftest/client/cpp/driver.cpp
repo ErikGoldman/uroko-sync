@@ -576,11 +576,13 @@ int main(int argc, char** argv) {
     const std::uint64_t count = std::strtoull(argv[2], nullptr, 10);
 
     ReplicationServerOptions options;
+    options.protocol.max_pending_packet_acks_per_client = pick<std::size_t>(steps, {255, 4095});
     options.bandwidth_limit_bytes_per_tick = pick<std::size_t>(steps, {300, 2000, 100000});
     options.mtu_bytes = pick<std::size_t>(steps, {150, 1200});
     options.logging.level = LogLevel::Off;
     const bool connects = steps.below(2U) == 0U;
     ReplicationClientOptions client_options;
+    client_options.network.protocol = options.protocol;
     client_options.logging.level = LogLevel::Off;
     if (connects) {
         client_options.session.connect_token = "hello";

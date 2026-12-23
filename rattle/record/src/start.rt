@@ -6,9 +6,11 @@ use wire::{
     write_network_id, write_number,
 };
 
-const ARCHETYPE_BITS: usize = 32;
+/// One bit tells an entity from the one before it with the same network id.
+const VERSION_PARITY_BITS: usize = 1;
 
-/// How a record starts: with the entity that it is of, and whether that is gone.
+/// How a record starts: with the entity that it is of, and whether that is gone. What follows is a version's parity if it
+/// is, and a `StateKind` if not.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RecordKind {
     pub network_id: u32,
@@ -23,28 +25,48 @@ pub enum StateKind {
     DeltaFrom(u32),
 }
 
-pub fn write_destroy(out: &mut BitBuffer, network_id: u32, width: NetworkIdWidth)
-    ensures { out.new ≡ specs.append out.old (specs.destroy width.bits network_id) }
+/// What a destroy says of the version of its network id. The server doesn't use an id again until the client has
+/// acknowledged the last destroy, so the client is never more than one version off.
+pub fn version_parity(version: u32) -> u32
+    ensures { result ≡ version % 2 }
+{
+    version % 2
+}
+
+/// `version` is how often the id was used, counting this entity.
+pub fn write_destroy(out: &mut BitBuffer, network_id: u32, version: u32, width: NetworkIdWidth)
+    ensures { out.new ≡ specs.append out.old (specs.destroy width.bits network_id version) }
 {
     write_flag(out, true);
     write_network_id(out, network_id, width);
+    write_number(out, version_parity(version), VERSION_PARITY_BITS);
 }
 
 pub fn destroy_record_bits(network_id: u32, width: NetworkIdWidth) -> usize
-    ensures { result ≡ length (specs.destroy width.bits network_id) }
+    ensures { (version : ℕ) → result ≡ length (specs.destroy width.bits network_id version) }
 {
-    1 + width.encoded_bits(network_id)
+    1 + width.encoded_bits(network_id) + VERSION_PARITY_BITS
 }
 
-pub fn write_update_start(out: &mut BitBuffer, network_id: u32, width: NetworkIdWidth, frame: u32, kind: StateKind)
-    ensures { out.new ≡ specs.append out.old (specs.update_start width.bits network_id frame kind) }
+/// `archetype_bits` is the schema's, which has room for each of its archetypes.
+pub fn write_update_start(
+    out: &mut BitBuffer,
+    network_id: u32,
+    width: NetworkIdWidth,
+    archetype_bits: usize,
+    frame: u32,
+    kind: StateKind,
+)
+    requires bits { (0 < archetype_bits) × (archetype_bits ≤ 32) }
+    requires fits { specs.StateKindFits archetype_bits kind }
+    ensures { out.new ≡ specs.append out.old (specs.update_start width.bits archetype_bits network_id frame kind) }
 {
     write_flag(out, false);
     write_network_id(out, network_id, width);
     match kind {
         StateKind::Full(archetype) => {
             write_flag(out, true);
-            write_number(out, archetype.0, ARCHETYPE_BITS);
+            write_number(out, archetype.0, archetype_bits);
         }
         StateKind::DeltaFrom(baseline) => {
             write_flag(out, false);
@@ -69,12 +91,24 @@ pub fn read_record_kind(input: &mut BitBuffer, width: NetworkIdWidth) -> Result<
     Ok(RecordKind { network_id, destroys })
 }
 
-pub fn read_state_kind(input: &mut BitBuffer, frame: u32) -> Result<StateKind, DecodeError>
+/// Reads what `version_parity` said of the entity that is gone.
+pub fn read_version_parity(input: &mut BitBuffer) -> Result<u32, DecodeError>
     ensures keeps_bits { input.new.bits ≡ input.old.bits }
-    ensures reads_back { specs.ReadsBack (specs.state_kind frame) specs.StateKindFits input.old input.new result }
+    ensures reads_back { specs.ReadsBack specs.version_parity (λ parity. parity < 2) input.old input.new result }
+{
+    read_number(input, VERSION_PARITY_BITS)
+}
+
+pub fn read_state_kind(input: &mut BitBuffer, archetype_bits: usize, frame: u32) -> Result<StateKind, DecodeError>
+    requires { (0 < archetype_bits) × (archetype_bits ≤ 32) }
+    ensures keeps_bits { input.new.bits ≡ input.old.bits }
+    ensures reads_back {
+        specs.ReadsBack (specs.state_kind archetype_bits frame) (specs.StateKindFits archetype_bits) input.old input.new
+          result
+    }
 {
     if read_flag(input)? {
-        Ok(StateKind::Full(ArchetypeId(read_number(input, ARCHETYPE_BITS)?)))
+        Ok(StateKind::Full(ArchetypeId(read_number(input, archetype_bits)?)))
     } else {
         Ok(StateKind::DeltaFrom(read_baseline_frame(input, frame)?))
     }

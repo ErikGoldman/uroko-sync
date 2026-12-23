@@ -1,36 +1,57 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use length, ◌<◌, ◌^◌, ◌≡◌
-from Rattle.record.crate.given use read-read_delta-given, read-read_full-given, write-write_delta-given
+from RattleGenerated.Prelude use Bool, List, drop, length, ℕ, ◌≡◌
+from Rattle.record.crate.given use
+    read-impl-StateReader-a-C-R-read_components-given, read-impl-StateReader-a-C-R-read_listed-given,
+    write-impl-StateWriter-a-C-write_components-given
+from Rattle.component.types use archetype-ArchetypeComponent as ArchetypeComponent
+from Rattle.record.specs use KeptUnsent, CanSend, append, component_bits
+from Rattle.record.specs.Lemmas.Listed use Listing
+from Rattle.record.specs.Lemmas.States use Reading
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use registry-Registry-read-Hidden
 
-abbrev pub read-read_full {𝓁} :
+abbrev pub read-impl-StateReader-a-C-R-read_listed {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → (g : _) → read-read_full-given {𝓁, _} g
-read-read_full _ = record {
-  loop-slot = λ now. length now.out.old.words ≡ now.reader.archetype.now.words;
-  loop-input = λ now. length now.out.old.words ≡ now.reader.archetype.now.words;
+    → (g : _) → read-impl-StateReader-a-C-R-read_listed-given {𝓁, _} g
+read-impl-StateReader-a-C-R-read_listed g = record {
+  loop-self = λ now. 
+    (length now.out.old.words ≡ now.args.self.archetype.now.words)
+    × Listing (g.C-Components.portable now.args.self.components.now)
+        (λ index. g.C-Components.encoded now.args.self.components.now index now.args.self.frames)
+        (length now.args.self.archetype.now.tags) now.args.out.old now.args.self.archetype.now.components
+        now.args.self.archetype.now.words now.args.self.archetype.now.error_words now.args.input.old now.for-end now.for-counter
+        now.slots now.input.old now.out.old;
 }
 
-abbrev pub read-read_delta {𝓁} :
+abbrev pub read-impl-StateReader-a-C-R-read_components {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → (g : _) → read-read_delta-given {𝓁, _} g
-read-read_delta _ = record {
-  loop-slot = λ now. (length now.out.old.words ≡ now.reader.archetype.now.words)
-    × (now.reader.archetype ≡ now.args.archetype);
+    → (g : _) → read-impl-StateReader-a-C-R-read_components-given {𝓁, _} g
+read-impl-StateReader-a-C-R-read_components g = record {
+  loop-i = λ now.
+    (length now.out.old.words ≡ now.args.self.archetype.now.words)
+    × Reading (g.C-Components.portable now.args.self.components.now)
+        (λ index. g.C-Components.encoded now.args.self.components.now index now.args.self.frames) now.args.baseline
+        0 now.args.out.old now.args.sent now.args.self.archetype.now.components now.args.self.archetype.now.words
+        now.args.self.archetype.now.error_words now.args.input.old now.i now.input.old now.out.old
+    × KeptUnsent now.args.self.archetype.now.components now.args.out.old now.out.old now.args.sent now.i;
 }
 
-abbrev pub write-write_delta {𝓁} :
+abbrev pub write-impl-StateWriter-a-C-write_components {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
     ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
-    → (g : _) → write-write_delta-given {𝓁, _} g
-write-write_delta _ = record {
-  loop-i = λ now. now.changed < 2 ^ now.i;
-  loop-changed = λ now. now.changed < 2 ^ length now.args.archetype.now.components;
-  loop-changed-measure = λ now. now.changed;
+    → (g : _) → write-impl-StateWriter-a-C-write_components-given {𝓁, _} g
+write-impl-StateWriter-a-C-write_components g = record {
+  loop-i = λ now.
+    let rest_bits : ℕ → List ArchetypeComponent → List Bool =
+          component_bits (λ index. g.C-Components.encoded now.args.self.components.now index now.args.self.frames)
+            now.args.baseline now.args.self.number_bits now.args.current.words.now now.args.sent in
+    CanSend (g.C-Components.portable now.args.self.components.now) now.args.baseline now.args.current.words.now
+        now.args.sent now.args.self.archetype.now.components
+    → append now.args.out.old (rest_bits 0 now.args.self.archetype.now.components)
+      ≡ append now.out.old (rest_bits now.i (drop now.i now.args.self.archetype.now.components));
 }

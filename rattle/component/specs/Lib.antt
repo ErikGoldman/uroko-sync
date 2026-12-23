@@ -7,6 +7,8 @@ pub mod Ids
 pub mod Lemmas
 pub mod Local
 pub mod References
+pub mod Rows
+pub mod Samples
 pub mod Words
 
 pub from Archetypes use *
@@ -16,9 +18,14 @@ pub from Ids use *
 pub from Local use *
 pub from native.Bits use test_bit
 pub from References use *
+pub from Rows use *
+pub from Samples use *
 pub from Words use *
 pub from Rattle.bit_buffer.specs use f32_of_bits, f32_to_bits, signed, unsigned
 pub from Rattle.core.specs.Numbers.Int use Fits
 pub from Rattle.codec.specs use IfSome, mapped, now_of
 pub from Rattle.storage.types use entity-Entity as Entity
 pub from Rattle.wire.specs use Buffer, ReadsBack, append
+pub from Rattle.storage.specs.Lists use is_some, updated
+pub from Rattle.storage.specs.Sets use AreInverse, IndexMap, no_positions, positions_in
+pub from Rattle.storage.types use NO_INDEX as no_position

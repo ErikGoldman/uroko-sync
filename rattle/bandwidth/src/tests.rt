@@ -136,18 +136,19 @@ fn options_are_checked() {
 }
 
 /// Shares 100 bytes between senders that want as many as given. Returns each turn's sender and allowance.
-fn turns_for(shares: &[Share], wanted: &[usize]) -> Vec<(usize, usize)> {
-    let mut wanted = wanted.to_vec();
+fn next_turns_for(sharing: &mut Sharing, shares: &[Share], wanted: &[usize]) -> Vec<(usize, usize)> {
     let mut turns = Vec::new();
-    Sharing::new().run(100, shares, |sender: usize, allowance: usize| -> Flushed {
+    sharing.run(100, shares, |sender: usize, allowance: usize| -> Flushed {
         turns.push((sender, allowance));
-        let Some(wanted) = wanted.get_mut(sender) else { return Flushed::default() };
-        let had_pending_data = *wanted > 0;
-        let charged_bytes = (*wanted).min(allowance);
-        *wanted -= charged_bytes;
-        Flushed { charged_bytes, had_pending_data, stopped_for_budget: *wanted > 0 }
+        let Some(&wanted) = wanted.get(sender) else { return Flushed::default() };
+        let charged_bytes = wanted.min(allowance);
+        Flushed { charged_bytes, had_pending_data: wanted > 0, stopped_for_budget: wanted > allowance }
     });
     turns
+}
+
+fn turns_for(shares: &[Share], wanted: &[usize]) -> Vec<(usize, usize)> {
+    next_turns_for(&mut Sharing::new(), shares, wanted)
 }
 
 fn share(weight: usize, priority: i32) -> Share {
@@ -156,14 +157,48 @@ fn share(weight: usize, priority: i32) -> Share {
 
 #[test]
 #[partial]
-fn shared_budget_splits_by_weight_before_redistributing() {
-    assert!(turns_for(&[share(1, 0), share(3, 0)], &[10, 500]) == [(0, 25), (1, 75), (1, 15)]);
+fn shared_budget_splits_by_weight() {
+    assert!(turns_for(&[share(1, 0), share(3, 0)], &[500, 500]) == [(0, 25), (1, 75)]);
 }
 
 #[test]
 #[partial]
-fn shared_budget_lends_everything_that_others_do_not_use() {
-    assert!(turns_for(&[share(1, 1), share(1, 0)], &[0, 500]) == [(0, 50), (1, 50), (1, 50)]);
+fn shared_budget_passes_on_what_a_sender_leaves() {
+    assert!(turns_for(&[share(1, 1), share(1, 0)], &[10, 500]) == [(0, 50), (1, 90)]);
+}
+
+#[test]
+#[partial]
+fn shared_budget_puts_a_sender_that_goes_quiet_first_from_the_next_time() {
+    let shares = [Share::default(); 2];
+    let mut sharing = Sharing::new();
+    assert!(next_turns_for(&mut sharing, &shares, &[500, 500]) == [(0, 50), (1, 50)]);
+    assert!(next_turns_for(&mut sharing, &shares, &[500, 0]) == [(0, 50), (1, 50)]);
+    assert!(next_turns_for(&mut sharing, &shares, &[500, 0]) == [(1, 50), (0, 100)]);
+    // When it wants more again, it has its part at once.
+    assert!(next_turns_for(&mut sharing, &shares, &[500, 500]) == [(1, 50), (0, 50)]);
+    assert!(next_turns_for(&mut sharing, &shares, &[500, 500]) == [(0, 50), (1, 50)]);
+}
+
+/// It keeps going last, although it got all that it wanted.
+#[test]
+#[partial]
+fn shared_budget_goes_on_lending_to_a_sender_that_what_others_leave_is_enough_for() {
+    let shares = [Share::default(); 2];
+    let mut sharing = Sharing::new();
+    next_turns_for(&mut sharing, &shares, &[70, 20]);
+    for _ in 0..3 {
+        assert!(next_turns_for(&mut sharing, &shares, &[70, 20]) == [(1, 50), (0, 80)]);
+    }
+}
+
+#[test]
+#[partial]
+fn shared_budget_lends_what_is_left_to_the_highest_priority_that_needs_more() {
+    let shares = [share(1, 0), share(1, 5), share(2, 9)];
+    let mut sharing = Sharing::new();
+    next_turns_for(&mut sharing, &shares, &[500, 500, 0]);
+    assert!(next_turns_for(&mut sharing, &shares, &[500, 500, 0]) == [(2, 50), (1, 75), (0, 25)]);
 }
 
 #[test]
@@ -176,7 +211,7 @@ fn shared_budget_serves_higher_priorities_first_and_ties_in_order() {
 #[test]
 #[partial]
 fn shared_budget_gives_the_remainder_to_the_first_turns() {
-    assert!(turns_for(&[Share::default(); 3], &[0, 0, 0]) == [(0, 34), (1, 33), (2, 33)]);
+    assert!(turns_for(&[Share::default(); 3], &[500; 3]) == [(0, 34), (1, 33), (2, 33)]);
 }
 
 #[test]

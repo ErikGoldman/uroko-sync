@@ -112,6 +112,24 @@ fn a_buffered_cue_that_arrives_after_its_frame_was_shown_plays_at_once() {
     assert_eq!(game.player(1).world.take_cues(), vec![]);
 }
 
+/// The first packet about the entity is lost, so there is no state of the cue's frame to show it with.
+#[test]
+fn a_buffered_cue_of_a_frame_before_the_first_state_that_came_plays_with_that_state() {
+    let mut game = Match::with_options(1, |options| options.default_mode = Mode::Buffered);
+    let rock = game.spawn(ROCK, 0);
+    let emitted = bang_next_frame(&mut game, rock, Bang::new(23), FOR_ALL);
+    game.server_frame();
+    game.player(1).inbox.clear();
+    game.send_frame(1);
+    game.send_frame(1);
+    game.player(1).show(emitted);
+    assert_eq!(game.player(1).world.take_cues(), vec![]);
+    game.player(1).show(emitted + 1);
+    assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![23], vec![]));
+    game.player(1).show(emitted + 2);
+    assert_eq!(game.player(1).world.take_cues(), vec![]);
+}
+
 #[test]
 fn waiting_buffered_cues_play_once_when_the_entity_switches_to_another_mode() {
     for mode in [Mode::Snap, Mode::Predicted] {
@@ -223,25 +241,60 @@ fn a_predicted_cue_that_the_resimulation_emits_again_stays_and_plays_once() {
     assert_eq!(plays_and_takebacks(&game.player(1).world.take_cues()), (vec![frame, frame], vec![]));
 }
 
+/// The client's entities whose cues it took back since the last call, in order.
+fn takebacks_by_entity(game: &mut Match) -> Vec<Entity> {
+    let mut entities: Vec<Entity> = game
+        .player(1)
+        .world
+        .take_cues()
+        .iter()
+        .filter_map(|cue| match cue {
+            CueDone::TakenBack { entity, .. } => Some(*entity),
+            CueDone::Played { .. } => None,
+        })
+        .collect();
+    entities.sort();
+    entities
+}
+
 #[test]
 fn a_predicted_cue_that_the_resimulation_doesnt_emit_again_is_taken_back_unless_its_entity_wasnt_simulated_again() {
     for (scope, both_are_taken_back) in [(RollbackScope::All, true), (RollbackScope::Affected, false)] {
         let mut game = Match::with_options(1, |options| options.rollback_scope = scope);
         game.player(1).side.choice = Choice::Always(Mode::Predicted);
         let ([kept, corrected], _) = cue_in_corrected_frames(&mut game, false);
-        let mut taken_back: Vec<Entity> = game
-            .player(1)
-            .world
-            .take_cues()
-            .iter()
-            .filter_map(|cue| match cue {
-                CueDone::TakenBack { entity, .. } => Some(*entity),
-                CueDone::Played { .. } => None,
-            })
-            .collect();
-        taken_back.sort();
+        let taken_back = takebacks_by_entity(&mut game);
         let mut expected = if both_are_taken_back { vec![kept, corrected] } else { vec![corrected] };
         expected.sort();
         assert_eq!(taken_back, expected, "{scope:?}");
     }
+}
+
+/// With `Affected`, the frames before the one that an entity goes back to aren't simulated again for it, so that its cues
+/// don't come up again in them says nothing.
+#[test]
+fn a_predicted_cue_of_a_frame_before_the_one_that_its_entity_goes_back_to_stays() {
+    let mut game = Match::with_options(1, |options| options.rollback_scope = RollbackScope::Affected);
+    game.player(1).side.choice = Choice::Always(Mode::Predicted);
+    let (first, second) = (game.spawn_walking(0, 1), game.spawn_walking(100, 1));
+    game.frames(3);
+    let next = game.server.frame() as i32 + 1;
+
+    game.world.set_pos(first, 50, 0);
+    let frame = next_predicted_frame(&game);
+    game.player(1).side.rules.bang_frames.push(frame);
+    game.frame_held_back(1);
+    game.player(1).side.rules.bang_frames.clear();
+    let corrects_the_first = game.player(1).inbox.clone();
+
+    game.world.set_pos(first, next, 0);
+    game.frame_held_back(1);
+    assert_eq!(game.server.frame(), frame);
+    game.player(1).inbox = corrects_the_first;
+
+    game.world.set_pos(second, 500, 0);
+    game.frame_held_back(1);
+    game.client_frame(1);
+    let first_there = game.on(1, first).unwrap();
+    assert_eq!(takebacks_by_entity(&mut game), vec![first_there]);
 }
