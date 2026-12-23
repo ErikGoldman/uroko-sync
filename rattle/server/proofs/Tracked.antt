@@ -133,6 +133,30 @@ tracked-impl-Tracked-give_up_baseline-returns-clause-none known id usable =
           absurd (grind (all place sent below there, can))
       ]
 
+none_left : {A : Type 0} (xs : List A) (place : ℕ) (x : A) → length xs ≡ 0 → get_elem? xs place ≡ Some x → ⊥
+none_left xs place x empty found = absurd (omega only (at_bound xs place found, empty))
+
+mod _ {𝓁} (known : needs.tracked-impl-Tracked-acknowledge-known-13 {𝓁}) where
+  -- What was sent later is still waited for, unless nothing is.
+  still_waits : (place : ℕ) (sent : SentFrame) → get_elem? known.args.self.new.sent place ≡ Some sent
+      → get_elem? known.borrow-retain_sent-2.new.sent place ≡ Some sent
+  still_waits place sent found = elim known.if-not-queued.branch [
+    | inl way ↦ absurd (none_left _ place sent (ap (λ it. length it.sent) known.end-self ∙ ap (λ it. length it.sent) way.self-is ∙ way.stop_waiting.ensures.nothing) found)
+    | inr way ↦ sym (ap (λ it. get_elem? it.sent place) known.end-self ∙ ap (λ it. get_elem? it.sent place) way.self-is) ∙ found
+    ]
+
+  same_baseline : known.args.self.new.baseline ≡ known.if-can_be_baseline.self.baseline
+  same_baseline = elim known.if-not-queued.branch [
+    | inl way ↦ ap (λ it. it.baseline) known.end-self ∙ ap (λ it. it.baseline) way.self-is ∙ way.stop_waiting.ensures.rest.0 ∙ known.retain_sent.ensures.others.0
+    | inr way ↦ ap (λ it. it.baseline) known.end-self ∙ ap (λ it. it.baseline) way.self-is ∙ known.retain_sent.ensures.others.0
+    ]
+
+  same_queued : known.args.self.new.queued ≡ known.if-can_be_baseline.self.queued
+  same_queued = elim known.if-not-queued.branch [
+    | inl way ↦ ap (λ it. it.queued) known.end-self ∙ ap (λ it. it.queued) way.self-is ∙ way.stop_waiting.ensures.rest.2 ∙ known.retain_sent.ensures.others.2
+    | inr way ↦ ap (λ it. it.queued) known.end-self ∙ ap (λ it. it.queued) way.self-is ∙ known.retain_sent.ensures.others.2
+    ]
+
 pub tracked-impl-Tracked-acknowledge-returns-clause-usable {𝓁} :
     needs.tracked-impl-Tracked-acknowledge-returns-clause-usable-goal {𝓁}
 tracked-impl-Tracked-acknowledge-returns-clause-usable known id usable =
@@ -144,7 +168,7 @@ tracked-impl-Tracked-acknowledge-returns-clause-usable known id usable =
           ] in
     elim usable [
       | inl is ↦
-          let baseline_is : mid.baseline ≡ Some id = sym (ap (λ it. it.baseline) known.end-self ∙ known.retain_sent.ensures.others.0) ∙ is in
+          let baseline_is : mid.baseline ≡ Some id = sym (same_baseline known) ∙ is in
           elim known.if-can_be_baseline.branch [
             | inl way ↦
                 inr (known.in-Some.field-0, known.element-value.value, ap (λ it. get_elem? it known.in-Some.field-0) (sym known.deref-acknowledged.ensures.value) ∙ known.element-value.is, way.if-can_be_baseline.is,
@@ -153,12 +177,12 @@ tracked-impl-Tracked-acknowledge-returns-clause-usable known id usable =
             ]
       | inr (place, sent, found, can, is) ↦
           let ((before, was), _) = known.retain_sent.ensures.kept place sent
-                (sym (ap (λ it. get_elem? it.sent place) known.end-self) ∙ found) in
+                (still_waits known place sent found) in
           inr (before, sent, ap (λ it. get_elem? it before) (sym sent_same) ∙ was, can, is)
       ]
 
 -- What the client heard of is the baseline if it can be one, and what is still waited for is later.
-heard_or_not {𝓁} : (known : needs.tracked-impl-Tracked-acknowledge-known-12 {𝓁})
+heard_or_not {𝓁} : (known : needs.tracked-impl-Tracked-acknowledge-known-13 {𝓁})
     → let old = known.args.self.old in let new = known.args.self.new in
       ((known.element-value.value.can_be_baseline ≡ true) × BasedOnHeard old new known.args.frame)
       ⊎ ((known.element-value.value.can_be_baseline ≡ false) × WaitsForNoMore old new)
@@ -170,12 +194,12 @@ heard_or_not known =
           | inr way ↦ ap (λ it. it.sent) way.self-is
           ] in
     let baseline_is : known.args.self.new.baseline ≡ mid.baseline =
-          ap (λ it. it.baseline) known.end-self ∙ known.retain_sent.ensures.others.0 in
+          same_baseline known in
     let kept : (place : ℕ) (sent : SentFrame) → get_elem? known.args.self.new.sent place ≡ Some sent
             → Holds old.sent sent × known.args.frame < sent.frame =
           λ place sent found.
             let ((before, was), passed) = known.retain_sent.ensures.kept place sent
-                  (sym (ap (λ it. get_elem? it.sent place) known.end-self) ∙ found) in
+                  (still_waits known place sent found) in
             ((before, ap (λ it. get_elem? it before) (sym mid_sent) ∙ was), grind (passed.lower.self-returns)) in
     elim known.if-can_be_baseline.branch [
       | inl way ↦
@@ -229,12 +253,12 @@ tracked-impl-Tracked-acknowledge-returns-clause-settles known (_, all_can) =
     let can = ap (λ it. it.can_be_baseline) (sym is) ∙ all_can there (at, there_at) there_frame in
     elim (heard_or_not known) [
       | inr (cannot, _) ↦ absurd (grind only (cannot, can))
-      | inl (_, based) ↦ (based, λ within unsent. elim known.if-can_be_baseline.branch [
+      | inl (_, based) ↦ (based, λ within. elim known.if-can_be_baseline.branch [
           | inl way ↦
               let queued : known.args.self.new.queued ≡ way.if-dirty_frame-frame.self-queued =
-                    ap (λ it. it.queued) known.end-self ∙ known.retain_sent.ensures.others.2 ∙ ap (λ it. it.queued) way.self-is in
+                    same_queued known ∙ ap (λ it. it.queued) way.self-is in
               elim way.if-dirty_frame-frame.branch [
-                | inl done ↦ absurd (grind only (queued, done.self-queued-is, unsent.0))
+                | inl done ↦ queued ∙ done.self-queued-is
                 | inr more ↦ absurd (omega only (more.if-dirty_frame-frame.is, way.release_baseline.ensures.dirty.2, within))
                 ]
           | inr way ↦ absurd (grind only (way.if-can_be_baseline.is, can))

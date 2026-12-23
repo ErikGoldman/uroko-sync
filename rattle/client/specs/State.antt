@@ -80,6 +80,28 @@ wire_at names wire_id = wire_in names.wires wire_id
 abbrev pub version_of : Names → ℕ → ℕ
 version_of names wire_id = max 1 (wire_at names wire_id).version
 
+-- The index of the entity that has the wire id now.
+abbrev pub led_to : Names → (wire_id : ℕ) → Option ℕ
+led_to names wire_id = let index : ℕ = (wire_at names wire_id).index in cond (eqb index no_index) none (some index)
+
+-- No wire id goes on to another entity, nor is it learned that one is gone.
+abbrev pub SameUses : (old new : Names) → Type 0
+SameUses old new =
+    (wire_id : ℕ) → ((wire_at new wire_id).version ≡ (wire_at old wire_id).version)
+      × ((wire_at new wire_id).destroyed ≡ (wire_at old wire_id).destroyed)
+
+-- The wire id leads nowhere, as its entity was gone in this frame.
+abbrev pub IsRetired : Names → (wire_id frame : ℕ) → Type 0
+IsRetired names wire_id frame =
+    ((wire_at names wire_id).index ≡ no_index) × ((wire_at names wire_id).destroyed ≡ frame)
+
+-- When the server says that the entity with this version of the wire id is gone, for the first time or again, the id stands
+-- for the next one from then on.
+abbrev pub MovesOn : (old new : Names) → (wire_id parity : ℕ) → Type 0
+MovesOn old new wire_id parity =
+    (version : ℕ) → parity ≡ version % 2 → 0 < version → version + 1 < 2 ^ 32
+    → (version_of old wire_id ≡ version) ⊎ (version_of old wire_id ≡ version + 1) → version_of new wire_id ≡ version + 1
+
 -- What the client calls the entity that has a wire id now: 0 for an id out of range.
 abbrev pub id_of_wire : Names → (client wire_id : ℕ) → ℕ
 id_of_wire names client wire_id =
@@ -206,6 +228,14 @@ ClearsLocal index old new =
 
 abbrev pub replica_at : {V : Type 0} → Entities V → ℕ → Option (Replica V)
 replica_at entities index = filled_at entities.replicas index
+
+-- The server's word of this frame that an entity with the wire id is gone isn't too late: it is news to the client, and it
+-- comes after all that the client has of the entity that has the id.
+abbrev pub IsLaterThanAll : {V : Type 0} → Entities V → (wire_id frame : ℕ) → Type 0
+IsLaterThanAll {V} entities wire_id frame =
+    ((wire_at entities.names wire_id).destroyed < frame)
+    × ((index : ℕ) (replica : Replica V) → led_to entities.names wire_id ≡ Some index → replica_at entities index ≡ Some replica
+        → replica.received.frame < frame)
 
 -- There is a replica for each entity that has a name, and for no other index.
 abbrev pub ArePaired : {V : Type 0} → Names → List (Option (Replica V)) → Type 0

@@ -105,13 +105,12 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         client.begin_flush(self.frame);
         client.entities.expire_cues(self.frame);
         self.collect_updates(client);
-        client.destroys.order_into(&mut self.buffers.destroy_order);
         self.buffers.records.clear();
         self.buffers.sent.clear();
 
         let mut flushed = Flushed {
             charged_bytes: 0,
-            had_pending_data: !self.buffers.candidates.is_empty() || !self.buffers.destroy_order.is_empty(),
+            had_pending_data: !self.buffers.candidates.is_empty() || client.entities.names.destroys().len() != 0,
             stopped_for_budget: false,
         };
         let at_start = self.remaining;
@@ -206,12 +205,11 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
         }
     {
         let width = self.options.protocol.network_ids();
-        for i in 0..self.buffers.destroy_order.len() {
-            let Some(&place) = self.buffers.destroy_order.get(i) else {
-                break;
-            };
-            let place = place as usize;
-            let destroy = *client.destroys.pending.get(place).expect("the order is of the pending destroys");
+        let mut order = std::mem::take(&mut self.buffers.destroy_order);
+        client.entities.names.destroys().order_into(&mut order);
+        for i in 0..order.len() {
+            let place = order[i] as usize;
+            let destroy = client.entities.names.destroys().at(place);
             match self.make_room(client, destroy_record_bits(destroy.id.number, width)) {
                 Fit::Fits => {}
                 Fit::OverBudget => {
@@ -220,12 +218,12 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
                 }
                 Fit::OverMtu(_) => continue,
             }
-            let sent = client.destroys.pending.get_mut(place).expect("the order is of the pending destroys");
-            sent.sent_in = self.frame;
+            client.entities.names.note_destroy_sent(place, self.frame);
             write_destroy(&mut self.buffers.records, destroy.id.number, destroy.id.version, width);
             self.buffers.sent.push(SentRecord { entity: destroy.entity, destroys: Some(destroy.id) });
             self.trace_destroy(client.client, destroy);
         }
+        self.buffers.destroy_order = order;
     }
 
     #[partial]
@@ -448,6 +446,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
         }
         ensures tracked { client.new.entities.tracked ≡ client.old.entities.tracked }
+        ensures names { client.new.entities.names ≡ client.old.entities.names }
     {
         let is_full = self.buffers.sent.len() >= MOST_RECORDS || self.packet_bytes_with(bits) > self.options.mtu_bytes;
         if !self.buffers.records.is_empty() && is_full {
@@ -487,6 +486,7 @@ impl<'a, C: Components, Q: Cues, H: Host, T: Tracer> Flush<'a, C, Q, H, T> {
             (self.new.buffers.old.candidates ≡ self.old.buffers.old.candidates) × (self.new.frame ≡ self.old.frame)
         }
         ensures tracked { client.new.entities.tracked ≡ client.old.entities.tracked }
+        ensures names { client.new.entities.names ≡ client.old.entities.names }
     {
         if self.buffers.records.is_empty() {
             return;

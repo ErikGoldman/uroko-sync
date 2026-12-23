@@ -1,0 +1,401 @@
+-- One number for entities on the wire, which one entity after another has, between the server's `NetworkIds` and the client's
+-- `Names`. Records name entities by it alone, so both sides must mean the same entity by it. Each step's premises are what the
+-- contracts of the functions that it names say.
+
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, refl, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.client.specs use IsRetired, MovesOn, SameUses, version_of, wire_at
+from Rattle.client.types use names-Names as ClientNames
+from Rattle.server.specs use next_version
+from Rattle.server.types use Gone, Nobody, Slot, network_ids-Number as Number
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The frames in which something was said of the entity that was the first, second and so on to have the number.
+abbrev pub Said : Type 1
+Said = (version frame : ℕ) → Type 0
+
+abbrev pub also : Said → (version frame : ℕ) → Said
+also said version frame = λ of it. said of it ⊎ ((of ≡ version) × (it ≡ frame))
+
+abbrev pub IsGone : Number → Type 0
+IsGone number = (place : ℕ) × (number.holder ≡ Gone place)
+
+abbrev pub IsAfter : (last : Option ℕ) → (frame : ℕ) → Type 0
+IsAfter last frame = (it : ℕ) → last ≡ Some it → it < frame
+
+some_same : {one other : ℕ} → Some one ≡ Some other → one ≡ other
+some_same same = grind only (same)
+
+past_or_not : (one other : ℕ) → (one ≤ other) ⊎ (other < one)
+past_or_not one other = omega
+
+before_or_not : (one other : ℕ) → (one < other) ⊎ (other ≤ one)
+before_or_not one other = omega
+
+mod _ (wire_id : ℕ) where
+  abbrev pub destroyed_in : ClientNames → ℕ
+  destroyed_in names = (wire_at names wire_id).destroyed
+
+  -- The client takes in an update only if it is later than what it has of the entity with the number, and then either it has
+  -- one, or the update is later than the last destroy.
+  abbrev pub IsTaken : ClientNames → (last : Option ℕ) → (frame : ℕ) → Type 0
+  IsTaken names last frame = IsAfter last frame × (((it : ℕ) × (last ≡ Some it)) ⊎ (destroyed_in names < frame))
+
+  -- `newest` is the last frame that the server said anything of the number in. `last` is that of the last update that the client
+  -- has of the entity with the number, if it has that. `heard` are the entities whose destroys the client may acknowledge.
+  pub data Reuses :
+      Number → (newest : ℕ) → (updates destroys : Said) → ClientNames → (last : Option ℕ) → (heard : ℕ → Type 0) → Type 1 where
+    begins : (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (heard : ℕ → Type 0)
+        → number.version ≡ 1 → ((version frame : ℕ) → updates version frame → ⊥)
+        → ((version frame : ℕ) → destroys version frame → ⊥) → ((version : ℕ) → heard version → ⊥)
+        → version_of names wire_id ≡ 1 → destroyed_in names ≡ 0
+        → Reuses number newest updates destroys names None heard
+    -- `Names::wire_id_for`, `Names::forget` and whatever else leaves the number to whom it stands for.
+    keeps : (old new : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ) (heard : ℕ → Type 0)
+        → Reuses old newest updates destroys names last heard → new.version ≡ old.version → (IsGone old → IsGone new)
+        → Reuses new newest updates destroys names last heard
+    -- `Flush::add_update`, for the entity in a slot.
+    sends_update : (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ)
+        (heard : ℕ → Type 0) (slot frame : ℕ)
+        → Reuses number newest updates destroys names last heard → number.holder ≡ Slot slot → newest < frame
+        → Reuses number frame (also updates number.version frame) destroys names last heard
+    -- `Flush::write_destroys`, for an entity that is gone.
+    sends_destroy : (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ)
+        (heard : ℕ → Type 0) (frame : ℕ)
+        → Reuses number newest updates destroys names last heard → IsGone number → newest < frame
+        → Reuses number frame updates (also destroys number.version frame) names last heard
+    -- `Names::acknowledge_destroy`, however late. No number is used 2^32 - 2 times.
+    hears : (old new : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ) (heard : ℕ → Type 0)
+        → Reuses old newest updates destroys names last heard → heard old.version → old.version + 2 < 2 ^ 32
+        → new ≡ record { version = next_version old.version; holder = Nobody }
+        → Reuses new newest updates destroys names last heard
+    -- `Client::take_whole` and `Client::take_changes`, for any update that was ever sent.
+    takes_update : (number : Number) (newest : ℕ) (updates destroys : Said) (old new : ClientNames) (last : Option ℕ)
+        (heard : ℕ → Type 0) (version frame : ℕ)
+        → Reuses number newest updates destroys old last heard → updates version frame → IsTaken old last frame
+        → SameUses old new
+        → Reuses number newest updates destroys new (Some frame) heard
+    -- `Client::destroy`, for any destroy that was ever sent.
+    takes_destroy : (number : Number) (newest : ℕ) (updates destroys : Said) (old new : ClientNames) (last : Option ℕ)
+        (heard : ℕ → Type 0) (version frame : ℕ)
+        → Reuses number newest updates destroys old last heard → destroys version frame → destroyed_in old < frame
+        → IsAfter last frame → IsRetired new wire_id frame → MovesOn old new wire_id (version % 2)
+        → Reuses number newest updates destroys new None (λ it. heard it ⊎ (it ≡ version))
+    -- `Client::destroy` when it comes too late, although the client acknowledges it.
+    refuses_destroy : (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ)
+        (heard : ℕ → Type 0) (version frame : ℕ)
+        → Reuses number newest updates destroys names last heard → destroys version frame
+        → (frame ≤ destroyed_in names) ⊎ ((it : ℕ) × (last ≡ Some it) × frame ≤ it)
+        → Reuses number newest updates destroys names last (λ it. heard it ⊎ (it ≡ version))
+
+  -- What each step keeps. The server doesn't use the number again before the client knows that its entity is gone, so the client
+  -- is never behind, and at most one entity ahead.
+  record Agrees (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ)
+      (heard : ℕ → Type 0) : Type 0 where
+    used : (0 < number.version) × number.version + 1 < 2 ^ 32
+    updates_before : (version frame : ℕ) → updates version frame
+        → 0 < version × version ≤ number.version × frame ≤ newest
+    destroys_before : (version frame : ℕ) → destroys version frame
+        → 0 < version × 0 < frame × frame ≤ newest × ((version < number.version) ⊎ ((version ≡ number.version) × IsGone number))
+    destroyed_after : (one other update destroy : ℕ) → updates one update → destroys other destroy → one ≤ other → update < destroy
+    updated_after : (one other update destroy : ℕ) → updates other update → destroys one destroy → one < other → destroy < update
+    destroys_in_turn : (one other earlier later : ℕ) → destroys one earlier → destroys other later → one < other → earlier < later
+    near : (version_of names wire_id ≡ number.version) ⊎ ((version_of names wire_id ≡ number.version + 1) × IsGone number)
+    retired : ((version_of names wire_id ≡ 1) × (destroyed_in names ≡ 0))
+        ⊎ ((gone : ℕ) × (version_of names wire_id ≡ gone + 1) × destroys gone (destroyed_in names))
+    has : (frame : ℕ) → last ≡ Some frame → updates (version_of names wire_id) frame
+    knows : (version : ℕ) → heard version → version < version_of names wire_id
+
+  mod _ {number : Number} {newest : ℕ} {updates destroys : Said} {names : ClientNames} {last : Option ℕ} {heard : ℕ → Type 0}
+      (agrees : Agrees number newest updates destroys names last heard) where
+    update_is_of_the_present : (version frame : ℕ) → updates version frame → IsTaken names last frame
+        → (version ≡ version_of names wire_id) × (version ≡ number.version)
+    update_is_of_the_present version frame sent (later, known) =
+        let (some, within, _) = agrees.updates_before version frame sent in
+        let after : destroyed_in names < frame = elim known [
+              | inr after ↦ after
+              | inl (it, is) ↦ elim agrees.retired [
+                | inl (_, never) ↦ omega (never, later it is)
+                | inr (gone, next, was) ↦
+                    omega (agrees.updated_after gone (version_of names wire_id) it (destroyed_in names) (agrees.has it is) was
+                      (omega (next)), later it is)
+                ]
+              ] in
+        let not_past : version_of names wire_id ≤ version = elim agrees.retired [
+              | inl (first, _) ↦ omega (first, some)
+              | inr (gone, next, was) ↦ elim (past_or_not version gone) [
+                | inl past ↦ absurd (omega (agrees.destroyed_after version gone frame (destroyed_in names) sent was past, after))
+                | inr present ↦ omega (next, present)
+                ]
+              ] in
+        elim agrees.near [
+          | inl same ↦ (omega (same, within, not_past), omega (same, within, not_past))
+          | inr (ahead, _) ↦ absurd (omega (ahead, within, not_past))
+          ]
+
+    destroy_is_of_the_last : (version frame : ℕ) → destroys version frame → destroyed_in names < frame
+        → version_of names wire_id ≤ version + 1
+    destroy_is_of_the_last version frame sent after = elim agrees.retired [
+      | inl (first, _) ↦ omega (first)
+      | inr (gone, next, was) ↦ elim (before_or_not version gone) [
+        | inl past ↦ absurd (omega (agrees.destroys_in_turn version gone frame (destroyed_in names) sent was past, after))
+        | inr present ↦ omega (next, present)
+        ]
+      ]
+
+    destroys_until : (version frame : ℕ) → destroys version frame → version ≤ number.version
+    destroys_until version frame sent =
+        let (_, _, _, which) = agrees.destroys_before version frame sent in
+        elim which [ | inl past ↦ omega (past) | inr (now, _) ↦ omega (now) ]
+
+    reaches : number.version ≤ version_of names wire_id
+    reaches = elim agrees.near [ | inl same ↦ omega (same) | inr (ahead, _) ↦ omega (ahead) ]
+
+    kept_agrees : (now : Number) → now.version ≡ number.version → (IsGone number → IsGone now)
+        → Agrees now newest updates destroys names last heard
+    kept_agrees now same still = record {
+      used = (omega (same, agrees.used.0), omega (same, agrees.used.1));
+      updates_before = λ version frame sent.
+        let (some, within, past) = agrees.updates_before version frame sent in (some, omega (same, within), past);
+      destroys_before = λ version frame sent.
+        let (some, positive, past, which) = agrees.destroys_before version frame sent in
+        (some, positive, past, elim which [ | inl older ↦ inl (omega (same, older)) | inr (is, gone) ↦ inr (is ∙ sym same, still gone) ]);
+      destroyed_after = agrees.destroyed_after;
+      updated_after = agrees.updated_after;
+      destroys_in_turn = agrees.destroys_in_turn;
+      near = elim agrees.near [ | inl is ↦ inl (is ∙ sym same) | inr (ahead, gone) ↦ inr (ahead ∙ ap (λ it. it + 1) (sym same), still gone) ];
+      retired = agrees.retired;
+      has = agrees.has;
+      knows = agrees.knows;
+    }
+
+    updated_agrees : (slot frame : ℕ) → number.holder ≡ Slot slot → newest < frame
+        → Agrees number frame (also updates number.version frame) destroys names last heard
+    updated_agrees slot frame here later =
+        let only_older : (version it : ℕ) → destroys version it → (version < number.version) × it ≤ newest =
+              λ version it said.
+                let (_, _, past, which) = agrees.destroys_before version it said in
+                elim which [ | inl older ↦ (older, past) | inr (_, (_, gone)) ↦ absurd (grind only (here, gone)) ] in
+        record {
+          used = agrees.used;
+          updates_before = λ of it said. elim said [
+            | inl before ↦ let (some, within, past) = agrees.updates_before of it before in (some, within, omega (past, later))
+            | inr (is, at) ↦ (omega (is, agrees.used.0), omega (is), omega (at))
+            ];
+          destroys_before = λ of it said.
+            let (some, positive, past, which) = agrees.destroys_before of it said in (some, positive, omega (past, later), which);
+          destroyed_after = λ one other update destroy said gone in_turn. elim said [
+            | inl before ↦ agrees.destroyed_after one other update destroy before gone in_turn
+            | inr (is, _) ↦ absurd (omega (is, in_turn, (only_older other destroy gone).0))
+            ];
+          updated_after = λ one other update destroy said gone in_turn. elim said [
+            | inl before ↦ agrees.updated_after one other update destroy before gone in_turn
+            | inr (_, at) ↦ omega (at, later, (only_older one destroy gone).1)
+            ];
+          destroys_in_turn = agrees.destroys_in_turn;
+          near = agrees.near;
+          retired = agrees.retired;
+          has = λ it is. inl (agrees.has it is);
+          knows = agrees.knows;
+        }
+
+    destroyed_agrees : (frame : ℕ) → IsGone number → newest < frame
+        → Agrees number frame updates (also destroys number.version frame) names last heard
+    destroyed_agrees frame gone_now later = record {
+      used = agrees.used;
+      updates_before = λ of it said.
+        let (some, within, past) = agrees.updates_before of it said in (some, within, omega (past, later));
+      destroys_before = λ of it said. elim said [
+        | inl before ↦
+            let (some, positive, past, which) = agrees.destroys_before of it before in (some, positive, omega (past, later), which)
+        | inr (is, at) ↦ (omega (is, agrees.used.0), omega (at, later), omega (at), inr (is, gone_now))
+        ];
+      destroyed_after = λ one other update destroy sent said in_turn. elim said [
+        | inl before ↦ agrees.destroyed_after one other update destroy sent before in_turn
+        | inr (_, at) ↦ let (_, _, past) = agrees.updates_before one update sent in omega (at, past, later)
+        ];
+      updated_after = λ one other update destroy sent said in_turn. elim said [
+        | inl before ↦ agrees.updated_after one other update destroy sent before in_turn
+        | inr (is, _) ↦ let (_, within, _) = agrees.updates_before other update sent in absurd (omega (is, within, in_turn))
+        ];
+      destroys_in_turn = λ one other earlier now first second in_turn. elim first [
+        | inl was ↦ elim second [
+          | inl is ↦ agrees.destroys_in_turn one other earlier now was is in_turn
+          | inr (_, at) ↦ let (_, _, past, _) = agrees.destroys_before one earlier was in omega (at, past, later)
+          ]
+        | inr (same, _) ↦ elim second [
+          | inl is ↦ absurd (omega (same, destroys_until other now is, in_turn))
+          | inr (is, _) ↦ absurd (omega (same, is, in_turn))
+          ]
+        ];
+      near = agrees.near;
+      retired = elim agrees.retired [ | inl first ↦ inl first | inr (gone, next, was) ↦ inr (gone, next, inl was) ];
+      has = agrees.has;
+      knows = agrees.knows;
+    }
+
+    reused_agrees : (now : Number) → heard number.version → number.version + 2 < 2 ^ 32
+        → now ≡ record { version = next_version number.version; holder = Nobody }
+        → Agrees now newest updates destroys names last heard
+    reused_agrees now known few is =
+        let next : now.version ≡ number.version + 1 = grind (is, few) in
+        record {
+          used = (omega (next), omega (next, few));
+          updates_before = λ version frame sent.
+            let (some, within, past) = agrees.updates_before version frame sent in (some, omega (next, within), past);
+          destroys_before = λ version frame sent.
+            let (some, positive, past, _) = agrees.destroys_before version frame sent in
+            (some, positive, past, inl (omega (next, destroys_until version frame sent)));
+          destroyed_after = agrees.destroyed_after;
+          updated_after = agrees.updated_after;
+          destroys_in_turn = agrees.destroys_in_turn;
+          near = inl (elim agrees.near [
+            | inl same ↦ absurd (omega (same, agrees.knows number.version known))
+            | inr (ahead, _) ↦ ahead ∙ sym next
+            ]);
+          retired = agrees.retired;
+          has = agrees.has;
+          knows = agrees.knows;
+        }
+
+    taken_agrees : (new : ClientNames) (version frame : ℕ) → updates version frame → IsTaken names last frame → SameUses names new
+        → Agrees number newest updates destroys new (Some frame) heard
+    taken_agrees new version frame sent taken same =
+        let version_is : version_of new wire_id ≡ version_of names wire_id = grind (same wire_id) in
+        let destroyed_is : destroyed_in new ≡ destroyed_in names = (same wire_id).1 in
+        record {
+          used = agrees.used;
+          updates_before = agrees.updates_before;
+          destroys_before = agrees.destroys_before;
+          destroyed_after = agrees.destroyed_after;
+          updated_after = agrees.updated_after;
+          destroys_in_turn = agrees.destroys_in_turn;
+          near = elim agrees.near [ | inl is ↦ inl (version_is ∙ is) | inr (ahead, gone) ↦ inr (version_is ∙ ahead, gone) ];
+          retired = elim agrees.retired [
+            | inl (first, never) ↦ inl (version_is ∙ first, destroyed_is ∙ never)
+            | inr (gone, next, was) ↦ inr (gone, version_is ∙ next, subst (destroys gone) (sym destroyed_is) was)
+            ];
+          has = λ it is. subst (λ of. updates of it) ((update_is_of_the_present version frame sent taken).0 ∙ sym version_is)
+            (subst (updates version) (some_same is) sent);
+          knows = λ it known. omega (version_is, agrees.knows it known);
+        }
+
+    retired_agrees : (new : ClientNames) (version frame : ℕ) → destroys version frame → destroyed_in names < frame
+        → IsRetired new wire_id frame → MovesOn names new wire_id (version % 2)
+        → Agrees number newest updates destroys new None (λ it. heard it ⊎ (it ≡ version))
+    retired_agrees new version frame sent after (_, at) moves =
+        let (some, _, _, which) = agrees.destroys_before version frame sent in
+        let within = destroys_until version frame sent in
+        let at_least = destroy_is_of_the_last version frame sent after in
+        let is_near : (version_of names wire_id ≡ version) ⊎ (version_of names wire_id ≡ version + 1) =
+              omega (at_least, within, reaches) in
+        let version_is = moves version refl some (omega (within, agrees.used.1)) is_near in
+        record {
+          used = agrees.used;
+          updates_before = agrees.updates_before;
+          destroys_before = agrees.destroys_before;
+          destroyed_after = agrees.destroyed_after;
+          updated_after = agrees.updated_after;
+          destroys_in_turn = agrees.destroys_in_turn;
+          near = elim which [
+            | inl older ↦ inl (omega (version_is, older, at_least, reaches))
+            | inr (is, gone) ↦ inr (omega (version_is, is), gone)
+            ];
+          retired = inr (version, version_is, subst (destroys version) (sym at) sent);
+          has = λ it is. absurd (grind only is);
+          knows = λ it known. elim known [
+            | inl before ↦ omega (agrees.knows it before, at_least, version_is)
+            | inr is ↦ omega (is, version_is)
+            ];
+        }
+
+    -- A destroy that comes too late is of an entity that the client knows to be gone.
+    late_destroy_is_known : (version frame : ℕ) → destroys version frame
+        → (frame ≤ destroyed_in names) ⊎ ((it : ℕ) × (last ≡ Some it) × frame ≤ it) → version < version_of names wire_id
+    late_destroy_is_known version frame sent late = elim (before_or_not version (version_of names wire_id)) [
+      | inl past ↦ past
+      | inr present ↦ elim late [
+        | inl before ↦ elim agrees.retired [
+          | inl (_, never) ↦
+              let (_, positive, _, _) = agrees.destroys_before version frame sent in absurd (omega (never, positive, before))
+          | inr (gone, next, was) ↦
+              absurd (omega (agrees.destroys_in_turn gone version (destroyed_in names) frame was sent (omega (next, present)), before))
+          ]
+        | inr (it, is, before) ↦
+            absurd (omega (agrees.destroyed_after (version_of names wire_id) version it frame (agrees.has it is) sent present, before))
+        ]
+      ]
+
+    refused_agrees : (version frame : ℕ) → destroys version frame
+        → (frame ≤ destroyed_in names) ⊎ ((it : ℕ) × (last ≡ Some it) × frame ≤ it)
+        → Agrees number newest updates destroys names last (λ it. heard it ⊎ (it ≡ version))
+    refused_agrees version frame sent late = record {
+      used = agrees.used;
+      updates_before = agrees.updates_before;
+      destroys_before = agrees.destroys_before;
+      destroyed_after = agrees.destroyed_after;
+      updated_after = agrees.updated_after;
+      destroys_in_turn = agrees.destroys_in_turn;
+      near = agrees.near;
+      retired = agrees.retired;
+      has = agrees.has;
+      knows = λ it known. elim known [
+        | inl before ↦ agrees.knows it before
+        | inr is ↦ omega (is, late_destroy_is_known version frame sent late)
+        ];
+    }
+
+  agrees_after : (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ) (heard : ℕ → Type 0)
+      → Reuses number newest updates destroys names last heard → Agrees number newest updates destroys names last heard
+  agrees_after _ _ _ _ _ _ _ (begins number newest updates destroys names heard first no_update no_destroy none starts never) = record {
+    used = (omega (first), omega (first));
+    updates_before = λ version frame sent. absurd (no_update version frame sent);
+    destroys_before = λ version frame sent. absurd (no_destroy version frame sent);
+    destroyed_after = λ one _ update _ sent. absurd (no_update one update sent);
+    updated_after = λ _ other update _ sent. absurd (no_update other update sent);
+    destroys_in_turn = λ one _ earlier _ sent. absurd (no_destroy one earlier sent);
+    near = inl (starts ∙ sym first);
+    retired = inl (starts, never);
+    has = λ it is. absurd (grind only is);
+    knows = λ version known. absurd (none version known);
+  }
+  agrees_after _ _ _ _ _ _ _ (keeps old new newest updates destroys names last heard before same still) =
+      kept_agrees (agrees_after old newest updates destroys names last heard before) new same still
+  agrees_after _ _ _ _ _ _ _ (sends_update number newest updates destroys names last heard slot frame before here later) =
+      updated_agrees (agrees_after number newest updates destroys names last heard before) slot frame here later
+  agrees_after _ _ _ _ _ _ _ (sends_destroy number newest updates destroys names last heard frame before gone later) =
+      destroyed_agrees (agrees_after number newest updates destroys names last heard before) frame gone later
+  agrees_after _ _ _ _ _ _ _ (hears old new newest updates destroys names last heard before known few is) =
+      reused_agrees (agrees_after old newest updates destroys names last heard before) new known few is
+  agrees_after _ _ _ _ _ _ _ (takes_update number newest updates destroys old new last heard version frame before sent taken same) =
+      taken_agrees (agrees_after number newest updates destroys old last heard before) new version frame sent taken same
+  agrees_after _ _ _ _ _ _ _ (takes_destroy number newest updates destroys old new last heard version frame before sent after _ retires moves) =
+      retired_agrees (agrees_after number newest updates destroys old last heard before) new version frame sent after retires moves
+  agrees_after _ _ _ _ _ _ _ (refuses_destroy number newest updates destroys names last heard version frame before sent late) =
+      refused_agrees (agrees_after number newest updates destroys names last heard before) version frame sent late
+
+  mod _ (number : Number) (newest : ℕ) (updates destroys : Said) (names : ClientNames) (last : Option ℕ) (heard : ℕ → Type 0)
+      (reuses : Reuses number newest updates destroys names last heard) where
+    -- Whatever was lost, repeated, late or out of order, an update that the client takes in is of the entity that it calls by the
+    -- number, which is the one that the server calls by it now.
+    pub an_update_is_of_the_entity_that_has_the_number : (version frame : ℕ) → updates version frame → IsTaken names last frame
+        → (version ≡ version_of names wire_id) × (version ≡ number.version)
+    an_update_is_of_the_entity_that_has_the_number =
+        update_is_of_the_present (agrees_after number newest updates destroys names last heard reuses)
+
+    -- If a destroy takes an entity from the client, it is the very one that is gone.
+    pub a_destroy_takes_no_other_entity : (version frame had : ℕ) → destroys version frame → destroyed_in names < frame
+        → last ≡ Some had → had < frame → version ≡ version_of names wire_id
+    a_destroy_takes_no_other_entity version frame had sent after is later =
+        let agrees = agrees_after number newest updates destroys names last heard reuses in
+        elim (before_or_not version (version_of names wire_id)) [
+          | inl past ↦
+              absurd (omega (agrees.updated_after version (version_of names wire_id) had frame (agrees.has had is) sent past, later))
+          | inr present ↦ omega (present, destroys_until agrees version frame sent, reaches agrees)
+          ]
+
+    -- While an entity has the number, both sides mean it, so a reference by the number is to it.
+    pub both_mean_the_same_entity : (IsGone number → ⊥) → version_of names wire_id ≡ number.version
+    both_mean_the_same_entity here = elim (agrees_after number newest updates destroys names last heard reuses).near [
+      | inl same ↦ same
+      | inr (_, gone) ↦ absurd (here gone)
+      ]

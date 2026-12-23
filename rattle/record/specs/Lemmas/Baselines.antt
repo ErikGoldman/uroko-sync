@@ -275,5 +275,9 @@ client_has_the_baseline link runs frame is = ((is_sound link runs).baseline fram
 pub nothing_later_was_taken_in : (link : Link) → Runs link → link.last ≤ link.newest
 nothing_later_was_taken_in link runs = (is_sound link runs).last_sent
 
+-- The client has what it acknowledges, or something later.
+pub heard_was_taken_in : (link : Link) → Runs link → (frame : ℕ) → link.got frame → frame ≤ link.last
+heard_was_taken_in link runs frame was = (is_sound link runs).got_before frame was
+
 pub baseline_was_taken_in : (link : Link) → Runs link → (frame : ℕ) → link.baseline ≡ Some frame → frame ≤ link.last
 baseline_was_taken_in link runs frame is = ((is_sound link runs).baseline frame is).taken_in

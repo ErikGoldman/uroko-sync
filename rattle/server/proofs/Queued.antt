@@ -122,8 +122,8 @@ mod _ {𝓁} where
       known.ranges.self-invariant.all_queued;
   }
 
-  pub replication-impl-Replication-clear-loop-slot-preserved : needs.replication-impl-Replication-clear-loop-slot-preserved-goal {𝓁}
-  replication-impl-Replication-clear-loop-slot-preserved known =
+  pub replication-impl-Replication-release_frames-loop-slot-preserved : needs.replication-impl-Replication-release_frames-loop-slot-preserved-goal {𝓁}
+  replication-impl-Replication-release_frames-loop-slot-preserved known =
       lent_records known.deref_mut.result known.loop-slot.slot known.get_mut.result known.get_mut.ensures.value
         known.deref_mut.ensures.before known.deref_mut.ensures.after
         (λ part is queued. elim known.after-match-get_mut.branch [

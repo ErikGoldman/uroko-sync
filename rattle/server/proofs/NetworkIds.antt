@@ -1,41 +1,61 @@
--- A number names one entity at a time.
+-- A client's numbers for entities, and whom each is held for.
 
 from RattleGenerated.Prelude use ThisTarget
 mod NetworkIds ⦃this_target : ThisTarget⦄ where
 
-from Rattle.alloc.specs.Vec use swap_remove
-from Rattle.server.crate.proofs.Clients use last_moves, others_keep_place
 use Rattle.server.crate.needs as needs
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, None, Some, [], eqb, false, inl, inr, length, not, refl, true, ℕ, ◌&&◌,
-    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌≡◌, ◌⊎◌, ◌∷◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_other, at_set_same, at_take,
     same_or_not
 from Rattle.server.crate.proofs.Frames use some_same
-from Rattle.server.specs use AreUnusedNumbers, HasOnce, Holds, is_used_at
-from Rattle.server.types use network_ids-Number as Number
+from Rattle.server.specs use AreUnheld, HasOnce, IsHeld, number_at, number_in, or_unused, unused_number
+from Rattle.server.types use Gone, Nobody, network_ids-NetworkIds as NetworkIds, network_ids-Number as Number
 from native.List use drop, get_elem?, length-append, length-set, length-take, set, take
 from std.Path use ap, subst, sym, ◌∙◌
 
-used_by : (list : List Number) (place : ℕ) {it : Number} → get_elem? list place ≡ Some it → is_used_at list place ≡ it.is_in_use
-used_by list place is = ap (λ it. elim it [ | Some it ↦ it.is_in_use | None ↦ false ]) is
+number_there : (list : List Number) (place : ℕ) {it : Number} → get_elem? list place ≡ Some it → number_at list place ≡ it
+number_there list place is = ap or_unused is
 
--- Whether another number is in use doesn't change with this place.
+-- What `number_in` says of a list of numbers.
+abbrev numbered : List Number → (number : ℕ) → Number
+numbered list number = cond (eqb number 0) unused_number (number_at list (number - 1))
+
+numbered_above_0 : (list : List Number) (number : ℕ) → 0 < number → numbered list number ≡ number_at list (number - 1)
+numbered_above_0 list number above = grind (above)
+
+this_number : (list : List Number) (place number : ℕ) {it : Number} → get_elem? list place ≡ Some it → place + 1 ≡ number
+    → numbered list number ≡ it
+this_number list place number is same =
+    numbered_above_0 list number (omega only (same)) ∙ ap (number_at list) {y = place} (omega (same)) ∙ number_there list place is
+
+-- Another number doesn't change with this place.
 other_number : (old new : List Number) (place other : ℕ)
     → ((at : ℕ) → (at ≡ place → ⊥) → get_elem? new at ≡ get_elem? old at) → (other ≡ place + 1 → ⊥)
-    → (not (eqb other 0) && is_used_at new (other - 1)) ≡ (not (eqb other 0) && is_used_at old (other - 1))
+    → numbered new other ≡ numbered old other
 other_number old new place other same apart = elim (same_or_not other 0) [
   | inl is_0 ↦ grind (is_0)
   | inr some ↦
-      ap (λ it. not (eqb other 0) && elim it [ | Some it ↦ it.is_in_use | None ↦ false ])
+      ap (λ it. cond (eqb other 0) unused_number (or_unused it))
         (same (other - 1) (λ is. apart (omega only (is, some))))
   ]
 
-this_number : (list : List Number) (place : ℕ) {it : Number} → get_elem? list place ≡ Some it
-    → (not (eqb (place + 1) 0) && is_used_at list (place + 1 - 1)) ≡ it.is_in_use
-this_number list place {it = it} is =
-    let not_0 : eqb (place + 1) 0 ≡ false = grind in
-    ap (λ zero. not zero && is_used_at list (place + 1 - 1)) not_0 ∙ ap (is_used_at list) {y = place} omega ∙ used_by list place is
+nobody_past : (at : Option Number) → ((or_unused at).holder ≡ Nobody → ⊥)
+    → at ≡ Some (or_unused at)
+nobody_past (Some _) _ = refl
+nobody_past None held = absurd (held refl)
+
+-- A number that is held is one of the list.
+held_there : (list : List Number) (number : ℕ) → IsHeld (numbered list number)
+    → (0 < number) × (get_elem? list (number - 1) ≡ Some (numbered list number))
+held_there list number held = elim (same_or_not number 0) [
+  | inl is_0 ↦ absurd (held (grind (is_0)))
+  | inr some ↦
+      let above : 0 < number = omega only (some) in
+      let is = numbered_above_0 list number above in
+      (above, nobody_past (get_elem? list (number - 1)) (λ nobody. held (ap (λ it. it.holder) is ∙ nobody)) ∙ ap Some (sym is))
+  ]
 
 before_last : (list : List ℕ) (n at : ℕ) {it : ℕ} → get_elem? (take n list) at ≡ Some it → (at < n) × (get_elem? list at ≡ Some it)
 before_last list n at found =
@@ -45,7 +65,7 @@ before_last list n at found =
 once_without_last : (list : List ℕ) (n : ℕ) → HasOnce list → HasOnce (take n list)
 once_without_last list n once at other it one two = once at other it (before_last list n at one).1 (before_last list n other two).1
 
-pushed : (list : List ℕ) (more at it : ℕ) → get_elem? (list ++ (more ∷ [])) at ≡ Some it
+pub pushed : {A : Type 0} (list : List A) (more : A) (at : ℕ) (it : A) → get_elem? (list ++ (more ∷ [])) at ≡ Some it
     → (get_elem? list at ≡ Some it) ⊎ ((at ≡ length list) × (it ≡ more))
 pushed list more at it found = elim (same_or_not at (length list)) [
   | inl last ↦ inr (last, some_same (sym found ∙ ap (get_elem? (list ++ (more ∷ []))) last ∙ at_end list more))
@@ -87,27 +107,12 @@ past_end [] _ _ = refl
 past_end (_ ∷ _) zero outside = absurd (outside (omega only))
 past_end (_ ∷ rest) (suc place) outside = past_end rest place (λ inside. outside (omega only inside))
 
-and_false : (one : Bool) → (one && false) ≡ false
-and_false true = refl
-and_false false = refl
-
 pushed_elsewhere : (list : List Number) (more : Number) (at : ℕ) → (at ≡ length list → ⊥)
     → get_elem? (list ++ (more ∷ [])) at ≡ get_elem? list at
 pushed_elsewhere [] _ zero apart = absurd (apart refl)
 pushed_elsewhere [] _ (suc _) _ = refl
 pushed_elsewhere (_ ∷ _) _ zero _ = refl
 pushed_elsewhere (_ ∷ rest) more (suc at) apart = pushed_elsewhere rest more at (λ same. apart (ap suc same))
-
--- Taking one out of a list, whose place the last one takes, leaves the others in it.
-others_stay : {A : Type 0} (list new : List A) (taken at : ℕ) (gone it : A) → new ≡ swap_remove list taken gone
-    → length list ≡ length new + 1 → taken < length list → (at ≡ taken → ⊥) → get_elem? list at ≡ Some it → Holds new it
-others_stay list new taken at gone it is sized inside apart found = elim (same_or_not at (length new)) [
-  | inl last ↦
-      let not_last : taken ≡ length new → ⊥ = λ same. apart (last ∙ sym same) in
-      (taken, last_moves list new taken gone is sized inside (omega only (inside, sized, not_last)) ∙ ap (get_elem? list) (sym last) ∙ found)
-  | inr earlier ↦
-      (at, others_keep_place list new taken gone is sized inside at (omega only (at_bound list at found, sized, earlier)) apart ∙ found)
-  ]
 
 -- ---- Allocating
 
@@ -121,8 +126,8 @@ mod _ {𝓁} (known : needs.network_ids-impl-NetworkIds-allocate-known-2 {𝓁})
   was_last : get_elem? known.args.self.old.free last ≡ Some p
   was_last = sym known.pop.ensures.last ∙ known.in-Some.is
 
-  was_free : (it : Number) × (get_elem? known.args.self.old.numbers p ≡ Some it) × (it.is_in_use ≡ false)
-  was_free = known.ranges.self-invariant.unused last p was_last
+  was_free : (it : Number) × (get_elem? known.args.self.old.numbers p ≡ Some it) × (it.holder ≡ Nobody)
+  was_free = known.ranges.self-invariant.unheld last p was_last
 
 pub network_ids-impl-NetworkIds-allocate-in_bounds-value {𝓁} : needs.network_ids-impl-NetworkIds-allocate-in_bounds-value-goal {𝓁}
 network_ids-impl-NetworkIds-allocate-in_bounds-value known =
@@ -139,18 +144,17 @@ network_ids-impl-NetworkIds-allocate-invariant_of-self known =
     let start = known.before in
     let old = known.args.self.old in
     let place = known.in-Some.field-0 in
-    let (_, there, _) = was_free start in
     let new_is = written old.numbers _ _ known.borrow-deref_mut.new place known.borrow-reused.new known.deref_mut-reused.ensures.before
           known.deref_mut-reused.ensures.after known.end-value in
     let rest = known.pop.ensures.rest in
     record {
-      unused = λ at other found.
+      unheld = λ at other found.
         let (below, found_before) = before_last old.free (length old.free - 1) at (sym (ap (λ list. get_elem? list at) rest) ∙ found) in
-        let (it, is, not_used) = known.ranges.self-invariant.unused at other found_before in
+        let (it, is, nobody) = known.ranges.self-invariant.unheld at other found_before in
         let apart : other ≡ place → ⊥ =
               λ same. absurd (omega only (below, known.ranges.self-invariant.once at (length old.free - 1) place
                 (found_before ∙ ap Some same) (was_last start))) in
-        (it, same_elsewhere old.numbers known.borrow-deref_mut.new place known.borrow-reused.new new_is other apart ∙ is, not_used);
+        (it, same_elsewhere old.numbers known.borrow-deref_mut.new place known.borrow-reused.new new_is other apart ∙ is, nobody);
       once = subst HasOnce (sym rest) (once_without_last old.free (length old.free - 1) known.ranges.self-invariant.once);
       few = omega only (known.ranges.self-invariant.few, ap length new_is ∙ length-set old.numbers place known.borrow-reused.new);
     }
@@ -160,16 +164,19 @@ pub network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-fresh {𝓁} :
 network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-fresh known id is =
     let old = known.args.self.old.numbers in
     let place = known.in-Some.field-0 in
-    let (_, there, not_used) = was_free known.before in
+    let (it, there, nobody) = was_free known.before in
     let new_is = written old _ _ known.borrow-deref_mut.new place known.borrow-reused.new known.deref_mut-reused.ensures.before
           known.deref_mut-reused.ensures.after known.end-value in
+    let read : it ≡ known.element-value.value =
+          some_same (sym there ∙ ap (λ list. get_elem? list place) (sym known.deref_mut-reused.ensures.before) ∙ known.element-value.is) in
     let number_is : place + 1 ≡ id.number = ap (λ it. it.number) (some_same is) in
-    let used_in : List Number → ℕ → Bool = λ list number. not (eqb number 0) && is_used_at list (number - 1) in
-    (omega only (number_is), ap (used_in old) (sym number_is) ∙ this_number old place there ∙ not_used,
-      ap (λ it. used_in it.numbers id.number) known.end-self ∙ ap (used_in known.borrow-deref_mut.new) (sym number_is)
-      ∙ this_number known.borrow-deref_mut.new place (changed_at old known.borrow-deref_mut.new place known.borrow-reused.new new_is
-          (at_bound old place there))
-      ∙ ap (λ it. it.is_in_use) known.end-reused)
+    let version_is : known.element-value.value.version ≡ id.version = ap (λ it. it.version) (some_same is) in
+    (omega only (number_is),
+      this_number old place id.number there number_is ∙ grind (nobody, read, version_is),
+      ap (λ it. numbered it.numbers id.number) known.end-self
+      ∙ this_number known.borrow-deref_mut.new place id.number (changed_at old known.borrow-deref_mut.new place known.borrow-reused.new new_is
+          (at_bound old place there)) number_is
+      ∙ grind (known.end-reused, version_is))
 
 pub network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-others {𝓁} :
     needs.network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-others-goal {𝓁}
@@ -178,7 +185,7 @@ network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-others known id othe
     let place = known.in-Some.field-0 in
     let new_is = written old _ _ known.borrow-deref_mut.new place known.borrow-reused.new known.deref_mut-reused.ensures.before
           known.deref_mut-reused.ensures.after known.end-value in
-    ap (λ it. not (eqb other 0) && is_used_at it.numbers (other - 1)) known.end-self
+    ap (λ it. numbered it.numbers other) known.end-self
     ∙ other_number old known.borrow-deref_mut.new place other
         (same_elsewhere old known.borrow-deref_mut.new place known.borrow-reused.new new_is)
         (λ same. apart (same ∙ ap (λ it. it.number) (some_same is)))
@@ -188,117 +195,159 @@ network_ids-impl-NetworkIds-allocate-returns-clause-fresh known id is =
     let old = known.args.self.old.numbers in
     let number_is : length old + 1 ≡ id.number =
           omega (known.len-count.ensures.value, known.len-count.range, known.if-count-ge1048575.is, ap (λ it. it.number) (some_same is)) in
-    let used_in : List Number → ℕ → Bool = λ list number. not (eqb number 0) && is_used_at list (number - 1) in
+    let version_is : 1 ≡ id.version = ap (λ it. it.version) (some_same is) in
     (omega only (number_is),
-      ap (used_in old) (sym number_is) ∙ ap (λ n. not (eqb (length old + 1) 0) && is_used_at old n) {y = length old} omega
-      ∙ ap (λ it. not (eqb (length old + 1) 0) && elim it [ | Some it ↦ it.is_in_use | None ↦ false ]) (none_past old) ∙ and_false _,
-      ap (λ it. used_in it.numbers id.number) known.end-self ∙ ap (λ list. used_in list id.number) known.push.ensures.value
-      ∙ ap (used_in (old ++ (_ ∷ []))) (sym number_is) ∙ this_number (old ++ (_ ∷ [])) (length old) (at_end old _))
+      numbered_above_0 old id.number (omega only (number_is)) ∙ ap (number_at old) {y = length old} (omega (number_is))
+      ∙ ap or_unused (none_past old) ∙ grind (version_is),
+      ap (λ it. numbered it.numbers id.number) known.end-self ∙ ap (λ list. numbered list id.number) known.push.ensures.value
+      ∙ this_number (old ++ (_ ∷ [])) (length old) id.number (at_end old _) number_is ∙ grind (version_is))
 
 pub network_ids-impl-NetworkIds-allocate-returns-clause-others {𝓁} : needs.network_ids-impl-NetworkIds-allocate-returns-clause-others-goal {𝓁}
 network_ids-impl-NetworkIds-allocate-returns-clause-others known id other is apart =
     let old = known.args.self.old.numbers in
     let number_is : length old + 1 ≡ id.number =
           omega (known.len-count.ensures.value, known.len-count.range, known.if-count-ge1048575.is, ap (λ it. it.number) (some_same is)) in
-    ap (λ it. not (eqb other 0) && is_used_at it.numbers (other - 1)) (known.end-self
+    ap (λ it. numbered it.numbers other) (known.end-self
       ∙ ap (λ list. record { numbers = list; free = known.borrow-pop.new }) known.push.ensures.value)
     ∙ other_number old (old ++ (_ ∷ [])) (length old) other (λ at not_last. pushed_elsewhere old _ at not_last)
         (λ same. apart (same ∙ number_is))
 
--- ---- Freeing
+pub network_ids-impl-NetworkIds-holder-returns {𝓁} : needs.network_ids-impl-NetworkIds-holder-returns-goal {𝓁}
+network_ids-impl-NetworkIds-holder-returns known =
+    let number = known.args.number in
+    let list = known.deref.result.now in
+    let above : 0 < number = omega only (known.if-number-eq0.is) in
+    let found : known.match-get.value ≡ (number_at list (number - 1)).holder = elim known.match-get.branch [
+          | inl way ↦
+              let there : get_elem? list (number - 1) ≡ Some way.in-Some.field-0.now = grind (known.get.ensures.value, way.in-Some.is) in
+              way.value-is ∙ sym (ap (λ it. it.holder) (number_there list (number - 1) there))
+          | inr way ↦
+              let there : get_elem? list (number - 1) ≡ None = past_end _ (number - 1) (grind (known.get.ensures.value, way.in-None.is)) in
+              way.value-is ∙ sym (ap (λ it. (or_unused it).holder) there)
+          ] in
+    found ∙ ap (λ list. (number_at list (number - 1)).holder) known.deref.ensures.value
+    ∙ sym (ap (λ it. it.holder) (numbered_above_0 known.args.self.now.numbers number above))
 
-mod _ {𝓁} (known : needs.network_ids-impl-NetworkIds-free-known-6 {𝓁}) where
-  freed_is : known.borrow-deref_mut.new ≡ set known.args.self.old.numbers known.place.result known.borrow-freed.new
-  freed_is = written known.args.self.old.numbers _ _ known.borrow-deref_mut.new known.place.result known.borrow-freed.new
-      known.deref_mut-freed.ensures.before known.deref_mut-freed.ensures.after known.end-value
+-- ---- Changing one that is held
 
-  was_there : get_elem? known.args.self.old.numbers known.place.result ≡ Some known.element-value.value
-  was_there = ap (λ list. get_elem? list known.place.result) (sym known.deref_mut-freed.ensures.before) ∙ known.element-value.is
+-- The place that is written is that of the number, which was held and so isn't free.
+mod _ (old : NetworkIds) (new : List Number) (number : ℕ) (it : Number) (held : IsHeld (number_in old number))
+    (new_is : new ≡ set old.numbers (number - 1) it) where
+  place_is : number - 1 + 1 ≡ number
+  place_is = omega (held_there old.numbers number held).0
 
-  number_is : known.place.result + 1 ≡ known.args.number
-  number_is = omega (known.place.is, (known.is_in_use.ensures.within known.if-not-is_in_use.is).0)
+  inside : number - 1 < length old.numbers
+  inside = at_bound old.numbers (number - 1) (held_there old.numbers number held).1
 
-  was_used : known.element-value.value.is_in_use ≡ true
-  was_used =
-      sym (this_number known.args.self.old.numbers known.place.result was_there)
-      ∙ ap (λ n. not (eqb n 0) && is_used_at known.args.self.old.numbers (n - 1)) number_is
-      ∙ sym known.is_in_use.ensures.value ∙ known.if-not-is_in_use.is
+  written_there : get_elem? new (number - 1) ≡ Some it
+  written_there = changed_at old.numbers new (number - 1) it new_is inside
+
+  becomes : numbered new number ≡ it
+  becomes = this_number new (number - 1) number written_there place_is
+
+  leaves_others : (other : ℕ) → (other ≡ number → ⊥) → numbered new other ≡ number_in old other
+  leaves_others other apart =
+      other_number old.numbers new (number - 1) other (same_elsewhere old.numbers new (number - 1) it new_is) (λ same. apart (same ∙ place_is))
+
+  not_free : AreUnheld old.numbers old.free → (at : ℕ) → get_elem? old.free at ≡ Some (number - 1) → ⊥
+  not_free unheld at found =
+      let (was, is, nobody) = unheld at (number - 1) found in
+      held (ap (λ it. it.holder) (some_same (sym (held_there old.numbers number held).1 ∙ is)) ∙ nobody)
+
+  free_are_unheld : AreUnheld old.numbers old.free → AreUnheld new old.free
+  free_are_unheld unheld at place found =
+      let (was, is, nobody) = unheld at place found in
+      (was,
+        same_elsewhere old.numbers new (number - 1) it new_is place (λ same. not_free unheld at (found ∙ ap Some same)) ∙ is,
+        nobody)
+
+  as_many : length new ≡ length old.numbers
+  as_many = ap length new_is ∙ length-set old.numbers (number - 1) it
+
+mod _ {𝓁} (known : needs.network_ids-impl-NetworkIds-keep_for_gone-known-1 {𝓁}) where
+  kept_is : known.borrow-deref_mut.new ≡ set known.args.self.old.numbers (known.args.number - 1) known.borrow-kept.new
+  kept_is = written known.args.self.old.numbers _ _ known.borrow-deref_mut.new (known.args.number - 1) known.borrow-kept.new
+      known.deref_mut-kept.ensures.before known.deref_mut-kept.ensures.after known.end-value
+
+pub network_ids-impl-NetworkIds-keep_for_gone-in_bounds-value {𝓁} : needs.network_ids-impl-NetworkIds-keep_for_gone-in_bounds-value-goal {𝓁}
+network_ids-impl-NetworkIds-keep_for_gone-in_bounds-value known =
+    let old = known.args.self.old.numbers in
+    subst (λ list. known.args.number - 1 < length list) (sym known.deref_mut-kept.ensures.before)
+      (at_bound old _ (held_there old known.args.number known.requires).1)
+
+pub network_ids-impl-NetworkIds-keep_for_gone-invariant_of-self {𝓁} : needs.network_ids-impl-NetworkIds-keep_for_gone-invariant_of-self-goal {𝓁}
+network_ids-impl-NetworkIds-keep_for_gone-invariant_of-self known =
+    let old = known.args.self.old in
+    record {
+      unheld = free_are_unheld old _ known.args.number _ known.requires (kept_is known.before) known.ranges.self-invariant.unheld;
+      once = known.ranges.self-invariant.once;
+      few = omega only (known.ranges.self-invariant.few, as_many old _ known.args.number _ known.requires (kept_is known.before));
+    }
+
+pub network_ids-impl-NetworkIds-keep_for_gone-returns-clause-kept {𝓁} : needs.network_ids-impl-NetworkIds-keep_for_gone-returns-clause-kept-goal {𝓁}
+network_ids-impl-NetworkIds-keep_for_gone-returns-clause-kept known =
+    let old = known.args.self.old in
+    let number = known.args.number in
+    let read : known.element-value.value ≡ number_in old number =
+          some_same (sym known.element-value.is ∙ ap (λ list. get_elem? list (number - 1)) known.deref_mut-kept.ensures.before
+            ∙ (held_there old.numbers number known.requires).1) in
+    ap (λ it. numbered it.numbers number) known.end-self
+    ∙ becomes old _ number _ known.requires (kept_is known.before)
+    ∙ known.end-kept ∙ ap (λ it. record { version = it.version; holder = Gone known.args.place }) read
+
+pub network_ids-impl-NetworkIds-keep_for_gone-returns-clause-others {𝓁} : needs.network_ids-impl-NetworkIds-keep_for_gone-returns-clause-others-goal {𝓁}
+network_ids-impl-NetworkIds-keep_for_gone-returns-clause-others known other apart =
+    ap (λ it. numbered it.numbers other) known.end-self
+    ∙ leaves_others known.args.self.old _ known.args.number _ known.requires (kept_is known.before) other apart
+
+mod _ {𝓁} (known : needs.network_ids-impl-NetworkIds-free-known-4 {𝓁}) where
+  freed_is : known.borrow-deref_mut.new ≡ set known.args.self.old.numbers (known.args.number - 1) known.borrow-freed.new
+  freed_is =
+      written known.args.self.old.numbers _ _ known.borrow-deref_mut.new known.place.result known.borrow-freed.new
+        known.deref_mut-freed.ensures.before known.deref_mut-freed.ensures.after known.end-value
+      ∙ ap (λ place. set known.args.self.old.numbers place known.borrow-freed.new) known.place.is
+
+pub network_ids-impl-NetworkIds-free-in_bounds-value {𝓁} : needs.network_ids-impl-NetworkIds-free-in_bounds-value-goal {𝓁}
+network_ids-impl-NetworkIds-free-in_bounds-value known =
+    let old = known.args.self.old.numbers in
+    subst (λ place. place < length known.deref_mut-freed.result.old) (sym known.place.is)
+      (subst (λ list. known.args.number - 1 < length list) (sym known.deref_mut-freed.ensures.before)
+        (at_bound old _ (held_there old known.args.number known.requires).1))
 
 pub network_ids-impl-NetworkIds-free-invariant_of-self {𝓁} : needs.network_ids-impl-NetworkIds-free-invariant_of-self-goal {𝓁}
 network_ids-impl-NetworkIds-free-invariant_of-self known =
     let old = known.args.self.old in
-    let place = known.place.result in
+    let number = known.args.number in
     let new = known.borrow-deref_mut.new in
-    let not_free : (at : ℕ) → get_elem? old.free at ≡ Some place → ⊥ =
-          λ at found.
-            let (it, is, not_used) = known.ranges.self-invariant.unused at place found in
-            absurd (grind only (not_used, some_same (sym is ∙ was_there known.before), was_used known.before)) in
-    let here = changed_at old.numbers new place known.borrow-freed.new (freed_is known.before) (at_bound old.numbers place (was_there known.before)) in
+    let is = freed_is known.before in
+    let pushed_is : known.borrow-push.new ≡ old.free ++ ((number - 1) ∷ []) =
+          known.push.ensures.value ∙ ap (λ place. old.free ++ (place ∷ [])) known.place.is in
+    let unheld = known.ranges.self-invariant.unheld in
     record {
-      unused = λ at other found. elim (pushed old.free place at other (sym (ap (λ list. get_elem? list at) known.push.ensures.value) ∙ found)) [
-        | inl was ↦
-            let (it, is, not_used) = known.ranges.self-invariant.unused at other was in
-            let apart : other ≡ place → ⊥ = λ same. not_free at (was ∙ ap Some same) in
-            (it, same_elsewhere old.numbers new place known.borrow-freed.new (freed_is known.before) other apart ∙ is, not_used)
-        | inr (_, is) ↦ (known.borrow-freed.new, ap (get_elem? new) is ∙ here, ap (λ it. it.is_in_use) known.end-freed)
-        ];
-      once = subst HasOnce (sym known.push.ensures.value) (once_with old.free place known.ranges.self-invariant.once not_free);
-      few = omega only (known.ranges.self-invariant.few, ap length (freed_is known.before) ∙ length-set old.numbers place known.borrow-freed.new);
+      unheld = λ at other found.
+        elim (pushed old.free (number - 1) at other (sym (ap (λ list. get_elem? list at) pushed_is) ∙ found)) [
+          | inl was ↦ free_are_unheld old new number _ known.requires is unheld at other was
+          | inr (_, same) ↦
+              (known.borrow-freed.new, ap (get_elem? new) same ∙ written_there old new number _ known.requires is,
+                ap (λ it. it.holder) known.end-freed)
+          ];
+      once = subst HasOnce (sym pushed_is)
+        (once_with old.free (number - 1) known.ranges.self-invariant.once (not_free old new number _ known.requires is unheld));
+      few = omega only (known.ranges.self-invariant.few, as_many old new number _ known.requires is);
     }
 
 pub network_ids-impl-NetworkIds-free-returns-clause-freed {𝓁} : needs.network_ids-impl-NetworkIds-free-returns-clause-freed-goal {𝓁}
 network_ids-impl-NetworkIds-free-returns-clause-freed known =
-    let old = known.args.self.old.numbers in
-    let new = known.borrow-deref_mut.new in
-    let place = known.place.result in
-    ap (λ it. not (eqb known.args.number 0) && is_used_at it.numbers (known.args.number - 1)) known.end-self
-    ∙ ap (λ n. not (eqb n 0) && is_used_at new (n - 1)) (sym (number_is known.before))
-    ∙ this_number new place (changed_at old new place known.borrow-freed.new (freed_is known.before) (at_bound old place (was_there known.before)))
-    ∙ ap (λ it. it.is_in_use) known.end-freed
+    let old = known.args.self.old in
+    let number = known.args.number in
+    let read : known.element-value.value ≡ number_in old number =
+          some_same (sym known.element-value.is ∙ ap (λ list. get_elem? list known.place.result) known.deref_mut-freed.ensures.before
+            ∙ ap (get_elem? old.numbers) known.place.is ∙ (held_there old.numbers number known.requires).1) in
+    ap (λ it. numbered it.numbers number) known.end-self
+    ∙ becomes old _ number _ known.requires (freed_is known.before)
+    ∙ known.end-freed ∙ grind (read)
 
 pub network_ids-impl-NetworkIds-free-returns-clause-others {𝓁} : needs.network_ids-impl-NetworkIds-free-returns-clause-others-goal {𝓁}
 network_ids-impl-NetworkIds-free-returns-clause-others known other apart =
-    let old = known.args.self.old.numbers in
-    let new = known.borrow-deref_mut.new in
-    let place = known.place.result in
-    ap (λ it. not (eqb other 0) && is_used_at it.numbers (other - 1)) known.end-self
-    ∙ other_number old new place other (same_elsewhere old new place known.borrow-freed.new (freed_is known.before))
-        (λ same. apart (same ∙ number_is known.before))
-
-pub network_ids-impl-NetworkIds-is_in_use-returns {𝓁} : needs.network_ids-impl-NetworkIds-is_in_use-returns-goal {𝓁}
-network_ids-impl-NetworkIds-is_in_use-returns known =
-    let numbers = known.args.self.now.numbers in
-    let number = known.args.number in
-    let some : not (eqb number 0) ≡ true = grind (known.if-number-eq0.is) in
-    let found : is_used_at known.deref.result.now (number - 1) ≡ known.match-get.value = elim known.match-get.branch [
-          | inl way ↦
-              let there : get_elem? known.deref.result.now (number - 1) ≡ Some way.in-Some.field-0.now =
-                    grind (known.get.ensures.value, way.in-Some.is) in
-              used_by known.deref.result.now (number - 1) there ∙ sym way.value-is
-          | inr way ↦
-              let there : get_elem? known.deref.result.now (number - 1) ≡ None = past_end _ (number - 1) (grind (known.get.ensures.value, way.in-None.is)) in
-              ap (λ it. elim it [ | Some it ↦ it.is_in_use | None ↦ false ]) there ∙ sym way.value-is
-          ] in
-    sym (ap (λ it. it && is_used_at numbers (number - 1)) some ∙ ap (λ list. is_used_at list (number - 1)) (sym known.deref.ensures.value) ∙ found)
-
-pub destroys-impl-Destroys-remove-returns-clause-others {𝓁} : needs.destroys-impl-Destroys-remove-returns-clause-others-goal {𝓁}
-destroys-impl-Destroys-remove-returns-clause-others known at destroy found apart =
-    let old = known.args.self.old.pending in
-    let removed = known.swap_remove.ensures in
-    let left : known.args.self.new.pending ≡ known.borrow-swap_remove.new = elim known.after-match-get.branch [
-          | inl way ↦ ap (λ it. it.pending) way.note_place.ensures.value
-          | inr way ↦ ap (λ it. it.pending) way.end-self
-          ] in
-    subst (λ list. Holds list destroy) (sym left)
-      (others_stay old _ known.args.place at _ destroy removed.rest removed.len known.requires apart found)
-
-pub destroys-impl-Destroys-acknowledge-returns-clause-others {𝓁} : needs.destroys-impl-Destroys-acknowledge-returns-clause-others-goal {𝓁}
-destroys-impl-Destroys-acknowledge-returns-clause-others known destroy (at, found) apart = elim known.match-place_of.branch [
-  | inl way ↦
-      let taken = way.in-Some.field-0 in
-      let (it, there, is) = known.place_of.ensures.there taken way.in-Some.is in
-      let elsewhere : at ≡ taken → ⊥ =
-            λ same. apart (ap (λ it. it.id) (some_same (sym found ∙ ap (get_elem? known.args.self.old.pending) same ∙ there)) ∙ is) in
-      way.remove.ensures.others at destroy found elsewhere
-  | inr way ↦ (at, ap (λ it. get_elem? it.pending at) way.end-self ∙ found)
-  ]
+    ap (λ it. numbered it.numbers other) known.end-self
+    ∙ leaves_others known.args.self.old _ known.args.number _ known.requires (freed_is known.before) other apart

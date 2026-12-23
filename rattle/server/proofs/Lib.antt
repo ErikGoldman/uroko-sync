@@ -13,6 +13,8 @@ pub mod Lists
 pub mod Inputs
 pub mod Keep
 pub mod NetworkIds
+pub mod Destroys
+pub mod Names
 pub mod Offers
 pub mod PendingCues
 pub mod Records
@@ -23,7 +25,7 @@ pub from Queued use
     replication-impl-Entities-unlist_sent-returns-clause-queued,
     replication-impl-Entities-add_cue-returns-clause-queued,
     replication-impl-Entities-grow-loop-self-preserved, replication-impl-Replication-destroy-invariant_of-self-2,
-    replication-impl-Replication-clear-loop-slot-preserved,
+    replication-impl-Replication-release_frames-loop-slot-preserved,
     replication-is_queued-returns
 pub mod Unsent
 pub from Unsent use replication-impl-Entities-expire_cues-loop-i-preserved
@@ -71,15 +73,42 @@ pub from Inputs use
     inputs-impl-Inputs-C-read-returns-clause-follows
 pub from Keep use keep-move_kept_to_front-loop-i-preserved
 pub from NetworkIds use
-    network_ids-impl-NetworkIds-allocate-in_bounds-value, network_ids-impl-NetworkIds-allocate-overflow_add-result,
+    network_ids-impl-NetworkIds-allocate-in_bounds-value,
+    network_ids-impl-NetworkIds-allocate-overflow_add-result,
     network_ids-impl-NetworkIds-allocate-invariant_of-self,
     network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-fresh,
     network_ids-impl-NetworkIds-allocate-returns-in-Some-clause-others,
+    network_ids-impl-NetworkIds-allocate-returns-clause-fresh,
     network_ids-impl-NetworkIds-allocate-returns-clause-others,
-    network_ids-impl-NetworkIds-free-returns-clause-others, network_ids-impl-NetworkIds-allocate-returns-clause-fresh,
+    network_ids-impl-NetworkIds-holder-returns,
+    network_ids-impl-NetworkIds-keep_for_gone-in_bounds-value,
+    network_ids-impl-NetworkIds-keep_for_gone-invariant_of-self,
+    network_ids-impl-NetworkIds-keep_for_gone-returns-clause-kept,
+    network_ids-impl-NetworkIds-keep_for_gone-returns-clause-others,
+    network_ids-impl-NetworkIds-free-in_bounds-value,
     network_ids-impl-NetworkIds-free-invariant_of-self,
-    network_ids-impl-NetworkIds-free-returns-clause-freed, network_ids-impl-NetworkIds-is_in_use-returns,
-    destroys-impl-Destroys-remove-returns-clause-others, destroys-impl-Destroys-acknowledge-returns-clause-others
+    network_ids-impl-NetworkIds-free-returns-clause-freed,
+    network_ids-impl-NetworkIds-free-returns-clause-others
+pub from Destroys use
+    destroys-impl-Destroys-order_into-returns-clause-longest_first,
+    destroys-impl-Destroys-get-returns,
+    destroys-impl-Destroys-remove-returns-clause-moved,
+    destroys-impl-Destroys-remove-returns-clause-others,
+    destroys-impl-Destroys-note_sent-returns-clause-same,
+    destroys-last_sent-returns,
+    destroys-impl-Destroys-order_into-loop-i-preserved,
+    destroys-impl-Destroys-order_into-returns-clause-within,
+    destroys-impl-Destroys-order_into-returns-clause-all
+pub from Names use
+    names-impl-Names-grow-loop-self-preserved,
+    names-impl-Names-wire_id_for-invariant_of-self-in-Some,
+    names-impl-Names-wire_id_for-invariant_of-self-in_err-id,
+    names-impl-Names-wire_id_for-invariant_of-self-2,
+    names-impl-Names-note_reference-invariant_of-self,
+    names-impl-Names-note_sent-invariant_of-self,
+    names-impl-Names-forget-invariant_of-self-2,
+    names-impl-Names-note_destroy_sent-invariant_of-self,
+    names-impl-Names-acknowledge_destroy-remove-requires
 pub from Budget use
     flush-impl-Flush-a-C-Q-H-T-write_destroys-loop-i-preserved-3,
     flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends

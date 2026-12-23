@@ -85,9 +85,14 @@ impl SentPackets {
         self.take_at(place)
     }
 
-    /// How many places there are for `at` and `take_at`, some of which may have no packet any more.
-    pub fn places(&self) -> usize {
-        self.window.len()
+    /// How many places, from the first, have a packet that was sent no later than one that isn't waited for any more.
+    /// The packets after them may all still be under way.
+    pub fn places_heard_from(&self) -> usize {
+        let mut places = self.window.len();
+        while places > 0 && matches!(self.window.get(places - 1), Some(Some(_))) {
+            places -= 1;
+        }
+        places
     }
 
     pub fn at(&self, place: usize) -> Option<&SentPacket> {

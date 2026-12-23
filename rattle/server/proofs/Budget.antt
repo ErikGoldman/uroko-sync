@@ -38,16 +38,17 @@ mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
       let room = known.borrow-make_room.new in
       let after = known.borrow-trace_destroy.new in
       let (same_options, same_remaining, same_records, _, _, _) = known.trace_destroy.ensures.room in
-      let (_, options_so_far, frame_so_far, tracked_so_far, _) = known.loop-i.invariant in
+      let (_, options_so_far, frame_so_far, tracked_so_far, _, within) = known.loop-i.invariant in
       let long : length room.buffers.old.records.bits + known.destroy_record_bits.result ≡ length after.buffers.old.records.bits =
-            ap (λ n. length room.buffers.old.records.bits + n) (known.destroy_record_bits.ensures.value known.expect-destroy.result.now.id.version) ∙ sym (length-append room.buffers.old.records.bits _)
+            ap (λ n. length room.buffers.old.records.bits + n) (known.destroy_record_bits.ensures.value known.at-destroy.result.id.version) ∙ sym (length-append room.buffers.old.records.bits _)
             ∙ ap (λ it. length it.bits) (sym (same_records ∙ known.write_destroy.ensures.value)) in
       (inr (subst (λ it. Fits it.now after.remaining (length after.buffers.old.records.bits)) (sym same_options)
           (subst (λ it. Fits room.options.now it (length after.buffers.old.records.bits)) (sym same_remaining)
             (subst (Fits room.options.now room.remaining) long (known.make_room.ensures.fits known.in-Fits.is)))),
         same_options ∙ known.make_room.ensures.options ∙ options_so_far,
         known.trace_destroy.ensures.room.5 ∙ known.make_room.ensures.same_run.1 ∙ frame_so_far,
-        known.make_room.ensures.tracked ∙ tracked_so_far, known.ranges-returned-client.client-invariant.all_queued)
+        known.make_room.ensures.tracked ∙ tracked_so_far, known.ranges-returned-client.client-invariant.all_queued,
+        λ at place found. omega (within at place found, known.note_destroy_sent.ensures.value, ap (λ it. length it.destroys.pending) known.make_room.ensures.names))
 
   pub flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends : needs.flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends-goal {𝓁}
   flush-impl-Flush-a-C-Q-H-T-send_records-returns-clause-spends generics known some =

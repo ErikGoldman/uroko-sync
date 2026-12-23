@@ -1,0 +1,133 @@
+-- The pending destroys, and the order that they are sent in.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Destroys ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Lists use moves_to
+from Rattle.core.specs.Lemmas.Traits.Calls use each_call
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set, same_or_not
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, and_then, nat_cmp
+use Rattle.server.crate.needs as needs
+from Rattle.server.crate.proofs.Clients use last_moves, others_keep_place
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.specs use IsNoLater, last_sent
+from Rattle.server.types use destroys-Destroy as Destroy
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, length, refl, ℕ, ◌%◌, ◌^◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌, []
+from RattleOwnership.References use RefValue
+from native.List use get_elem?, get_elem?-eq-none, length-append, length-set, set
+from std.List use Permᴰ
+use std.List.Permᴰ
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub destroys-impl-Destroys-get-returns {𝓁} : needs.destroys-impl-Destroys-get-returns-goal {𝓁}
+destroys-impl-Destroys-get-returns known = go known.get.result refl
+  where
+    go : (at : Option (RefValue Destroy)) → known.get.result ≡ at
+        → known.copied.result ≡ get_elem? known.args.self.now.pending known.args.place
+    go (Some destroy) is =
+        let (_, picked) = subst (Gets _ _) is known.get.ensures.value in
+        grind (known.copied.ensures.value, is, picked, known.deref.ensures.value)
+    go None is =
+        let outside = subst (Gets _ _) is known.get.ensures.value in
+        let past : length known.args.self.now.pending ≤ known.args.place = grind (outside, known.deref.ensures.value) in
+        grind (known.copied.ensures.value, is, get_elem?-eq-none known.args.self.now.pending past)
+
+pub destroys-impl-Destroys-remove-returns-clause-moved {𝓁} : needs.destroys-impl-Destroys-remove-returns-clause-moved-goal {𝓁}
+destroys-impl-Destroys-remove-returns-clause-moved known inside =
+    let removed = known.swap_remove.ensures in
+    let below = subst (λ it. known.args.place < length it.pending) known.end-self inside in
+    ap (λ it. get_elem? it.pending known.args.place) known.end-self
+    ∙ last_moves known.args.self.old.pending known.borrow-swap_remove.new known.args.place known.swap_remove.result removed.rest removed.len
+        known.requires below
+    ∙ ap (λ it. get_elem? known.args.self.old.pending (length it.pending)) (sym known.end-self)
+
+pub destroys-impl-Destroys-remove-returns-clause-others {𝓁} : needs.destroys-impl-Destroys-remove-returns-clause-others-goal {𝓁}
+destroys-impl-Destroys-remove-returns-clause-others known other inside apart =
+    let removed = known.swap_remove.ensures in
+    ap (λ it. get_elem? it.pending other) known.end-self
+    ∙ others_keep_place known.args.self.old.pending known.borrow-swap_remove.new known.args.place known.swap_remove.result removed.rest
+        removed.len known.requires other (subst (λ it. other < length it.pending) known.end-self inside) apart
+
+pub destroys-impl-Destroys-note_sent-returns-clause-same {𝓁} : needs.destroys-impl-Destroys-note_sent-returns-clause-same-goal {𝓁}
+destroys-impl-Destroys-note_sent-returns-clause-same known =
+    let old = known.args.self.old.pending in
+    let was : get_elem? old known.args.place ≡ Some known.element-value.value =
+          ap (λ it. get_elem? it known.args.place) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+    let sent : Destroy =
+          record { entity = known.element-value.value.entity; id = known.element-value.value.id; sent_in = known.args.frame;
+            serial = known.element-value.value.serial } in
+    let is : known.args.self.new.pending ≡ set old known.args.place sent =
+          ap (λ it. it.pending) known.end-self ∙ sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ it. set it known.args.place sent) known.deref_mut.ensures.before in
+    (ap length is ∙ length-set old known.args.place sent,
+      λ place now found. elim (at_set old known.args.place place sent (sym (ap (λ it. get_elem? it place) is) ∙ found)) [
+        | inl (here, value) ↦ (known.element-value.value, ap (get_elem? old) here ∙ was, sym (ap (λ it. it.id) value))
+        | inr (_, there) ↦ (now, there, refl)
+        ])
+
+pub destroys-last_sent-returns {𝓁} : needs.destroys-last_sent-returns-goal {𝓁}
+destroys-last_sent-returns known = elim known.match-get.branch [
+  | inl way ↦
+      let there : get_elem? known.args.pending.now known.args.place ≡ Some way.in-Some.field-0.now =
+            grind (known.get.ensures.value, way.in-Some.is) in
+      way.value-is ∙ sym (ap (λ it. elim it [ | Some destroy ↦ (destroy.sent_in, destroy.serial) | None ↦ (0, 0) ]) there)
+  | inr way ↦
+      let past : length known.args.pending.now ≤ known.args.place = grind (known.get.ensures.value, way.in-None.is) in
+      way.value-is ∙ sym (ap (λ it. elim it [ | Some destroy ↦ (destroy.sent_in, destroy.serial) | None ↦ (0, 0) ])
+        (get_elem?-eq-none known.args.pending.now past))
+  ]
+
+pub destroys-impl-Destroys-order_into-loop-i-preserved {𝓁} : needs.destroys-impl-Destroys-order_into-loop-i-preserved-goal {𝓁}
+destroys-impl-Destroys-order_into-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let (long, each) = known.loop-i.invariant in
+    let next : (i + 1) % 2 ^ 32 ≡ i + 1 = omega (known.loop-i-test.is, known.count.range) in
+    let pushed_is = known.push.ensures.value in
+    (ap length pushed_is ∙ length-append known.loop-i.order (i ∷ []) ∙ omega (long, next),
+      λ at below. ap (λ it. get_elem? it at) pushed_is ∙ elim (same_or_not at (length known.loop-i.order)) [
+        | inl last ↦ ap (get_elem? (known.loop-i.order ++ (i ∷ []))) last ∙ at_end known.loop-i.order i ∙ ap Some (omega (last, long))
+        | inr earlier ↦
+            at_front known.loop-i.order (i ∷ []) at (omega (below, next, earlier, long)) ∙ each at (omega (below, next, earlier, long))
+        ])
+
+mod _ {𝓁} (known : needs.destroys-impl-Destroys-order_into-known-7 {𝓁}) where
+  -- Before it is sorted, each place is at itself.
+  moves : Permᴰ known.loop-i.order known.args.order.new
+  moves = subst (λ it. Permᴰ it known.args.order.new) known.deref_mut.ensures.before
+      (subst (Permᴰ known.deref_mut.result.old) known.deref_mut.ensures.after known.sort_by_key.ensures.moves)
+
+pub destroys-impl-Destroys-order_into-returns-clause-within {𝓁} : needs.destroys-impl-Destroys-order_into-returns-clause-within-goal {𝓁}
+destroys-impl-Destroys-order_into-returns-clause-within known at place found =
+    let (long, each) = known.loop-i.invariant in
+    let (was_at, was) = moves_to (Permᴰ.symm (moves known)) at place found in
+    let below = at_bound known.loop-i.order was_at was in
+    let same : was_at ≡ place = some_same (sym (each was_at (omega only (below, long))) ∙ was) in
+    omega (same, below, long, known.loop-i.is-between, known.count.is, known.min.ensures.value, known.len.ensures.value)
+
+pub destroys-impl-Destroys-order_into-returns-clause-all {𝓁} : needs.destroys-impl-Destroys-order_into-returns-clause-all-goal {𝓁}
+destroys-impl-Destroys-order_into-returns-clause-all known place inside few =
+    moves_to (moves known) place place
+      (known.loop-i.invariant.1 place
+        (omega (inside, few, known.loop-i-test.is, known.count.is, known.min.ensures.value, known.len.ensures.value)))
+
+no_later : (one other : ℕ × ℕ) → (and_then (nat_cmp one.0 other.0) (and_then (nat_cmp one.1 other.1) Equal) ≡ Greater → ⊥) → IsNoLater one other
+no_later one other at_most =
+    let cases : (one.0 < other.0) ⊎ ((one.0 ≡ other.0) × (one.1 ≤ other.1)) ⊎ ((one.0 ≡ other.0) × (other.1 < one.1)) ⊎ (other.0 < one.0) = omega in
+    elim cases [
+      | inl earlier ↦ inl earlier
+      | inr (inl same) ↦ inr same
+      | inr (inr (inl after)) ↦ absurd (at_most (grind (after)))
+      | inr (inr (inr after)) ↦ absurd (at_most (grind (after)))
+      ]
+
+pub destroys-impl-Destroys-order_into-returns-clause-longest_first {𝓁} : needs.destroys-impl-Destroys-order_into-returns-clause-longest_first-goal {𝓁}
+destroys-impl-Destroys-order_into-returns-clause-longest_first known at later one other before is_one is_other =
+    let pending = known.args.self.now.pending in
+    let back = λ (place it : ℕ) (found : get_elem? known.args.order.new place ≡ Some it).
+          ap (λ list. get_elem? list place) known.deref_mut.ensures.after ∙ found in
+    no_later (last_sent pending one) (last_sent pending other)
+      ((known.sort_by_key.ensures.sorts (last_sent pending) (each_call _ (λ it. it.pending.now ≡ pending) (λ place sent. sent ≡ last_sent pending place.now)
+        (λ _ place _ _ same gives.
+          (ap (λ it. it.now) gives.lower.1 ∙ same, gives.lower.0 ∙ ap (λ list. last_sent list place.now) same))
+        refl)).0 at later one other before (back at one is_one) (back later other is_other))

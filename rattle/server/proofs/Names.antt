@@ -1,0 +1,334 @@
+-- No two entities have the same name.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Names ⦃this_target : ThisTarget⦄ where
+
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, same_or_not
+use Rattle.server.crate.needs as needs
+from Rattle.server.crate.proofs.Clients use last_moves, others_keep_place
+from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.crate.proofs.NetworkIds use pushed
+from Rattle.server.crate.proofs.Records use kept_elsewhere, lent_at
+from Rattle.server.specs use DestroysHoldNames, IsHeldBy, IsPending, SlotsHoldNames, number_in
+from Rattle.server.types use Gone, Nobody, Slot, destroys-Destroy as Destroy, names-Name as Name, names-Names as ClientNames,
+    network_ids-Holder as Holder, network_ids-NetworkIds as NetworkIds, network_ids-WireId as WireId
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌, []
+from Rattle.core.specs.Sequences.Slice use Gets, GetsOr, IsKept, LendsAt
+from RattleOwnership.References use MutValue, RefValue
+from native.List use get_elem?, get_elem?-eq-none, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What a name is held for
+
+-- One number is held for another now, and what is held for others stays.
+still_held : (old new : NetworkIds) (changed : ℕ) (id : WireId) (holder : Holder)
+    → ((other : ℕ) → (other ≡ changed → ⊥) → number_in new other ≡ number_in old other)
+    → ((number_in old changed).holder ≡ holder → ⊥) → IsHeldBy old id holder → IsHeldBy new id holder
+still_held old new changed id holder others apart held = elim (same_or_not id.number changed) [
+  | inl same ↦ absurd (apart (ap (λ n. (number_in old n).holder) (sym same) ∙ ap (λ it. it.holder) held))
+  | inr elsewhere ↦ others id.number elsewhere ∙ held
+  ]
+
+gone_places : {one other : ℕ} → Gone one ≡ Gone other → one ≡ other
+gone_places same = grind only (same)
+
+-- What becomes of the names of the slots when one of them is lent.
+lent_names : (whole : MutValue (List Name)) (index : ℕ) (gotten : Option (MutValue Name)) {old new : List Name} (from ids : NetworkIds)
+    → GetsOr (index < length whole.old) (LendsAt whole index) (IsKept whole) gotten → whole.old ≡ old → whole.new ≡ new
+    → ((slot : ℕ) (id : WireId) → (slot ≡ index → ⊥) → IsHeldBy from id (Slot slot) → IsHeldBy ids id (Slot slot))
+    → ((part : MutValue Name) (id : WireId) → gotten ≡ Some part → part.new.wire_id ≡ Some id
+        → ((was : WireId) → part.old.wire_id ≡ Some was → IsHeldBy from was (Slot index)) → IsHeldBy ids id (Slot index))
+    → SlotsHoldNames from old → SlotsHoldNames ids new
+lent_names whole index gotten from ids gets before after others here held slot name id found named =
+    let there : get_elem? whole.new slot ≡ Some name = ap (λ it. get_elem? it slot) after ∙ found in
+    elim (same_or_not slot index) [
+      | inr apart ↦
+          others slot id apart
+            (held slot name id
+              (ap (λ it. get_elem? it slot) (sym before) ∙ sym (kept_elsewhere whole index slot gotten gets apart) ∙ there) named)
+      | inl same ↦ subst (λ it. IsHeldBy ids id (Slot it)) (sym same) (go gotten refl (ap (get_elem? whole.new) (sym same) ∙ there))
+      ]
+  where
+    go : (at : Option (MutValue Name)) → gotten ≡ at → get_elem? whole.new index ≡ Some name → IsHeldBy ids id (Slot index)
+    go (Some part) is there =
+        let (was, now) = lent_at whole index gotten part gets is in
+        here part id is (ap (λ it. it.wire_id) (some_same (sym now ∙ there)) ∙ named)
+          (λ before_id had. held index part.old before_id (ap (λ it. get_elem? it index) (sym before) ∙ was) had)
+    go None is there =
+        let (outside, same) = subst (GetsOr _ _ _) is gets in
+        absurd (outside (subst (λ it. index < length it) same (at_bound whole.new index there)))
+
+-- The names of the destroys stay held if the changed number wasn't one of theirs.
+destroys_still_held : (old new : NetworkIds) (changed : ℕ) (pending : List Destroy)
+    → ((other : ℕ) → (other ≡ changed → ⊥) → number_in new other ≡ number_in old other)
+    → ((place : ℕ) → (number_in old changed).holder ≡ Gone place → ⊥) → DestroysHoldNames old pending → DestroysHoldNames new pending
+destroys_still_held old new changed pending others apart held place destroy found =
+    still_held old new changed destroy.id (Gone place) others (apart place) (held place destroy found)
+
+pub names-impl-Names-grow-loop-self-preserved {𝓁} : needs.names-impl-Names-grow-loop-self-preserved-goal {𝓁}
+names-impl-Names-grow-loop-self-preserved known slot name id found named =
+    elim (pushed known.loop-self.self-by_slot known.default.result slot name
+      (sym (ap (λ list. get_elem? list slot) known.push.ensures.value) ∙ found)) [
+      | inl was ↦ known.loop-self.invariant slot name id was named
+      | inr (_, is) ↦ absurd (grind (is, named, known.default.ensures.value))
+      ]
+
+pub names-impl-Names-wire_id_for-invariant_of-self-in-Some {𝓁} : needs.names-impl-Names-wire_id_for-invariant_of-self-in-Some-goal {𝓁}
+names-impl-Names-wire_id_for-invariant_of-self-in-Some known =
+    let old = known.args.self.old in
+    record {
+      held_by_slots = lent_names known.deref_mut.result known.args.slot known.get_mut-name.result old.ids old.ids known.get_mut-name.ensures.value
+        known.deref_mut.ensures.before known.deref_mut.ensures.after (λ _ _ _ held. held)
+        (λ part id is named was_held. was_held id (grind (named, known.end-name, some_same (sym is ∙ known.in_ok-name.is))))
+        known.ranges.self-invariant.held_by_slots;
+      held_by_destroys = known.ranges.self-invariant.held_by_destroys;
+    }
+
+pub names-impl-Names-wire_id_for-invariant_of-self-in_err-id {𝓁} : needs.names-impl-Names-wire_id_for-invariant_of-self-in_err-id-goal {𝓁}
+names-impl-Names-wire_id_for-invariant_of-self-in_err-id known =
+    let old = known.args.self.old in
+    let same : known.borrow-allocate.new ≡ old.ids = known.allocate-id.ensures.none known.in_err-id.is in
+    record {
+      held_by_slots = lent_names known.deref_mut.result known.args.slot known.get_mut-name.result old.ids known.borrow-allocate.new
+        known.get_mut-name.ensures.value known.deref_mut.ensures.before known.deref_mut.ensures.after
+        (λ slot id _ held. subst (λ it. IsHeldBy it id (Slot slot)) (sym same) held)
+        (λ part id is named was_held. subst (λ it. IsHeldBy it id (Slot known.args.slot)) (sym same)
+          (was_held id (grind (named, known.end-name, some_same (sym is ∙ known.in_ok-name.is)))))
+        known.ranges.self-invariant.held_by_slots;
+      held_by_destroys = subst (λ it. DestroysHoldNames it old.destroys.pending) (sym same) known.ranges.self-invariant.held_by_destroys;
+    }
+
+pub names-impl-Names-wire_id_for-invariant_of-self-2 {𝓁} : needs.names-impl-Names-wire_id_for-invariant_of-self-2-goal {𝓁}
+names-impl-Names-wire_id_for-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let new = known.borrow-allocate.new in
+    let given = known.in_ok-id.field-0 in
+    let (_, was_free, held_now) = known.allocate-id.ensures.fresh given known.in_ok-id.is in
+    let others : (other : ℕ) → (other ≡ given.number → ⊥) → number_in new other ≡ number_in old.ids other =
+          λ other. known.allocate-id.ensures.others given other known.in_ok-id.is in
+    let nobody : (number_in old.ids given.number).holder ≡ Nobody = ap (λ it. it.holder) was_free in
+    record {
+      held_by_slots = lent_names known.deref_mut.result known.args.slot known.get_mut-name.result old.ids new
+        known.get_mut-name.ensures.value known.deref_mut.ensures.before known.deref_mut.ensures.after
+        (λ slot id _ held. still_held old.ids new given.number id (Slot slot) others (λ is. absurd (grind only (nobody, is))) held)
+        (λ part id is named _.
+          let same : given ≡ id = grind (named, known.end-name, some_same (sym is ∙ known.in_ok-name.is)) in
+          subst (λ it. IsHeldBy new it (Slot known.args.slot)) same held_now)
+        known.ranges.self-invariant.held_by_slots;
+      held_by_destroys = destroys_still_held old.ids new given.number old.destroys.pending others (λ _ is. absurd (grind only (nobody, is)))
+        known.ranges.self-invariant.held_by_destroys;
+    }
+
+pub names-impl-Names-note_reference-invariant_of-self {𝓁} : needs.names-impl-Names-note_reference-invariant_of-self-goal {𝓁}
+names-impl-Names-note_reference-invariant_of-self known =
+    let old = known.args.self.old in
+    record {
+      held_by_slots = lent_names known.deref_mut.result known.args.slot known.get_mut.result old.ids old.ids known.get_mut.ensures.value
+        known.deref_mut.ensures.before known.deref_mut.ensures.after (λ _ _ _ held. held)
+        (λ part id is named was_held. was_held id (elim known.after-match-get_mut.branch [
+          | inl way ↦ grind (named, way.end-name, some_same (sym is ∙ way.in-Some.is))
+          | inr way ↦ absurd (grind only (way.in-None.is, is))
+          ]))
+        known.ranges.self-invariant.held_by_slots;
+      held_by_destroys = known.ranges.self-invariant.held_by_destroys;
+    }
+
+pub names-impl-Names-note_sent-invariant_of-self {𝓁} : needs.names-impl-Names-note_sent-invariant_of-self-goal {𝓁}
+names-impl-Names-note_sent-invariant_of-self known =
+    let old = known.args.self.old in
+    record {
+      held_by_slots = lent_names known.deref_mut.result known.args.slot known.get_mut.result old.ids old.ids known.get_mut.ensures.value
+        known.deref_mut.ensures.before known.deref_mut.ensures.after (λ _ _ _ held. held)
+        (λ part id is named was_held. was_held id (elim known.after-match-get_mut.branch [
+          | inl way ↦ grind (named, way.end-name, some_same (sym is ∙ way.in-Some.is))
+          | inr way ↦ absurd (grind only (way.in-None.is, is))
+          ]))
+        known.ranges.self-invariant.held_by_slots;
+      held_by_destroys = known.ranges.self-invariant.held_by_destroys;
+    }
+
+pub names-impl-Names-forget-invariant_of-self-2 {𝓁} : needs.names-impl-Names-forget-invariant_of-self-2-goal {𝓁}
+names-impl-Names-forget-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let slot = known.args.slot in
+    let part = known.in-Some.field-0 in
+    let (was, _) = lent_at known.deref_mut.result slot known.get_mut-name.result part known.get_mut-name.ensures.value known.in-Some.is in
+    let slots = lent_names known.deref_mut.result slot known.get_mut-name.result old.ids in
+    let nameless : (it : MutValue Name) (id : WireId) → known.get_mut-name.result ≡ Some it → it.new.wire_id ≡ Some id → ⊥ =
+          λ it id is named. absurd (grind (named, known.take.ensures.left, some_same (sym is ∙ known.in-Some.is))) in
+    elim known.after-match-wire_id.branch [
+      | inl way ↦
+          let given = way.in-Some-wire_id.field-0 in
+          let new = way.borrow-keep_for_gone.new in
+          let held : IsHeldBy old.ids given (Slot slot) =
+                known.ranges.self-invariant.held_by_slots slot part.old given
+                  (ap (λ it. get_elem? it slot) (sym known.deref_mut.ensures.before) ∙ was)
+                  (ap (λ it. it.wire_id) (sym known.take.ensures.taken) ∙ way.in-Some-wire_id.is) in
+          let by_slot : (number_in old.ids given.number).holder ≡ Slot slot = ap (λ it. it.holder) held in
+          let (gone, added, named) = way.add.ensures.value in
+          let others = way.keep_for_gone.ensures.others in
+          record {
+            held_by_slots = subst (λ it. SlotsHoldNames it known.borrow-deref_mut.new) (sym way.self-ids-is)
+              (slots new known.get_mut-name.ensures.value known.deref_mut.ensures.before known.deref_mut.ensures.after
+                (λ at id apart. still_held old.ids new given.number id (Slot at) others
+                  (λ is. absurd (apart (grind only (is, by_slot)))))
+                (λ it id is named _. absurd (nameless it id is named))
+                known.ranges.self-invariant.held_by_slots);
+            held_by_destroys = λ place destroy found.
+              let there = sym (ap (λ it. get_elem? it.pending place) way.self-destroys-is ∙ ap (λ it. get_elem? it place) added) ∙ found in
+              subst (λ it. IsHeldBy it destroy.id (Gone place)) (sym way.self-ids-is)
+                (elim (pushed old.destroys.pending gone place _ there) [
+                  | inl before ↦ still_held old.ids new given.number destroy.id (Gone place) others
+                      (λ is. absurd (grind only (is, by_slot)))
+                      (known.ranges.self-invariant.held_by_destroys place destroy before)
+                  | inr (last, is) ↦
+                      let same : destroy.id ≡ given = ap (λ it. it.id) is ∙ named in
+                      ap (λ it. number_in new it.number) same ∙ way.keep_for_gone.ensures.kept
+                      ∙ grind (held, same, last, way.len.ensures.value)
+                  ]);
+          }
+      | inr way ↦ record {
+          held_by_slots = subst (λ it. SlotsHoldNames it known.borrow-deref_mut.new) (sym way.self-ids-is)
+            (slots old.ids known.get_mut-name.ensures.value known.deref_mut.ensures.before known.deref_mut.ensures.after (λ _ _ _ held. held)
+              (λ it id is named _. absurd (nameless it id is named))
+              known.ranges.self-invariant.held_by_slots);
+          held_by_destroys = subst (λ it. DestroysHoldNames it known.after-match-wire_id.self-destroys.pending) (sym way.self-ids-is)
+            (subst (λ it. DestroysHoldNames old.ids it.pending) (sym way.self-destroys-is) known.ranges.self-invariant.held_by_destroys);
+        }
+      ]
+
+pub names-impl-Names-note_destroy_sent-invariant_of-self {𝓁} : needs.names-impl-Names-note_destroy_sent-invariant_of-self-goal {𝓁}
+names-impl-Names-note_destroy_sent-invariant_of-self known = record {
+  held_by_slots = known.ranges.self-invariant.held_by_slots;
+  held_by_destroys = λ place now found.
+    let (was, there, same) = known.note_sent.ensures.same.1 place now found in
+    subst (λ it. IsHeldBy known.args.self.old.ids it (Gone place)) same
+      (known.ranges.self-invariant.held_by_destroys place was there);
+}
+
+-- ---- An acknowledged destroy
+
+pub names-impl-Names-acknowledge_destroy-remove-requires {𝓁} : needs.names-impl-Names-acknowledge_destroy-remove-requires-goal {𝓁}
+names-impl-Names-acknowledge_destroy-remove-requires known =
+    let (_, there, _) = known.place_of_destroy-place.ensures.there known.in-Some.field-0 known.in-Some.is in
+    at_bound known.args.self.old.destroys.pending known.in-Some.field-0 there
+
+pub names-impl-Names-acknowledge_destroy-keep_for_gone-requires {𝓁} : needs.names-impl-Names-acknowledge_destroy-keep_for_gone-requires-goal {𝓁}
+names-impl-Names-acknowledge_destroy-keep_for_gone-requires known nobody =
+    let left = known.borrow-remove.new.pending in
+    let there = sym known.get.ensures.value ∙ known.in-Some-get.is in
+    let was = known.ranges.self-invariant.held_by_destroys (length left) known.in-Some-get.field-0
+          (sym (known.remove.ensures.moved (at_bound left _ there)) ∙ there) in
+    absurd (grind only (ap (λ it. it.holder) was, nobody))
+
+mod _ {𝓁} (known : needs.names-impl-Names-acknowledge_destroy-known-15 {𝓁}) where
+  abbrev old : ClientNames
+  old = known.args.self.old
+
+  abbrev place : ℕ
+  place = known.in-Some.field-0
+
+  abbrev moved_ids : NetworkIds
+  moved_ids = known.after-match-get.self-ids
+
+  abbrev left : List Destroy
+  left = known.borrow-remove.new.pending
+
+  held : IsHeldBy old.ids known.args.id (Gone place)
+  held =
+      let (destroy, there, same) = known.place_of_destroy-place.ensures.there place known.in-Some.is in
+      subst (λ it. IsHeldBy old.ids it (Gone place)) same (known.ranges.self-invariant.held_by_destroys place destroy there)
+
+  -- The last destroy moves to the place that is free now, if it isn't the one that is gone.
+  was_last : (moved : Destroy) → get_elem? left place ≡ Some moved → IsHeldBy old.ids moved.id (Gone (length left))
+  was_last moved there =
+      known.ranges.self-invariant.held_by_destroys (length left) moved (sym (known.remove.ensures.moved (at_bound left place there)) ∙ there)
+
+  -- What is held for one that doesn't move still is, before the acknowledged number is freed.
+  unmoved : (id : WireId) (holder : Holder) → (Gone (length left) ≡ holder → ⊥) → IsHeldBy old.ids id holder → IsHeldBy moved_ids id holder
+  unmoved id holder apart was = elim known.after-match-get.branch [
+    | inl way ↦
+        let moved = way.in-Some-get.field-0 in
+        subst (λ it. IsHeldBy it id holder) (sym way.self-ids-is)
+          (still_held old.ids way.borrow-keep_for_gone.new moved.id.number id holder way.keep_for_gone.ensures.others
+            (λ is. apart (sym (ap (λ it. it.holder) (was_last moved (sym known.get.ensures.value ∙ way.in-Some-get.is))) ∙ is)) was)
+    | inr way ↦ subst (λ it. IsHeldBy it id holder) (sym way.self-ids-is) was
+    ]
+
+  still_to_free : IsHeldBy moved_ids known.args.id (Gone place)
+  still_to_free = elim known.after-match-get.branch [
+    | inl way ↦
+        let below = at_bound left place (sym known.get.ensures.value ∙ way.in-Some-get.is) in
+        unmoved known.args.id (Gone place) (λ same. absurd (omega only (gone_places same, below))) held
+    | inr way ↦ subst (λ it. IsHeldBy it known.args.id (Gone place)) (sym way.self-ids-is) held
+    ]
+
+  unfreed : (id : WireId) (holder : Holder) → (Gone place ≡ holder → ⊥) → IsHeldBy moved_ids id holder → IsHeldBy known.borrow-free.new id holder
+  unfreed id holder apart was =
+      still_held moved_ids known.borrow-free.new known.args.id.number id holder known.free.ensures.others
+        (λ is. apart (sym (ap (λ it. it.holder) still_to_free) ∙ is)) was
+
+  -- The one that moved is held for its new place.
+  moved_is_held : (moved : Destroy) → get_elem? left place ≡ Some moved → IsHeldBy moved_ids moved.id (Gone place)
+  moved_is_held moved there = elim known.after-match-get.branch [
+    | inl way ↦
+        let same : way.in-Some-get.field-0 ≡ moved = some_same (sym way.in-Some-get.is ∙ known.get.ensures.value ∙ there) in
+        subst (λ it. IsHeldBy it moved.id (Gone place)) (sym way.self-ids-is)
+          (subst (λ it. IsHeldBy way.borrow-keep_for_gone.new it.id (Gone place)) same
+            (way.keep_for_gone.ensures.kept
+              ∙ ap (λ it. record { version = it.version; holder = Gone place })
+                  (was_last way.in-Some-get.field-0 (sym known.get.ensures.value ∙ way.in-Some-get.is))))
+    | inr way ↦ absurd (grind only (known.get.ensures.value, way.in-None-get.is, there))
+    ]
+
+  left_are_held : DestroysHoldNames known.borrow-free.new left
+  left_are_held at destroy found = elim (same_or_not at place) [
+    | inr apart ↦
+        let below = at_bound left at found in
+        let was = known.ranges.self-invariant.held_by_destroys at destroy (sym (known.remove.ensures.others at below apart) ∙ found) in
+        unfreed destroy.id (Gone at) (λ same. apart (sym (gone_places same)))
+          (unmoved destroy.id (Gone at) (λ same. absurd (omega only (gone_places same, below))) was)
+    | inl here ↦
+        let there = ap (get_elem? left) (sym here) ∙ found in
+        let last = was_last destroy there in
+        let below = at_bound left place there in
+        let apart : destroy.id.number ≡ known.args.id.number → ⊥ =
+              λ same. absurd (omega only (below,
+                gone_places (sym (ap (λ it. it.holder) last) ∙ ap (λ n. (number_in old.ids n).holder) same ∙ ap (λ it. it.holder) held))) in
+        subst (λ it. IsHeldBy known.borrow-free.new destroy.id (Gone it)) (sym here)
+          (known.free.ensures.others destroy.id.number apart ∙ moved_is_held destroy there)
+    ]
+
+pub names-impl-Names-acknowledge_destroy-invariant_of-self {𝓁} : needs.names-impl-Names-acknowledge_destroy-invariant_of-self-goal {𝓁}
+names-impl-Names-acknowledge_destroy-invariant_of-self known = record {
+  held_by_slots = λ slot name id found named.
+    unfreed known id (Slot slot) (λ never. absurd (grind only (never)))
+      (unmoved known id (Slot slot) (λ never. absurd (grind only (never))) (known.ranges.self-invariant.held_by_slots slot name id found named));
+  held_by_destroys = left_are_held known;
+}
+
+mod _ {𝓁} (known : needs.names-impl-Names-acknowledge_destroy-known-13 {𝓁}) where
+  others_wait : (id : WireId) → IsPending known.args.self.old id → (id ≡ known.args.id → ⊥)
+      → (at : ℕ) × (destroy : Destroy) × (get_elem? known.borrow-remove.new.pending at ≡ Some destroy) × (destroy.id ≡ id)
+  others_wait id (at, destroy, found, same) other =
+      let old = known.args.self.old in
+      let place = known.in-Some.field-0 in
+      let left = known.borrow-remove.new.pending in
+      let (gone, there, is) = known.place_of_destroy-place.ensures.there place known.in-Some.is in
+      let apart : at ≡ place → ⊥ =
+            λ here. other (sym same ∙ ap (λ it. it.id) (some_same (sym found ∙ ap (get_elem? old.destroys.pending) here ∙ there)) ∙ is) in
+      let fewer = known.remove.ensures.fewer in
+      let was_below = at_bound old.destroys.pending at found in
+      let place_below = at_bound old.destroys.pending place there in
+      elim (same_or_not at (length left)) [
+        | inl last ↦
+            (place, destroy, known.remove.ensures.moved (omega only (last, apart, fewer, place_below)) ∙ ap (get_elem? old.destroys.pending) (sym last) ∙ found,
+              same)
+        | inr earlier ↦ (at, destroy, known.remove.ensures.others at (omega only (earlier, fewer, was_below)) apart ∙ found, same)
+        ]
+
+pub names-impl-Names-acknowledge_destroy-returns-clause-others {𝓁} : needs.names-impl-Names-acknowledge_destroy-returns-clause-others-goal {𝓁}
+names-impl-Names-acknowledge_destroy-returns-clause-others known id was other =
+    let (at, destroy, found, same) = others_wait known.before id was other in
+    (at, destroy, ap (λ it. get_elem? it.destroys.pending at) known.end-self ∙ found, same)

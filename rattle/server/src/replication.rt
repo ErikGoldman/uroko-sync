@@ -4,7 +4,6 @@ use component::{ClientId, EntityReference, References};
 use storage::Entity;
 use wire::NetworkIdWidth;
 
-use crate::destroys::Destroys;
 use crate::frames::FramePool;
 use crate::host::PeerId;
 use crate::names::Names;
@@ -24,7 +23,6 @@ pub(crate) struct Replication {
     pub client: ClientId,
     pub peer: PeerId,
     pub entities: Entities,
-    pub destroys: Destroys,
     pub packets: SentPackets,
     pub budget: SharedBudget,
     /// Whether the budget is shared, so that the caller says when to send and how much.
@@ -60,7 +58,6 @@ impl Replication {
                 queue: SlotSet::new(),
                 with_cues: SlotSet::new(),
             },
-            destroys: Destroys::new(),
             packets: SentPackets::new(options.protocol.max_packet_id(), options.max_pending_acks),
             budget,
             shares_budget: false,
@@ -98,21 +95,19 @@ impl Replication {
             return;
         };
         tracked.clear(frames);
-        if let Some(id) = self.entities.names.forget(slot) {
-            self.destroys.add(entity, id);
-        }
+        self.entities.names.forget(slot, entity);
     }
 
-    pub fn clear(&mut self, frames: &mut FramePool) {
+    /// The client is gone, so it needs no baselines any more.
+    pub fn release_frames(&mut self, frames: &mut FramePool) {
         for slot in 0..self.entities.tracked.len() {
             if let Some(tracked) = self.entities.tracked.get_mut(slot) {
                 tracked.clear(frames);
             }
         }
-        self.entities.names.forget_all();
     }
 
-    /// The client has got this packet. False if the packet isn't waited for, or if anything in it isn't.
+    /// The client has got this packet. False if the packet isn't waited for.
     pub fn acknowledge(
         &mut self,
         packet_id: u32,
@@ -124,29 +119,25 @@ impl Replication {
         let Some(packet) = self.packets.take(packet_id) else {
             return false;
         };
-        let mut all_awaited = true;
         for i in 0..packet.records.len() {
             let record = packet.records[i];
-            let awaited = if let Some(id) = record.destroys {
-                self.destroys.acknowledge(id, &mut self.entities.names.ids)
-            } else {
-                match slots.of_entity(record.entity) {
-                    Some(slot) => self.entities.acknowledge(slot, packet.frame, frames),
-                    None => false,
-                }
-            };
-            all_awaited = all_awaited && awaited;
+            if let Some(id) = record.destroys {
+                self.entities.names.acknowledge_destroy(id);
+            } else if let Some(slot) = slots.of_entity(record.entity) {
+                self.entities.acknowledge(slot, packet.frame, frames);
+            }
         }
         if let Some(bandwidth) = &options.bandwidth {
             self.budget.with(|budget| budget.packet_acked(bandwidth, frame.saturating_sub(packet.frame), packet.charged_bytes));
         }
         self.packets.recycle(packet);
-        all_awaited
+        true
     }
 
-    /// Gives up the packets that say nothing any more that the client could still acknowledge.
+    /// Gives up the packets that say nothing any more that the client could still acknowledge, as lost ones. A packet that
+    /// was sent after all that were acknowledged isn't lost for that, but may be on its way.
     pub fn drop_superseded_packets(&mut self, options: &ServerOptions, slots: &Slots) {
-        for place in 0..self.packets.places() {
+        for place in 0..self.packets.places_heard_from() {
             let Some(packet) = self.packets.at(place) else {
                 continue;
             };
@@ -163,7 +154,7 @@ impl Replication {
         for i in 0..packet.records.len() {
             let record = packet.records[i];
             let awaited = if let Some(id) = record.destroys {
-                self.destroys.awaits(id)
+                self.entities.names.awaits_destroy(id)
             } else {
                 match slots.of_entity(record.entity) {
                     Some(slot) => self.entities.awaits(slot, packet.frame),

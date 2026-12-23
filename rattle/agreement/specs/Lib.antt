@@ -2,21 +2,24 @@
 -- functions that it names say.
 
 pub mod Inputs
+pub mod WireIds
 
-from RattleGenerated.Prelude use None, Option, Some, inl, inr, refl, true, ℕ, ◌%◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use None, Option, Some, false, inl, inr, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.client.specs use TakesInOver
 from Rattle.client.specs.Lemmas.Baselines use HasState, client_side, stores_takes_in
 from Rattle.client.types use replica-Received as Received
 from Rattle.component.types use frame-FrameData as FrameData
 from Rattle.record.specs.Baselines use IsUnused, Link, Runs, between, goes_on, starts
 from Rattle.record.specs.Lemmas.Baselines use
-    baseline_was_taken_in, client_has_the_baseline, nothing_later_was_taken_in
+    baseline_was_taken_in, client_has_the_baseline, heard_was_taken_in, nothing_later_was_taken_in
 from Rattle.server.specs.Frames use
-    BasedOnHeard, IsUnsent, IsUsable, SendsFrom, Settles, TakesPlace, WaitsForNoMore
+    BasedOnHeard, IsAwaited, IsUsable, SendsFrom, Settles, TakesPlace, WaitsForNoMore
 from Rattle.server.specs.Lemmas.Baselines use
     WellNamed, acknowledge_hears, baseline_of, none_is_usable, record_sent_sends, server_side, waits_for_no_more,
     with_update
 from Rattle.server.types use frames-FrameId as FrameId, tracked-Tracked as Tracked
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- `frame_of` is the frame that each id of a pooled frame was made for.
@@ -101,11 +104,11 @@ mod _ (frame_of : FrameId → ℕ) where
   -- server hears of it, it has nothing more to send, and the next update is relative to this one.
   pub one_round_trip_is_enough : (old sent_now heard : Tracked) (id : FrameId) (frame newest : ℕ) (sent : ℕ → Option ℕ → Type 0)
       (received : Received) (got : ℕ → Type 0) → Talks old newest sent received got → newest < frame → frame_of id ≡ frame
-      → SendsFrom old sent_now id frame → Settles sent_now heard frame
+      → old.dirty_frame ≤ frame → SendsFrom old sent_now id frame → Settles sent_now heard frame
       → (received.frame < frame)
         × ((base : FrameId) → sent_now.baseline ≡ Some base → (frame_of base < frame) × HasState received (frame_of base))
-        × (IsUnsent heard → ⊥) × (heard.baseline ≡ Some id)
-  one_round_trip_is_enough old sent_now heard id frame newest sent received got talks later made sends settles =
+        × (heard.queued ≡ false) × (heard.baseline ≡ Some id)
+  one_round_trip_is_enough old sent_now heard id frame newest sent received got talks later made changed sends settles =
       let (from, after) = add_update_goes_on old sent_now id frame newest sent received got talks later made sends in
       let (_, _, _, takes, awaited, dirty) = sends in
       let ((it, (place, found), at, _, based, _), nothing_left) = settles awaited in
@@ -116,8 +119,50 @@ mod _ (frame_of : FrameId → ℕ) where
           let now = (as_link sent_now frame _ received got after).1 in
           (omega only (baseline_was_taken_in _ now (frame_of base) (ap (baseline_of frame_of) is), is_new),
             the_client_can_read_the_next_update sent_now frame _ received got after base is),
-        nothing_left (omega only (dirty)),
+        nothing_left (omega only (dirty, changed)),
         based ∙ elim (takes place it found) [
           | inl same ↦ ap (λ it. Some it.«data») same
           | inr (_, apart) ↦ absurd (apart (ap (λ n. n % 64) at))
           ])
+
+  -- ---- An entity that has stopped changing
+
+  pub record Moment : Type 1 where
+    pub tracked : Tracked
+    pub newest : ℕ
+    pub sent : ℕ → Option ℕ → Type 0
+    pub received : Received
+    pub got : ℕ → Type 0
+
+  abbrev pub TalksAt : Moment → Type 1
+  TalksAt now = Talks now.tracked now.newest now.sent now.received now.got
+
+  -- What every step does but `Tracked::mark_dirty`, which only a change calls: an entity that waits for no flush goes on doing
+  -- so, and the client never goes back to an older state.
+  abbrev pub Rests : (old new : Moment) → Type 0
+  Rests old new = (old.tracked.queued ≡ false → new.tracked.queued ≡ false) × old.received.frame ≤ new.received.frame
+
+  -- Of all the updates since the entity last changed, one gets to the client, and its acknowledgement comes back while it is
+  -- still waited for. It doesn't matter which one, what was lost before, or what is still on its way.
+  abbrev pub ComesThrough : (old new : Moment) → (frame : ℕ) → Type 0
+  ComesThrough old new frame =
+      old.got frame × old.tracked.dirty_frame ≤ frame × IsAwaited old.tracked frame × Settles old.tracked new.tracked frame
+
+  -- From then on the client has the entity as it is, and it isn't sent any more.
+  pub a_client_catches_up : (run : ℕ → Moment) → ((n : ℕ) → TalksAt (run n)) → ((n : ℕ) → Rests (run n) (run (suc n)))
+      → (at frame : ℕ) → ComesThrough (run at) (run (suc at)) frame
+      → (later : ℕ) → at < later
+      → ((run later).tracked.queued ≡ false) × (run at).tracked.dirty_frame ≤ (run later).received.frame
+  a_client_catches_up run talks rests at frame _ zero never = absurd (omega only (never))
+  a_client_catches_up run talks rests at frame through (suc later) after = elim (same_or_not later at) [
+    | inl same ↦
+        let (was_got, since, awaited, settles) = through in
+        let now = run at in
+        let taken = heard_was_taken_in _ (as_link now.tracked now.newest now.sent now.received now.got (talks at)).1 frame was_got in
+        subst (λ n. ((run (suc n)).tracked.queued ≡ false) × now.tracked.dirty_frame ≤ (run (suc n)).received.frame) (sym same)
+          ((settles awaited).1 since, omega only (since, taken, (rests at).1))
+    | inr apart ↦
+        let (quiet, has) = a_client_catches_up run talks rests at frame through later (omega only (after, apart)) in
+        let (stays, keeps) = rests later in
+        (stays quiet, omega only (has, keeps))
+    ]

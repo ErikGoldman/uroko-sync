@@ -1,5 +1,6 @@
 use component::NetworkId;
 
+ghost { from Rattle.server.types use Gone, Nobody, Slot };
 ghost { from native.List use length };
 
 /// What an entity is called on the wire, and how often that number was used before.
@@ -11,81 +12,103 @@ pub(crate) struct WireId {
 
 const MAX_NUMBERS: usize = NetworkId::MAX_WIRE_ID as usize;
 
+/// Whom a number is kept for.
+#[derive(Clone, Copy)]
+pub(crate) enum Holder {
+    Nobody,
+    /// The entity in this slot.
+    Slot(u32),
+    /// The entity at this place among the pending destroys: the client hasn't acknowledged yet that it is gone.
+    Gone(usize),
+}
+
 #[derive(Clone, Copy)]
 struct Number {
     version: u32,
-    /// Whether it names an entity, or one whose destruction the client hasn't acknowledged yet.
-    is_in_use: bool,
+    holder: Holder,
 }
 
-/// One client's names for entities. A number isn't used again until the client knows that its entity is gone.
+/// One client's numbers for entities. A number isn't used again until the client knows that its entity is gone.
 #[derive(Drop)]
 pub(crate) struct NetworkIds {
     /// The first one, whose number is 1, is at 0.
     numbers: Vec<Number>,
-    /// The places of those that aren't in use. The one that was freed last is used first.
+    /// The places of those that nobody holds. The one that was freed last is used first.
     free: Vec<u32>,
-    ghost unused: { specs.AreUnusedNumbers numbers free },
+    ghost unheld: { specs.AreUnheld numbers free },
     ghost once: { specs.HasOnce free },
     ghost few: { length numbers < 2 ^ 32 - 1 },
 }
 
 impl NetworkIds {
     pub fn new() -> NetworkIds
-        ensures { (number : ℕ) → specs.is_in_use result number ≡ false }
+        ensures { (number : ℕ) → specs.number_in result number ≡ specs.unused_number }
     {
         NetworkIds { numbers: Vec::new(), free: Vec::new() }
     }
 
-    /// None if more entities are replicated to the client than there are numbers.
-    pub fn allocate(&mut self) -> Option<WireId>
+    /// Gives the entity in this slot a number. None if there are no more.
+    pub fn allocate(&mut self, slot: u32) -> Option<WireId>
         ensures fresh {
             (id : _) → result ≡ Some id
-            → 0 < id.number × (specs.is_in_use self.old id.number ≡ false) × (specs.is_in_use self.new id.number ≡ true)
+            → 0 < id.number × (specs.number_in self.old id.number ≡ record { version = id.version; holder = Nobody })
+              × specs.IsHeldBy self.new id (Slot slot)
         }
         ensures others {
             (id : _) (other : ℕ) → result ≡ Some id → (other ≡ id.number → ⊥)
-            → specs.is_in_use self.new other ≡ specs.is_in_use self.old other
+            → specs.number_in self.new other ≡ specs.number_in self.old other
         }
+        ensures none { result ≡ None → self.new ≡ self.old }
     {
         if let Some(place) = self.free.pop() {
             let reused = &mut self.numbers[place as usize];
-            reused.is_in_use = true;
+            reused.holder = Holder::Slot(slot);
             return Some(WireId { number: place + 1, version: reused.version });
         }
         let count = self.numbers.len();
         if count >= MAX_NUMBERS {
             return None;
         }
-        self.numbers.push(Number { version: 1, is_in_use: true });
+        self.numbers.push(Number { version: 1, holder: Holder::Slot(slot) });
         Some(WireId { number: count as u32 + 1, version: 1 })
     }
 
-    fn is_in_use(&self, number: u32) -> bool
-        ensures { result ≡ specs.is_in_use self.now number }
-        ensures within { result ≡ true → 0 < number × (number - 1 < length self.now.numbers) }
+    pub fn holder(&self, number: u32) -> Holder
+        ensures { result ≡ (specs.number_in self.now number).holder }
     {
         if number == 0 {
-            return false;
+            return Holder::Nobody;
         }
         match self.numbers.get(number as usize - 1) {
-            Some(named) => named.is_in_use,
-            None => false,
+            Some(named) => named.holder,
+            None => Holder::Nobody,
         }
     }
 
-    /// Does nothing for a number that isn't in use.
-    pub fn free(&mut self, number: u32)
-        ensures freed { specs.is_in_use self.new number ≡ false }
-        ensures others { (other : ℕ) → (other ≡ number → ⊥) → specs.is_in_use self.new other ≡ specs.is_in_use self.old other }
-    {
-        if !self.is_in_use(number) {
-            return;
+    /// Keeps the number for an entity that is gone, at this place among the pending destroys.
+    pub fn keep_for_gone(&mut self, number: u32, place: usize)
+        requires { specs.IsHeld (specs.number_in self.old number) }
+        ensures kept {
+            specs.number_in self.new number ≡ record { version = (specs.number_in self.old number).version; holder = Gone place }
         }
+        ensures others { (other : ℕ) → (other ≡ number → ⊥) → specs.number_in self.new other ≡ specs.number_in self.old other }
+    {
+        let kept = &mut self.numbers[number as usize - 1];
+        kept.holder = Holder::Gone(place);
+    }
+
+    pub fn free(&mut self, number: u32)
+        requires { specs.IsHeld (specs.number_in self.old number) }
+        ensures freed {
+            specs.number_in self.new number
+            ≡ record { version = specs.next_version (specs.number_in self.old number).version; holder = Nobody }
+        }
+        ensures others { (other : ℕ) → (other ≡ number → ⊥) → specs.number_in self.new other ≡ specs.number_in self.old other }
+    {
         let place = number - 1;
         let freed = &mut self.numbers[place as usize];
         freed.version = if freed.version == u32::MAX { 1 } else { freed.version + 1 };
-        freed.is_in_use = false;
+        freed.holder = Holder::Nobody;
         self.free.push(place);
     }
 }

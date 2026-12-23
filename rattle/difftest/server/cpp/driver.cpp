@@ -216,6 +216,10 @@ void print_state(const ReplicationServer& server, const World& world) {
 
 }  // namespace
 
+// Of the eight fates of a packet by the next tick, those that leave it for a later one, and the one that loses it.
+constexpr std::uint64_t still_on_its_way = 4U;
+constexpr std::uint64_t lost = still_on_its_way;
+
 int main(int argc, char** argv) {
     if (argc != 3) {
         std::fprintf(stderr, "usage: driver SEED STEPS\n");
@@ -363,7 +367,12 @@ int main(int argc, char** argv) {
             std::stable_sort(packets.begin(), packets.end(),
                              [](const auto& left, const auto& right) { return left.first < right.first; });
             for (const auto& [peer, packet] : packets) {
-                if (steps.below(4U) == 0U) {
+                const std::uint64_t fate = steps.below(8U);
+                if (fate < still_on_its_way) {
+                    sent.emplace_back(peer, packet);
+                    continue;
+                }
+                if (fate == lost) {
                     continue;
                 }
                 ashiato::BitBuffer copy = packet;

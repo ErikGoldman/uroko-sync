@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use bandwidth::BandwidthOptions;
+use bit_buffer::BitBuffer;
 use server::{Decision, Event, ServerOptions};
 use storage::Entity;
 use wire::{BASELINE_RETENTION, NetworkIdWidth, Protocol};
@@ -345,4 +347,90 @@ fn more_records_than_a_packet_can_count_go_in_two_packets() {
     }
     step(&mut server, &mut world, &mut net);
     assert_eq!(net.sent.len(), 2);
+}
+
+/// How often an entity that never changes is sent before the server knows that the client has it, if each acknowledgement
+/// takes so many ticks.
+fn sends_until_quiet(ticks_to_acknowledge: usize) -> usize {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    world.spawn(server.schema(), moving, 1, 2);
+    let mut acknowledgements: Vec<Vec<BitBuffer>> = Vec::new();
+    for tick in 0..40 {
+        step(&mut server, &mut world, &mut net);
+        let updates = net.updates(server.schema());
+        acknowledgements.push(updates.iter().map(|(_, update)| update.ack(protocol)).collect());
+        if tick >= ticks_to_acknowledge {
+            for acknowledgement in acknowledgements[tick - ticks_to_acknowledge].iter_mut() {
+                server.process(1, acknowledgement, &mut net);
+            }
+        }
+    }
+    acknowledgements.iter().map(|of_tick| of_tick.len()).sum()
+}
+
+#[test]
+fn an_entity_that_has_not_changed_since_an_acknowledged_update_is_not_sent_again() {
+    for ticks in 0..8 {
+        assert_eq!(sends_until_quiet(ticks), ticks + 1);
+    }
+}
+
+#[test]
+fn an_update_lost_after_the_last_change_was_acknowledged_does_not_cost_the_baseline() {
+    let (mut world, mut server, moving) = moving_server(options());
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+    let first = net.update(server.schema());
+    step(&mut server, &mut world, &mut net);
+    let _lost = net.update(server.schema());
+    assert!(server.process(1, &mut first.ack(protocol), &mut net));
+    assert_eq!(server.retained_frames(), 1);
+
+    for _ in 0..2 * BASELINE_RETENTION {
+        step(&mut server, &mut world, &mut net);
+        assert!(net.sent.is_empty());
+    }
+    world.move_to(entity, 2, 2);
+    step(&mut server, &mut world, &mut net);
+    assert_eq!(net.update(server.schema()).records[0].baseline(), Some(first.frame));
+}
+
+#[test]
+fn updates_that_come_after_the_last_change_was_acknowledged_do_not_count_as_lost() {
+    let ticks_to_acknowledge = 6;
+    let options = ServerOptions { bandwidth: Some(BandwidthOptions::default()), ..options() };
+    let (mut world, mut server, moving) = moving_server(options);
+    let protocol = server.options().protocol;
+    let mut net = Net::new();
+    assert!(server.add_client(1, &mut net));
+    world.spawn(server.schema(), moving, 1, 2);
+    let mut updates = Vec::new();
+    for _ in 0..ticks_to_acknowledge {
+        step(&mut server, &mut world, &mut net);
+        updates.push(net.update(server.schema()));
+    }
+    for update in updates.iter() {
+        assert!(server.process(1, &mut update.ack(protocol), &mut net));
+    }
+    let stats = server.bandwidth_stats(1);
+    assert_eq!(stats.loss_rate, 0.0);
+    assert_eq!(stats.in_flight_bytes, 0);
+
+    // Once a later update is acknowledged, one that isn't was lost.
+    let entity = world.spawn(server.schema(), moving, 1, 2);
+    step(&mut server, &mut world, &mut net);
+    let _lost = net.update(server.schema());
+    world.move_to(entity, 3, 2);
+    step(&mut server, &mut world, &mut net);
+    let update = net.update(server.schema());
+    assert!(server.process(1, &mut update.ack(protocol), &mut net));
+    let stats = server.bandwidth_stats(1);
+    assert!(stats.loss_rate > 0.0);
+    assert_eq!(stats.in_flight_bytes, 0);
 }

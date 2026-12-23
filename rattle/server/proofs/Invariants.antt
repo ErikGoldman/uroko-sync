@@ -6,11 +6,11 @@ from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.contracts use inputs-Inputs-invariant-as-written
 from Rattle.server.crate.given use replication-impl-Entities-grow-given, replication-impl-Replication-new-given,
-    replication-impl-Replication-clear-given, replication-impl-Replication-acknowledge-given,
+    destroys-impl-Destroys-order_into-given, names-impl-Names-grow-given, replication-impl-Replication-release_frames-given, packets-impl-SentPackets-places_heard_from-given, replication-impl-Replication-acknowledge-given,
     replication-impl-Replication-drop_superseded_packets-given, clients-impl-Clients-C-mark_dirty-given,
     replication-impl-Entities-expire_cues-given, flush-write_cues-given, clients-impl-Clients-C-place_with-given,
     flush-impl-Flush-a-C-Q-H-T-collect_updates-given, flush-impl-Flush-a-C-Q-H-T-write_updates-given,
-    flush-impl-Flush-a-C-Q-H-T-write_destroys-given, tracked-impl-Tracked-clear-given, tracked-impl-Tracked-place_of-given,
+    flush-impl-Flush-a-C-Q-H-T-write_destroys-given, tracked-impl-Tracked-stop_waiting-given, tracked-impl-Tracked-place_of-given,
     tracked-impl-Tracked-give_up_baseline-given,
     tracked-impl-Tracked-retain_sent-given, slot_set-impl-SlotSet-add-given, slot_set-impl-SlotSet-clear-given,
     slot_set-impl-SlotSet-retain-given, display-impl-Snapshot-add-given, component-samples-Samples-is_parametric-goal,
@@ -27,7 +27,7 @@ from Rattle.std.contracts use string-String-read-Hidden, collections-binary_heap
     collections-hash_map-map-HashMap-read-Hidden
 from native.List use drop, get_elem?, get_or, length-map
 from Rattle.storage.specs.Lists use NoneTwice, is_some, place_of
-from Rattle.server.specs use AllQueued, EachQueued, StaysUnsent, TookFirst, AreSendable, IsPeerAt, CanSend, RankedByWaits,
+from Rattle.server.specs use SlotsHoldNames, AllQueued, EachQueued, StaysUnsent, TookFirst, AreSendable, IsPeerAt, CanSend, RankedByWaits,
     HasWhatWasMade, inputs_bits, unread, AllBefore, OffersUpTo, places_in, append, KeepsOrDrops, Announced,
     ArrivedUpTo, Released, Distinct, Entity, Holds, marked_indices, slot_of_index, ComponentsWatched, TagsWatched,
     WatchesUpTo, Counted, CountsDirty, IsListed, Keeps, Notes, SameShape, archetypes_of, sends
@@ -284,9 +284,9 @@ display-impl-Snapshot-add generics = record {
   loop-i = λ now. length now.words.old ≡ now.archetype.now.words;
 }
 
-abbrev pub tracked-impl-Tracked-clear {𝓁} : tracked-impl-Tracked-clear-given {𝓁, _}
-tracked-impl-Tracked-clear = record {
-  loop-i = λ now. (now.self.old.baseline ≡ None) × KeepsOrDrops now.args.frames.old now.frames.old;
+abbrev pub tracked-impl-Tracked-stop_waiting {𝓁} : tracked-impl-Tracked-stop_waiting-given {𝓁, _}
+tracked-impl-Tracked-stop_waiting = record {
+  loop-i = λ now. KeepsOrDrops now.args.frames.old now.frames.old;
 }
 
 abbrev pub tracked-impl-Tracked-give_up_baseline {𝓁} : tracked-impl-Tracked-give_up_baseline-given {𝓁, _}
@@ -367,7 +367,14 @@ flush-impl-Flush-a-C-Q-H-T-write_destroys generics = record {
     × (now.self.old.options ≡ now.args.self.old.options)
     × (now.self.old.frame ≡ now.args.self.old.frame)
     × (now.client.old.entities.tracked ≡ now.args.client.old.entities.tracked)
-    × AllQueued now.client.old.entities;
+    × AllQueued now.client.old.entities
+    × ((at place : ℕ) → get_elem? now.order at ≡ Some place → place < length now.client.old.entities.names.destroys.pending);
+}
+
+abbrev pub destroys-impl-Destroys-order_into {𝓁} : destroys-impl-Destroys-order_into-given {𝓁, _}
+destroys-impl-Destroys-order_into = record {
+  loop-i = λ now.
+    (length now.order.old ≡ now.i) × ((at : ℕ) → at < now.i → get_elem? now.order.old at ≡ Some at);
 }
 
 abbrev pub replication-impl-Entities-expire_cues {𝓁} : replication-impl-Entities-expire_cues-given {𝓁, _}
@@ -386,14 +393,25 @@ replication-impl-Replication-new = record {
   loop-slot = λ now. AllQueued now.replication.entities;
 }
 
-abbrev pub replication-impl-Replication-clear {𝓁} : replication-impl-Replication-clear-given {𝓁, _}
-replication-impl-Replication-clear = record {
+abbrev pub names-impl-Names-grow {𝓁} : names-impl-Names-grow-given {𝓁, _}
+names-impl-Names-grow = record {
+  loop-self = λ now. SlotsHoldNames now.args.self.old.ids now.self.old.by_slot;
+}
+
+abbrev pub replication-impl-Replication-release_frames {𝓁} : replication-impl-Replication-release_frames-given {𝓁, _}
+replication-impl-Replication-release_frames = record {
   loop-slot = λ now. EachQueued now.self.old.entities.tracked now.args.self.old.entities.queue.listed;
 }
 
 abbrev pub replication-impl-Replication-acknowledge {𝓁} : replication-impl-Replication-acknowledge-given {𝓁, _}
 replication-impl-Replication-acknowledge = record {
   loop-i = λ now. AllQueued now.self.old.entities;
+}
+
+abbrev pub packets-impl-SentPackets-places_heard_from {𝓁} : packets-impl-SentPackets-places_heard_from-given {𝓁, _}
+packets-impl-SentPackets-places_heard_from = record {
+  loop-places = λ now. now.places ≤ length now.args.self.now.window;
+  loop-places-measure = λ now. now.places;
 }
 
 abbrev pub replication-impl-Replication-drop_superseded_packets {𝓁} : replication-impl-Replication-drop_superseded_packets-given {𝓁, _}

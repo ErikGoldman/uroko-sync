@@ -1,8 +1,13 @@
 //! How one client knows the entities.
 
 use component::{ClientId, NetworkId};
+use storage::Entity;
 
-use crate::network_ids::{NetworkIds, WireId};
+use crate::destroys::{Destroy, Destroys};
+use crate::network_ids::{Holder, NetworkIds, WireId};
+
+ghost { from Rattle.server.types use Gone, Nobody, Slot };
+ghost { from native.List use get_elem?, length };
 
 #[derive(Clone, Copy, Default)]
 struct Name {
@@ -11,20 +16,24 @@ struct Name {
     referred_to: bool,
 }
 
-/// The entities' names for one client, by slot. They are apart from `Tracked` so that writing an update, which can name
-/// other entities, can't change what the client is known to have of them.
+/// What one client calls the entities: those in the slots, and those that are gone, until it acknowledges that. Every name
+/// is held for the one that has it, so no two have the same. They are apart from `Tracked` so that writing an update, which
+/// can name other entities, can't change what the client is known to have of them.
 #[derive(Drop)]
 pub(crate) struct Names {
     by_slot: Vec<Name>,
-    pub ids: NetworkIds,
+    ids: NetworkIds,
+    destroys: Destroys,
     /// The slots that got a wire id since this was last reported.
     pub newly_named: Vec<u32>,
+    ghost held_by_slots: { specs.SlotsHoldNames ids by_slot },
+    ghost held_by_destroys: { specs.DestroysHoldNames ids destroys.pending },
 }
 
 /// A slot that has no name, which a caller that grows the names with the slots never gives, is ignored.
 impl Names {
     pub fn new() -> Names {
-        Names { by_slot: Vec::new(), ids: NetworkIds::new(), newly_named: Vec::new() }
+        Names { by_slot: Vec::new(), ids: NetworkIds::new(), destroys: Destroys::new(), newly_named: Vec::new() }
     }
 
     pub fn grow(&mut self, slots: usize) {
@@ -34,12 +43,17 @@ impl Names {
     }
 
     /// The entity's wire id, which it gets now if it has none. None if there are no more numbers.
-    pub fn wire_id_for(&mut self, slot: u32) -> Option<u32> {
+    pub fn wire_id_for(&mut self, slot: u32) -> Option<u32>
+        ensures versions { specs.SameVersions self.old.ids self.new.ids }
+        ensures held {
+            (number : ℕ) → result ≡ Some number → (specs.number_in self.new.ids number).holder ≡ Slot slot
+        }
+    {
         let name = self.by_slot.get_mut(slot as usize)?;
         if let Some(id) = name.wire_id {
             return Some(id.number);
         }
-        let id = self.ids.allocate()?;
+        let id = self.ids.allocate(slot)?;
         name.wire_id = Some(id);
         self.newly_named.push(slot);
         Some(id.number)
@@ -83,15 +97,73 @@ impl Names {
         }
     }
 
-    /// Takes the entity's name away, and returns the wire id that it had. The id isn't free yet.
-    pub fn forget(&mut self, slot: u32) -> Option<WireId> {
-        let name = self.by_slot.get_mut(slot as usize)?;
-        std::mem::take(name).wire_id
+    /// The entity in this slot is gone. If it had a name, it keeps that until the client acknowledges its destroy.
+    pub fn forget(&mut self, slot: u32, entity: Entity)
+        ensures versions { specs.SameVersions self.old.ids self.new.ids }
+    {
+        let Some(name) = self.by_slot.get_mut(slot as usize) else {
+            return;
+        };
+        if let Some(id) = std::mem::take(name).wire_id {
+            self.ids.keep_for_gone(id.number, self.destroys.len());
+            self.destroys.add(entity, id);
+        }
     }
 
-    pub fn forget_all(&mut self) {
-        for name in self.by_slot.iter_mut() {
-            *name = Name::default();
+    pub fn destroys(&self) -> &Destroys
+        ensures { result.now ≡ self.now.destroys }
+    {
+        &self.destroys
+    }
+
+    pub fn note_destroy_sent(&mut self, place: usize, frame: u32)
+        requires { place < length self.old.destroys.pending }
+        ensures { length self.new.destroys.pending ≡ length self.old.destroys.pending }
+    {
+        self.destroys.note_sent(place, frame);
+    }
+
+    pub fn awaits_destroy(&self, id: WireId) -> bool
+        ensures yes { result ≡ true → specs.IsPending self.now id }
+        ensures no { result ≡ false → specs.IsPending self.now id → ⊥ }
+    {
+        self.place_of_destroy(id).is_some()
+    }
+
+    fn place_of_destroy(&self, id: WireId) -> Option<usize>
+        ensures there {
+            (place : ℕ) → result ≡ Some place
+            → (destroy : _) × (get_elem? self.now.destroys.pending place ≡ Some destroy) × (destroy.id ≡ id)
         }
+        ensures none { result ≡ None → specs.IsPending self.now id → ⊥ }
+    {
+        let Holder::Gone(place) = self.ids.holder(id.number) else {
+            return None;
+        };
+        if self.destroys.get(place)?.id == id { Some(place) } else { None }
+    }
+
+    /// The client knows that the entity that had this name is gone, so the number can be used again. False if that isn't
+    /// waited for.
+    pub fn acknowledge_destroy(&mut self, id: WireId) -> bool
+        ensures yes { result ≡ true → specs.IsPending self.old id }
+        ensures no { result ≡ false → (specs.IsPending self.old id → ⊥) × (self.new ≡ self.old) }
+        ensures versions { specs.SameVersionsBut (λ number. (number ≡ id.number) × (result ≡ true)) self.old.ids self.new.ids }
+        ensures moves_on {
+            result ≡ true
+            → ((specs.number_in self.old.ids id.number).version ≡ id.version)
+              × (specs.number_in self.new.ids id.number ≡ record { version = specs.next_version id.version; holder = Nobody })
+        }
+        ensures others { (other : _) → specs.IsPending self.old other → (other ≡ id → ⊥) → specs.IsPending self.new other }
+    {
+        let Some(place) = self.place_of_destroy(id) else {
+            return false;
+        };
+        self.destroys.remove(place);
+        if let Some(Destroy { id: moved, .. }) = self.destroys.get(place) {
+            self.ids.keep_for_gone(moved.number, place);
+        }
+        self.ids.free(id.number);
+        true
     }
 }

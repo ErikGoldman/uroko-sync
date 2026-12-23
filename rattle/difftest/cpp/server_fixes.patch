@@ -1,6 +1,6 @@
 diff -ru a/include/ashiato/sync/bandwidth_budget.hpp b/include/ashiato/sync/bandwidth_budget.hpp
---- a/include/ashiato/sync/bandwidth_budget.hpp	2026-12-23 12:45:04.805055692 -0500
-+++ b/include/ashiato/sync/bandwidth_budget.hpp	2026-12-23 12:45:04.868768620 -0500
+--- a/include/ashiato/sync/bandwidth_budget.hpp	2026-12-23 15:31:25.183576194 -0500
++++ b/include/ashiato/sync/bandwidth_budget.hpp	2026-12-23 15:31:25.239416435 -0500
 @@ -56,6 +56,7 @@
            available_bytes_(static_cast<double>(burst_limit(options))) {}
  
@@ -43,8 +43,8 @@ diff -ru a/include/ashiato/sync/bandwidth_budget.hpp b/include/ashiato/sync/band
      std::vector<PendingRequest> pending_requests_;
      double target_bytes_per_second_ = 0.0;
 diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_scheduler.cpp
---- a/src/server/client_update_scheduler.cpp	2026-12-23 12:45:04.819922669 -0500
-+++ b/src/server/client_update_scheduler.cpp	2026-12-23 12:45:04.865770268 -0500
+--- a/src/server/client_update_scheduler.cpp	2026-12-23 15:31:25.193672890 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-23 15:31:25.239724881 -0500
 @@ -202,6 +202,7 @@
                  records_,
                  destroy.network_id,
@@ -65,7 +65,15 @@ diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_sch
          if (!writer_.serialize_entity(
                  replication_server,
                  registry,
-@@ -322,16 +328,20 @@
+@@ -313,7 +319,6 @@
+         ++packet_entities;
+         if (slot < replication.dirty_queue.entries.size()) {
+             ClientDirtyQueue::Entry& entry = replication.dirty_queue.entries[slot];
+-            entry.dirty_frame = replication_server.frame();
+             entry.priority_accumulator = 0.0f;
+         }
+         ClientEntityState& entity_state = replication.entities.at(slot);
+@@ -322,16 +327,20 @@
              replication.invalidate_entity_baseline(replication_server, entity_state);
          }
          entity_state.reference_priority_boost_pending = false;
@@ -91,8 +99,8 @@ diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_sch
  
      if (!records_.empty()) {
 diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
---- a/src/server/packet.cpp	2026-12-23 12:45:04.820625079 -0500
-+++ b/src/server/packet.cpp	2026-12-23 12:45:04.865950013 -0500
+--- a/src/server/packet.cpp	2026-12-23 15:31:25.194358729 -0500
++++ b/src/server/packet.cpp	2026-12-23 15:31:25.240046384 -0500
 @@ -11,7 +11,7 @@
  }
  
@@ -102,9 +110,71 @@ diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
  }
  
  ServerPacketIdAllocator::ServerPacketIdAllocator(std::size_t max_pending_packet_acks_per_client) noexcept
+diff -ru a/src/server/packet_ack.cpp b/src/server/packet_ack.cpp
+--- a/src/server/packet_ack.cpp	2026-12-23 15:31:25.194461074 -0500
++++ b/src/server/packet_ack.cpp	2026-12-23 15:31:25.294998998 -0500
+@@ -43,6 +43,7 @@
+     if (server.options().bandwidth.enabled && client.bandwidth != nullptr) {
+         client.bandwidth->packet_acked(server.options().bandwidth, found->sent_frame, server.frame(), found->charged_bytes);
+     }
++    last_heard = std::max(last_heard, found->order);
+     pending_packet_acks.erase(found);
+     return all_valid;
+ }
+@@ -79,7 +80,7 @@
+             pending_packet_acks.begin(),
+             pending_packet_acks.end(),
+             [&](const PendingPacketAck& pending_packet) {
+-                const bool stale = std::none_of(
++                const bool stale = pending_packet.order < last_heard && std::none_of(
+                     pending_packet.records.begin(),
+                     pending_packet.records.end(),
+                     [&](const PacketAckRecord& record) {
+@@ -163,6 +164,7 @@
+         return;
+     }
+     server_detail::track_packet_ack(pending_packet_acks, packet_id, sent_frame, charged_bytes, records);
++    pending_packet_acks.back().order = ++packets_tracked;
+     if (charged_bytes != 0U && client.bandwidth != nullptr) {
+         client.bandwidth->packet_sent(charged_bytes);
+     }
+diff -ru a/src/server/server_client_replicator.cpp b/src/server/server_client_replicator.cpp
+--- a/src/server/server_client_replicator.cpp	2026-12-23 15:31:25.198344453 -0500
++++ b/src/server/server_client_replicator.cpp	2026-12-23 15:31:25.240263282 -0500
+@@ -417,8 +417,9 @@
+         }
+     }
+ 
++    const bool settled = replicated_index < dirty_queue.entries.size() && !dirty_queue.entries[replicated_index].queued;
+     for (auto pending = entity_state->pending.begin(); pending != entity_state->pending.end();) {
+-        if (pending->frame <= frame) {
++        if (settled || pending->frame <= frame) {
+             replication_server.release_server_quantized_frame(pending->quantized_frame);
+             pending = entity_state->pending.erase(pending);
+         } else {
+diff -ru a/src/server/server_client_replicator.hpp b/src/server/server_client_replicator.hpp
+--- a/src/server/server_client_replicator.hpp	2026-12-23 15:31:25.198421305 -0500
++++ b/src/server/server_client_replicator.hpp	2026-12-23 15:31:25.294900739 -0500
+@@ -95,6 +95,7 @@
+     SyncFrame sent_frame = 0;
+     std::size_t charged_bytes = 0;
+     std::vector<PacketAckRecord> records;
++    std::uint64_t order = 0;
+ };
+ 
+ struct SerializedEntity {
+@@ -171,6 +172,8 @@
+     struct AckTracker {
+         std::uint32_t next_packet_id = 1;
+         std::vector<PendingPacketAck> pending_packet_acks;
++        std::uint64_t packets_tracked = 0;
++        std::uint64_t last_heard = 0;
+ 
+         bool acknowledge_packet(ReplicationServer& replication_server, ServerClientReplicator& client, std::uint32_t packet_id);
+         void cleanup_packet_acks(ReplicationServer& replication_server, ServerClientReplicator& client);
 diff -ru a/src/server.cpp b/src/server.cpp
---- a/src/server.cpp	2026-12-23 12:45:04.819120732 -0500
-+++ b/src/server.cpp	2026-12-23 12:45:04.866151551 -0500
+--- a/src/server.cpp	2026-12-23 15:31:25.192722554 -0500
++++ b/src/server.cpp	2026-12-23 15:31:25.240626680 -0500
 @@ -2936,7 +2936,7 @@
          }
          ASHIATO_SERIALIZE_BOOL_TRACE_WITH_CONTEXT(serialization_capture, out, !delta, "full_state");

@@ -255,6 +255,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         ensures others { (index : ℕ) → known ≡ Some index → specs.SameReceivedBut index self.old.entities self.new.entities }
         ensures moves { (index : ℕ) → known ≡ Some index → specs.MovesTo index frame self.old.entities self.new.entities }
         ensures keeps { known ≡ None → specs.KeepsKnown self.old.entities self.new.entities }
+        ensures in_time { result ≡ Ok tt → (specs.wire_at self.old.entities.names wire_id).destroyed < frame }
     {
         let slots = self.read_whole_state(packet, wire_id, known, archetype_id, frame)?;
         let index = self.index_for(wire_id, known, archetype_id, frame, host)?;
@@ -368,6 +369,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         frame: u32,
     ) -> Result<u64, PacketProblem>
         ensures same { (self.new.entities ≡ self.old.entities) × (self.new.schema ≡ self.old.schema) }
+        ensures in_time { (slots : ℕ) → result ≡ Ok slots → (specs.wire_at self.old.entities.names wire_id).destroyed < frame }
         ensures matches {
             (slots index : ℕ) (replica : _) → result ≡ Ok slots → known ≡ Some index
             → specs.replica_at self.old.entities index ≡ Some replica → replica.archetype ≡ archetype_id
@@ -504,6 +506,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         ensures same { (self.new.schema ≡ self.old.schema) × (self.new.decoded ≡ self.old.decoded) }
         ensures keeps { specs.KeepsKnown self.old.entities self.new.entities }
         ensures fresh { (index : ℕ) → result ≡ Ok index → specs.replica_at self.old.entities index ≡ None }
+        ensures uses { specs.SameUses self.old.entities.names self.new.entities.names }
         ensures new {
             (index : ℕ) (archetype : _) → result ≡ Ok index
             → get_elem? self.old.schema.archetypes archetype_id.field-0 ≡ Some archetype
@@ -810,6 +813,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         frame: u32,
     ) -> Result<(), PacketProblem>
         ensures advances { specs.NeverGoesBack self.old.entities self.new.entities }
+        ensures in_time { result ≡ Ok tt → specs.IsLaterThanAll self.old.entities wire_id frame }
+        ensures retires { result ≡ Ok tt → specs.IsRetired self.new.entities.names wire_id frame }
+        ensures moves_on { result ≡ Ok tt → specs.MovesOn self.old.entities.names self.new.entities.names wire_id parity }
     {
         if self.entities.names().was_destroyed_since(wire_id, frame) {
             return Err(PacketProblem::Stale);
@@ -843,6 +849,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     fn end_life(&mut self, registry: &mut Registry, index: u32, frame: u32)
         ensures others { specs.SameReceivedBut index self.old.entities self.new.entities }
         ensures moves { specs.MovesTo index frame self.old.entities self.new.entities }
+        ensures uses { specs.SameUses self.old.entities.names self.new.entities.names }
     {
         let is_due = self.buffered_frame.is_some_and(|applied| frame <= applied);
         let is_buffered = self.entities.get(index).is_some_and(|replica| replica.mode() == Mode::Buffered);
@@ -857,6 +864,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     fn buffer_destroyed(&mut self, index: u32, frame: u32)
         ensures others { specs.SameReceivedBut index self.old.entities self.new.entities }
         ensures moves { specs.MovesTo index frame self.old.entities self.new.entities }
+        ensures names { self.new.entities.names ≡ self.old.entities.names }
     {
         let is_shown = self.entities.names().local_of(index).is_some();
         let Some(replica) = self.entities.get_mut(index) else {

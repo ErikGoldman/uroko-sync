@@ -1,8 +1,8 @@
 use storage::Entity;
 
-use crate::network_ids::{NetworkIds, WireId};
+use crate::network_ids::WireId;
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, length };
 
 /// An entity that is gone, which is sent until the client acknowledges it.
 #[derive(Clone, Copy)]
@@ -10,107 +10,101 @@ pub(crate) struct Destroy {
     pub entity: Entity,
     pub id: WireId,
     /// The frame that it was last sent in, or 0. The longest unsent ones go first.
-    pub sent_in: u32,
+    sent_in: u32,
     /// How many were added before it.
-    pub serial: u64,
+    serial: u64,
 }
 
+/// The entities that are gone and that a client hasn't acknowledged, in no lasting order.
 #[derive(Drop)]
 pub(crate) struct Destroys {
-    /// In no lasting order.
-    pub pending: Vec<Destroy>,
-    /// Where each wire number's destroy is. For a number that has none, this is out of date.
-    places: Vec<usize>,
+    pending: Vec<Destroy>,
     added: u64,
 }
 
 impl Destroys {
-    pub fn new() -> Destroys {
-        Destroys { pending: Vec::new(), places: Vec::new(), added: 0 }
+    pub fn new() -> Destroys
+        ensures { result.pending ≡ [] }
+    {
+        Destroys { pending: Vec::new(), added: 0 }
     }
 
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.pending }
+    {
+        self.pending.len()
+    }
+
+    pub fn at(&self, place: usize) -> Destroy
+        requires { place < length self.now.pending }
+        ensures { get_elem? self.now.pending place ≡ Some result }
+    {
+        self.pending[place]
+    }
+
+    pub fn get(&self, place: usize) -> Option<Destroy>
+        ensures { result ≡ get_elem? self.now.pending place }
+    {
+        self.pending.get(place).copied()
+    }
+
+    /// Adds it at the end.
     pub fn add(&mut self, entity: Entity, id: WireId)
         ensures {
-            self.new.pending ≡ self.old.pending ++ [ record { entity = entity; id = id; sent_in = 0; serial = self.old.added } ]
+            (destroy : _) × (self.new.pending ≡ self.old.pending ++ [ destroy ]) × (destroy.id ≡ id)
         }
     {
-        self.note_place(id.number, self.pending.len());
         self.pending.push(Destroy { entity, id, sent_in: 0, serial: self.added });
         self.added = self.added.wrapping_add(1);
     }
 
-    fn note_place(&mut self, number: u32, place: usize)
-        ensures { self.new ≡ record self.old { places = self.new.places } }
-    {
-        let number = number as usize;
-        if number >= self.places.len() {
-            self.places.resize(number + 1, 0);
-        }
-        self.places[number] = place;
-    }
-
-    pub fn awaits(&self, id: WireId) -> bool {
-        self.place_of(id).is_some()
-    }
-
-    fn place_of(&self, id: WireId) -> Option<usize>
-        ensures within { (place : ℕ) → result ≡ Some place → place < length self.now.pending }
-        ensures there {
-            (place : ℕ) → result ≡ Some place
-            → (destroy : _) × (get_elem? self.now.pending place ≡ Some destroy) × (destroy.id ≡ id)
-        }
-    {
-        let place = *self.places.get(id.number as usize)?;
-        if self.pending.get(place)?.id == id { Some(place) } else { None }
-    }
-
-    /// The client knows of it, so its number can be used again.
-    pub fn acknowledge(&mut self, id: WireId, ids: &mut NetworkIds) -> bool
-        ensures others {
-            (destroy : _) → specs.Holds self.old.pending destroy → (destroy.id ≡ id → ⊥) → specs.Holds self.new.pending destroy
-        }
-        ensures frees { result ≡ true → (destroy : _) × specs.Holds self.old.pending destroy × (destroy.id ≡ id) }
-        ensures unknown { result ≡ false → (self.new ≡ self.old) × (ids.new ≡ ids.old) }
-        ensures keeps_numbers {
-            (number : ℕ) → (number ≡ id.number → ⊥) → specs.is_in_use ids.new number ≡ specs.is_in_use ids.old number
-        }
-    {
-        match self.place_of(id) {
-            Some(place) => {
-                self.remove(place);
-                ids.free(id.number);
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn remove(&mut self, place: usize)
+    /// Takes this one out. The last one, if that is another, gets its place.
+    pub fn remove(&mut self, place: usize)
         requires { place < length self.old.pending }
+        ensures fewer { length self.old.pending ≡ length self.new.pending + 1 }
+        ensures moved { place < length self.new.pending → get_elem? self.new.pending place ≡ get_elem? self.old.pending (length self.new.pending) }
         ensures others {
-            (at : ℕ) (destroy : _) → get_elem? self.old.pending at ≡ Some destroy → (at ≡ place → ⊥)
-            → specs.Holds self.new.pending destroy
+            (other : ℕ) → other < length self.new.pending → (other ≡ place → ⊥)
+            → get_elem? self.new.pending other ≡ get_elem? self.old.pending other
         }
     {
         self.pending.swap_remove(place);
-        if let Some(&moved) = self.pending.get(place) {
-            self.note_place(moved.id.number, place);
-        }
     }
 
-    /// Puts the positions of all into `order`, the longest unsent ones first.
-    pub fn order_into(&self, order: &mut Vec<u32>) {
+    pub fn note_sent(&mut self, place: usize, frame: u32)
+        requires { place < length self.old.pending }
+        ensures same { specs.SameDestroys self.old self.new }
+    {
+        self.pending[place].sent_in = frame;
+    }
+
+    /// Puts the places of all into `order`, the longest unsent ones first.
+    pub fn order_into(&self, order: &mut Vec<u32>)
+        ensures within { (at place : ℕ) → get_elem? order.new at ≡ Some place → place < length self.now.pending }
+        ensures all {
+            (place : ℕ) → place < length self.now.pending → place < 2 ^ 32 - 1 → (at : ℕ) × (get_elem? order.new at ≡ Some place)
+        }
+        ensures longest_first {
+            (at later one other : ℕ) → at < later → get_elem? order.new at ≡ Some one → get_elem? order.new later ≡ Some other
+            → specs.IsNoLater (specs.last_sent self.now.pending one) (specs.last_sent self.now.pending other)
+        }
+    {
         order.clear();
         let count = self.pending.len().min(u32::MAX as usize) as u32;
         for i in 0..count {
             order.push(i);
         }
-        order.sort_by_key(|&i| age_rank(&self.pending, i));
+        let pending = &self.pending;
+        order.sort_by_key(|place: &u32| -> (u32, u64) ensures { result ≡ specs.last_sent pending.now place.now } {
+            last_sent(pending, *place)
+        });
     }
 }
 
-/// Those that were sent in the same frame go in the order that they were added in.
-fn age_rank(pending: &[Destroy], place: u32) -> (u32, u64) {
+/// When it was sent. Those that were sent in the same frame go in the order that they were added in.
+fn last_sent(pending: &[Destroy], place: u32) -> (u32, u64)
+    ensures { result ≡ specs.last_sent pending.now place }
+{
     match pending.get(place as usize) {
         Some(destroy) => (destroy.sent_in, destroy.serial),
         None => (0, 0),

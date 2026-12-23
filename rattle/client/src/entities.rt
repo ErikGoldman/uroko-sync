@@ -124,6 +124,7 @@ impl<V: Drop> Entities<V> {
             → (specs.replica_at self.old index ≡ None) × (specs.replica_at self.new index ≡ Some replica)
         }
         ensures keeps { specs.KeepsKnown self.old self.new }
+        ensures uses { specs.SameUses self.old.names self.new.names }
     {
         let index = self.names.add(id)?;
         if index as usize == self.replicas.len() {
@@ -228,6 +229,7 @@ impl<V: Drop> Entities<V> {
             (entity other : _) → specs.shown_in self.old registry.old index ≡ Some entity → (other.index ≡ entity.index → ⊥)
             → alive registry.new other ≡ alive registry.old other
         }
+        ensures uses { specs.SameUses self.old.names self.new.names }
     {
         let local = self.names.local_of(index);
         self.forget(index);
@@ -239,6 +241,7 @@ impl<V: Drop> Entities<V> {
     fn forget(&mut self, index: u32)
         ensures nameless { specs.replica_at self.new index ≡ None }
         ensures received { specs.SameReceivedBut index self.old self.new }
+        ensures uses { specs.SameUses self.old.names self.new.names }
     {
         self.names.remove(index);
         self.all.remove(index);
@@ -346,6 +349,8 @@ impl<V: Drop> Entities<V> {
     /// See `Names::retire_wire`.
     pub fn retire_wire(&mut self, wire_id: u32, parity: u32, frame: u32)
         ensures received { self.new.replicas ≡ self.old.replicas }
+        ensures retires { specs.IsRetired self.new.names wire_id frame }
+        ensures moves_on { specs.MovesOn self.old.names self.new.names wire_id parity }
     {
         self.names.retire_wire(wire_id, parity, frame);
     }

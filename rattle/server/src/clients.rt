@@ -55,7 +55,7 @@ impl<C: Components> Client<C> {
     /// Of how many entities the client hasn't acknowledged that they are gone.
     pub fn pending_destroys(&self) -> usize {
         match &self.replication {
-            Some(replication) => replication.destroys.pending.len(),
+            Some(replication) => replication.entities.names.destroys().len(),
             None => 0,
         }
     }

@@ -1,20 +1,77 @@
--- Which of a client's numbers for entities are in use.
+-- Whom a client's numbers for entities are held for.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, eqb, false, not, ℕ, ◌&&◌, ◌-◌, ◌≡◌
-from Rattle.server.types use network_ids-NetworkIds as NetworkIds, network_ids-Number as Number,
-    clients-Identity as Identity
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, length, ℕ, ◌<◌, ◌≤◌, ◌⊎◌, ◌+◌, ◌-◌, ◌^◌, ◌≡◌
+from Rattle.server.types use Gone, Nobody, Slot, destroys-Destroy as Destroy, destroys-Destroys as Destroys,
+    names-Name as Name, names-Names as ClientNames, network_ids-Holder as Holder, network_ids-NetworkIds as NetworkIds,
+    network_ids-Number as Number, network_ids-WireId as WireId, clients-Identity as Identity
 from native.List use get_elem?
 
--- The first number is 1, and is at 0.
-abbrev pub is_used_at : List Number → (place : ℕ) → Bool
-is_used_at numbers place = elim (get_elem? numbers place) [ | Some it ↦ it.is_in_use | None ↦ false ]
+abbrev pub unused_number : Number
+unused_number = record { version = 1; holder = Nobody }
 
-abbrev pub is_in_use : NetworkIds → (number : ℕ) → Bool
-is_in_use ids number = not (eqb number 0) && is_used_at ids.numbers (number - 1)
+abbrev pub or_unused : Option Number → Number
+or_unused (Some number) = number
+or_unused None = unused_number
 
-abbrev pub AreUnusedNumbers : List Number → (free : List ℕ) → Type 0
-AreUnusedNumbers numbers free =
-    (at place : ℕ) → get_elem? free at ≡ Some place → (it : Number) × (get_elem? numbers place ≡ Some it) × (it.is_in_use ≡ false)
+abbrev pub number_at : List Number → (place : ℕ) → Number
+number_at numbers place = or_unused (get_elem? numbers place)
+
+-- The first number is 1, and is at 0. No number is 0.
+abbrev pub number_in : NetworkIds → (number : ℕ) → Number
+number_in ids number = cond (eqb number 0) unused_number (number_at ids.numbers (number - 1))
+
+abbrev pub IsHeldBy : NetworkIds → WireId → Holder → Type 0
+IsHeldBy ids id holder = number_in ids id.number ≡ record { version = id.version; holder = holder }
+
+abbrev pub IsHeld : Number → Type 0
+IsHeld number = number.holder ≡ Nobody → ⊥
+
+-- The version of a number that its next entity gets.
+abbrev pub next_version : (version : ℕ) → ℕ
+next_version version = cond (eqb version (2 ^ 32 - 1)) 1 (version + 1)
+
+-- No number goes on to another entity, but maybe some.
+abbrev pub SameVersionsBut : (moved : ℕ → Type 0) → (old new : NetworkIds) → Type 0
+SameVersionsBut moved old new =
+    (number : ℕ) → (moved number → ⊥) → (number_in new number).version ≡ (number_in old number).version
+
+abbrev pub SameVersions : (old new : NetworkIds) → Type 0
+SameVersions = SameVersionsBut (λ _. ⊥)
+
+abbrev pub AreUnheld : List Number → (free : List ℕ) → Type 0
+AreUnheld numbers free =
+    (at place : ℕ) → get_elem? free at ≡ Some place → (it : Number) × (get_elem? numbers place ≡ Some it) × (it.holder ≡ Nobody)
+
+-- The name of each entity in a slot is held for that slot.
+abbrev pub SlotsHoldNames : NetworkIds → List Name → Type 0
+SlotsHoldNames ids by_slot =
+    (slot : ℕ) (name : Name) (id : WireId) → get_elem? by_slot slot ≡ Some name → name.wire_id ≡ Some id → IsHeldBy ids id (Slot slot)
+
+-- The name of each entity that is gone is held for its destroy.
+abbrev pub DestroysHoldNames : NetworkIds → List Destroy → Type 0
+DestroysHoldNames ids pending =
+    (place : ℕ) (destroy : Destroy) → get_elem? pending place ≡ Some destroy → IsHeldBy ids destroy.id (Gone place)
+
+-- The client is still to acknowledge that the entity that had this name is gone.
+abbrev pub IsPending : ClientNames → WireId → Type 0
+IsPending names id = (place : ℕ) × (destroy : Destroy) × (get_elem? names.destroys.pending place ≡ Some destroy) × (destroy.id ≡ id)
+
+-- The same entities are gone, each at its place.
+abbrev pub SameDestroys : (old new : Destroys) → Type 0
+SameDestroys old new =
+    (length new.pending ≡ length old.pending)
+    × ((place : ℕ) (now : Destroy) → get_elem? new.pending place ≡ Some now
+        → (was : Destroy) × (get_elem? old.pending place ≡ Some was) × (was.id ≡ now.id))
+
+-- The frame that a destroy was last sent in, and how many were added before it.
+abbrev pub last_sent : List Destroy → (place : ℕ) → ℕ × ℕ
+last_sent pending place = elim (get_elem? pending place) [
+  | Some destroy ↦ (destroy.sent_in, destroy.serial)
+  | None ↦ (0, 0)
+  ]
+
+abbrev pub IsNoLater : (one other : ℕ × ℕ) → Type 0
+IsNoLater one other = (one.0 < other.0) ⊎ ((one.0 ≡ other.0) × one.1 ≤ other.1)
 
 -- Whatever the list has is at one place.
 abbrev pub HasOnce : List ℕ → Type 0

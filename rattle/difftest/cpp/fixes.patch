@@ -1,6 +1,6 @@
 diff -ru a/src/client/entity.cpp b/src/client/entity.cpp
---- a/src/client/entity.cpp	2026-12-23 12:30:03.476841676 -0500
-+++ b/src/client/entity.cpp	2026-12-23 12:30:03.517827955 -0500
+--- a/src/client/entity.cpp	2026-12-23 15:31:25.053087062 -0500
++++ b/src/client/entity.cpp	2026-12-23 15:31:25.099718885 -0500
 @@ -78,6 +78,8 @@
          }
      }
@@ -11,8 +11,8 @@ diff -ru a/src/client/entity.cpp b/src/client/entity.cpp
      prediction_->reset_entity(entity_index);
      cue_runtime_->erase_for_entity(entity_index);
 diff -ru a/src/client/runtime/buffered_runtime.cpp b/src/client/runtime/buffered_runtime.cpp
---- a/src/client/runtime/buffered_runtime.cpp	2026-12-23 12:30:03.477669692 -0500
-+++ b/src/client/runtime/buffered_runtime.cpp	2026-12-23 12:30:03.514759900 -0500
+--- a/src/client/runtime/buffered_runtime.cpp	2026-12-23 15:31:25.053739424 -0500
++++ b/src/client/runtime/buffered_runtime.cpp	2026-12-23 15:31:25.099840485 -0500
 @@ -130,7 +130,6 @@
      for (const std::uint32_t entity_index : applied_destroys) {
          client.erase_entity_state(registry, entity_index, false);
@@ -45,8 +45,8 @@ diff -ru a/src/client/runtime/buffered_runtime.cpp b/src/client/runtime/buffered
 +
  }  // namespace ashiato::sync::client_detail
 diff -ru a/src/client/runtime/buffered_runtime.hpp b/src/client/runtime/buffered_runtime.hpp
---- a/src/client/runtime/buffered_runtime.hpp	2026-12-23 12:30:03.477760842 -0500
-+++ b/src/client/runtime/buffered_runtime.hpp	2026-12-23 12:30:03.514858186 -0500
+--- a/src/client/runtime/buffered_runtime.hpp	2026-12-23 15:31:25.053781171 -0500
++++ b/src/client/runtime/buffered_runtime.hpp	2026-12-23 15:31:25.099905356 -0500
 @@ -53,6 +53,7 @@
          ashiato::Registry& registry,
          SyncFrame buffered_frame,
@@ -56,8 +56,8 @@ diff -ru a/src/client/runtime/buffered_runtime.hpp b/src/client/runtime/buffered
  private:
      ClientFrameRingStore buffered_frames_;
 diff -ru a/src/client/runtime/cue_runtime.cpp b/src/client/runtime/cue_runtime.cpp
---- a/src/client/runtime/cue_runtime.cpp	2026-12-23 12:30:03.477873940 -0500
-+++ b/src/client/runtime/cue_runtime.cpp	2026-12-23 12:30:03.514935687 -0500
+--- a/src/client/runtime/cue_runtime.cpp	2026-12-23 15:31:25.054225231 -0500
++++ b/src/client/runtime/cue_runtime.cpp	2026-12-23 15:31:25.099972359 -0500
 @@ -323,10 +323,15 @@
      std::size_t write_index = 0;
      for (std::size_t read_index = 0; read_index < store_.played.size(); ++read_index) {
@@ -85,8 +85,8 @@ diff -ru a/src/client/runtime/cue_runtime.cpp b/src/client/runtime/cue_runtime.c
              continue;
          }
 diff -ru a/src/client/runtime/prediction_runtime.cpp b/src/client/runtime/prediction_runtime.cpp
---- a/src/client/runtime/prediction_runtime.cpp	2026-12-23 12:30:03.478321870 -0500
-+++ b/src/client/runtime/prediction_runtime.cpp	2026-12-23 12:30:03.515105615 -0500
+--- a/src/client/runtime/prediction_runtime.cpp	2026-12-23 15:31:25.054571713 -0500
++++ b/src/client/runtime/prediction_runtime.cpp	2026-12-23 15:31:25.100064351 -0500
 @@ -479,7 +479,7 @@
          notify_rollback_prepared(client, registry, begin_frame, current_frame);
      }
@@ -243,8 +243,8 @@ diff -ru a/src/client/runtime/prediction_runtime.cpp b/src/client/runtime/predic
      return true;
  }
 diff -ru a/src/client/runtime/prediction_runtime.hpp b/src/client/runtime/prediction_runtime.hpp
---- a/src/client/runtime/prediction_runtime.hpp	2026-12-23 12:30:03.478408814 -0500
-+++ b/src/client/runtime/prediction_runtime.hpp	2026-12-23 12:30:03.515452707 -0500
+--- a/src/client/runtime/prediction_runtime.hpp	2026-12-23 15:31:25.054625590 -0500
++++ b/src/client/runtime/prediction_runtime.hpp	2026-12-23 15:31:25.100174877 -0500
 @@ -17,6 +17,7 @@
  
  class ClientPredictionRuntime {
@@ -296,8 +296,8 @@ diff -ru a/src/client/runtime/prediction_runtime.hpp b/src/client/runtime/predic
      std::vector<OriginalPredictionCapture> rollback_original_current_scratch_;
      ClientFrameRingStore predicted_frames_;
 diff -ru a/src/client/runtime/update_runtime.cpp b/src/client/runtime/update_runtime.cpp
---- a/src/client/runtime/update_runtime.cpp	2026-12-23 12:30:03.478519829 -0500
-+++ b/src/client/runtime/update_runtime.cpp	2026-12-23 12:30:03.515576524 -0500
+--- a/src/client/runtime/update_runtime.cpp	2026-12-23 15:31:25.054752105 -0500
++++ b/src/client/runtime/update_runtime.cpp	2026-12-23 15:31:25.100265290 -0500
 @@ -63,8 +63,12 @@
              return fail_apply("zero_wire_network_id");
          }
@@ -340,8 +340,8 @@ diff -ru a/src/client/runtime/update_runtime.cpp b/src/client/runtime/update_run
          }
          return true;
 diff -ru a/src/client/runtime/update_runtime.hpp b/src/client/runtime/update_runtime.hpp
---- a/src/client/runtime/update_runtime.hpp	2026-12-23 12:30:03.478646964 -0500
-+++ b/src/client/runtime/update_runtime.hpp	2026-12-23 12:30:03.515672533 -0500
+--- a/src/client/runtime/update_runtime.hpp	2026-12-23 15:31:25.054812673 -0500
++++ b/src/client/runtime/update_runtime.hpp	2026-12-23 15:31:25.100367161 -0500
 @@ -144,7 +144,8 @@
          ReplicationClient& client,
          ashiato::Registry& registry,
@@ -353,8 +353,8 @@ diff -ru a/src/client/runtime/update_runtime.hpp b/src/client/runtime/update_run
          ReplicationClient& client,
          ashiato::Registry& registry,
 diff -ru a/src/client/store/entity_store.cpp b/src/client/store/entity_store.cpp
---- a/src/client/store/entity_store.cpp	2026-12-23 12:30:03.479718386 -0500
-+++ b/src/client/store/entity_store.cpp	2026-12-23 12:30:03.516419873 -0500
+--- a/src/client/store/entity_store.cpp	2026-12-23 15:31:25.056448157 -0500
++++ b/src/client/store/entity_store.cpp	2026-12-23 15:31:25.100438437 -0500
 @@ -283,6 +283,15 @@
          : std::max(state.prediction.rollback_frame, frame);
  }
@@ -381,8 +381,8 @@ diff -ru a/src/client/store/entity_store.cpp b/src/client/store/entity_store.cpp
          ++state.version;
          if (state.version == 0U) {
 diff -ru a/src/client/store/entity_store.hpp b/src/client/store/entity_store.hpp
---- a/src/client/store/entity_store.hpp	2026-12-23 12:30:03.479830831 -0500
-+++ b/src/client/store/entity_store.hpp	2026-12-23 12:30:03.516839250 -0500
+--- a/src/client/store/entity_store.hpp	2026-12-23 15:31:25.056600983 -0500
++++ b/src/client/store/entity_store.hpp	2026-12-23 15:31:25.100509309 -0500
 @@ -68,6 +68,7 @@
      void set_predicted_membership(std::uint32_t entity_index, bool active);
      void set_prediction_rollback_membership(std::uint32_t entity_index, bool active);
@@ -392,8 +392,8 @@ diff -ru a/src/client/store/entity_store.hpp b/src/client/store/entity_store.hpp
  
      const std::vector<std::uint32_t>& active_entity_indices() const noexcept { return active_entities_; }
 diff -ru a/src/client/store/input_buffer.cpp b/src/client/store/input_buffer.cpp
---- a/src/client/store/input_buffer.cpp	2026-12-23 12:30:03.480199534 -0500
-+++ b/src/client/store/input_buffer.cpp	2026-12-23 12:30:03.516920467 -0500
+--- a/src/client/store/input_buffer.cpp	2026-12-23 15:31:25.057552632 -0500
++++ b/src/client/store/input_buffer.cpp	2026-12-23 15:31:25.100580289 -0500
 @@ -96,7 +96,7 @@
      }
  
@@ -431,8 +431,8 @@ diff -ru a/src/client/store/input_buffer.cpp b/src/client/store/input_buffer.cpp
      ScopedSerializationTraceCapture serialization_capture(
          serialization_tracer,
 diff -ru a/src/client/tracing.cpp b/src/client/tracing.cpp
---- a/src/client/tracing.cpp	2026-12-23 12:30:03.480682704 -0500
-+++ b/src/client/tracing.cpp	2026-12-23 12:30:03.517416917 -0500
+--- a/src/client/tracing.cpp	2026-12-23 15:31:25.058192332 -0500
++++ b/src/client/tracing.cpp	2026-12-23 15:31:25.100663073 -0500
 @@ -244,7 +244,7 @@
              state.identity.archetype.value >= settings.archetypes.size()) {
              continue;
@@ -443,8 +443,8 @@ diff -ru a/src/client/tracing.cpp b/src/client/tracing.cpp
          }
          if (scope == TraceFrameComponentScope::Predicted && state.mode.current != ReplicationClientMode::Predict) {
 diff -ru a/src/client/transport.cpp b/src/client/transport.cpp
---- a/src/client/transport.cpp	2026-12-23 12:30:03.480913605 -0500
-+++ b/src/client/transport.cpp	2026-12-23 12:30:03.517664601 -0500
+--- a/src/client/transport.cpp	2026-12-23 15:31:25.058518513 -0500
++++ b/src/client/transport.cpp	2026-12-23 15:31:25.100744652 -0500
 @@ -175,6 +175,9 @@
          if (!protocol::read_string(packet, error)) {
              return false;
@@ -476,8 +476,8 @@ diff -ru a/src/client/transport.cpp b/src/client/transport.cpp
      session_transport_->connect_resend_accumulator_seconds = options_.session.connect_resend_interval_seconds;
      SyncSettings& settings = registry.write<SyncSettings>();
 diff -ru a/src/client.cpp b/src/client.cpp
---- a/src/client.cpp	2026-12-23 12:30:03.476200646 -0500
-+++ b/src/client.cpp	2026-12-23 12:30:03.517953895 -0500
+--- a/src/client.cpp	2026-12-23 15:31:25.052468463 -0500
++++ b/src/client.cpp	2026-12-23 15:31:25.100859107 -0500
 @@ -502,6 +502,10 @@
      if (mode == ReplicationClientMode::Predict) {
          (void)validate_predicted_archetype(settings, state->identity.archetype);
@@ -534,8 +534,8 @@ diff -ru a/src/client.cpp b/src/client.cpp
          if (!apply_frame_data(
                  registry,
 diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_scheduler.cpp
---- a/src/server/client_update_scheduler.cpp	2026-12-23 12:30:03.483456974 -0500
-+++ b/src/server/client_update_scheduler.cpp	2026-12-23 12:30:03.520363106 -0500
+--- a/src/server/client_update_scheduler.cpp	2026-12-23 15:31:25.062435832 -0500
++++ b/src/server/client_update_scheduler.cpp	2026-12-23 15:31:25.101401604 -0500
 @@ -202,6 +202,7 @@
                  records_,
                  destroy.network_id,
@@ -556,9 +556,17 @@ diff -ru a/src/server/client_update_scheduler.cpp b/src/server/client_update_sch
          if (!writer_.serialize_entity(
                  replication_server,
                  registry,
+@@ -313,7 +319,6 @@
+         ++packet_entities;
+         if (slot < replication.dirty_queue.entries.size()) {
+             ClientDirtyQueue::Entry& entry = replication.dirty_queue.entries[slot];
+-            entry.dirty_frame = replication_server.frame();
+             entry.priority_accumulator = 0.0f;
+         }
+         ClientEntityState& entity_state = replication.entities.at(slot);
 diff -ru a/src/server/dirty_slots.hpp b/src/server/dirty_slots.hpp
---- a/src/server/dirty_slots.hpp	2026-12-23 12:30:03.483693184 -0500
-+++ b/src/server/dirty_slots.hpp	2026-12-23 12:30:03.520536688 -0500
+--- a/src/server/dirty_slots.hpp	2026-12-23 15:31:25.062837918 -0500
++++ b/src/server/dirty_slots.hpp	2026-12-23 15:31:25.101494790 -0500
 @@ -47,10 +47,8 @@
                  mark_entity_index(ashiato::Registry::entity_index(removal.entity));
              });
@@ -581,8 +589,8 @@ diff -ru a/src/server/dirty_slots.hpp b/src/server/dirty_slots.hpp
      frame.dirty.each_dirty<NetworkOwner>([&](ashiato::Entity entity, const void*) {
          mark_entity(entity);
 diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
---- a/src/server/packet.cpp	2026-12-23 12:30:03.483954547 -0500
-+++ b/src/server/packet.cpp	2026-12-23 12:30:03.520839507 -0500
+--- a/src/server/packet.cpp	2026-12-23 15:31:25.063236185 -0500
++++ b/src/server/packet.cpp	2026-12-23 15:31:25.101548716 -0500
 @@ -11,7 +11,7 @@
  }
  
@@ -592,9 +600,71 @@ diff -ru a/src/server/packet.cpp b/src/server/packet.cpp
  }
  
  ServerPacketIdAllocator::ServerPacketIdAllocator(std::size_t max_pending_packet_acks_per_client) noexcept
+diff -ru a/src/server/packet_ack.cpp b/src/server/packet_ack.cpp
+--- a/src/server/packet_ack.cpp	2026-12-23 15:31:25.063541216 -0500
++++ b/src/server/packet_ack.cpp	2026-12-23 15:31:25.154412252 -0500
+@@ -43,6 +43,7 @@
+     if (server.options().bandwidth.enabled && client.bandwidth != nullptr) {
+         client.bandwidth->packet_acked(server.options().bandwidth, found->sent_frame, server.frame(), found->charged_bytes);
+     }
++    last_heard = std::max(last_heard, found->order);
+     pending_packet_acks.erase(found);
+     return all_valid;
+ }
+@@ -79,7 +80,7 @@
+             pending_packet_acks.begin(),
+             pending_packet_acks.end(),
+             [&](const PendingPacketAck& pending_packet) {
+-                const bool stale = std::none_of(
++                const bool stale = pending_packet.order < last_heard && std::none_of(
+                     pending_packet.records.begin(),
+                     pending_packet.records.end(),
+                     [&](const PacketAckRecord& record) {
+@@ -163,6 +164,7 @@
+         return;
+     }
+     server_detail::track_packet_ack(pending_packet_acks, packet_id, sent_frame, charged_bytes, records);
++    pending_packet_acks.back().order = ++packets_tracked;
+     if (charged_bytes != 0U && client.bandwidth != nullptr) {
+         client.bandwidth->packet_sent(charged_bytes);
+     }
+diff -ru a/src/server/server_client_replicator.cpp b/src/server/server_client_replicator.cpp
+--- a/src/server/server_client_replicator.cpp	2026-12-23 15:31:25.063970245 -0500
++++ b/src/server/server_client_replicator.cpp	2026-12-23 15:31:25.101608445 -0500
+@@ -417,8 +417,9 @@
+         }
+     }
+ 
++    const bool settled = replicated_index < dirty_queue.entries.size() && !dirty_queue.entries[replicated_index].queued;
+     for (auto pending = entity_state->pending.begin(); pending != entity_state->pending.end();) {
+-        if (pending->frame <= frame) {
++        if (settled || pending->frame <= frame) {
+             replication_server.release_server_quantized_frame(pending->quantized_frame);
+             pending = entity_state->pending.erase(pending);
+         } else {
+diff -ru a/src/server/server_client_replicator.hpp b/src/server/server_client_replicator.hpp
+--- a/src/server/server_client_replicator.hpp	2026-12-23 15:31:25.064118043 -0500
++++ b/src/server/server_client_replicator.hpp	2026-12-23 15:31:25.154269601 -0500
+@@ -95,6 +95,7 @@
+     SyncFrame sent_frame = 0;
+     std::size_t charged_bytes = 0;
+     std::vector<PacketAckRecord> records;
++    std::uint64_t order = 0;
+ };
+ 
+ struct SerializedEntity {
+@@ -171,6 +172,8 @@
+     struct AckTracker {
+         std::uint32_t next_packet_id = 1;
+         std::vector<PendingPacketAck> pending_packet_acks;
++        std::uint64_t packets_tracked = 0;
++        std::uint64_t last_heard = 0;
+ 
+         bool acknowledge_packet(ReplicationServer& replication_server, ServerClientReplicator& client, std::uint32_t packet_id);
+         void cleanup_packet_acks(ReplicationServer& replication_server, ServerClientReplicator& client);
 diff -ru a/src/server.cpp b/src/server.cpp
---- a/src/server.cpp	2026-12-23 12:30:03.482724651 -0500
-+++ b/src/server.cpp	2026-12-23 12:30:03.521773066 -0500
+--- a/src/server.cpp	2026-12-23 15:31:25.061491368 -0500
++++ b/src/server.cpp	2026-12-23 15:31:25.101781434 -0500
 @@ -736,7 +736,6 @@
      if (client.replication != nullptr &&
          found_replicated != entity_to_replicated_index_.end()) {

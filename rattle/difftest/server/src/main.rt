@@ -215,6 +215,11 @@ fn adaptive_bandwidth(steps: &mut Steps) -> Option<BandwidthOptions> {
     })
 }
 
+/// Of the eight fates of a packet by the next tick, those that leave it for a later one, and the one that loses it. The rest
+/// have it acknowledged.
+const STILL_ON_ITS_WAY: u64 = 4;
+const LOST: u64 = STILL_ON_ITS_WAY;
+
 #[unconfined]
 fn main() {
     let seed: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
@@ -354,13 +359,16 @@ fn main() {
                 let mut sent = std::mem::take(&mut host.sent);
                 // The two servers flush their clients in different orders.
                 sent.sort_by_key(|sent| sent.0);
-                for (peer, packet) in sent.iter() {
-                    if steps.below(4) != 0 {
-                        if let Some(mut ack) = ack_of(packet, protocol) {
+                for (peer, packet) in sent {
+                    let fate = steps.below(8);
+                    if fate < STILL_ON_ITS_WAY {
+                        host.sent.push((peer, packet));
+                    } else if fate != LOST {
+                        if let Some(mut ack) = ack_of(&packet, protocol) {
                             if steps.below(4) == 0 {
-                                server.receive(*peer, ack);
+                                server.receive(peer, ack);
                             } else {
-                                server.process(*peer, &mut ack, &mut host);
+                                server.process(peer, &mut ack, &mut host);
                             }
                         }
                     }

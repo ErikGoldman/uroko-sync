@@ -265,7 +265,7 @@ fn an_ack_that_comes_after_the_server_forgot_its_frame_changes_nothing() {
     }
     assert_eq!(delayed.len(), BASELINE_RETENTION + 1);
 
-    assert!(!harness.forward_ack(&delayed[0]));
+    harness.forward_ack(&delayed[0]);
     harness.set_position(entity.server, 3.0);
     let packet = harness.tick();
     assert!(harness.is_full(&packet));

@@ -24,7 +24,8 @@ pub(crate) struct SentFrame {
 pub(crate) struct Tracked {
     /// What the client is known to have, which the next update is relative to.
     baseline: Option<FrameId>,
-    /// A change up to `dirty_frame` waits to be sent as long as that is after `clean_frame`.
+    /// The last change is of `dirty_frame`, and the client has all up to `clean_frame`. An update has each change up to its
+    /// own frame, so once the client has any that was sent since the last change, it has them all.
     pub dirty_frame: u32,
     pub clean_frame: u32,
     pub queued: bool,
@@ -67,10 +68,7 @@ impl Tracked {
         ensures queued { self.new.queued ≡ false }
     {
         self.release_baseline(frames);
-        for i in 0..self.sent.len() {
-            frames.release(self.sent[i].data);
-        }
-        self.sent.clear();
+        self.stop_waiting(frames);
         self.cues.clear();
         self.dirty_frame = 0;
         self.clean_frame = 0;
@@ -191,7 +189,7 @@ impl Tracked {
     /// can't be a baseline any more.
     pub fn record_update(&mut self, id: FrameId, is_whole: bool, frame: u32, frames: &mut FramePool)
         ensures sends { specs.SendsFrom self.old self.new id frame }
-        ensures unheard { specs.IsUnsent self.old → self.old.dirty_frame ≤ frame → specs.IsUnsent self.new }
+        ensures unheard { specs.IsUnsent self.old → specs.IsUnsent self.new × (self.new.dirty_frame ≡ self.old.dirty_frame) }
         ensures usable { (other : _) → specs.IsUsable self.new other → specs.IsUsable self.old other ⊎ (other ≡ id) }
         ensures mask { self.new.component_mask ≡ self.old.component_mask }
         ensures frames { specs.KeepsOrDrops frames.old frames.new }
@@ -208,14 +206,13 @@ impl Tracked {
     fn record_sent(&mut self, id: FrameId, frame: u32, frames: &mut FramePool)
         ensures displaced { specs.TakesPlace self.old self.new id frame }
         ensures baseline { self.new.baseline ≡ self.old.baseline }
-        ensures awaits { specs.IsAwaited self.new frame × (self.new.dirty_frame ≡ frame) }
-        ensures unheard { specs.IsUnsent self.old → self.old.dirty_frame ≤ frame → specs.IsUnsent self.new × (self.new.dirty_frame ≡ frame) }
+        ensures awaits { specs.IsAwaited self.new frame × (self.new.dirty_frame ≡ self.old.dirty_frame) }
+        ensures unheard { specs.IsUnsent self.old → specs.IsUnsent self.new × (self.new.dirty_frame ≡ self.old.dirty_frame) }
         ensures usable { (other : _) → specs.IsUsable self.new other → specs.IsUsable self.old other ⊎ (other ≡ id) }
         ensures mask { self.new.component_mask ≡ self.old.component_mask }
         ensures frames { specs.KeepsOrDrops frames.old frames.new }
         ensures queued { self.new.queued ≡ self.old.queued }
     {
-        self.dirty_frame = frame;
         self.waited = MaybeNan::<f32>::new(0.0);
         let place = Capacity::BASELINES.place_of(frame);
         self.retain_sent(|sent: &SentFrame| Capacity::BASELINES.place_of(sent.frame) != place, frames);
@@ -266,8 +263,28 @@ impl Tracked {
             }
         }
         self.retain_sent(|sent: &SentFrame| sent.frame > frame, frames);
+        // The client has every change, and any later update says the same. If one was lost and still waited for, the next
+        // change would be sent whole, as if the client had long been silent.
+        if !self.queued {
+            self.stop_waiting(frames);
+        }
         self.cues.acknowledge(frame);
         true
+    }
+
+    /// Whatever was sent can't become a baseline any more.
+    fn stop_waiting(&mut self, frames: &mut FramePool)
+        ensures nothing { length self.new.sent ≡ 0 }
+        ensures rest {
+            (self.new.baseline ≡ self.old.baseline) × (self.new.component_mask ≡ self.old.component_mask)
+            × (self.new.queued ≡ self.old.queued) × (self.new.clean_frame ≡ self.old.clean_frame) × (self.new.dirty_frame ≡ self.old.dirty_frame)
+        }
+        ensures frames { specs.KeepsOrDrops frames.old frames.new }
+    {
+        for i in 0..self.sent.len() {
+            frames.release(self.sent[i].data);
+        }
+        self.sent.clear();
     }
 
     /// Keeps the sent frames that pass, in order.

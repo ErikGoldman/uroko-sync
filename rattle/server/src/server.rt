@@ -455,7 +455,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             return false;
         };
         if let Some(replication) = &mut removed.replication {
-            replication.clear(&mut self.world.frames);
+            replication.release_frames(&mut self.world.frames);
         }
         if let Some(peer) = who.peer {
             self.stats.removed = self.stats.removed.saturating_add(1);

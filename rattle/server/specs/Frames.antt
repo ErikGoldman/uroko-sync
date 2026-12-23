@@ -112,9 +112,9 @@ IsAwaited tracked frame =
 abbrev pub SendsFrom : (old new : Tracked) → FrameId → (frame : ℕ) → Type 0
 SendsFrom old new id frame =
     (from : Tracked) × ((from ≡ old) ⊎ ((other : FrameId) → IsUsable from other → ⊥)) × (new.baseline ≡ from.baseline)
-    × TakesPlace from new id frame × IsAwaited new frame × (new.dirty_frame ≡ frame)
+    × TakesPlace from new id frame × IsAwaited new frame × (new.dirty_frame ≡ old.dirty_frame)
 
--- The client has this frame, and nothing up to it is left to send.
+-- The client has this frame. If the entity hasn't changed since, there is nothing left to send of it.
 abbrev pub Settles : (old new : Tracked) → (frame : ℕ) → Type 0
 Settles old new frame =
-    IsAwaited old frame → BasedOnHeard old new frame × (old.dirty_frame ≤ frame → IsUnsent new → ⊥)
+    IsAwaited old frame → BasedOnHeard old new frame × (old.dirty_frame ≤ frame → new.queued ≡ false)
