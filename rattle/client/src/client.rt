@@ -73,7 +73,9 @@ impl<C: Components, Q: PlayCues> Client<C, Q> {
         registry: &mut Registry,
         schema: Schema<C, Q>,
         options: ClientOptions,
-    ) -> Result<Client<C, Q>, ClientError> {
+    ) -> Result<Client<C, Q>, ClientError>
+        ensures { (made : _) → result ≡ Ok made → specs.StartsAsJoined options.joining made.session.link made.clock }
+    {
         Client::with_tracer(registry, schema, options, NoTrace)
     }
 }
@@ -86,7 +88,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         schema: Schema<C, Q>,
         options: ClientOptions,
         tracer: T,
-    ) -> Result<Client<C, Q, T>, ClientError> {
+    ) -> Result<Client<C, Q, T>, ClientError>
+        ensures { (made : _) → result ≡ Ok made → specs.StartsAsJoined options.joining made.session.link made.clock }
+    {
         let Some(limits) = Limits::of(&options) else {
             return Err(ClientError::BadOptions);
         };
@@ -211,6 +215,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     #[partial]
     pub(crate) fn record_inputs_through(&mut self, registry: &Registry, frame: u32)
         ensures received { specs.SameReceived self.old.entities self.new.entities }
+        ensures clock { self.new.clock ≡ self.old.clock }
     {
         let before = self.last_recorded_input();
         if let Some(inputs) = &mut self.inputs {
@@ -220,6 +225,23 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
             for i in 0..self.last_recorded_input().saturating_sub(before) {
                 self.trace_input(registry, before + 1 + i);
             }
+        }
+    }
+
+    /// Starts from the server's frame, which the first update says, unless the client knows where to start already. The
+    /// frames up to the predicted one get the input that there is.
+    #[partial]
+    pub(crate) fn start_at(&mut self, registry: &Registry, server_frame: u32)
+        ensures starts {
+            self.old.clock.bootstrapped ≡ false
+            → (self.new.clock.bootstrapped ≡ true)
+              × (self.new.clock.predicted.frame ≡ (server_frame + self.old.clock.config.prediction_lead.frames) % 2 ^ 32)
+        }
+        ensures once { self.old.clock.bootstrapped ≡ true → self.new.clock ≡ self.old.clock }
+        ensures received { specs.SameReceived self.old.entities self.new.entities }
+    {
+        if self.clock.bootstrap(server_frame, true, false) {
+            self.record_inputs_through(registry, self.clock.predicted_frame());
         }
     }
 

@@ -33,11 +33,15 @@ impl From<DecodeError> for PacketProblem {
 impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Keeps a packet for the next `tick`, which answers it at the right time. A server that only publishes frames, as a
     /// replay's does, never ticks: use `receive_now` there.
-    pub fn receive_at_tick(&mut self, peer: PeerId, packet: BitBuffer) {
+    pub fn receive_at_tick(&mut self, peer: PeerId, packet: BitBuffer)
+        ensures { self.new.received ≡ self.old.received ++ [ (peer, packet) ] }
+    {
         self.received.push((peer, packet));
     }
 
-    pub(crate) fn process_queued<H: Host>(&mut self, host: &mut H) {
+    pub(crate) fn process_queued<H: Host>(&mut self, host: &mut H)
+        ensures { self.new.received ≡ [] }
+    {
         let mut received = std::mem::take(&mut self.received);
         for (peer, packet) in received.iter_mut() {
             self.receive_now(*peer, packet, host);
@@ -47,7 +51,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Handles a packet right away. False if it was refused, or if it acknowledges what isn't waited for.
-    pub fn receive_now<H: Host>(&mut self, peer: PeerId, packet: &mut BitBuffer, host: &mut H) -> bool {
+    pub fn receive_now<H: Host>(&mut self, peer: PeerId, packet: &mut BitBuffer, host: &mut H) -> bool
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let Ok(message) = read_message(packet) else {
             self.report_bad_packet(peer, None, PacketProblem::NoMessage, host);
             return false;
@@ -67,7 +73,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         message: Message,
         packet: &mut BitBuffer,
         host: &mut H,
-    ) -> Result<bool, PacketProblem> {
+    ) -> Result<bool, PacketProblem>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if message == Message::ConnectRequest {
             return self.process_connect_request(peer, packet, host);
         }
@@ -100,7 +108,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         message: Option<Message>,
         problem: PacketProblem,
         host: &mut H,
-    ) {
+    )
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         self.stats.bad_packets = self.stats.bad_packets.saturating_add(1);
         let warning = self.warnings.count(peer, self.options.max_warnings_per_peer);
         if warning == Warning::Reported {
@@ -118,7 +128,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         peer: PeerId,
         packet: &mut BitBuffer,
         host: &mut H,
-    ) -> Result<bool, PacketProblem> {
+    ) -> Result<bool, PacketProblem>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let token = read_text(packet)?;
         if let Some(place) = self.clients.place_of_peer(peer) {
             if let (Some(who), Some(client)) = (self.clients.identity(place), self.clients.get_mut(place)) {
@@ -144,7 +156,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         Ok(true)
     }
 
-    fn reject<H: Host>(&mut self, peer: PeerId, reason: Vec<u8>, host: &mut H) {
+    fn reject<H: Host>(&mut self, peer: PeerId, reason: Vec<u8>, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let mut response = BitBuffer::new();
         write_message(&mut response, Message::ConnectResponse);
         write_flag(&mut response, false);
@@ -154,7 +168,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         host.event(Event::Rejected { peer, reason });
     }
 
-    fn send_accepted<H: Host>(&mut self, peer: PeerId, id: ClientId, host: &mut H) {
+    fn send_accepted<H: Host>(&mut self, peer: PeerId, id: ClientId, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let mut response = BitBuffer::new();
         write_message(&mut response, Message::ConnectResponse);
         write_flag(&mut response, true);
@@ -171,7 +187,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         id: ClientId,
         packet: &mut BitBuffer,
         host: &mut H,
-    ) -> Result<bool, PacketProblem> {
+    ) -> Result<bool, PacketProblem>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let acknowledged = read_number(packet, CLIENT_ID_BITS)? as ClientId;
         if acknowledged != id {
             return Err(PacketProblem::WrongClient);
@@ -195,7 +213,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         id: ClientId,
         packet: &mut BitBuffer,
         host: &mut H,
-    ) -> Result<bool, PacketProblem> {
+    ) -> Result<bool, PacketProblem>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let sequence = read_number(packet, 32)?;
         let now = self.now();
         let mut answer = BitBuffer::new();
@@ -215,7 +235,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         Moment { frame: self.timeline.frame(), subframe: subframe.cast() }
     }
 
-    fn process_acks(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem> {
+    fn process_acks(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let Some(Client { replication: Some(replication), .. }) = self.clients.get_mut(place) else {
             return Err(PacketProblem::NotReady);
         };
@@ -231,7 +253,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         Ok(all_awaited)
     }
 
-    fn process_input(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem> {
+    fn process_input(&mut self, place: usize, packet: &mut BitBuffer) -> Result<bool, PacketProblem>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if !matches!(self.clients.get(place), Some(Client { inputs: Some(_), .. })) {
             return Err(PacketProblem::NoInput);
         }
@@ -242,7 +266,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         Ok(true)
     }
 
-    pub(crate) fn resend_connect_responses<H: Host>(&mut self, seconds: f64, host: &mut H) {
+    pub(crate) fn resend_connect_responses<H: Host>(&mut self, seconds: f64, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let resend = MaybeNan::new(self.options.connect_resend_seconds);
         for place in 0..self.clients.len() {
             let (Some(Identity { id, peer: Some(peer) }), Some(client)) =
@@ -260,7 +286,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    pub(crate) fn remove_silent_clients<H: Host>(&mut self, host: &mut H) {
+    pub(crate) fn remove_silent_clients<H: Host>(&mut self, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let limit = self.options.idle_timeout_seconds;
         if limit == 0.0 {
             return;
@@ -273,7 +301,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
 
     /// Removes the clients that leave too many destroys unacknowledged. Each of those keeps a network id from being used
     /// again, of which there are only so many.
-    pub(crate) fn remove_clients_behind<H: Host>(&mut self, host: &mut H) {
+    pub(crate) fn remove_clients_behind<H: Host>(&mut self, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let limit = self.options.max_pending_destroys;
         self.remove_clients(host, |client| {
             if client.pending_destroys() <= limit { None } else { Some(Removal::FellBehind) }
@@ -284,6 +314,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     fn remove_clients<H: Host, F>(&mut self, host: &mut H, reason_for: F)
     where
         F: Fn(&Client<C>) -> Option<Removal> + Unconditional + Drop,
+        ensures waiting { self.new.received ≡ self.old.received }
     {
         let mut place = 0;
         // Each turn either passes a client or removes one, so there are no more turns than clients.
@@ -304,7 +335,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    fn report_removal<H: Host>(&mut self, peer: PeerId, client: ClientId, reason: Removal, host: &mut H) {
+    fn report_removal<H: Host>(&mut self, peer: PeerId, client: ClientId, reason: Removal, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         match reason {
             Removal::TimedOut => {
                 self.stats.timed_out = self.stats.timed_out.saturating_add(1);

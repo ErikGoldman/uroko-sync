@@ -374,7 +374,8 @@ abbrev pub client-impl-Client-C-Q-T-record_inputs_through {𝓁} :
     ⦃the-index_map-IndexMap-read : index_map-IndexMap-read-Hidden {𝓁}⦄
     → (generics : _) → client-impl-Client-C-Q-T-record_inputs_through-given {𝓁, _} generics
 client-impl-Client-C-Q-T-record_inputs_through generics = record {
-  loop-i = λ now. SameReceived now.args.self.old.entities now.self.old.entities;
+  loop-i = λ now. SameReceived now.args.self.old.entities now.self.old.entities
+    × (now.self.old.clock ≡ now.args.self.old.clock);
 }
 
 abbrev pub update-impl-Client-C-Q-T-play_decoded_cues {𝓁} :

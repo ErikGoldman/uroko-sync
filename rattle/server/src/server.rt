@@ -76,7 +76,9 @@ impl<C: Components, Q: PlayCues> Server<C, Q> {
     /// The schema must have all its archetypes already. Panics if the options aren't valid, or if the registry isn't the
     /// one that the schema was made for.
     #[partial]
-    pub fn new(registry: &mut Registry, schema: Schema<C, Q>, options: ServerOptions) -> Server<C, Q> {
+    pub fn new(registry: &mut Registry, schema: Schema<C, Q>, options: ServerOptions) -> Server<C, Q>
+        ensures { result.received ≡ [] }
+    {
         Server::with_tracer(registry, schema, options, NoTrace)
     }
 }
@@ -89,7 +91,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         schema: Schema<C, Q>,
         options: ServerOptions,
         tracer: T,
-    ) -> Server<C, Q, T> {
+    ) -> Server<C, Q, T>
+        ensures { result.received ≡ [] }
+    {
         assert!(options.is_valid(), "the options are valid");
         let Some(input_capacity) = Capacity::of(options.input_capacity_frames) else {
             panic!("valid options have an input capacity");
@@ -178,7 +182,10 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// client what has changed. False if `seconds` isn't a time. Panics if the registry isn't the one that the schema was
     /// made for, as do the other methods that are given one.
     #[partial]
-    pub fn tick<H: Host>(&mut self, registry: &mut Registry, seconds: f64, host: &mut H) -> bool {
+    pub fn tick<H: Host>(&mut self, registry: &mut Registry, seconds: f64, host: &mut H) -> bool
+        ensures handled { result ≡ true → self.new.received ≡ [] }
+        ensures refused { result ≡ false → self.new ≡ self.old }
+    {
         if !(seconds >= 0.0 && seconds < f64::INFINITY) {
             return false;
         }
@@ -208,7 +215,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// server's, for one that was published already, and if packets wait for a tick, since a server that publishes its
     /// frames has none: they have to go to `receive_now`.
     #[partial]
-    pub fn publish_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, host: &mut H) {
+    pub fn publish_frame<H: Host>(&mut self, registry: &mut Registry, frame: u32, host: &mut H)
+        ensures { self.new.received ≡ [] }
+    {
         assert!(self.received.is_empty(), "no packets wait for a tick");
         self.skip_to(registry, frame);
         self.publish_changes(registry, host);
@@ -217,7 +226,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     #[partial]
-    fn complete_frames<H: Host>(&mut self, registry: &mut Registry, batch: FrameBatch, host: &mut H) {
+    fn complete_frames<H: Host>(&mut self, registry: &mut Registry, batch: FrameBatch, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         self.remove_clients_behind(host);
         self.flush_all(registry, host);
         host.frames_completed(registry, batch);
@@ -226,7 +237,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Sets the clock and sends nothing, for playing back a recording. Panics for frame 0, and for one from before the
     /// server's: clients take what comes with an older frame for stale.
     #[partial]
-    pub fn skip_to(&mut self, registry: &mut Registry, frame: u32) {
+    pub fn skip_to(&mut self, registry: &mut Registry, frame: u32)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         assert!(frame != 0);
         assert!(self.timeline.frame() <= frame, "the server's frame never goes back");
         self.timeline.skip_to(frame);
@@ -239,7 +252,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Takes the whole frames out of the time that has passed. More than the limit are lost.
-    fn take_due_frames(&mut self) -> u32 {
+    fn take_due_frames(&mut self) -> u32
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let due = self.timeline.take_due(self.schema.seconds_per_frame(), self.options.max_steps_per_tick);
         if due.dropped > 0 {
             self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(due.dropped);
@@ -249,7 +264,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     #[partial]
-    fn apply_inputs(&mut self, registry: &mut Registry) {
+    fn apply_inputs(&mut self, registry: &mut Registry)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if self.schema.input().is_none() {
             return;
         }
@@ -269,7 +286,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
 
     /// Finds out what the last frame changed, and marks it as unsent for each client.
     #[partial]
-    fn publish_changes<H: Host>(&mut self, registry: &mut Registry, host: &mut H) {
+    fn publish_changes<H: Host>(&mut self, registry: &mut Registry, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         self.timeline.publish();
         self.note_changes(registry);
         self.trace_frame(registry);
@@ -314,6 +333,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             → specs.HeardDirty registry.old watched.id (specs.sends watched.sync_slots (specs.archetypes_of self.new.world.slots.slots))
                 self.new.world.slots.by_entity_index self.old.subscribers self.new.subscribers
         }
+        ensures waiting { self.new.received ≡ self.old.received }
     {
         self.destroyed.clear();
         self.changed.clear();
@@ -340,6 +360,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             specs.Released self.old.arrivals.gone self.old.arrivals.marked self.new.world.slots
               (length self.old.arrivals.gone)
         }
+        ensures waiting { self.new.received ≡ self.old.received }
     {
         for i in 0..self.arrivals.gone.len() {
             let Some(&gone) = self.arrivals.gone.get(i) else {
@@ -387,6 +408,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
             → specs.replica self.new.world.slots.slots self.new.world.slots.by_entity_index other
               ≡ specs.replica self.old.world.slots.slots self.old.world.slots.by_entity_index other
         }
+        ensures waiting { self.new.received ≡ self.old.received }
     {
         let Some((slot, entity)) = self.world.slots.remove_index(entity_index) else {
             return;
@@ -396,7 +418,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Connects a client that needs no handshake, with its id as its peer. False if it is there already.
-    pub fn add_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool {
+    pub fn add_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         self.connect(client as PeerId, client, true, host)
     }
 
@@ -418,7 +442,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         self.clients.local()
     }
 
-    pub(crate) fn connect<H: Host>(&mut self, peer: PeerId, id: ClientId, ready: bool, host: &mut H) -> bool {
+    pub(crate) fn connect<H: Host>(&mut self, peer: PeerId, id: ClientId, ready: bool, host: &mut H) -> bool
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if id == NO_CLIENT || self.clients.place_of(id).is_some() || self.clients.place_of_peer(peer).is_some() {
             return false;
         }
@@ -448,7 +474,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// False if there is no such client.
-    pub fn remove_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool {
+    pub fn remove_client<H: Host>(&mut self, client: ClientId, host: &mut H) -> bool
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let Some(place) = self.clients.place_of(client) else {
             return false;
         };
@@ -490,7 +518,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         self.clients.get(self.clients.place_of(client)?)?.replication.as_ref()
     }
 
-    pub(crate) fn client_mut(&mut self, client: ClientId) -> Option<&mut Client<C>> {
+    pub(crate) fn client_mut(&mut self, client: ClientId) -> Option<&mut Client<C>>
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let place = self.clients.place_of(client)?;
         self.clients.get_mut(place)
     }
@@ -515,7 +545,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Sets what the local client does in the next frame. False if there is no local client, or no input component.
     /// Panics if the input hasn't the size of the input component.
     #[partial]
-    pub fn set_local_input(&mut self, input: &[u32]) -> bool {
+    pub fn set_local_input(&mut self, input: &[u32]) -> bool
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         match self.clients.local_inputs() {
             Some(inputs) => {
                 inputs.set_local(self.timeline.next_frame(), input);

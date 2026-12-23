@@ -22,7 +22,9 @@ use crate::replication::Replication;
 use crate::server::Server;
 
 impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
-    pub(crate) fn trace_connection(&mut self, kind: EventKind, client: ClientId) {
+    pub(crate) fn trace_connection(&mut self, kind: EventKind, client: ClientId)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if T::ENABLED && self.tracer.wants(kind, client) {
             self.tracer.trace(&Event::new(kind, Role::Server, client, self.frame()));
         }
@@ -31,7 +33,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     /// Records the components of every replicated entity as they are now. `tick` does this for each frame. Panics if the
     /// registry isn't the one that the schema was made for.
     #[partial]
-    pub fn trace_frame(&mut self, registry: &Registry) {
+    pub fn trace_frame(&mut self, registry: &Registry)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if !T::ENABLED
             || !self.tracer.wants(EventKind::FrameComponent, NO_CLIENT)
             || !self.tracer.wants_frame_data()
@@ -67,7 +71,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     #[partial]
-    pub(crate) fn trace_cue_emitted(&mut self, slot: u32, index: usize) {
+    pub(crate) fn trace_cue_emitted(&mut self, slot: u32, index: usize)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if !T::ENABLED || !self.tracer.wants(EventKind::CueEmitted, NO_CLIENT) {
             return;
         }
@@ -91,7 +97,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
 
     /// Records the bits of the cue's value, which `cue_value` has.
     #[partial]
-    pub(crate) fn trace_cue_payload(&mut self, client: ClientId, slot: u32, index: usize) {
+    pub(crate) fn trace_cue_payload(&mut self, client: ClientId, slot: u32, index: usize)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if !T::ENABLED || !self.tracer.wants(EventKind::SerializationPayload, client) {
             return;
         }
@@ -119,7 +127,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
 
     /// Records the input that the entity was given in this frame, and whether it was an old one or none.
     #[partial]
-    pub(crate) fn trace_input(&mut self, registry: &Registry, entity: Entity, owner: ClientId) {
+    pub(crate) fn trace_input(&mut self, registry: &Registry, entity: Entity, owner: ClientId)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if !T::ENABLED {
             return;
         }
@@ -161,7 +171,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     /// Logs a packet that is about to be processed, unless its header is malformed.
-    pub(crate) fn log_received(&mut self, client: ClientId, message: Message, packet: &BitBuffer) {
+    pub(crate) fn log_received(&mut self, client: ClientId, message: Message, packet: &BitBuffer)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if !T::ENABLED || !self.tracer.wants(EventKind::PacketLog, client) {
             return;
         }
@@ -170,7 +182,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    pub(crate) fn log_pong(&mut self, peer: PeerId, id: ClientId, pong: Pong) {
+    pub(crate) fn log_pong(&mut self, peer: PeerId, id: ClientId, pong: Pong)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         if T::ENABLED && self.tracer.wants(EventKind::PacketLog, id) {
             let text = format!(
                 "direction=out,message=server_pong,client={id},peer={},sequence={},server_receive_frame={},server_frame={}",
@@ -180,7 +194,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         }
     }
 
-    fn log_packet(&mut self, client: ClientId, text: &str) {
+    fn log_packet(&mut self, client: ClientId, text: &str)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let event = Event::new(EventKind::PacketLog, Role::Server, client, self.frame());
         self.tracer.trace(&Event { text: text.as_bytes(), ..event });
     }

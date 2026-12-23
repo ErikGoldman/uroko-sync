@@ -341,6 +341,15 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   acknowledge a `TakenIn`, which only `Client::take_records` makes, once it has taken in every record of the update.
   Each frame that is published is later than the last one (`Timeline::publish`), and what a flush sends is of the last
   one published. It can't be proved that the link delivers an acknowledgement before its packet's id is used again.
+- **A client that comes late doesn't start behind** (`StartsAsJoined` in `client/specs/State.antt`, `Client::start_at`).
+  One that the server added is ready and predicts from the very frame that it was told. One that asks has a clock that
+  stands still until its first update, and then predicts from that update's frame plus the prediction lead, whatever the
+  frame. What the clock estimates of the server's time between frames is in floats, and only tested.
+- **No packet is left waiting** (`Server::tick`, `receive_now`, `publish_frame`). `receive_at_tick` adds a packet to the
+  end of those that wait, nothing else in a tick adds or drops one, and after a tick that didn't refuse its time none
+  waits. A new server has none, and neither `receive_now` nor `publish_frame` leaves one, so a program that uses only
+  these can't make `publish_frame` panic for that. That the tick gives each to `receive_now` before it empties the list
+  is the loop in `process_queued`, not a theorem.
 - **A client is flushed at most once in a frame** (`Replication::begin_flush`, `Flush::run`). An acknowledgement names
   only the frame, so that of one state of an entity would count for another that was sent in the same frame. A flush may
   only begin for a later frame than the client's last one, and nothing else sets which that was, as the field is

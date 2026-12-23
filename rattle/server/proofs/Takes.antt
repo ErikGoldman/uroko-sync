@@ -164,7 +164,7 @@ server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved generics known =
        let apart : index ≡ it.0.index → ⊥ = λ same. unmarked i it at (sym same) in
        grind (stop.others index (λ same. apart (grind (same, known.index.ensures.value))),
          inv.4 k index below found unmarked),
-     grind (stop.keeps.3, inv.5))
+     grind (stop.keeps.3, inv.5), stop.waiting ∙ inv.6)
 
 pub server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
@@ -192,13 +192,13 @@ server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 generics known =
               ≡ replica now.world.slots.slots now.world.slots.by_entity_index other)
         × (mid.changed ≡ now.changed)
         × (replica mid.world.slots.slots mid.world.slots.by_entity_index it.0.index ≡ Some (slot, it.0))
-        × (mid.subscribers ≡ now.subscribers) =
+        × (mid.subscribers ≡ now.subscribers) × (mid.received ≡ now.received) =
       elim known.match-of_entity.branch [
         | inl way ↦
             let found = known.of_entity.ensures.found way.in-Some-of_entity.field-0 way.in-Some-of_entity.is in
             (grind (way.self-is, inv.0), grind (way.self-is, inv.1), grind (way.self-is, inv.2),
              λ other apart. grind (way.self-is), grind (way.self-is),
-             grind (way.self-is, way.slot-is, found), grind (way.self-is))
+             grind (way.self-is, way.slot-is, found), grind (way.self-is), grind (way.self-is))
         | inr way ↦
             let stopped = way.borrow-stop_replicating-in-None.new in
             let stop = way.stop_replicating-in-None.ensures in
@@ -217,7 +217,7 @@ server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 generics known =
              grind (way.self-is, stop.keeps.0, inv.1), grind (way.self-is, stop.keeps.1, inv.2),
              λ other apart. grind (added_others other apart, stop.others other (λ same. apart (grind (same, index_is)))),
              grind (way.self-is, stop.keeps.2),
-             grind (way.self-is, way.slot-is, adding.replica), grind (way.self-is, stop.keeps.3))
+             grind (way.self-is, way.slot-is, adding.replica), grind (way.self-is, stop.keeps.3), grind (way.self-is, stop.waiting))
       ] in
     let old_listed = mid.changed.listed in
     let listed_is = known.add.ensures.value in
@@ -234,7 +234,7 @@ server-impl-Server-C-Q-T-take_arrivals-loop-i-2-preserved-2 generics known =
      λ k index below found unmarked.
        let apart : index ≡ it.0.index → ⊥ = λ same. unmarked i it at (sym same) in
        grind (facts.3 index apart, inv.4 k index below found unmarked),
-     grind (facts.6, inv.5))
+     grind (facts.6, inv.5), facts.7 ∙ inv.6)
 
 -- A slot that is in the changed list that every subscriber noted is heard of as changed by every subscriber.
 pub heard_if_listed : (old new : Subscribers) (destroyed : List Destroyed) (changed : List ℕ) (slot : ℕ)

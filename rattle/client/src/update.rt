@@ -114,9 +114,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
         if let Some(inputs) = &mut self.inputs {
             inputs.retire(header.frame);
         }
-        if self.clock.bootstrap(header.frame, true, false) {
-            self.record_inputs_through(registry, self.clock.predicted_frame());
-        }
+        self.start_at(registry, header.frame);
         self.packet_loss.record(header.packet_id);
         self.adjust_clock(registry, header.frame, times);
         Ok(())

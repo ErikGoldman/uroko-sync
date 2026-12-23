@@ -66,7 +66,9 @@ pub(crate) struct ReceiveTimes {
 }
 
 impl Session {
-    pub fn new(link: Link) -> Session {
+    pub fn new(link: Link) -> Session
+        ensures { result.link ≡ link }
+    {
         Session {
             link,
             received: Vec::new(),

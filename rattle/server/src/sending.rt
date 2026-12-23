@@ -37,7 +37,9 @@ fn stats_of(budget: &mut Budget) -> BandwidthStats {
 
 impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     #[partial]
-    pub(crate) fn flush_all<H: Host>(&mut self, registry: &Registry, host: &mut H) {
+    pub(crate) fn flush_all<H: Host>(&mut self, registry: &Registry, host: &mut H)
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         for i in 0..self.clients.len() {
             if self.clients.flushes_itself(i) {
                 self.begin_budget(i);
@@ -48,14 +50,18 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
 
     /// Adds a tick's worth to the client's budget, and returns what there is then. For a client that shares its budget
     /// with another server's, the caller does this once for both, and then flushes each. 0 if there is no such client.
-    pub fn begin_bandwidth_tick(&mut self, client: ClientId) -> usize {
+    pub fn begin_bandwidth_tick(&mut self, client: ClientId) -> usize
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         match self.clients.place_of(client) {
             Some(place) => self.begin_budget(place),
             None => 0,
         }
     }
 
-    fn begin_budget(&mut self, place: usize) -> usize {
+    fn begin_budget(&mut self, place: usize) -> usize
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let Some(Client { replication: Some(replication), .. }) = self.clients.get(place) else {
             return 0;
         };
@@ -75,7 +81,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         client: ClientId,
         allowance: usize,
         host: &mut H,
-    ) -> Flushed {
+    ) -> Flushed
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         match self.clients.place_of(client) {
             Some(place) => self.flush_at(registry, place, allowance, host),
             None => Flushed::default(),
@@ -83,7 +91,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
     }
 
     #[partial]
-    fn flush_at<H: Host>(&mut self, registry: &Registry, place: usize, allowance: usize, host: &mut H) -> Flushed {
+    fn flush_at<H: Host>(&mut self, registry: &Registry, place: usize, allowance: usize, host: &mut H) -> Flushed
+        ensures waiting { self.new.received ≡ self.old.received }
+    {
         let client_count = self.clients.len();
         let Some(client) = self.clients.get_mut(place) else {
             return Flushed::default();

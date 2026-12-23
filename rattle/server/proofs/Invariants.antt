@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, []
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.contracts use inputs-Inputs-invariant-as-written
@@ -18,6 +18,13 @@ from Rattle.server.crate.given use replication-impl-Entities-grow-given, replica
     changes-each_changed-given, changes-impl-Watch-count_changes-given, changes-impl-Watched-send_in-given,
     changes-impl-Watch-new-given, changes-impl-Arrivals-collect-given, slots-impl-Slots-add-given,
     server-impl-Server-C-Q-T-take_arrivals-given,
+    connection-impl-Server-C-Q-T-resend_connect_responses-given,
+    connection-impl-Server-C-Q-T-remove_clients-given,
+    cues-impl-Server-C-Q-T-publish_cue-given,
+    sending-impl-Server-C-Q-T-flush_all-given,
+    server-impl-Server-C-Q-T-apply_inputs-given,
+    server-impl-Server-C-Q-T-publish_changes-given,
+    server-impl-Server-C-Q-T-tick-given,
     packets-impl-SentPackets-forget_oldest_taken-given, keep-move_kept_to_front-given,
     subscribers-impl-Changes-note-given, subscribers-impl-Subscribers-note-given, inputs-impl-Inputs-C-read_run-given,
     world-impl-World-quantize-given
@@ -241,14 +248,16 @@ server-impl-Server-C-Q-T-take_arrivals generics = record {
   loop-i = λ now. Announced now.args.self.old.world.slots now.self.old.world.slots now.self.old.destroyed
     × (now.self.old.arrivals ≡ now.args.self.old.arrivals) × (now.self.old.schema ≡ now.args.self.old.schema)
     × Released now.args.self.old.arrivals.gone now.args.self.old.arrivals.marked now.self.old.world.slots now.i
-    × (now.self.old.subscribers ≡ now.args.self.old.subscribers);
+    × (now.self.old.subscribers ≡ now.args.self.old.subscribers)
+    × (now.self.old.received ≡ now.args.self.old.received);
   loop-i-2 = λ now. Announced now.args.self.old.world.slots now.self.old.world.slots now.self.old.destroyed
     × (now.self.old.arrivals ≡ now.args.self.old.arrivals) × (now.self.old.schema ≡ now.args.self.old.schema)
     × ArrivedUpTo now.args.self.old.arrivals.marked now.args.self.old.schema.archetypes now.self.old.world.slots
         now.self.old.changed.listed now.i
     × Released now.args.self.old.arrivals.gone now.args.self.old.arrivals.marked now.self.old.world.slots
         (length now.args.self.old.arrivals.gone)
-    × (now.self.old.subscribers ≡ now.args.self.old.subscribers);
+    × (now.self.old.subscribers ≡ now.args.self.old.subscribers)
+    × (now.self.old.received ≡ now.args.self.old.received);
 }
 
 abbrev pub packets-impl-SentPackets-forget_oldest_taken {𝓁} : packets-impl-SentPackets-forget_oldest_taken-given {𝓁, _}
@@ -438,4 +447,89 @@ clients-impl-Clients-C-mark_dirty generics = record {
 abbrev pub tracked-impl-Tracked-place_of {𝓁} : tracked-impl-Tracked-place_of-given {𝓁, _}
 tracked-impl-Tracked-place_of = record {
   loop-i = λ now. (place : ℕ) (sent : _) → place < now.i → get_elem? now.self.now.sent place ≡ Some sent → sent.frame ≡ now.frame → ⊥;
+}
+
+-- Packets that wait for a tick stay as they are.
+abbrev pub connection-impl-Server-C-Q-T-resend_connect_responses {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → connection-impl-Server-C-Q-T-resend_connect_responses-given {𝓁, _} generics
+connection-impl-Server-C-Q-T-resend_connect_responses generics = record {
+  loop-place = λ now. now.self.old.received ≡ now.args.self.old.received;
+}
+
+abbrev pub connection-impl-Server-C-Q-T-remove_clients {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → connection-impl-Server-C-Q-T-remove_clients-given {𝓁, _} generics
+connection-impl-Server-C-Q-T-remove_clients generics = record {
+  loop-self = λ now. now.self.old.received ≡ now.args.self.old.received;
+}
+
+abbrev pub cues-impl-Server-C-Q-T-publish_cue {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → cues-impl-Server-C-Q-T-publish_cue-given {𝓁, _} generics
+cues-impl-Server-C-Q-T-publish_cue generics = record {
+  loop-i = λ now. now.self.old.received ≡ now.args.self.old.received;
+}
+
+abbrev pub sending-impl-Server-C-Q-T-flush_all {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → sending-impl-Server-C-Q-T-flush_all-given {𝓁, _} generics
+sending-impl-Server-C-Q-T-flush_all generics = record {
+  loop-i = λ now. now.self.old.received ≡ now.args.self.old.received;
+}
+
+abbrev pub server-impl-Server-C-Q-T-apply_inputs {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → server-impl-Server-C-Q-T-apply_inputs-given {𝓁, _} generics
+server-impl-Server-C-Q-T-apply_inputs generics = record {
+  loop-position = λ now. now.self.old.received ≡ now.args.self.old.received;
+}
+
+abbrev pub server-impl-Server-C-Q-T-publish_changes {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → server-impl-Server-C-Q-T-publish_changes-given {𝓁, _} generics
+server-impl-Server-C-Q-T-publish_changes generics = record {
+  loop-i = λ now. now.self.old.received ≡ now.args.self.old.received;
+}
+
+abbrev pub server-impl-Server-C-Q-T-tick {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-binary_heap-BinaryHeap-read : collections-binary_heap-BinaryHeap-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄
+    ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄ ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄
+    ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → (generics : _) → server-impl-Server-C-Q-T-tick-given {𝓁, _} generics
+server-impl-Server-C-Q-T-tick generics = record {
+  loop-self = λ now. now.self.old.received ≡ [];
 }

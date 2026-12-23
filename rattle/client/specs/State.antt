@@ -21,6 +21,7 @@ from Rattle.cue.types use codec-Played as Played
 from RattleIeee.Float use Float
 pub from Rattle.client.types use replica-Replica as Replica
 from Rattle.client.types use
+    options-Joining as Joining, Added, Asks,
     options-RollbackScope as RollbackScope, prediction-Corrected as Corrected, All, Affected,
     host-Connection as Connection, link-Link as Link, entities-Entities as Entities, names-Identity as Identity,
     names-LocalSlot as LocalSlot, names-Names as Names, names-ReceivedReferences as ReceivedReferences, names-Wire
@@ -33,6 +34,7 @@ pub from Rattle.component.specs use Entity
 from Rattle.component.specs use EntityReference, network_id, row, wire_id_of
 from Rattle.component.types use codec-Frames as Frames, frame-FrameData as FrameData, frame-FrameView as FrameView
 from Rattle.std.specs.Collections.Hashed use Map, lookup
+from Rattle.clock.types use client-ClientClock as ClientClock
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
@@ -763,3 +765,11 @@ IsAccepted connection = (connection ≡ Accepted) ⊎ (connection ≡ Ready)
 
 abbrev pub IsReadyAs : ℕ → Link → Type 0
 IsReadyAs client link = (link.connection ≡ Ready) × (link.client ≡ client)
+
+-- A client that the server added is ready, and starts at the frame that it was told, not at 0. One that asks waits, and
+-- its clock stands still until an update says where the server is.
+abbrev pub StartsAsJoined : Joining → Link → ClientClock → Type 0
+StartsAsJoined joining link clock = elim joining [
+  | Added client server_frame ↦ IsReadyAs client link × (clock.bootstrapped ≡ true) × (clock.predicted.frame ≡ server_frame)
+  | Asks _ ↦ (link.connection ≡ Connecting) × (clock.bootstrapped ≡ false)
+  ]

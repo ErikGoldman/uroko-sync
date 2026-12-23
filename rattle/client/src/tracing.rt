@@ -396,6 +396,7 @@ impl<C: Components, Q: PlayCues, T: Tracer> Client<C, Q, T> {
     #[partial]
     pub(crate) fn trace_input(&mut self, registry: &Registry, frame: u32)
         ensures received { specs.SameReceived self.old.entities self.new.entities }
+        ensures clock { self.new.clock ≡ self.old.clock }
     {
         if !self.wants(EventKind::FrameComponent) || !self.tracer.wants_frame_data() || self.id() == NO_CLIENT {
             return;
