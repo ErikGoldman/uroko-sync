@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "decode",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@uroko//bit_buffer",
+    ],
+)

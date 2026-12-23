@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{
     Archetype, Audience, Entry, FrameData, NetworkOwner, NoReferences, OwnerCodec, References, Replicate,
     ReplicateTag,

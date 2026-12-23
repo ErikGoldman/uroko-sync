@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{Archetype, Components, FrameData, Frames, FrameView, References};
 use wire::{bits_for, read_flag, read_number};
 

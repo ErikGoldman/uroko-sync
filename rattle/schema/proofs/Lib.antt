@@ -1,10 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub mod Beside
 pub mod Guarded
 pub mod InputRing
-pub mod Tagging
 pub mod Tags
 pub from Guarded use guarded-set_tag-returns-clause-beside, guarded-set_tag-returns-clause-sets
 pub from Tags use

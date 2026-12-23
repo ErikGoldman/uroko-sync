@@ -2,7 +2,7 @@
 //! are in tests/record, since the prover can't follow them yet.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::ArchetypeId;
 use wire::NetworkIdWidth;
 

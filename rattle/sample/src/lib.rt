@@ -3,7 +3,7 @@
 #![targets("x86_64-linux")]
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{
     ArchetypeId, Audience, Entry, EntityReference, Frames, Interpolation, NetworkOwner, References, Replicate,
     ReplicateTag, SyncCodec, read_reference, write_reference,

@@ -2,7 +2,7 @@
 //! compiled.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{ArchetypeId, ClientId, Components, NO_CLIENT, NetworkId};
 use cue::{Cues, PlayCues};
 use registry::Registry;

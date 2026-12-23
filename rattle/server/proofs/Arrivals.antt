@@ -7,7 +7,8 @@ from RattleGenerated.Prelude use List, ℕ, ◌<◌, ◌≡◌, ◌∷◌
 from Prim.Native.Nat use suc
 from Rattle.server.crate.needs use changes-impl-Arrivals-collect-loop-position-init-goal,
     changes-impl-Arrivals-collect-returns-clause-gone-goal, changes-impl-Arrivals-collect-loop-position-preserved-goal,
-    changes-impl-Arrivals-collect-returns-clause-marked-goal
+    changes-impl-Arrivals-collect-returns-clause-marked-goal,
+    changes-impl-Arrivals-collect-entity_at-entity-requires-goal
 from Rattle.server.crate.proofs.Counting use latest_found, some_of
 from Rattle.storage.specs.Sets use latest_in
 from RattleGenerated.Prelude use Bool, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ◌++◌
@@ -15,8 +16,10 @@ from RattleGenerated.Prelude use Bool, None, Option, Some, [], cond, false, inl,
 from Rattle.server.specs use Distinct, Entity, Holds, marked_indices
 from Rattle.core.specs.Lemmas.Auto use with_elements
 from native.List use get_elem?
+from Rattle.storage.specs.Lists use IsIn
+from std.Path use subst
 from Rattle.component.types use builtin-Replicated as Replicated
-from Rattle.server.crate.proofs.Lists use at_pushed, below_or_at, distinct_after_push, found_inside, kept_by_append,
+from Rattle.server.crate.proofs.Lists use at_pushed, below_or_at, distinct_after_push, found_inside, is_in, kept_by_append,
     map_append, none_twice_distinct, pushed_at_end, some_of_mapped
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
@@ -166,3 +169,13 @@ changes-impl-Arrivals-collect-returns-clause-marked generics known = λ set at p
       (omega (inside, known.loop-position-test.is, known.len-2.ensures.value)) found (grind (chosen, same_set)) entity
       same_index replicated has in
     grind (held, known.end-self)
+
+pub changes-impl-Arrivals-collect-entity_at-entity-requires {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-BitBuffer-read : BitBuffer-read-Hidden {𝓁}⦄
+    ⦃the-key-Key-read : key-Key-read-Hidden {𝓁}⦄ ⦃the-key-SingletonKey-read : key-SingletonKey-read-Hidden {𝓁}⦄
+    ⦃the-registry-Registry-read : registry-Registry-read-Hidden {𝓁}⦄
+    → changes-impl-Arrivals-collect-entity_at-entity-requires-goal {𝓁}
+changes-impl-Arrivals-collect-entity_at-entity-requires generics known =
+    known.entities_with-entities.ensures.alive known.element-members.value
+      (subst (λ list. IsIn known.element-members.value list) known.members-members.ensures.value
+        (is_in known.members-members.result.now known.loop-position.position known.element-members.value known.element-members.is))

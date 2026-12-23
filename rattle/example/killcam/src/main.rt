@@ -12,7 +12,7 @@ use std::num::casts::FloatCast;
 use bandwidth::{BandwidthOptions, Flushed, Share, SharedBudget, Sharing};
 use bit_buffer::BitBuffer;
 use client::{Client, ClientOptions, Mode};
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{ArchetypeId, ClientId, Components, Entry, Frames, NetworkOwner, References, Replicate, SyncCodec};
 use cue::Cues;
 use link::{LinkSettings, SimulatedLink};

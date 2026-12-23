@@ -5,7 +5,7 @@ mod Cues ⦃this_target : ThisTarget⦄ where
 
 use Rattle.replay.crate.needs as needs
 from RattleGenerated.Prelude use Bool, List, Ok, true, [], ◌++◌, ◌<◌, ◌∷◌, ◌^◌, ◌≡◌, refl
-from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.decode.specs.Lemmas.Reading use same_ok
 from Rattle.component.specs use f32_of_bits, f32_to_bits
 from Rattle.component.specs.Words use f32_back
 from Rattle.replay.specs use CueFits, cue_bits

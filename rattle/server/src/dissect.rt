@@ -1,7 +1,7 @@
 //! Finds out what each bit of a finished update is for, by reading it back. Writing one needn't know of tracing then.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{Archetype, Components, EntityReference, FrameView, Frames, NetworkId, References};
 use cue::Cues;
 use registry::Registry;

@@ -7,7 +7,7 @@ bazel_dep(name = "rattle")
 bazel_dep(name = "uroko")
 git_override(
     module_name = "uroko",
-    commit = "8991177c301f3b74355e0c81180fdb66f11ee6f9",
+    commit = "ed91db0112188576b9ed0b8666fc11d8a971c573",
     remote = "https://github.com/ErikGoldman/Uroko.git",
     strip_prefix = "rattle",
 )

@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 use wire::{read_flag, write_flag};

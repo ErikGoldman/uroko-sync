@@ -8,7 +8,7 @@ from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use Bool, List, Ok, Option, Result, Some, [], drop, inl, inr, length, None, refl, ℕ, ◌%◌,
     ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.codec.types use error-DecodeError as DecodeError
+from Rattle.decode.types use DecodeError
 from Rattle.component.specs use Each
 from Rattle.component.types use
     archetype-Archetype as Archetype, archetype-ArchetypeComponent as ArchetypeComponent,

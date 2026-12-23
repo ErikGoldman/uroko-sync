@@ -5,7 +5,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Codec ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use Bool, Err, List, Ok, Option, Result, Some, inl, inr, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from Rattle.codec.specs use IfSome
+from Rattle.decode.specs use IfSome
 from Rattle.component.specs use IfOk
 from Rattle.example.specs use change, position_bits
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden

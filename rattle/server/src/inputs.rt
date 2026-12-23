@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{Capacity, Components, Frames, NoReferences};
 use schema::{Input, InputRing};
 use wire::{INPUT_COUNT_BITS, read_flag, read_number};

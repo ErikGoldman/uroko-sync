@@ -11,6 +11,7 @@ from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.registry.contracts use key-Key-read-Hidden, key-SingletonKey-read-Hidden, registry-Registry-read-Hidden
 from Rattle.server.crate.proofs.Frames use some_same
+from Rattle.server.crate.proofs.Lists use is_in
 from Rattle.server.crate.proofs.Unsent use at_frame, one_stays, stays_and_stays
 from Rattle.server.crate.proofs.Queued use one_queued
 from Rattle.server.specs use AreRecorded, EachQueued, AllBefore, IsHeldBack, IsUnsent, OffersUpTo, is_referred_to, RankedByWaits, Waited, place_in, places_in, wait_compared
@@ -27,11 +28,6 @@ from native.Nat use mod-eq_of_lt
 from std.List use Mem, Perm, eq-or-mem_of_mem-cons, mem-map
 from std.Logic use ∥∥₁_elim
 from std.Path use ap, subst, sym, ◌∙◌
-
-is_in : (list : List ℕ) (place slot : ℕ) → get_elem? list place ≡ Some slot → IsIn slot list
-is_in [] _ _ found = absurd (grind only found)
-is_in (first ∷ _) zero slot found = inl (some_same (sym found))
-is_in (_ ∷ rest) (suc place) slot found = inr (is_in rest place slot found)
 
 placed : (list : List ℕ) (slot : ℕ) → IsIn slot list → is_some (place_of list slot) ≡ true
 placed [] _ there = absurd there

@@ -1,0 +1,26 @@
+-- What proofs of readers need to say what was read.
+
+mod Reading where
+
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, length, refl, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≡◌
+from Rattle.bit_buffer.specs use Buffer, Read, number, slice
+from Rattle.bit_buffer.specs.Lemmas.Views use length-slice, number-lt
+from Rattle.bit_buffer.types use error-BitBufferError as BitBufferError
+from std.Path use subst, sym, ◌∙◌
+
+pub same_ok : {A E : Type 0} {result : Result A E} (one other : A) → result ≡ Ok one → result ≡ Ok other → one ≡ other
+same_ok one other is is' = grind only (is, is')
+
+pub never_both : {A E : Type 0} {result : Result A E} (value : A) (error : E) → result ≡ Ok value → result ≡ Err error → ⊥
+never_both value error is is' = grind only (is, is')
+
+-- A number that was read from so many bits fits in them.
+pub number_fits : (count value : ℕ) (old new : Buffer) (result : Result ℕ BitBufferError)
+    → Read count old new result (λ value bits. value ≡ number bits) → result ≡ Ok value → value < 2 ^ count
+number_fits count value old new (Err _) _ is_ok = absurd (grind only is_ok)
+number_fits count value old new (Ok read) (inside, _, gives) is_ok =
+    let bits = slice old.cursor (old.cursor + count) old.bits in
+    let size : length bits ≡ count =
+      length-slice old.cursor (old.cursor + count) old.bits (omega) inside ∙ omega in
+    subst (λ it. it < 2 ^ count) (sym gives ∙ same_ok read value refl is_ok)
+      (subst (λ n. number bits < 2 ^ n) size (number-lt bits))

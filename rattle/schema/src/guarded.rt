@@ -7,7 +7,7 @@ use storage::{Entity, SparseSet};
 
 ghost { from Rattle.component.specs use test_bit };
 ghost { from Rattle.component.types use archetype-ReplicateTag as ReplicateTag };
-ghost { from Rattle.registry.specs use Destroys, IsComponent, IsUser, UsersKept, alive, contains, members_at };
+ghost { from Rattle.registry.specs use AreLive, Destroys, IsComponent, IsUser, UsersKept, alive, contains, members_at };
 ghost { from native.List use get_elem? };
 ghost { from Rattle.storage.types use entity-Entity as EntityModel };
 
@@ -31,6 +31,7 @@ pub fn has(registry: &Registry, id: Entity, entity: Entity) -> bool
 #[partial]
 pub fn entities_with(registry: &Registry, id: Entity) -> &SparseSet
     ensures { Some result.now ≡ members_at registry.now id }
+    ensures alive { AreLive registry.now.entities.entities result.now.members }
 {
     check(registry, id);
     registry.entities_with(id)
@@ -38,7 +39,9 @@ pub fn entities_with(registry: &Registry, id: Entity) -> &SparseSet
 
 /// The entity at this position among those that have the schema's component, unless there are fewer.
 #[partial]
-pub fn member_at(registry: &Registry, id: Entity, position: usize) -> Option<Entity> {
+pub fn member_at(registry: &Registry, id: Entity, position: usize) -> Option<Entity>
+    ensures alive { (entity : EntityModel) → result ≡ Some entity → alive registry.now entity ≡ true }
+{
     check(registry, id);
     if position < registry.entities_with(id).len() { Some(registry.member_entity(id, position)) } else { None }
 }
@@ -88,7 +91,6 @@ pub fn set_tag(registry: &mut Registry, tag: Entity, entity: Entity, is_on: bool
     }
 {
     assert!(registry.is_tag(tag), "the registry isn't the one that the schema was made for");
-    registry.show_valid();
     if is_on {
         registry.add_tag(tag, entity);
     } else {

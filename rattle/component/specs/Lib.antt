@@ -23,7 +23,7 @@ pub from Samples use *
 pub from Words use *
 pub from Rattle.bit_buffer.specs use f32_of_bits, f32_to_bits, signed, unsigned
 pub from Rattle.core.specs.Numbers.Int use Fits
-pub from Rattle.codec.specs use IfSome, mapped, now_of
+pub from Rattle.decode.specs use IfSome, mapped, now_of
 pub from Rattle.storage.types use entity-Entity as Entity
 pub from Rattle.wire.specs use Buffer, ReadsBack, append
 pub from Rattle.storage.specs.Lists use is_some, updated

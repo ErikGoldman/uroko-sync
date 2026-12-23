@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use bit_buffer::BitBuffer;
 use client::{Client, ClientOptions, Mode, NewEntity};
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{ArchetypeId, ClientId, Entry, Frames, NetworkOwner, OwnerCodec, References, Replicate, SyncCodec};
 use cue::{CueCodec, CueQueue, CueValue, Played};
 use link::{LinkSettings, SimulatedLink};
@@ -380,9 +380,7 @@ fn walk_all(registry: &mut Registry, keys: &Keys, frame: u32) {
     let walks = registry.read(&keys.walk);
     let mut walkers = Vec::new();
     for place in 0..walks.len() {
-        if let Some(entity) = walks.entity_at(place) {
-            walkers.push((entity, *walks.value_at(place)));
-        }
+        walkers.push((walks.entity_at(place), *walks.value_at(place)));
     }
     for (entity, walk) in walkers {
         walk_one(registry, keys, frame, entity, walk);

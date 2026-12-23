@@ -1,7 +1,7 @@
 //! How the game's components and cues are written, each in a way that shows when the two sides disagree.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{EntityReference, Frames, References, SyncCodec, read_reference, write_reference};
 use cue::{CueCodec, Played};
 use registry::Registry;

@@ -6,7 +6,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "@uroko//bit_buffer",
-        "@uroko//codec",
+        "//decode",
     ],
 )
 

@@ -9,7 +9,7 @@ rattle_library(
         "//wire",
         "@rattle//library/std",
         "@uroko//bit_buffer",
-        "@uroko//codec",
+        "//decode",
         "@uroko//registry",
     ],
 )

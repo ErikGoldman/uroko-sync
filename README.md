@@ -273,8 +273,7 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
     stays or is forgotten (`take_whole`, `take_changes`). A delta whose baseline it lacks is refused and changes nothing.
 
   That the server and the client only ever do these steps, and that an entity is sent at most once in a frame, is by
-  their code and not by a theorem about a whole run. Nor is there one of progress: that a client that hears enough
-  catches up is only tested.
+  their code and not by a theorem about a whole run.
 - **What is shown in the registry.** When the client shows a state, the local entity has just that state's tags and
   components, as the codecs restore them. This is so for each entity at the moment when it is shown, if nobody but the
   client wrote its replicated components since the last one; a cue that is played later in the tick may change them.
@@ -433,8 +432,7 @@ These library crates are proved when they build: `quantize`, `wire`, `component`
   from ends with each of them, once and in order, with the frame, relevance and value that it was recorded with and
   what stands for its owner as the entity. A cue whose owner nothing stands for is left out. Each cue that a
   recorder keeps fits its fields, so playback can read it if its codec can read its value back. That reading the
-  entities' states before the cues leaves the queue alone is tested, not proved, since Uroko's `create` doesn't promise
-  enough (see the suggestions in [`rattle/README.md`](rattle/README.md)).
+  entities' states before the cues leaves the queue alone is tested, not proved.
 - **A recording stays in order** (`Recording`). Its frames are ever later ones, so what a playback takes is of the
   frames it asked for, and it starts at a full frame that is early enough. If a playback is paused for so long that the
   recording has dropped frames it didn't take, it goes on from the next full frame, and is over if there is none.
@@ -476,11 +474,12 @@ behaviour that are deliberate, mostly bugs of the C++ library that the port does
 
 ## Architecture
 
-The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, and on Uroko's `bit_buffer`, `codec`,
-`registry` and `storage` where it needs them.
+The crates are in [`rattle/`](rattle). Each depends only on the ones it lists, on `decode`, and on Uroko's
+`bit_buffer`, `registry` and `storage` where it needs them.
 
 | Crate | What it holds | Depends on |
 |---|---|---|
+| `decode` | `DecodeError`: why a peer's bytes can't be read | — |
 | `quantize` | Numbers in fewer bits: ranged integers and floats, deltas, numbers of two or three widths | `wire` |
 | `wire` | The fields of packets: numbers, flags, messages, headers, network ids, frames | — |
 | `component` | The `SyncCodec` trait, quantized values as words, an entity's frames, archetypes, entity references, `NetworkOwner` | `wire` |
@@ -553,9 +552,11 @@ bazel test //...
 ## Performance
 
 Rattle against the C++ library, both built optimized, on an AMD Ryzen 9 9950X under WSL2. The times are the best of
-three runs of each case, in microseconds; below 1 is faster in Rattle. All 128 cases but `BM_BitBufferAppendBits` are
-faster in Rattle, with a geometric mean of 0.25 measured before the move to the current Uroko; the largest size of each
-kind is shown here, and the bit buffer's rows are measured on the current Uroko. `BM_ServerTickMutatingAckedDelta` is
+three runs of each case, in microseconds; below 1 is faster in Rattle. All 128 cases are as
+fast or faster in Rattle, with a geometric mean of 0.25; the largest size of each kind is shown here. The bit buffer's
+rows are measured on the current Uroko and the others on an earlier one, on which most of the
+server's and client's cases took the same time within the noise. `BM_ServerTickInputUpsert` is 17% slower on the current
+one, about 1 ns for each new member, and `BM_ClientReceiveDestroySnap` 11%. `BM_ServerTickMutatingAckedDelta` is
 one iteration of over a second, most of it page faults, and moved with the machine's state by as much as 2× on both
 sides, so its numbers are the medians of runs that alternated with C++'s.
 
@@ -582,16 +583,13 @@ sides, so its numbers are the medians of runs that alternated with C++'s.
 | `BM_ClientInputRecordAndDrain/64` | 2.19 | 8.20 | 0.27 |
 | `BM_BitBufferUnalignedBytes/16384` | 40 | 166 | 0.24 |
 | `BM_BitBufferUnalignedReadUnsigned/16384` | 20 | 41 | 0.50 |
-| `BM_BitBufferAppendBits/131072` | 4.51 | 0.11 | 42.88 |
+| `BM_BitBufferAppendBits/131072` | 0.09 | 0.11 | 0.75 |
 
 - **Allocations** (`memory_benchmark`): the server makes 15% fewer allocations and allocates 22% fewer bytes; clients
   make 88–94% fewer allocations and allocate 30–45% fewer bytes.
 - **Stress programs**, which play a whole game of server and clients: every packet, byte, misprediction and cue is
   the same as in C++. `prediction_stress` (2048 predicted entities, 1800 ticks) takes 2.3 s against 9.4 s, and
   `ball_stress` 0.36 s against 1.36 s, with a peak resident size of 45 MB against 64 MB.
-- The bit buffer's numbers were taken with a proved aligned copy in Uroko's `BitBuffer` that Uroko doesn't have. On
-  the pinned Uroko, `BM_BitBufferAppendBits/131072` is 4.5 µs against C++'s 0.11; no other case in the table is slower
-  for it.
 
 `rattle/bench` has the C++ benchmarks and stress programs, ported case for case, and scripts that run each next to
 its C++ counterpart, built by `rattle/difftest/cpp/build.sh` with `RelWithDebInfo`. Run them one at a time on an idle

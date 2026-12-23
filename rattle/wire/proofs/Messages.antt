@@ -8,7 +8,7 @@ from RattleGenerated.Prelude use
     Bool, List, Ok, Result, Some, cond, false, inl, inr, length, refl, true, ◌≤◌, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌,
     ◌^◌, ◌≡◌
 from Rattle.bit_buffer.specs use bits_of, low_bits
-from Rattle.codec.specs.Lemmas.Reading use never_both, same_ok
+from Rattle.decode.specs.Lemmas.Reading use never_both, same_ok
 use Rattle.wire.crate.needs as needs
 from Rattle.wire.specs use Buffer, HeaderFits, ReadsBack, TextFits, append, message_number, text as text_bits, unread,
     update_header

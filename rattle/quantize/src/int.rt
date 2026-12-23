@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 
 use crate::bits::{bits_for, read_wide_number, write_wide_number};
 

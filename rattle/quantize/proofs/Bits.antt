@@ -6,7 +6,7 @@ mod Bits ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use log2, suc
 from RattleGenerated.Prelude use Ok, inl, inr, refl, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.decode.specs.Lemmas.Reading use same_ok
 use Rattle.quantize.crate.needs as needs
 from Rattle.quantize.specs use IsWidthOf
 from Rattle.wire.specs.Lemmas.Stream use read_number_unread

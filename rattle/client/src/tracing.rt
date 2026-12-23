@@ -5,7 +5,7 @@ use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{Archetype, Components, FrameView, NO_CLIENT};
 use schema::{Schema, guarded};
 use cue::{Cues, PlayCues};

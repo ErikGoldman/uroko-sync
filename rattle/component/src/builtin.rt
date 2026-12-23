@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use wire::{read_number, write_number};
 
 use crate::{ArchetypeId, ClientId, Frames, References, SyncCodec};

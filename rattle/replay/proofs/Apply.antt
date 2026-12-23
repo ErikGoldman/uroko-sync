@@ -5,7 +5,7 @@ mod Apply ⦃this_target : ThisTarget⦄ where
 
 use Rattle.replay.crate.needs as needs
 from Rattle.component.specs.Lemmas.Kept use others_kept
-from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.decode.specs.Lemmas.Reading use same_ok
 from RattleGenerated.Prelude use None, Some, refl, length, ◌≤◌, ◌<◌, ◌++◌, ◌≡◌, []
 from std.Path use ap, sym, ◌∙◌
 from std.List use append-nil

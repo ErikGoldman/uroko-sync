@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use registry::Registry;
 
 use super::{HEALTH, Health, NO_BASELINE, POINT, POINT_X_ONLY, Point, all_components};

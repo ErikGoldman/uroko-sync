@@ -4,7 +4,7 @@
 //! is read may be anything, so whatever C++ couldn't have written is an error, and never a panic.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::NetworkId;
 use cue::MAX_CUE_BITS;
 use wire::{read_cue_frame, read_flag, read_number, write_cue_frame, write_flag, write_number};

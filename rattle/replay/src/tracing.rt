@@ -2,7 +2,7 @@
 //! read back once it is written, so that writing it needn't know of tracing.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{ArchetypeId, Components};
 use cue::Cues;
 use schema::guarded;

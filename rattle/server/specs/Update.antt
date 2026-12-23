@@ -12,7 +12,7 @@ from Rattle.server.specs.Exchange use IsBasedOn
 from Rattle.server.specs.Frames use Pooled, frame_in
 from Rattle.record.specs use CanSendAll
 from Rattle.server.types use frames-FrameId as FrameId, frames-FramePool as FramePool, tracked-Tracked as Tracked
-from Rattle.codec.specs use mapped
+from Rattle.decode.specs use mapped
 from std.Option use Option, none, some
 
 -- A codec's bits, which it writes for the frames of a value and of its baseline, as `Exchange` has them.

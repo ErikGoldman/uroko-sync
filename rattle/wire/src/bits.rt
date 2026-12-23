@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 
 ghost { from Rattle.bit_buffer.specs use low_bits };
 

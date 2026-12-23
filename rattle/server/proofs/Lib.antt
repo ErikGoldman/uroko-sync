@@ -16,6 +16,7 @@ pub mod NetworkIds
 pub mod Destroys
 pub mod Names
 pub mod Offers
+pub from Arrivals use changes-impl-Arrivals-collect-entity_at-entity-requires
 pub from Frames use frames-impl-FramePool-state_of-in_bounds-value
 pub from SlotSet use slot_set-impl-SlotSet-add-returns-clause-no_other, slot_set-impl-SlotSet-retain-returns-clause-fewer
 pub from Records use

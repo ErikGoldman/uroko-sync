@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use codec::DecodeError;
+use decode::DecodeError;
 use component::Components;
 use cue::PlayCues;
 use registry::Registry;

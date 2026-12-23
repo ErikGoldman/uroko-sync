@@ -16,7 +16,7 @@ pub from Rattle.record.specs use CanSendAll
 pub from Rattle.wire.specs use append
 pub from Frames use *
 pub from Rattle.component.specs use AreSized, IsSize, test_bit, view_of
-pub from Rattle.codec.specs use mapped, now_of
+pub from Rattle.decode.specs use mapped, now_of
 pub from Rattle.schema.specs use IsInput, frames_of, input_of, input_packet, inputs_bits, previous
 pub from Rattle.wire.specs use unread
 

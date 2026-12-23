@@ -1,7 +1,7 @@
 //! The components of the C++ prediction stress, with the same encodings: floats and words as they are in memory.
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{ArchetypeId, Entry, Frames, NetworkOwner, References, Replicate, SyncCodec};
 use registry::{Key, Registry};
 use schema::Schema;

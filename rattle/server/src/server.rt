@@ -19,7 +19,7 @@ use crate::slot_set::SlotSet;
 use crate::subscribers::{SubscriberId, Subscribers};
 use crate::timeline::Timeline;
 use crate::warnings::Warnings;
-use crate::world::{World, entity_at};
+use crate::world::World;
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.storage.specs.Lists use is_some };
@@ -254,10 +254,9 @@ impl<C: Components, Q: PlayCues, T: Tracer> Server<C, Q, T> {
         let owners = self.schema.owner.id();
         let owned = guarded::entities_with(registry, owners).len();
         for position in 0..owned {
-            let Some(&index) = guarded::entities_with(registry, owners).members().get(position) else {
+            let Some(entity) = guarded::member_at(registry, owners, position) else {
                 break;
             };
-            let entity = entity_at(registry, index);
             let owner = self.schema.owner_of(registry, entity);
             if let Some(inputs) = self.clients.input_for(owner, self.frame()) {
                 self.schema.components.apply(inputs.component(), registry, entity, inputs.selected());

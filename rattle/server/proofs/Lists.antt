@@ -12,6 +12,12 @@ from std.List use map
 from Rattle.server.specs use Distinct, slot_of_index
 from RattleGenerated.Prelude use take, ◌-◌, ◌^◌
 
+-- What is at some place is in the list.
+pub is_in : (list : List ℕ) (place slot : ℕ) → get_elem? list place ≡ Some slot → IsIn slot list
+is_in [] _ _ found = absurd (grind only found)
+is_in (first ∷ _) zero slot found = inl (grind only found)
+is_in (_ ∷ rest) (suc place) slot found = inr (is_in rest place slot found)
+
 pub length_set : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → length (set xs i x) ≡ length xs
 length_set [] i x = refl
 length_set (y ∷ ys) zero x = refl

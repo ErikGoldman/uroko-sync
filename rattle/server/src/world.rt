@@ -202,15 +202,13 @@ fn visible_tags(
     visible
 }
 
-/// The live entity at this index. Panics if there is none, as there is for each member of a component.
-#[partial]
+/// The live entity at this index.
 pub(crate) fn entity_at(registry: &Registry, index: u32) -> Entity
+    requires { (registry.now.entities.entities index).is_live ≡ true }
     ensures the_live_one {
         (entity : _) → entity.index ≡ index → is_alive registry.now.entities.entities entity ≡ true → entity ≡ result
     }
     ensures at_index { result.index ≡ index }
 {
-    let entity = *registry.entity_slots().get(index as usize).expect("each member of a component is an entity");
-    assert!(entity.index() == index, "each member of a component is a live entity at its index");
-    entity
+    registry.live_at(index)
 }

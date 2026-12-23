@@ -1,0 +1,19 @@
+//! What can be wrong with bits that a peer sent, and what proofs of readers share.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use bit_buffer::BitBufferError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    Truncated,
+    /// These bits stand for no value.
+    Invalid,
+}
+
+impl From<BitBufferError> for DecodeError {
+    fn from(_: BitBufferError) -> DecodeError {
+        DecodeError::Truncated
+    }
+}

@@ -3,7 +3,7 @@ mod Components ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌≡◌
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.decode.specs.Lemmas.Reading use same_ok
 from Rattle.component.crate.needs use
     components-impl-Components-for-Entry-C-Rest-quantize-returns-goal,
     components-impl-Components-for-Entry-C-Rest-deserialize-returns-goal,

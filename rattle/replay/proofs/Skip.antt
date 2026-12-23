@@ -6,7 +6,7 @@ mod Skip ⦃this_target : ThisTarget⦄ where
 use Rattle.replay.crate.needs as needs
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use Bool, List, drop, length, refl, ℕ, ⊤, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.decode.specs.Lemmas.Reading use same_ok
 from Rattle.replay.crate.proofs.Entries use next_entry
 from Rattle.replay.crate.proofs.Format use head_read
 from Rattle.replay.crate.proofs.Recorded use none_left

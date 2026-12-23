@@ -252,16 +252,10 @@ less can choose fewer bits with `Protocol::new`.
 
 ## Suggested Uroko changes
 
-- `BitBuffer::append_slice` has no byte-aligned bulk copy, so `BM_BitBufferAppendBits` is 4–43× slower than C++
-  (`BM_BitBufferUnalignedBytes` and `BM_BitBufferUnalignedReadUnsigned` are 2–4× faster). No library operation that
-  the benchmarks measure is slower for it. A proved aligned copy is on Uroko's `registry-facts` branch.
 - A registry query that proves a component is ordinary (`IsOrdinary`), and a lemma that `IsKeyOf` implies
   `IsComponent`, would let the server and client drop some run-time `is_component` checks.
 - `IsRegistry` could say that no entity with version 0 is alive. Nothing that `show_valid` promises rules out that
   `Entity::default()` is, so replay checks for it before it looks up an entity's archetype.
-- `Registry::create` could promise that the holder of singletons stays the same, as the contracts of `add` and
-  `destroy` do. Without it, no contract can say that a singleton, such as the queue that cues are emitted to, is as it
-  was after entities are created.
 - `storage` could export its `IndexMap`, a proved map from small numbers to places in a list. `component/src/index_map.rt`
   is a copy of it.
 

@@ -13,7 +13,7 @@ from Rattle.wire.specs use unread
 from Rattle.wire.specs.Lemmas.Stream use append_then, read_field, read_number_field
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.bit_buffer.contracts use BitBuffer-read-Hidden
-from Rattle.codec.specs.Lemmas.Reading use never_both, same_ok
+from Rattle.decode.specs.Lemmas.Reading use never_both, same_ok
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub cues-write_cue-returns {𝓁} : cues-write_cue-returns-goal {𝓁}

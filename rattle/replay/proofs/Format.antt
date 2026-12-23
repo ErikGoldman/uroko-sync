@@ -8,10 +8,10 @@ from std.List use append_assoc
 from Rattle.wire.specs use Buffer, ReadsBack, append, unread
 from Rattle.replay.specs use ComponentHeadFits, component_head_bits
 from Rattle.replay.types use format-ComponentHead as ComponentHead
-from Rattle.codec.types use error-DecodeError as DecodeError
+from Rattle.decode.types use DecodeError
 from Rattle.wire.specs use low_bits
 from std.Path use ◌≡◌
-from Rattle.codec.specs.Lemmas.Reading use same_ok
+from Rattle.decode.specs.Lemmas.Reading use same_ok
 use Rattle.replay.crate.needs as needs
 from Rattle.wire.specs.Lemmas.Stream use append_then, read_number_unread, read_unread_within
 from std.Path use ap, sym, ◌∙◌

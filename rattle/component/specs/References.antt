@@ -2,7 +2,7 @@
 
 from RattleGenerated.Prelude use
     Bool, Err, List, Ok, Result, [], cond, eqb, false, true, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
-from Rattle.codec.types use Invalid, error-DecodeError as DecodeError
+from Rattle.decode.types use Invalid, DecodeError
 from Rattle.component.specs.Words use EntityReference
 from Rattle.wire.specs use Buffer, network_id, unread
 

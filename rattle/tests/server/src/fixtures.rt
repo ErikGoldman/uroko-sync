@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{
     ArchetypeId, ClientId, Components, EntityReference, Entry, Frames, NetworkOwner, NoReferences, References,
     Replicate, SyncCodec, read_reference, write_reference,

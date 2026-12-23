@@ -1,5 +1,5 @@
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::ArchetypeId;
 use wire::{
     NetworkIdWidth, read_baseline_frame, read_flag, read_network_id, read_number, write_baseline_frame, write_flag,

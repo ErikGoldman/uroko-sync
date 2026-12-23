@@ -5,7 +5,7 @@ ghost { from Rattle.component.specs.Lemmas.Casts use unsigned_signed };
 use std::any::Any;
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use registry::{Key, Registry};
 use storage::Entity;
 use wire::{read_number, write_number};

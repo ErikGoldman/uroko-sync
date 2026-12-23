@@ -3,7 +3,7 @@ use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
 use bit_buffer::BitBuffer;
-use codec::DecodeError;
+use decode::DecodeError;
 use component::{ClientId, Components, NO_CLIENT};
 use cue::PlayCues;
 use trace::Tracer;
